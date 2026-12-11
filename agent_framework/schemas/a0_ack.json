@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "properties": {
+    "job_id": {"type": "string"},
+    "status": {"type": "string", "enum": ["succeeded", "failed_retryable", "failed_fatal", "cancelled", "blocked", "running"]}
+  },
+  "required": ["job_id", "status"],
+  "additionalProperties": false
+}

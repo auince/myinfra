@@ -1,0 +1,26 @@
+{
+  "site_ref": "l40-frp@r1",
+  "gpu_index": 0,
+  "gpu_uuid": "GPU-313623be-222e-e1ca-f83e-cccbbabff10f",
+  "conda_env": "/home/user/miniforge3/envs/myinfra",
+  "cuda_home": "/usr/local/cuda-12.9",
+  "torch_version": "2.13.0+cu129",
+  "repos": {
+    "vllm": {
+      "path": "/data/lch/Projects/MyInfra/vllm",
+      "commit": "5df63a7203cdb9328d824a27b682e77c7b9928be"
+    },
+    "trl": {
+      "path": "/data/lch/Projects/MyInfra/trl",
+      "commit": "3dc70fbaaf80c3fcf3fa1b2860f30f659dca0e81"
+    }
+  },
+  "readonly_paths": [
+    "/data/lch/Projects/GRPO",
+    "/data/ycj/projects/ckpts",
+    "/home/user/miniforge3/envs/trl_lzq"
+  ],
+  "state_dir": "/data/lch/Projects/MyInfra/artifacts/a0",
+  "timeout_s": 120,
+  "seed": 2026
+}
