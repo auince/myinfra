@@ -1,0 +1,615 @@
+"""SQLite metadata ledger and SHA-256 content-addressed artifact registry."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+from typing import Any
+from uuid import uuid4
+
+from agent_framework.schemas.contracts import (
+    ContractError,
+    _validate_json_tree,
+    canonical_digest,
+    validate_benchmark_result,
+    validate_ref,
+    validate_site_profile,
+    validate_workload_spec,
+)
+from agent_framework.store import Store
+
+
+_INFERENCE_METRICS: tuple[tuple[str, bool | None], ...] = (
+    ("output_tok_s", True),
+    ("ttft_p50_ms", False),
+    ("ttft_p95_ms", False),
+    ("ttft_p99_ms", False),
+    ("tpot_p50_ms", False),
+    ("tpot_p95_ms", False),
+    ("tpot_p99_ms", False),
+    ("itl_p95_ms", False),
+    ("error_rate", False),
+    ("zero_token_requests", None),
+    ("greedy_exact_match_rate", None),
+    ("logprob_cos_sim_min", None),
+)
+
+_TRAINING_METRICS: tuple[tuple[str, bool | None], ...] = (
+    ("effective_completion_tok_s", True),
+    ("rollouts_per_s", True),
+    ("wall_s", False),
+    ("step_mean_s", False),
+    ("step_p90_s", False),
+    ("stale_drop_fraction", False),
+    ("clip_fraction", None),
+    ("gpu_active_concurrency_frac", True),
+)
+
+
+def _timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _canonical_json(doc: dict[str, Any]) -> str:
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _sha256_file(path: Path) -> tuple[str, int]:
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            hasher.update(chunk)
+            total += len(chunk)
+    return hasher.hexdigest(), total
+
+
+def _compare_metric(
+    baseline_val: Any, candidate_val: Any, *, higher_is_better: bool | None
+) -> dict[str, Any]:
+    if (
+        baseline_val is None
+        or candidate_val is None
+        or isinstance(baseline_val, bool)
+        or isinstance(candidate_val, bool)
+        or not isinstance(baseline_val, (int, float))
+        or not isinstance(candidate_val, (int, float))
+    ):
+        return {
+            "baseline": baseline_val,
+            "candidate": candidate_val,
+            "delta": None,
+            "speedup": None,
+        }
+
+    delta = candidate_val - baseline_val
+    speedup: float | None = None
+    if higher_is_better is True and baseline_val > 0:
+        speedup = candidate_val / baseline_val
+    elif higher_is_better is False and candidate_val > 0:
+        speedup = baseline_val / candidate_val
+
+    return {
+        "baseline": baseline_val,
+        "candidate": candidate_val,
+        "delta": delta,
+        "speedup": speedup,
+    }
+
+
+def _compare_section(
+    base_section: dict[str, Any] | None,
+    cand_section: dict[str, Any] | None,
+    metric_specs: tuple[tuple[str, bool | None], ...],
+) -> dict[str, dict[str, Any]] | None:
+    if base_section is None and cand_section is None:
+        return None
+    base_map = base_section or {}
+    cand_map = cand_section or {}
+    compared: dict[str, dict[str, Any]] = {}
+    for metric, higher_is_better in metric_specs:
+        b_val = base_map.get(metric)
+        c_val = cand_map.get(metric)
+        if b_val is not None or c_val is not None:
+            compared[metric] = _compare_metric(
+                b_val, c_val, higher_is_better=higher_is_better
+            )
+    return compared
+
+
+class ArtifactRegistry:
+    """SQLite-backed v2.0 contract ledger with content-addressed artifact blobs."""
+
+    def __init__(
+        self, root_dir: str | Path, *, a0_store_dir: str | Path | None = None
+    ) -> None:
+        self.root_dir = Path(root_dir)
+        self.db_path = self.root_dir / "registry.sqlite3"
+        self.blobs_dir = self.root_dir / "blobs"
+        self.a0_store_dir = Path(a0_store_dir) if a0_store_dir is not None else None
+
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self.blobs_dir.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.db_path, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def _init_db(self) -> None:
+        with self.connect() as db:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS site_profiles (
+                    site_ref TEXT PRIMARY KEY,
+                    site_id TEXT NOT NULL,
+                    revision TEXT NOT NULL,
+                    runner TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS workload_specs (
+                    workload_ref TEXT PRIMARY KEY,
+                    workload_id TEXT NOT NULL,
+                    revision TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    site_ref TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS benchmark_results (
+                    run_id TEXT PRIMARY KEY,
+                    schema_version TEXT NOT NULL,
+                    sop_step TEXT NOT NULL,
+                    site_ref TEXT NOT NULL,
+                    workload_ref TEXT NOT NULL,
+                    experiment_id TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    tier_measured TEXT,
+                    status TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS artifacts (
+                    artifact_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    run_id TEXT,
+                    filename TEXT,
+                    sha256 TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    blob_relpath TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )"""
+            )
+
+    def register_site_profile(self, doc: dict[str, Any]) -> dict[str, str]:
+        validate_site_profile(doc)
+        site_ref = f"{doc['site_id']}@{doc['revision']}"
+        digest = canonical_digest(doc)
+        payload = _canonical_json(doc)
+        created_at = _timestamp()
+
+        with self.connect() as db:
+            existing = db.execute(
+                "SELECT digest FROM site_profiles WHERE site_ref = ?",
+                (site_ref,),
+            ).fetchone()
+            if existing is not None:
+                if existing["digest"] == digest:
+                    return {"site_ref": site_ref, "digest": digest}
+                raise ContractError(
+                    f"Conflicting revision overwrite for site_ref {site_ref!r}: "
+                    f"existing digest {existing['digest']}, got {digest}"
+                )
+            db.execute(
+                """INSERT INTO site_profiles
+                   (site_ref, site_id, revision, runner, digest, payload_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    site_ref,
+                    doc["site_id"],
+                    doc["revision"],
+                    doc["runner"],
+                    digest,
+                    payload,
+                    created_at,
+                ),
+            )
+        return {"site_ref": site_ref, "digest": digest}
+
+    def get_site_profile(self, site_ref: str) -> dict[str, Any] | None:
+        validate_ref(site_ref, field="site_ref")
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT payload_json FROM site_profiles WHERE site_ref = ?",
+                (site_ref,),
+            ).fetchone()
+        return json.loads(row["payload_json"]) if row is not None else None
+
+    def register_workload_spec(
+        self, doc: dict[str, Any], *, require_site: bool = False
+    ) -> dict[str, str]:
+        validate_workload_spec(doc)
+        workload_ref = f"{doc['workload_id']}@{doc['revision']}"
+        digest = canonical_digest(doc)
+        payload = _canonical_json(doc)
+        created_at = _timestamp()
+
+        with self.connect() as db:
+            if require_site:
+                site_row = db.execute(
+                    "SELECT 1 FROM site_profiles WHERE site_ref = ?",
+                    (doc["site_ref"],),
+                ).fetchone()
+                if site_row is None:
+                    raise ContractError(
+                        f"Referenced site_ref {doc['site_ref']!r} is not registered"
+                    )
+            existing = db.execute(
+                "SELECT digest FROM workload_specs WHERE workload_ref = ?",
+                (workload_ref,),
+            ).fetchone()
+            if existing is not None:
+                if existing["digest"] == digest:
+                    return {"workload_ref": workload_ref, "digest": digest}
+                raise ContractError(
+                    f"Conflicting revision overwrite for workload_ref {workload_ref!r}: "
+                    f"existing digest {existing['digest']}, got {digest}"
+                )
+            db.execute(
+                """INSERT INTO workload_specs
+                   (workload_ref, workload_id, revision, kind, site_ref, digest, payload_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    workload_ref,
+                    doc["workload_id"],
+                    doc["revision"],
+                    doc["kind"],
+                    doc["site_ref"],
+                    digest,
+                    payload,
+                    created_at,
+                ),
+            )
+        return {"workload_ref": workload_ref, "digest": digest}
+
+    def get_workload_spec(self, workload_ref: str) -> dict[str, Any] | None:
+        validate_ref(workload_ref, field="workload_ref")
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT payload_json FROM workload_specs WHERE workload_ref = ?",
+                (workload_ref,),
+            ).fetchone()
+        return json.loads(row["payload_json"]) if row is not None else None
+
+    def record_benchmark_result(
+        self,
+        doc: dict[str, Any],
+        *,
+        kind: str | None = None,
+        require_refs: bool = False,
+    ) -> dict[str, str]:
+        validate_benchmark_result(doc, kind=kind)
+        run_id = doc["run_id"]
+        digest = canonical_digest(doc)
+        payload = _canonical_json(doc)
+        recorded_at = _timestamp()
+
+        with self.connect() as db:
+            if require_refs:
+                site_row = db.execute(
+                    "SELECT 1 FROM site_profiles WHERE site_ref = ?",
+                    (doc["site_ref"],),
+                ).fetchone()
+                if site_row is None:
+                    raise ContractError(
+                        f"Referenced site_ref {doc['site_ref']!r} is not registered"
+                    )
+                workload_row = db.execute(
+                    "SELECT 1 FROM workload_specs WHERE workload_ref = ?",
+                    (doc["workload_ref"],),
+                ).fetchone()
+                if workload_row is None:
+                    raise ContractError(
+                        f"Referenced workload_ref {doc['workload_ref']!r} is not registered"
+                    )
+
+            existing = db.execute(
+                "SELECT digest, recorded_at FROM benchmark_results WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing["digest"] == digest:
+                    return {
+                        "run_id": run_id,
+                        "digest": digest,
+                        "recorded_at": existing["recorded_at"],
+                    }
+                raise ContractError(
+                    f"Conflicting benchmark result for run_id {run_id!r}: "
+                    f"existing digest {existing['digest']}, got {digest}"
+                )
+
+            db.execute(
+                """INSERT INTO benchmark_results
+                   (run_id, schema_version, sop_step, site_ref, workload_ref,
+                    experiment_id, verdict, tier_measured, status, digest,
+                    payload_json, recorded_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run_id,
+                    doc["schema_version"],
+                    doc["sop_step"],
+                    doc["site_ref"],
+                    doc["workload_ref"],
+                    doc["experiment_id"],
+                    doc["judge"]["verdict"],
+                    doc["judge"]["tier_measured"],
+                    doc["status"],
+                    digest,
+                    payload,
+                    recorded_at,
+                ),
+            )
+        return {"run_id": run_id, "digest": digest, "recorded_at": recorded_at}
+
+    def get_benchmark_result(self, run_id: str) -> dict[str, Any] | None:
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ContractError(f"run_id: expected non-empty string, got {run_id!r}")
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT payload_json FROM benchmark_results WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return json.loads(row["payload_json"]) if row is not None else None
+
+    def list_benchmark_results(
+        self,
+        *,
+        workload_ref: str | None = None,
+        experiment_id: str | None = None,
+        site_ref: str | None = None,
+        verdict: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[str] = []
+        filters = (
+            ("workload_ref", workload_ref),
+            ("experiment_id", experiment_id),
+            ("site_ref", site_ref),
+            ("verdict", verdict),
+            ("status", status),
+        )
+        for column, value in filters:
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+
+        sql = "SELECT payload_json FROM benchmark_results"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY rowid ASC"
+
+        with self.connect() as db:
+            rows = db.execute(sql, params).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
+
+    def put_artifact(
+        self,
+        source: bytes | Path,
+        kind: str,
+        *,
+        run_id: str | None = None,
+        filename: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(kind, str) or not kind.strip():
+            raise ContractError(f"kind: expected non-empty string, got {kind!r}")
+        if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+            raise ContractError(f"run_id: expected non-empty string, got {run_id!r}")
+        if filename is not None and (
+            not isinstance(filename, str) or not filename.strip()
+        ):
+            raise ContractError(
+                f"filename: expected non-empty string, got {filename!r}"
+            )
+
+        meta = {} if metadata is None else metadata
+        if not isinstance(meta, dict):
+            raise ContractError(
+                f"metadata: expected dict or None, got {type(meta).__name__}"
+            )
+        _validate_json_tree(meta, "metadata")
+
+        if isinstance(source, (bytes, bytearray)):
+            data = bytes(source)
+        elif isinstance(source, Path):
+            if not source.is_file():
+                raise FileNotFoundError(f"Artifact source file not found: {source}")
+            data = source.read_bytes()
+            if filename is None:
+                filename = source.name
+        else:
+            raise TypeError(
+                f"source: expected bytes or pathlib.Path, got {type(source).__name__}"
+            )
+
+        sha256 = hashlib.sha256(data).hexdigest()
+        size_bytes = len(data)
+        blob_relpath = str(Path("blobs") / sha256[:2] / sha256)
+        blob_path = self.root_dir / blob_relpath
+        blob_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if not (
+            blob_path.is_file()
+            and _sha256_file(blob_path) == (sha256, size_bytes)
+        ):
+            fd, tmp_name = tempfile.mkstemp(
+                dir=blob_path.parent, prefix=f".{sha256[:8]}."
+            )
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.replace(tmp_name, blob_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
+        artifact_id = str(uuid4())
+        created_at = _timestamp()
+        metadata_json = _canonical_json(meta)
+
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO artifacts
+                   (artifact_id, kind, run_id, filename, sha256, size_bytes,
+                    blob_relpath, metadata_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    artifact_id,
+                    kind,
+                    run_id,
+                    filename,
+                    sha256,
+                    size_bytes,
+                    blob_relpath,
+                    metadata_json,
+                    created_at,
+                ),
+            )
+
+        return {
+            "artifact_id": artifact_id,
+            "sha256": sha256,
+            "size_bytes": size_bytes,
+            "path": str(blob_path),
+            "kind": kind,
+            "run_id": run_id,
+            "filename": filename,
+            "created_at": created_at,
+        }
+
+    def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        if not isinstance(artifact_id, str) or not artifact_id.strip():
+            raise ContractError(
+                f"artifact_id: expected non-empty string, got {artifact_id!r}"
+            )
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT artifact_id, kind, run_id, filename, sha256, size_bytes,
+                          blob_relpath, metadata_json, created_at
+                   FROM artifacts WHERE artifact_id = ?""",
+                (artifact_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "artifact_id": row["artifact_id"],
+            "kind": row["kind"],
+            "run_id": row["run_id"],
+            "filename": row["filename"],
+            "sha256": row["sha256"],
+            "size_bytes": row["size_bytes"],
+            "path": str(self.root_dir / row["blob_relpath"]),
+            "rel_path": row["blob_relpath"],
+            "metadata": json.loads(row["metadata_json"]),
+            "created_at": row["created_at"],
+        }
+
+    def verify_artifact(self, artifact_id: str) -> bool:
+        if not isinstance(artifact_id, str) or not artifact_id.strip():
+            return False
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT sha256, size_bytes, blob_relpath FROM artifacts WHERE artifact_id = ?",
+                (artifact_id,),
+            ).fetchone()
+        if row is None:
+            return False
+        blob_path = self.root_dir / row["blob_relpath"]
+        if not blob_path.is_file():
+            return False
+        actual_sha256, actual_size = _sha256_file(blob_path)
+        return actual_size == row["size_bytes"] and actual_sha256 == row["sha256"]
+
+    def compare_runs(
+        self, baseline_run_id: str, candidate_run_id: str
+    ) -> dict[str, Any]:
+        baseline = self.get_benchmark_result(baseline_run_id)
+        if baseline is None:
+            raise ValueError(f"Unknown baseline_run_id: {baseline_run_id!r}")
+        candidate = self.get_benchmark_result(candidate_run_id)
+        if candidate is None:
+            raise ValueError(f"Unknown candidate_run_id: {candidate_run_id!r}")
+
+        return {
+            "baseline_run_id": baseline_run_id,
+            "candidate_run_id": candidate_run_id,
+            "site_ref": {
+                "baseline": baseline["site_ref"],
+                "candidate": candidate["site_ref"],
+                "matched": baseline["site_ref"] == candidate["site_ref"],
+            },
+            "workload_ref": {
+                "baseline": baseline["workload_ref"],
+                "candidate": candidate["workload_ref"],
+                "matched": baseline["workload_ref"] == candidate["workload_ref"],
+            },
+            "status": {
+                "baseline": baseline["status"],
+                "candidate": candidate["status"],
+            },
+            "verdicts": {
+                "baseline": baseline["judge"]["verdict"],
+                "candidate": candidate["judge"]["verdict"],
+            },
+            "tier_measured": {
+                "baseline": baseline["judge"].get("tier_measured"),
+                "candidate": candidate["judge"].get("tier_measured"),
+            },
+            "window_spread_pct": {
+                "baseline": baseline["judge"].get("window_spread_pct"),
+                "candidate": candidate["judge"].get("window_spread_pct"),
+            },
+            "inference": _compare_section(
+                baseline.get("inference"),
+                candidate.get("inference"),
+                _INFERENCE_METRICS,
+            ),
+            "training": _compare_section(
+                baseline.get("training"),
+                candidate.get("training"),
+                _TRAINING_METRICS,
+            ),
+        }
+
+    def get_a0_status(self, job_id: str) -> dict[str, Any] | None:
+        """Read-only delegation to A0 Store.status(job_id)."""
+        if self.a0_store_dir is None:
+            raise ValueError("a0_store_dir is not configured on this ArtifactRegistry")
+        return Store(self.a0_store_dir).status(job_id)
