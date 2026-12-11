@@ -1,0 +1,1091 @@
+#!/usr/bin/env python3
+"""GPU kernel utilization, SM coverage, roofline bandwidth, and short-chain analysis."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import gzip
+import json
+import math
+from pathlib import Path
+import re
+import sqlite3
+import statistics
+import sys
+from typing import Any, Optional
+
+
+# Longest substring match is applied at lookup time so L40S does not collide with L40.
+DEVICE_SPECS: tuple[tuple[str, int, float], ...] = (
+    ("L40S", 142, 864.0),
+    ("L40", 142, 864.0),
+    ("B300", 0, 8000.0),
+    ("B200", 160, 8000.0),
+    ("H200", 132, 4800.0),
+    ("H100 PCIe", 114, 2039.0),
+    ("H100 SXM", 132, 3350.0),
+    ("H100", 132, 3350.0),
+    ("A100-SXM4-80GB", 108, 2039.0),
+    ("A100-SXM4-40GB", 108, 1555.0),
+    ("A100", 108, 2039.0),
+    ("RTX 4090", 128, 1008.0),
+    ("RTX 3090", 82, 936.2),
+    ("A10G", 80, 600.0),
+    ("A10", 72, 600.0),
+    ("V100", 80, 900.0),
+    ("T4", 40, 300.0),
+)
+
+KERNEL_CATEGORIES = frozenset({"kernel", "gpu_kernel"})
+
+
+@dataclass(slots=True)
+class KernelEvent:
+    name: str
+    start_us: float
+    end_us: float
+    dur_us: float
+    stream: str
+    device_id: Optional[int] = None
+    blocks: Optional[int] = None
+    threads_per_block: Optional[int] = None
+    regs_per_thread: Optional[int] = None
+    shared_mem_bytes: Optional[int] = None
+    queued: Optional[int] = None
+    cbid: Optional[int] = None
+    graph_id: Optional[int] = None
+    graph_node_id: Optional[int] = None
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _to_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(float(text))
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_dim_product(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if math.isfinite(value) else None
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None
+        prod = 1
+        for item in value:
+            num = _to_int(item)
+            if num is None:
+                return None
+            prod *= num
+        return prod
+    if isinstance(value, str):
+        parts = [p for p in re.split(r"[\s,xX*]+", value.strip()) if p]
+        if not parts:
+            return None
+        prod = 1
+        for part in parts:
+            num = _to_int(part)
+            if num is None:
+                return None
+            prod *= num
+        return prod
+    return None
+
+
+def _percentile(sorted_values: list[float], pct: float) -> float:
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return float(sorted_values[0])
+    pos = (pct / 100.0) * (len(sorted_values) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(sorted_values[lo])
+    frac = pos - lo
+    return float(sorted_values[lo] + frac * (sorted_values[hi] - sorted_values[lo]))
+
+
+def lookup_device_spec(device_name: Optional[str]) -> Optional[tuple[str, int, float]]:
+    """Match device_name against DEVICE_SPECS, checking longest patterns first."""
+    if not device_name:
+        return None
+    lowered = device_name.lower()
+    for pattern, sm_count, peak_bw_gbs in sorted(
+        DEVICE_SPECS, key=lambda item: len(item[0]), reverse=True
+    ):
+        if pattern.lower() in lowered:
+            return (pattern, sm_count, peak_bw_gbs)
+    return None
+
+
+def _detect_trace_format(path: Path) -> str:
+    with path.open("rb") as handle:
+        header = handle.read(16)
+    if header.startswith(b"SQLite format 3\x00"):
+        return "nsys_sqlite"
+    if header.startswith(b"\x1f\x8b") or path.suffix.lower() == ".gz":
+        return "kineto_json_gz"
+    return "kineto_json"
+
+
+def _load_kineto_trace(
+    path: Path, *, compressed: bool, device: Optional[int]
+) -> tuple[list[KernelEvent], dict[str, Any]]:
+    opener = gzip.open if compressed else open
+    with opener(path, "rt", encoding="utf-8") as handle:
+        payload = json.load(handle)
+
+    if isinstance(payload, list):
+        raw_events = payload
+        device_props: list[dict[str, Any]] = []
+    elif isinstance(payload, dict):
+        raw_events = payload.get("traceEvents") or []
+        device_props = payload.get("deviceProperties") or []
+    else:
+        raise ValueError(f"Unsupported Kineto trace format in {path}")
+
+    events: list[KernelEvent] = []
+    seen_devices: set[int] = set()
+
+    for ev in raw_events:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("ph") != "X":
+            continue
+        cat = str(ev.get("cat") or "").strip().lower()
+        if cat not in KERNEL_CATEGORIES:
+            continue
+        ts = ev.get("ts")
+        dur = ev.get("dur")
+        if not _is_number(ts) or not _is_number(dur) or float(dur) < 0.0:
+            continue
+
+        args = ev.get("args")
+        if not isinstance(args, dict):
+            args = {}
+
+        ev_dev = _to_int(args.get("device"))
+        if ev_dev is None:
+            ev_dev = _to_int(args.get("deviceId"))
+        if ev_dev is not None:
+            seen_devices.add(ev_dev)
+            if device is not None and ev_dev != device:
+                continue
+
+        stream_val = args.get("stream")
+        if stream_val is None:
+            stream_val = ev.get("tid", 0)
+
+        regs = _to_int(args.get("registers per thread"))
+        if regs is None:
+            regs = _to_int(args.get("registers_per_thread"))
+        if regs is None:
+            regs = _to_int(args.get("regs"))
+
+        smem = _to_int(args.get("shared memory"))
+        if smem is None:
+            smem = _to_int(args.get("shared_memory"))
+        if smem is None:
+            smem = _to_int(args.get("smem"))
+
+        graph_id = _to_int(args.get("graphId"))
+        if graph_id is None:
+            graph_id = _to_int(args.get("graph_id"))
+        if graph_id is None:
+            graph_id = _to_int(args.get("cuda graph"))
+        if graph_id is None:
+            graph_id = _to_int(args.get("cuda_graph_id"))
+
+        graph_node_id = _to_int(args.get("graphNodeId"))
+        if graph_node_id is None:
+            graph_node_id = _to_int(args.get("graph_node_id"))
+        if graph_node_id is None:
+            graph_node_id = _to_int(args.get("graph node id"))
+
+        start_us = float(ts)
+        dur_us = float(dur)
+        events.append(
+            KernelEvent(
+                name=str(ev.get("name") or "<unknown>"),
+                start_us=start_us,
+                end_us=start_us + dur_us,
+                dur_us=dur_us,
+                stream=str(stream_val),
+                device_id=ev_dev,
+                blocks=_parse_dim_product(args.get("grid")),
+                threads_per_block=_parse_dim_product(args.get("block")),
+                regs_per_thread=regs,
+                shared_mem_bytes=smem,
+                queued=_to_int(args.get("queued")),
+                cbid=_to_int(args.get("cbid")),
+                graph_id=graph_id,
+                graph_node_id=graph_node_id,
+            )
+        )
+
+    props_by_id: dict[int, dict[str, Any]] = {}
+    for idx, prop in enumerate(device_props):
+        if not isinstance(prop, dict):
+            continue
+        pid = _to_int(prop.get("id"))
+        props_by_id[idx if pid is None else pid] = prop
+
+    target_device = device
+    if target_device is None:
+        if seen_devices:
+            target_device = min(seen_devices)
+        elif props_by_id:
+            target_device = next(iter(props_by_id))
+
+    if target_device is not None and len(seen_devices) > 1:
+        events = [ev for ev in events if ev.device_id is None or ev.device_id == target_device]
+
+    selected_prop = props_by_id.get(target_device, {}) if target_device is not None else {}
+    device_meta = {
+        "id": target_device,
+        "name": selected_prop.get("name"),
+        "sm_count": _to_int(selected_prop.get("multiProcessorCount")),
+    }
+    return events, device_meta
+
+
+def _sqlite_table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone()
+    return row is not None
+
+
+def _sqlite_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+    return {str(row[1]) for row in rows}
+
+
+def _load_nsys_sqlite(path: Path, *, device: Optional[int]) -> tuple[list[KernelEvent], dict[str, Any]]:
+    resolved = path.resolve()
+    try:
+        conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(str(resolved))
+
+    try:
+        if not _sqlite_table_exists(conn, "CUPTI_ACTIVITY_KIND_KERNEL"):
+            raise ValueError(f"Missing CUPTI_ACTIVITY_KIND_KERNEL table in {path}")
+
+        k_cols = _sqlite_columns(conn, "CUPTI_ACTIVITY_KIND_KERNEL")
+        if "start" not in k_cols or "end" not in k_cols:
+            raise ValueError(f"CUPTI_ACTIVITY_KIND_KERNEL missing start/end columns in {path}")
+
+        has_strings = _sqlite_table_exists(conn, "StringIds")
+        s_cols = _sqlite_columns(conn, "StringIds") if has_strings else set()
+        use_strings = has_strings and {"id", "value"}.issubset(s_cols)
+
+        select_cols = ["k.start", "k.end"]
+        joins: list[str] = []
+
+        if use_strings and "demangledName" in k_cols:
+            select_cols.append("d_str.value AS demangled_name")
+            joins.append("LEFT JOIN StringIds d_str ON k.demangledName = d_str.id")
+        else:
+            select_cols.append("NULL AS demangled_name")
+
+        if use_strings and "shortName" in k_cols:
+            select_cols.append("s_str.value AS short_name")
+            joins.append("LEFT JOIN StringIds s_str ON k.shortName = s_str.id")
+        else:
+            select_cols.append("NULL AS short_name")
+
+        if use_strings and "mangledName" in k_cols:
+            select_cols.append("m_str.value AS mangled_name")
+            joins.append("LEFT JOIN StringIds m_str ON k.mangledName = m_str.id")
+        else:
+            select_cols.append("NULL AS mangled_name")
+
+        optional_cols = (
+            "deviceId",
+            "streamId",
+            "gridX",
+            "gridY",
+            "gridZ",
+            "blockX",
+            "blockY",
+            "blockZ",
+            "registersPerThread",
+            "staticSharedMemory",
+            "dynamicSharedMemory",
+            "sharedMemoryExecuted",
+            "graphId",
+            "graphNodeId",
+        )
+        for col in optional_cols:
+            select_cols.append(f"k.{col}" if col in k_cols else f"NULL AS {col}")
+
+        where_clause = ""
+        params: tuple[Any, ...] = ()
+        if device is not None and "deviceId" in k_cols:
+            where_clause = "WHERE k.deviceId = ?"
+            params = (device,)
+
+        query = (
+            f"SELECT {', '.join(select_cols)} "
+            f"FROM CUPTI_ACTIVITY_KIND_KERNEL k "
+            f"{' '.join(joins)} "
+            f"{where_clause} "
+            f"ORDER BY k.start ASC"
+        )
+
+        events: list[KernelEvent] = []
+        seen_devices: set[int] = set()
+        for row in conn.execute(query, params):
+            (
+                start_ns,
+                end_ns,
+                demangled_name,
+                short_name,
+                mangled_name,
+                dev_id,
+                stream_id,
+                gx,
+                gy,
+                gz,
+                bx,
+                by,
+                bz,
+                regs,
+                static_smem,
+                dyn_smem,
+                exec_smem,
+                graph_id,
+                graph_node_id,
+            ) = row
+
+            if start_ns is None or end_ns is None or end_ns < start_ns:
+                continue
+
+            ev_dev = _to_int(dev_id)
+            if ev_dev is not None:
+                seen_devices.add(ev_dev)
+
+            name = demangled_name or short_name or mangled_name or "<unknown>"
+            blocks = None
+            if gx is not None:
+                blocks = int(gx) * int(1 if gy is None else gy) * int(1 if gz is None else gz)
+
+            threads_per_block = None
+            if bx is not None:
+                threads_per_block = int(bx) * int(1 if by is None else by) * int(1 if bz is None else bz)
+
+            smem = None
+            if static_smem is not None or dyn_smem is not None:
+                smem = int(static_smem or 0) + int(dyn_smem or 0)
+            elif exec_smem is not None:
+                smem = int(exec_smem)
+
+            start_us = float(start_ns) / 1000.0
+            end_us = float(end_ns) / 1000.0
+            events.append(
+                KernelEvent(
+                    name=str(name),
+                    start_us=start_us,
+                    end_us=end_us,
+                    dur_us=end_us - start_us,
+                    stream=str(0 if stream_id is None else stream_id),
+                    device_id=ev_dev,
+                    blocks=blocks,
+                    threads_per_block=threads_per_block,
+                    regs_per_thread=_to_int(regs),
+                    shared_mem_bytes=smem,
+                    graph_id=_to_int(graph_id),
+                    graph_node_id=_to_int(graph_node_id),
+                )
+            )
+
+        target_device = device
+        gpu_props: dict[int, dict[str, Any]] = {}
+        if _sqlite_table_exists(conn, "TARGET_INFO_GPU"):
+            t_cols = _sqlite_columns(conn, "TARGET_INFO_GPU")
+            id_col = "id" if "id" in t_cols else ("deviceId" if "deviceId" in t_cols else None)
+            name_expr = "name" if "name" in t_cols else "NULL AS name"
+            sm_expr = "smCount" if "smCount" in t_cols else "NULL AS smCount"
+            id_expr = id_col if id_col else "NULL AS gpu_id"
+            for idx, (gid, gname, gsm) in enumerate(
+                conn.execute(f"SELECT {id_expr}, {name_expr}, {sm_expr} FROM TARGET_INFO_GPU")
+            ):
+                key = idx if gid is None else int(gid)
+                gpu_props[key] = {"name": gname, "sm_count": _to_int(gsm)}
+
+        if target_device is None:
+            if seen_devices:
+                target_device = min(seen_devices)
+            elif gpu_props:
+                target_device = min(gpu_props)
+
+        if target_device is not None and len(seen_devices) > 1:
+            events = [ev for ev in events if ev.device_id is None or ev.device_id == target_device]
+
+        selected_gpu = gpu_props.get(target_device, {}) if target_device is not None else {}
+        device_meta = {
+            "id": target_device,
+            "name": selected_gpu.get("name"),
+            "sm_count": selected_gpu.get("sm_count"),
+        }
+        return events, device_meta
+    finally:
+        conn.close()
+
+
+def load_trace(path: str | Path, *, device: Optional[int] = None) -> tuple[list[KernelEvent], dict[str, Any], str]:
+    """Load kernel events and device metadata from Kineto JSON/JSON.GZ or nsys SQLite."""
+    trace_path = Path(path)
+    if not trace_path.is_file():
+        raise FileNotFoundError(f"Trace file not found: {trace_path}")
+    fmt = _detect_trace_format(trace_path)
+    if fmt == "nsys_sqlite":
+        events, meta = _load_nsys_sqlite(trace_path, device=device)
+    elif fmt == "kineto_json_gz":
+        events, meta = _load_kineto_trace(trace_path, compressed=True, device=device)
+    else:
+        events, meta = _load_kineto_trace(trace_path, compressed=False, device=device)
+    return events, meta, fmt
+
+
+def load_bytes_model(path: Optional[str | Path]) -> list[dict[str, Any]]:
+    """Load bytes-model regex rules from JSON."""
+    if not path:
+        return []
+    model_path = Path(path)
+    raw = json.loads(model_path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        raw = raw.get("rules") or raw.get("kernels") or []
+    if not isinstance(raw, list):
+        raise ValueError(f"Bytes model in {model_path} must be a JSON list of rule objects")
+    rules: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, dict) or "match" not in entry or "bytes" not in entry:
+            raise ValueError(f"Invalid bytes-model rule: {entry!r}")
+        rules.append(
+            {
+                "regex": re.compile(str(entry["match"])),
+                "bytes": float(entry["bytes"]),
+                "flops": float(entry["flops"]) if entry.get("flops") is not None else None,
+                "note": str(entry["note"]) if entry.get("note") is not None else None,
+            }
+        )
+    return rules
+
+
+def _compute_gpu_busy_us(events: list[KernelEvent]) -> float:
+    if not events:
+        return 0.0
+    intervals = sorted((ev.start_us, ev.end_us) for ev in events if ev.end_us > ev.start_us)
+    if not intervals:
+        return 0.0
+    total = 0.0
+    cur_start, cur_end = intervals[0]
+    for start, end in intervals[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, end
+    total += cur_end - cur_start
+    return total
+
+
+def _primitive_period(seq: tuple[str, ...]) -> tuple[str, ...]:
+    n = len(seq)
+    for period in range(1, n + 1):
+        if n % period == 0 and seq == seq[:period] * (n // period):
+            return seq[:period]
+    return seq
+
+
+def _is_cyclic_rotation(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
+    if len(a) != len(b):
+        return False
+    doubled = b + b
+    n = len(a)
+    return any(doubled[i : i + n] == a for i in range(n))
+
+
+def _is_strict_subsequence(small: tuple[str, ...], big: tuple[str, ...]) -> bool:
+    if len(small) >= len(big):
+        return False
+    n = len(small)
+    return any(big[i : i + n] == small for i in range(len(big) - n + 1))
+
+
+def _format_stream_label(stream: str) -> int | str:
+    try:
+        return int(stream)
+    except ValueError:
+        return stream
+
+
+def mine_chains(
+    events: list[KernelEvent],
+    *,
+    total_kernel_us: float,
+    chain_kernel_us: float = 20.0,
+    chain_gap_us: float = 10.0,
+    min_chain: int = 3,
+    max_chain: int = 16,
+) -> tuple[list[dict[str, Any]], float]:
+    """Mine recurring contiguous short-kernel chains grouped by stream."""
+    if not events or min_chain < 1 or max_chain < min_chain:
+        return [], 0.0
+
+    by_stream: dict[str, list[KernelEvent]] = {}
+    for ev in events:
+        by_stream.setdefault(ev.stream, []).append(ev)
+
+    runs: list[list[KernelEvent]] = []
+    for stream_events in by_stream.values():
+        ordered = sorted(stream_events, key=lambda e: (e.start_us, e.end_us))
+        current: list[KernelEvent] = []
+        for ev in ordered:
+            if ev.dur_us > chain_kernel_us:
+                if len(current) >= min_chain:
+                    runs.append(current)
+                current = []
+                continue
+            if current and (ev.start_us - current[-1].end_us) > chain_gap_us:
+                if len(current) >= min_chain:
+                    runs.append(current)
+                current = [ev]
+            else:
+                current.append(ev)
+        if len(current) >= min_chain:
+            runs.append(current)
+
+    occ_by_pattern: dict[tuple[str, ...], list[tuple[int, int, int, float, str]]] = {}
+    for run_idx, run in enumerate(runs):
+        prefix = [0.0]
+        for ev in run:
+            prefix.append(prefix[-1] + ev.dur_us)
+        max_len = min(max_chain, len(run))
+        for length in range(min_chain, max_len + 1):
+            for start_idx in range(0, len(run) - length + 1):
+                end_idx = start_idx + length
+                pattern = tuple(ev.name for ev in run[start_idx:end_idx])
+                dur = prefix[end_idx] - prefix[start_idx]
+                occ_by_pattern.setdefault(pattern, []).append(
+                    (run_idx, start_idx, end_idx, dur, run[start_idx].stream)
+                )
+
+    candidates: list[dict[str, Any]] = []
+    for pattern, occs in occ_by_pattern.items():
+        non_overlap: list[tuple[int, int, int, float, str]] = []
+        last_run = -1
+        last_end = -1
+        for occ in occs:
+            run_idx, start_idx, end_idx, _, _ = occ
+            if run_idx != last_run or start_idx >= last_end:
+                non_overlap.append(occ)
+                last_run = run_idx
+                last_end = end_idx
+        if len(non_overlap) < 2:
+            continue
+        chain_total_us = sum(item[3] for item in non_overlap)
+        candidates.append(
+            {
+                "pattern": pattern,
+                "primitive": _primitive_period(pattern),
+                "occurrences": len(non_overlap),
+                "total_us": chain_total_us,
+                "non_overlap": non_overlap,
+            }
+        )
+
+    candidates.sort(
+        key=lambda item: (
+            -round(item["total_us"], 6),
+            -item["occurrences"],
+            len(item["pattern"]),
+            item["pattern"],
+        )
+    )
+
+    accepted: list[dict[str, Any]] = []
+    covered_positions: set[tuple[int, int]] = set()
+    for cand in candidates:
+        pat = cand["pattern"]
+        prim = cand["primitive"]
+        if any(
+            _is_strict_subsequence(pat, existing["pattern"])
+            or _is_cyclic_rotation(prim, existing["primitive"])
+            for existing in accepted
+        ):
+            continue
+        accepted.append(cand)
+        for run_idx, start_idx, end_idx, _, _ in cand["non_overlap"]:
+            for pos in range(start_idx, end_idx):
+                covered_positions.add((run_idx, pos))
+
+    formatted: list[dict[str, Any]] = []
+    for item in accepted:
+        streams = sorted(
+            {_format_stream_label(occ[4]) for occ in item["non_overlap"]},
+            key=lambda s: (isinstance(s, str), str(s)),
+        )
+        total_us = item["total_us"]
+        occurrences = item["occurrences"]
+        pct_total = (100.0 * total_us / total_kernel_us) if total_kernel_us > 0 else 0.0
+        formatted.append(
+            {
+                "kernels": list(item["pattern"]),
+                "length": len(item["pattern"]),
+                "occurrences": occurrences,
+                "total_us": round(total_us, 3),
+                "mean_us": round(total_us / occurrences, 3),
+                "pct_total": round(pct_total, 2),
+                "streams": streams,
+            }
+        )
+
+    covered_us = sum(runs[run_idx][pos].dur_us for run_idx, pos in covered_positions)
+    covered_pct = (100.0 * covered_us / total_kernel_us) if total_kernel_us > 0 else 0.0
+    return formatted, round(covered_pct, 2)
+
+
+def compute_plateau_veto(
+    kernel_classes: list[dict[str, Any]],
+    chains: list[dict[str, Any]],
+    *,
+    total_kernel_us: float,
+    short_us: float,
+    chains_time_pct: float,
+) -> dict[str, Any]:
+    """Evaluate plateau-veto diagnostic against untried short/under-filled/chain time."""
+    if total_kernel_us <= 0.0:
+        return {
+            "vetoed": False,
+            "short_time_pct": 0.0,
+            "short_major_classes": 0,
+            "under_filled_time_pct": 0.0,
+            "top_chains_count": 0,
+            "top_chains_time_pct": 0.0,
+            "reasons": [],
+        }
+
+    short_time_us = sum(k["total_us"] for k in kernel_classes if "short" in k["flags"])
+    short_time_pct = round(100.0 * short_time_us / total_kernel_us, 2)
+    short_major_classes = sum(
+        1 for k in kernel_classes if "short" in k["flags"] and k["pct_total"] >= 1.0
+    )
+
+    under_filled_us = sum(k["total_us"] for k in kernel_classes if "under-filled" in k["flags"])
+    under_filled_time_pct = round(100.0 * under_filled_us / total_kernel_us, 2)
+
+    top_chains_count = len(chains)
+    reasons: list[str] = []
+
+    if short_time_pct >= 10.0:
+        reasons.append(
+            f"short kernels (median < {short_us:g} us) consume {short_time_pct:.1f}% (>= 10.0%) of kernel time"
+        )
+    elif short_major_classes >= 3:
+        reasons.append(
+            f"{short_major_classes} major short kernel classes (median < {short_us:g} us, >= 1.0% each) remain untried"
+        )
+
+    if under_filled_time_pct >= 15.0:
+        reasons.append(
+            f"under-filled kernels (SM coverage < 50%) consume {under_filled_time_pct:.1f}% (>= 15.0%) of kernel time"
+        )
+
+    major_chains = [c for c in chains if c["pct_total"] >= 5.0]
+    if major_chains:
+        reasons.append(
+            f"{len(major_chains)} repeated short-kernel chain(s) >= 5.0% of kernel time "
+            f"(top chain {major_chains[0]['pct_total']:.1f}%, {chains_time_pct:.1f}% total)"
+        )
+    elif top_chains_count >= 2:
+        reasons.append(
+            f"{top_chains_count} recurring short-kernel chains (>= 2) account for {chains_time_pct:.1f}% of kernel time"
+        )
+
+    return {
+        "vetoed": bool(reasons),
+        "short_time_pct": short_time_pct,
+        "short_major_classes": short_major_classes,
+        "under_filled_time_pct": under_filled_time_pct,
+        "top_chains_count": top_chains_count,
+        "top_chains_time_pct": chains_time_pct,
+        "reasons": reasons,
+    }
+
+
+def analyze_trace(
+    trace_path: str | Path,
+    *,
+    device: Optional[int] = None,
+    sm_count: Optional[int] = None,
+    start_ms: Optional[float] = None,
+    end_ms: Optional[float] = None,
+    peak_bw_gbs: Optional[float] = None,
+    bytes_model_path: Optional[str | Path] = None,
+    short_us: float = 5.0,
+    chain_kernel_us: float = 20.0,
+    chain_gap_us: float = 10.0,
+    min_chain: int = 3,
+    max_chain: int = 16,
+    top: int = 40,
+) -> dict[str, Any]:
+    """Load, filter, aggregate, mine chains, and evaluate plateau veto for a GPU trace."""
+    events, device_meta, fmt = load_trace(trace_path, device=device)
+    total_before_window = len(events)
+
+    device_name = device_meta.get("name")
+    spec = lookup_device_spec(device_name)
+
+    resolved_sm = sm_count if (sm_count is not None and sm_count > 0) else device_meta.get("sm_count")
+    if (resolved_sm is None or resolved_sm <= 0) and spec is not None and spec[1] > 0:
+        resolved_sm = spec[1]
+    if resolved_sm is not None and resolved_sm <= 0:
+        resolved_sm = None
+
+    resolved_bw = peak_bw_gbs
+    if resolved_bw is None and spec is not None and spec[2] > 0:
+        resolved_bw = spec[2]
+
+    trace_start_us = min((ev.start_us for ev in events), default=0.0)
+    filtered: list[KernelEvent] = []
+    for ev in events:
+        rel_start_ms = (ev.start_us - trace_start_us) / 1000.0
+        if start_ms is not None and rel_start_ms < start_ms:
+            continue
+        if end_ms is not None and rel_start_ms > end_ms:
+            continue
+        filtered.append(ev)
+
+    bytes_rules = load_bytes_model(bytes_model_path)
+    total_kernel_us = sum(ev.dur_us for ev in filtered)
+    gpu_busy_us = _compute_gpu_busy_us(filtered)
+    wall_span_us = (
+        max(ev.end_us for ev in filtered) - min(ev.start_us for ev in filtered)
+        if filtered
+        else 0.0
+    )
+
+    by_name: dict[str, list[KernelEvent]] = {}
+    graph_ids: set[int] = set()
+    graph_nodes: set[tuple[Optional[int], Optional[int]]] = set()
+    graph_kernel_calls = 0
+
+    for ev in filtered:
+        by_name.setdefault(ev.name, []).append(ev)
+        in_graph = (ev.graph_id is not None and ev.graph_id != 0) or (
+            ev.graph_node_id is not None and ev.graph_node_id != 0
+        )
+        if in_graph:
+            graph_kernel_calls += 1
+            if ev.graph_id is not None and ev.graph_id != 0:
+                graph_ids.add(ev.graph_id)
+            graph_nodes.add((ev.graph_id, ev.graph_node_id))
+
+    all_classes: list[dict[str, Any]] = []
+    for name, group in by_name.items():
+        durs = sorted(ev.dur_us for ev in group)
+        class_total_us = sum(durs)
+        pct_total = (100.0 * class_total_us / total_kernel_us) if total_kernel_us > 0 else 0.0
+        median_us = float(statistics.median(durs))
+        p90_us = _percentile(durs, 90.0)
+
+        blocks_vals = [ev.blocks for ev in group if ev.blocks is not None]
+        median_blocks: Optional[int | float] = (
+            statistics.median(blocks_vals) if blocks_vals else None
+        )
+        if isinstance(median_blocks, float) and median_blocks.is_integer():
+            median_blocks = int(median_blocks)
+
+        sm_coverage: Optional[float] = None
+        waves: Optional[int] = None
+        if median_blocks is not None and resolved_sm is not None and resolved_sm > 0:
+            sm_coverage = round(float(median_blocks) / float(resolved_sm), 4)
+            waves = int(math.ceil(float(median_blocks) / float(resolved_sm))) if median_blocks > 0 else 0
+
+        regs_vals = [ev.regs_per_thread for ev in group if ev.regs_per_thread is not None]
+        smem_vals = [ev.shared_mem_bytes for ev in group if ev.shared_mem_bytes is not None]
+        regs = max(regs_vals) if regs_vals else None
+        smem = max(smem_vals) if smem_vals else None
+
+        flags: list[str] = []
+        if median_us < short_us:
+            flags.append("short")
+        if sm_coverage is not None and sm_coverage < 0.5:
+            flags.append("under-filled")
+        if sm_coverage is not None and 1.0 < sm_coverage < 1.5:
+            flags.append("tail")
+
+        achieved_bw_gbs: Optional[float] = None
+        bw_pct_peak: Optional[float] = None
+        achieved_tflops: Optional[float] = None
+        bytes_note: Optional[str] = None
+        for rule in bytes_rules:
+            if rule["regex"].search(name):
+                bytes_note = rule["note"]
+                if median_us > 0 and rule["bytes"] > 0:
+                    achieved_bw_gbs = round(rule["bytes"] / (median_us * 1000.0), 3)
+                    if resolved_bw and resolved_bw > 0:
+                        bw_pct_peak = round(100.0 * achieved_bw_gbs / resolved_bw, 2)
+                        if achieved_bw_gbs < 0.30 * resolved_bw:
+                            flags.append("bw-poor")
+                if median_us > 0 and rule["flops"] is not None and rule["flops"] > 0:
+                    achieved_tflops = round(rule["flops"] / (median_us * 1e6), 4)
+                break
+
+        class_graph_calls = sum(
+            1
+            for ev in group
+            if (ev.graph_id is not None and ev.graph_id != 0)
+            or (ev.graph_node_id is not None and ev.graph_node_id != 0)
+        )
+
+        all_classes.append(
+            {
+                "name": name,
+                "calls": len(group),
+                "total_us": round(class_total_us, 3),
+                "pct_total": round(pct_total, 2),
+                "median_us": round(median_us, 3),
+                "p90_us": round(p90_us, 3),
+                "median_blocks": median_blocks,
+                "sm_coverage": sm_coverage,
+                "waves": waves,
+                "regs": regs,
+                "smem": smem,
+                "flags": flags,
+                "achieved_bw_gbs": achieved_bw_gbs,
+                "bw_pct_peak": bw_pct_peak,
+                "achieved_tflops": achieved_tflops,
+                "bytes_model_note": bytes_note,
+                "graph_calls": class_graph_calls,
+            }
+        )
+
+    all_classes.sort(key=lambda item: (-item["total_us"], -item["calls"], item["name"]))
+    displayed_classes = all_classes[:top] if top > 0 else all_classes
+
+    chains, chains_time_pct = mine_chains(
+        filtered,
+        total_kernel_us=total_kernel_us,
+        chain_kernel_us=chain_kernel_us,
+        chain_gap_us=chain_gap_us,
+        min_chain=min_chain,
+        max_chain=max_chain,
+    )
+    veto = compute_plateau_veto(
+        all_classes,
+        chains,
+        total_kernel_us=total_kernel_us,
+        short_us=short_us,
+        chains_time_pct=chains_time_pct,
+    )
+
+    return {
+        "trace_path": str(trace_path),
+        "format": fmt,
+        "device": {
+            "id": device_meta.get("id"),
+            "name": device_name,
+            "sm_count": resolved_sm,
+            "peak_bw_gbs": resolved_bw,
+        },
+        "window": {
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "trace_start_us": round(trace_start_us, 3),
+            "filtered_events": len(filtered),
+            "total_events_before_window": total_before_window,
+        },
+        "summary": {
+            "total_calls": len(filtered),
+            "total_kernel_classes": len(all_classes),
+            "total_kernel_us": round(total_kernel_us, 3),
+            "gpu_busy_us": round(gpu_busy_us, 3),
+            "wall_span_us": round(wall_span_us, 3),
+            "cuda_graph": {
+                "graph_kernel_calls": graph_kernel_calls,
+                "distinct_graph_ids": sorted(graph_ids),
+                "distinct_graph_nodes": len(graph_nodes),
+            },
+        },
+        "kernels": displayed_classes,
+        "chains": chains,
+        "plateau_veto": veto,
+    }
+
+
+def _truncate_name(name: str, width: int = 48) -> str:
+    if len(name) <= width:
+        return name
+    return name[: width - 3] + "..."
+
+
+def format_markdown(report: dict[str, Any]) -> str:
+    """Render analysis dictionary as a readable Markdown report."""
+    dev = report["device"]
+    win = report["window"]
+    summary = report["summary"]
+    veto = report["plateau_veto"]
+    cg = summary["cuda_graph"]
+
+    lines: list[str] = [
+        "# Kernel Utilization Report",
+        "",
+        f"- **Trace**: `{report['trace_path']}` (`{report['format']}`)",
+        (
+            f"- **Device**: `{dev.get('name') or 'unknown'}` "
+            f"(id={dev.get('id')}, SMs={dev.get('sm_count') or 'unknown'}, "
+            f"peak_bw={dev.get('peak_bw_gbs') or 'unknown'} GB/s)"
+        ),
+        (
+            f"- **Window**: start_ms={win['start_ms']}, end_ms={win['end_ms']} | "
+            f"calls={summary['total_calls']} / {win['total_events_before_window']} "
+            f"({summary['total_kernel_classes']} classes)"
+        ),
+        (
+            f"- **Time**: total_kernel={summary['total_kernel_us']:.2f} us | "
+            f"gpu_busy={summary['gpu_busy_us']:.2f} us | "
+            f"wall_span={summary['wall_span_us']:.2f} us"
+        ),
+        (
+            f"- **CUDA Graph**: graph_calls={cg['graph_kernel_calls']} | "
+            f"graphs={len(cg['distinct_graph_ids'])} | nodes={cg['distinct_graph_nodes']}"
+        ),
+        "",
+        "## Plateau Veto Diagnostic",
+        "",
+        f"- **Vetoed**: `{veto['vetoed']}`",
+        f"- **Short Kernel Time**: {veto['short_time_pct']:.2f}% ({veto['short_major_classes']} major classes)",
+        f"- **Under-Filled Kernel Time**: {veto['under_filled_time_pct']:.2f}%",
+        f"- **Repeated Short-Kernel Chains**: {veto['top_chains_count']} ({veto['top_chains_time_pct']:.2f}% total)",
+    ]
+    if veto["reasons"]:
+        lines.append("- **Reasons**:")
+        for reason in veto["reasons"]:
+            lines.append(f"  - {reason}")
+    else:
+        lines.append("- **Reasons**: none (no untried short/under-filled/chain plateau blockers detected)")
+
+    lines.extend(
+        [
+            "",
+            "## Top Kernel Classes",
+            "",
+            "| Kernel | Calls | Total (us) | % | Med (us) | P90 (us) | Blocks | SM Cov | Waves | Regs | Smem | GB/s | Flags |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+        ]
+    )
+    for k in report["kernels"]:
+        cov_str = f"{k['sm_coverage']:.2f}" if k["sm_coverage"] is not None else "-"
+        blocks_str = str(k["median_blocks"]) if k["median_blocks"] is not None else "-"
+        waves_str = str(k["waves"]) if k["waves"] is not None else "-"
+        regs_str = str(k["regs"]) if k["regs"] is not None else "-"
+        smem_str = str(k["smem"]) if k["smem"] is not None else "-"
+        bw_str = f"{k['achieved_bw_gbs']:.1f}" if k["achieved_bw_gbs"] is not None else "-"
+        flags_str = ", ".join(k["flags"]) if k["flags"] else "-"
+        safe_name = _truncate_name(k["name"]).replace("|", "\\|")
+        lines.append(
+            f"| `{safe_name}` | {k['calls']} | {k['total_us']:.2f} | {k['pct_total']:.2f} | "
+            f"{k['median_us']:.2f} | {k['p90_us']:.2f} | {blocks_str} | {cov_str} | "
+            f"{waves_str} | {regs_str} | {smem_str} | {bw_str} | {flags_str} |"
+        )
+
+    lines.extend(["", "## Repeated Short-Kernel Chains", ""])
+    if report["chains"]:
+        lines.extend(
+            [
+                "| Len | Occs | Total (us) | % | Mean (us) | Streams | Chain |",
+                "| ---: | ---: | ---: | ---: | ---: | :--- | :--- |",
+            ]
+        )
+        for ch in report["chains"]:
+            seq = " -> ".join(_truncate_name(name, 28) for name in ch["kernels"]).replace("|", "\\|")
+            streams = ",".join(str(s) for s in ch["streams"])
+            lines.append(
+                f"| {ch['length']} | {ch['occurrences']} | {ch['total_us']:.2f} | "
+                f"{ch['pct_total']:.2f} | {ch['mean_us']:.2f} | {streams} | `{seq}` |"
+            )
+    else:
+        lines.append("No recurring short-kernel chains detected.")
+
+    return "\n".join(lines) + "\n"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Analyze PyTorch Kineto (.json/.json.gz) or Nsight Systems SQLite GPU traces."
+    )
+    parser.add_argument("trace", help="Path to Kineto .json/.json.gz or nsys SQLite trace")
+    parser.add_argument("--device", type=int, default=None, help="GPU device index to analyze")
+    parser.add_argument("--sm-count", type=int, default=None, help="Override GPU SM count")
+    parser.add_argument("--start-ms", type=float, default=None, help="Window start in ms from trace start")
+    parser.add_argument("--end-ms", type=float, default=None, help="Window end in ms from trace start")
+    parser.add_argument("--peak-bw-gbs", type=float, default=None, help="Override peak memory bandwidth (GB/s)")
+    parser.add_argument("--bytes-model", type=str, default=None, help="JSON bytes-model file for roofline check")
+    parser.add_argument("--short-us", type=float, default=5.0, help="Short kernel median threshold in us")
+    parser.add_argument("--chain-kernel-us", type=float, default=20.0, help="Max kernel duration (us) inside chain")
+    parser.add_argument("--chain-gap-us", type=float, default=10.0, help="Max inter-kernel gap (us) inside chain")
+    parser.add_argument("--min-chain", type=int, default=3, help="Minimum chain length")
+    parser.add_argument("--max-chain", type=int, default=16, help="Maximum chain length")
+    parser.add_argument("--top", type=int, default=40, help="Maximum number of kernel classes to display")
+    parser.add_argument("--out", type=str, default=None, help="Write Markdown report to file instead of stdout")
+    parser.add_argument("--json", type=str, default=None, help="Write structured JSON report to file")
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    report = analyze_trace(
+        args.trace,
+        device=args.device,
+        sm_count=args.sm_count,
+        start_ms=args.start_ms,
+        end_ms=args.end_ms,
+        peak_bw_gbs=args.peak_bw_gbs,
+        bytes_model_path=args.bytes_model,
+        short_us=args.short_us,
+        chain_kernel_us=args.chain_kernel_us,
+        chain_gap_us=args.chain_gap_us,
+        min_chain=args.min_chain,
+        max_chain=args.max_chain,
+        top=args.top,
+    )
+    markdown = format_markdown(report)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(markdown, encoding="utf-8")
+    else:
+        sys.stdout.write(markdown)
+
+    if args.json:
+        json_path = Path(args.json)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
