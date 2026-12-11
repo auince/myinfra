@@ -3,3 +3,7 @@ __pycache__/
 .venv/
 .a0/
 .env
+/.a0-release.*/
+/artifacts/
+/trl/
+/vllm/
