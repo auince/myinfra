@@ -69,6 +69,14 @@ try {
           return {terminate:false,output:await readSkill(loop,args.skill_id)};
         }});
     }
+  } else if (probe.methods) {
+    const { refreshMethods } = await import("./src/skills.js");
+    await refreshMethods(loop);
+    const [item] = loop.methods;
+    if (item) {
+      const card = await readSkill(loop, item.skill_id);
+      if (!card.content || card.content !== trace.at(-1)[2].data.content) throw Error("method");
+    }
   } else {
     // Raw SDK discovery is separate from the API controller's supported subset.
     for (const [name,args] of probe.calls) {
@@ -416,6 +424,10 @@ class MethodTests(unittest.TestCase):
             self.assertEqual(card["skill_id"], "action-ladder")
             self.assertTrue(replies[1]["data"]["content"])
             self.assertEqual(replies[2]["error"]["code"], "not_found")
+            if PROFILE != "legacy":
+                selected = probe(root, binding, config, methods=True)
+                self.assertEqual(selected["trace"], result["trace"][:2])
+                self.assertEqual(selected["loaded"], 0)
             config.update(task_id="other", state_dir=str(root / "other"))
             configuration(path, config)
             _, denied = asyncio.run(native_probe(binding, calls))
@@ -424,6 +436,10 @@ class MethodTests(unittest.TestCase):
             second.mkdir()
             switched = probe(second, binding, config, calls=calls)
             self.assertEqual(denied, [entry[2] for entry in switched["trace"]])
+            if PROFILE != "legacy":
+                restricted = probe(second, binding, config, methods=True)
+                self.assertEqual(restricted["trace"], switched["trace"][:1])
+                self.assertEqual(restricted["loaded"], 0)
 
     @unittest.skipUnless(PINS, "Requires the source and runtime modules")
     def test_kernel_summary_on_fixture_profile_only(self):

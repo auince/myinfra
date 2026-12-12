@@ -26,9 +26,19 @@ python3.11 -B -m agent_framework.integration.agent_tools || test $? = 2
 python3.11 -B -m unittest discover -s tests -p 'test_integration_agent_tools*.py' -v
 python3.11 -B -m tests.test_integration_agent_tools_mcp
 python3.11 -B -m tests.test_integration_agent_tools_knowledge
+python3.11 -B -m tests.test_integration_agent_tools_host
 ```
 
 新版 API 客户端消费 18 项，增加内置方法索引。普通 JSON 的构建状态为 missing_policy。测量顺序测试在新版通过 Service 与宿主 RuntimeGrant 绑定真实版本和本地微型构建，测量和检查记录仍采用作者夹具。经验投影测试分别检查计数或最小值授权候选，改后记录由 #34 的 attach 模拟。下文中 17 项、缺 skills_list、旧服务只投影正文等历史描述仅适用于对应的旧版本。
+
+### 新版受信宿主和方法索引
+
+两组另需 #34 的 `tests/test_optimizer_tools_host.py` 与 #44 的 `tests/test_source_runtime.py`，须从固定对象核对测试文件来源。宿主专测只用这两份文件中的微型包、预审启动器和进程入口。API 的 Tools 和读取 Codex 配置的协议探针分别启动同一定义的 stdio 服务。先发端交替，另一端重放同一请求号。逐项比较工具清单、状态、回执和错误。每批关闭两个服务，避免把一个进程内的撤权当成跨进程操作。重连须由宿主重新授予权限。
+
+- `Service` 与 `serve(..., runtime_grant=...)` 只接受宿主持有的 `RuntimeGrant`。普通配置和自报 JSON 均为 missing_policy。错尝试为 denied。改动或恢复产生新提交，原授权为 unreviewed，即使恢复后文件树与初版相同。宿主核对原始 Git 对象、父提交和预先确定的树后才换发许可。
+- 三步真实构建输出为 1 → 7 → 1。每步核对独立活进程、任务身份、版本、构建和 proof_id，关闭后不能再次取证。报告只留进程记录的摘要。每个授权单独撤回，撤权或无授权重连均不得借用旧构建、验证或 request_status 回执。撤权不负责终止已启动的作业。
+- 新版 `test_scoped_methods_over_stdio` 在核对两路协议后，通过控制器的 `refreshMethods` 和 `readSkill` 查询授权索引和唯一许可的详情。切换到无授权任务只尝试列举，不读旧内容。内置方法不会成为项目经验候选。
+- 完整搜索的离线观察单列。API 作者的测量样例配合服务作者的测试源码与运行层，脚本模型只选一条授权摘要，核对后续调用号与正文摘要、撤权过滤和断点恢复。该观察依赖作者单独提供的样例，不包含在仓库专测中。受信宿主专测不注入测量，不据此推断真实优化、设备性能或终审。
 
 ## 原固定版本和责任边界
 
@@ -89,7 +99,7 @@ python3.11 -B -m tests.test_integration_agent_tools_knowledge
 - 单独使用 #34 的 `test_optimizer_tools_retest` 演练入口及 #37 的真实经验库。服务进程、API MCP 客户端、Pi 会话和库真实运行。源码、构建、进程记录、计时、检查、比较均为 #34 的测试夹具。Pi 读卡后由 API 的 `revalidate` 重新匹配、核对授权。接下来测试驱动通过同一连接执行服务作者的 `steps()`，所用补丁仅供协议演练，未实际采用或执行返回的建议。
 - 改前目标绑定版本、构建和负载。改后重建验证，先快检，再计时、普通检查。按计时和普通检查的 ID 顺序提交反馈。只在本次读卡后由作者的 `attach` 注入私有 trial、review。核对去前缀的 reuse、修改摘要、改后版本和构建、相同负载、普通检查的 timing_id 及两项摘要。旧构建、错任务、读卡前取证、快检、缺证与复测失败均返回 `invalid_evidence`。仅有效样例返回相同 candidate_id、submitted 和 adoption_allowed 为真，随后调用比较，理由为 `fixture_only`。没有独立实测或终审。
 - 另跑完整 `optimize`。在 #34 这套夹具中，基线按快检、计时、普通检查执行。其 LocalInspector 只保存计时和检查记录，`profile_run` 缺记录报 `backend_error`，控制循环停在 profile，未请求模型，也没有走到自主修改和比较。
-- #29 的 SkillsBackend 按任务授权，经真实服务对两路 SDK 的列表、详情、越权和换任务结果逐项核对。#31 的控制器没有消费 `skills_list`，因此索引一致仅指底层 MCP 探针。实际 KernelBackend 使用 #34 合成的 profile 登记和 #29 离线数据，空轨迹必须返回 `invalid_evidence`。平台期与设备性能均待实测。
+- #29 的 SkillsBackend 按任务授权，经真实服务对两路 SDK 的列表、详情、越权和换任务结果逐项核对。旧版 #31 控制器没有消费 `skills_list`，旧版索引一致仅指底层 MCP 探针。实际 KernelBackend 使用 #34 合成的 profile 登记和 #29 离线数据，空轨迹必须返回 `invalid_evidence`。平台期与设备性能均待实测。
 
 ## 受信启动与核对顺序
 
