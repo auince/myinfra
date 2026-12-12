@@ -1,13 +1,15 @@
 """Local CPU host boundaries. Callback checks alone never prove tree dispatch."""
 
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 import unittest
 
-from agent_framework.integration.agent_tools import _files, preflight
+from agent_framework.integration.agent_tools import TREE_PROFILE, preflight
 from agent_framework.integration.agent_tools._tree_cpu import (
-    EXPECTED, GROUPS, Slots, TrialHost, digest,
+    EXPECTED, GROUPS, Slots, TrialHost, checked, digest,
 )
 
 
@@ -33,13 +35,11 @@ class LeaseTests(unittest.TestCase):
                 self.fail("unknown slot")
 
 
-# Isolated review of the exact #43 tree extension against the unchanged #44.
-# This lower-level check never selects or overrides a composition profile.
-GIT_REVIEW = "8891ff41f04c2870f3574f3185117a4c33078ccb262b425156159eb9a8060307"
+MODULES = preflight(profile=TREE_PROFILE)["modules"]
 
 
-@unittest.skipUnless(_files(("source_revisions/*.py",), GIT_REVIEW) == "match"
-                     and preflight()["modules"]["source_runtime"]["files"] == "match",
+@unittest.skipUnless(all(MODULES[k]["files"] == "match"
+                         for k in ("source_revisions", "source_runtime")),
                      "Requires reviewed tree source and build exports")
 class CPUHostTests(unittest.TestCase):
     def test_real_child_binding_replay_and_cancel(self):
@@ -87,3 +87,76 @@ class CPUHostTests(unittest.TestCase):
             self.assertLess(events[2]["returncode"], 0)
             self.assertFalse(host.held)
             self.assertEqual(len(host.evidence), 2)
+
+
+@unittest.skipUnless(find_spec("jsonschema") and all(MODULES[k]["files"] == "match" for k in (
+    "source_revisions", "source_runtime", "optimization_tree", "mcp_service")),
+    "Requires the pinned tree core, service, source, build and jsonschema")
+class TreeBoundaryTests(unittest.TestCase):
+    def test_service_reopen_revoke_stop(self):
+        from agent_framework.integration.agent_tools.tree import (
+            ALLOWED, bind_tree, identity, service_for, snapshot,
+        )
+        from agent_framework.optimization_tree import ROOT_NODE_ID, Runtime
+
+        running = Event()
+
+        class Observed(TrialHost):
+            def record(self, node, event, **fields):
+                super().record(node, event, **fields)
+                if event == "live" and node != ROOT_NODE_ID:
+                    running.set()
+
+        session = "boundary"
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            host = Observed(work, identity(session)["task_id"], "tree-" + session)
+            base = host.baseline(ROOT_NODE_ID)
+            tree, observer = bind_tree(host, base)
+            service, grant = service_for(tree, work, session)
+            caps = checked(service, "task_status")["capabilities"]
+            self.assertEqual({k for k in caps if k.startswith("tree_") and caps[k]["available"]},
+                             set(ALLOWED))
+            self.assertFalse(caps["tree_control"]["available"])
+            stop = dict(request_id="stop", action="stop")
+            self.assertEqual(service.call("tree_control", stop)["error"]["code"], "unavailable")
+            self.assertIsNone(checked(service, "tree_claim_analysis", request_id="empty")["claim"])
+            args = dict(request_id="submit", parent_node_id=ROOT_NODE_ID,
+                        parent_revision_id=base["revision_id"],
+                        proposals=[dict(proposal_id="trial", hypothesis="Tile the sum",
+                                        expected="Lower overhead", risk="Memory",
+                                        validation="Compare the total", priority=5,
+                                        change=dict(kind="config", key="tile", value=16))])
+            reply = checked(service, "tree_propose", **args)
+            self.assertEqual(reply["items"][0]["status"], "queued")
+            grant.revoke()
+            self.assertEqual(service.call("tree_propose", args)["error"]["code"], "unavailable")
+            # Reconnect with the same actor and exact request. Check before starting the dispatcher.
+            reopened, reader = bind_tree(host, base, fresh=False)
+            current, _ = service_for(reopened, work, session)
+            before = snapshot(observer)
+            self.assertEqual(checked(current, "tree_propose", **args), reply)
+            self.assertEqual(snapshot(reader)["events"], before["events"])
+            altered = dict(args, parent_revision_id="wrong")
+            self.assertEqual(current.call("tree_propose", altered)["error"]["code"], "conflict")
+            ops = tree.bind(actor_id="operator", scopes={"control"})
+            runtime = Runtime(tree, execute=host.execute, lease=host.lease, analyze=None)
+            runtime.start()
+            try:
+                self.assertTrue(running.wait(timeout=45))
+                self.assertEqual(ops.call("tree_control", stop)["state"], "stopped")
+            finally:
+                runtime.stop()
+            # After stop the core fences the in-flight item. Never reconcile it
+            # from an assumption about what the child managed to do.
+            pending, = tree.unresolved()
+            self.assertEqual(pending["kind"], "run")
+            self.assertFalse(host.held or host.children)
+            self.assertEqual(len(host.evidence), 1)
+            node = reply["items"][0]["node_id"]
+            events = [r["event"] for r in host.timeline if r["node_id"] == node]
+            self.assertLess(events.index("exit"), events.index("released"))
+            self.assertEqual(checked(current, "tree_propose", **args), reply)
+            self.assertEqual(current.call("tree_propose", dict(args, request_id="late"))
+                             ["error"]["code"], "stopped")
+            self.assertEqual(len(snapshot(reader)["nodes"]), 2)

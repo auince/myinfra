@@ -74,7 +74,28 @@ PROFILE_ENV = "MYINFRA_AGENT_TOOLS_PROFILE"
 ROLLBACK_PROFILES = ("edit-rollback", "edit-rollback-confirmed")
 SEARCH_PROFILES = ("profile-search", *ROLLBACK_PROFILES)
 TIME_PROFILE = "time-inspector"
-PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE)
+TREE_PROFILE = "optimization-tree"
+PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE, TREE_PROFILE)
+_TREE = {
+    "source_revisions": (
+        "6dc5a9a68be09756e57ed53132d6c2cc3bedf500", _PINS["source_revisions"][1],
+        "8891ff41f04c2870f3574f3185117a4c33078ccb262b425156159eb9a8060307",
+    ),
+    "mcp_service": (
+        "359f3aa213a66575e13607c75d14c01331970511", _PINS["mcp_service"][1],
+        "1fc966471147bf8fce2d4bdc22f10868a77dd3122be5d4ba63a26e378d7c7590",
+    ),
+    "optimization_tree": (
+        "40d24df6ba99890a3faa06c261a3c8b8374ab7dc", ("optimization_tree/*.py",),
+        "b3d81d32f57641e11e6650fedc27f2a6abd1bb40377f99244f353effbf574458",
+    ),
+    "api_agent": (
+        "f231fc3f679fe2c7a8d56796ef4b229fbf7fae2e",
+        (*_PINS["api_agent"][1], "agents/api-optimizer/test/fixture.js",
+         "agents/api-optimizer/test/tree-fixture.js", "agents/api-optimizer/test/tree-loopback.js"),
+        "26000688f5624a624034cbadaaaa7d39b547daeb742d717bb488b01ba29483ca",
+    ),
+}
 _GRANT = {
     "mcp_service": (
         "43083a9da5613f6d097fda298c9da35b917eb251", _PINS["mcp_service"][1],
@@ -111,6 +132,8 @@ def profile_name(profile=None):
 
 
 def _pins(profile):
+    if profile == TREE_PROFILE:
+        return {**_pins(TIME_PROFILE), **_TREE}
     if profile == "legacy":
         return _PINS
     pins = {**_PINS, **_GRANT}

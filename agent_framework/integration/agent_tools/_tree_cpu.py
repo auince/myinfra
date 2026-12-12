@@ -201,7 +201,7 @@ def exercise(runtime, proof, binding, record, cancelled):
             child = channel.child
             instance = digest(channel.identity)
             require(child.poll() is None, "dead child")
-            record("live", instance=instance)
+            record("live", instance=instance, child=child)
             with guard(child, cancelled):
                 require(not cancelled(), "cancelled")
                 start = stamp()
@@ -240,10 +240,23 @@ class Slots:
         self.held = {}
         self.lock = Lock()
         self.timeline = []
+        self.children = {}
+
+    def _active(self):
+        return {node: token for node, (child, token) in self.children.items() if child.poll() is None}
+
+    def sample(self):
+        with self.lock:
+            return dict(**stamp(), active=self._active())
 
     def record(self, node, event, **fields):
         with self.lock:
-            self.timeline.append(dict(node_id=node, event=event, **stamp(), **fields))
+            if event == "live":
+                self.children[node] = (fields.pop("child"), fields["instance"])
+            if event == "exit":
+                self.children.pop(node, None)
+            self.timeline.append(dict(node_id=node, event=event, **stamp(),
+                                      active=self._active(), **fields))
 
     @contextmanager
     def lease(self, job):
@@ -269,7 +282,7 @@ class Slots:
                 with self.lock:
                     del self.held[node]
                     locks.close()
-                    self.timeline.append(dict(node_id=node, event="released", **stamp(),
+                    self.timeline.append(dict(node_id=node, event="released", **stamp(), active=self._active(),
                                               resources=list(group), attempt_id=job["attempt_id"]))
 
 
@@ -301,7 +314,8 @@ class TrialHost(Slots):
     def baseline(self, node):
         from agent_framework.source_revisions import create_backend
 
-        job = {**self.identity, "node_id": node, "run_id": "base-run", "attempt_id": "base-try",
+        job = {**self.identity, "node_id": node, "run_id": "base-" + self.identity["tree_id"],
+               "attempt_id": "base-" + self.identity["task_id"],
                "resources": list(GROUPS[0]), "expires_at": time.time() + 60}
         with self.lease(job) as acquired:
             require(acquired, "busy")
@@ -380,7 +394,9 @@ class TrialHost(Slots):
                                expected_revision_id=source.baseline_revision_id, patch=patch)
             require(snapshot["parent_revision_id"] == source.baseline_revision_id, "stale")
             stage = "measure"
-            return self._measure(job, ctx, source, snapshot, tile, initial, cancelled)
+            result = self._measure(job, ctx, source, snapshot, tile, initial, cancelled)
+            result["projection"] = {"change_summary": f"CPU fixture tile {old} to {tile}"}
+            return result
         except Exception:
             self.record(node, "rejected", stage=stage)
             return dict(status="failed", revision_id=None, score=None, evidence_ids=[],

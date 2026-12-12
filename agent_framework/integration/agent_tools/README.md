@@ -299,3 +299,33 @@ python3.11 -B -S -m unittest tests.test_integration_agent_tools_tree -v
 `_tree_cpu.TrialHost` 只接受宿主固定的微型包和整数 tile。所有候选字节和 Git 树在开始前生成，模型不能传代码。每个节点独占目录，保留 #43 锁定的父版本与子基线，逐仓核对 commit/tree，再独立查 Git 父提交、只读导出字节与 #44 新轮包的实际加载摘要。每个资源组由同一试跑下的 CPU 与临时存储两个逻辑槽组成，任一锁冲突即全部退还。未设置物理 CPU 亲和性。取消时在构建调用边界复核，工作子进程由独立看护线程按活句柄取消并由 #44 回收，回收后才退出租约。外层重试与停止归唯一调度核心，宿主对同一非空节点拒绝重复执行。
 
 负载为 150000 次对 1 至 1024 的平方求和。逐块缓存与逐项计算共用独立闭式期望。只有真实新进程返回正确输出并经 #44 活通道复核后才保留本地证据。分数为工作段秒数的倒数，进程自身的单调时钟计算耗时，各进程分别在读墙钟前后取单调纳秒。对外仅给出绑定、版本、构建、证明、进程摘要与工作窗口。试跑仅供核对接线，缺少测量批准的正式入口仍拒绝。
+
+### optimization-tree 单次本机试跑
+
+单独选择本组，在同一只读来源导出根启动。沿用 time-inspector 的 #44、#40、#35 等锁，其余四处独立固定。#46 和 #31 按 main 的 `d9ab712725d5dc1f01f2356edf0af6b4baea1c4d` 做全量导出，#34、#43 和本接线按 #32 的 `335c3c950b5f92c923050accd22797047a03a585` 导出。没有旧版回退或自动学习摘要。
+
+| 模块 | 固定提交 | 预检范围 |
+| --- | --- | --- |
+| #46 | `40d24df6ba99890a3faa06c261a3c8b8374ab7dc` | optimization_tree 六个 Python 文件，导出保留模块内契约和样例 |
+| #31 | `f231fc3f679fe2c7a8d56796ef4b229fbf7fae2e` | API 运行文件与 test 下 fixture.js、tree-fixture.js、tree-loopback.js 共 19 项 |
+| #34 | `359f3aa213a66575e13607c75d14c01331970511` | optimizer_tools Python 文件和两个原入口样例共 16 项 |
+| #43 | `6dc5a9a68be09756e57ed53132d6c2cc3bedf500` | source_revisions Python 文件 |
+
+沿用本说明的离线依赖准备，空配置和临时缓存，仅装按哈希验证的本地轮包与公开 npm 缓存。实测 Python 3.11、mcp 2.3.0、jsonschema 4.26.0、Node 24.22.3、npm 11.12.1 和 API 原锁。禁用安装脚本、审计、上报、联网和个人配置。工作目录须为新导出的完整组合，Node 在 PATH，解释器有内置 pip，文件系统支持 SQLite 和 POSIX 锁。
+
+```sh
+export MYINFRA_AGENT_TOOLS_PROFILE=optimization-tree
+python3.11 -B -m agent_framework.integration.agent_tools || test $? = 2
+python3.11 -B -m unittest tests.test_integration_agent_tools_tree tests.test_integration_agent_tools.PreflightTests.test_only_explicit_complete_profile_changes_the_pins -v
+python3.11 -B -m agent_framework.integration.agent_tools.tree > trial.json
+```
+
+首行预检要求 13 项 match，正式入口仍返回 2。专测直接核查整组互斥、取消、失败和实际服务重连。它在独立任务中用运维身份停树，不给控制器授 control，保留未决对账项。末行才是完整试跑。返回 0 表示本次轨迹通过接线核对，2 表示来源、依赖、控制器或证据受阻，不能从部分回执补齐。原 time-inspector 在其独立旧导出根复跑。
+
+单次启动由 #31 真实控制器、Pi 和 MCP SDK 使用原作者本机脚本应答。受信 stdio 子进程创建独占根、一个 Tree 与 Runtime，analyze=None。#34 Service 和 make_server 走真实 SDK，仅授权 task_status 及四项非控制树工具。首请求批提 16 和 32，#31 脚本读取本次成功状态、tile 和证据后决定续提，控制器从领取上下文绑定父节点和版本。没有预置分析、代领或按 A1 进度控制 B。重复运行命令会创建全新任务。入口末尾自动在同一已完成账本上另起 Node 进程 resume，要求报告相等、无新脚本请求、宿主记录不变。未覆盖任意崩溃后的自动接管。
+
+- `status` 是只读绑定从零游标读取的未筛选首份节点与截至其 snapshot_cursor 的事件。只传该脱敏字段给监控。无同源运行登记时不生成链接。其余字段只用于本地核查。
+- `calls` 保存 SDK 线上的请求号、实际权限和回执。request_sha256 取 [name,arguments]，reply_sha256 取 reply。与 #34 仅关联 actor 和 request_id 的摘要分开。领取摘要取 [{version,task_id,tree_id},node_id,attempt_id,context.result]。上述托管摘要和 evidence ID 使用 Python 的 json.dumps(sort_keys=True,ensure_ascii=False,allow_nan=False,separators=(',',':'))，UTF-8 后 SHA256。resume.wire_sha256 覆盖 _tree_review.verify 中明确列出的服务记录。
+- `model` 和 `report.tree.contexts` 按 request_id 关联。#31 在实际 send 时用 JSON.stringify 重算请求与输入摘要，对照发送前选择记录。保留属性顺序可用同一算法重算 [input,output] 投影、result_ref 和 test/fixture.js 的完整脚本响应。脱敏材料没有完整模型请求，不能从投影复原。相邻两次脚本时间允许落在同一 Unix 毫秒，保留各自 monotonic_ns 十进制字符串。
+- `timeline` 记录宿主事件，active 为当次真实 Popen 存活观测，用含独立启动实例的摘要关联。跨进程只比较同机 Unix 时间，Python 用墙钟前后两次单调纳秒夹取，Node 计入毫秒分辨率。要求 B 工作段覆盖 A 退出、释放、核心封存、领取、脚本应答与提交入队。A1 实际执行另查 evidence。若调度抖动导致未覆盖，此次不可验。
+- `evidence` 按本次记录摘要索引，含父节点与版本、子基线、Git 父提交和树、独立构建、proof、加载、子进程窗口和输出。根的运行与尝试由宿主分配，核心根摘要保持原空值。各分支均求相同 153600000 个逻辑元素的平方和。B 每次逐项平方，其他实现缓存平方值。没有额外延时轮次。仅以工作段纳秒之差取每秒完成整份负载数，构建、核验和进程启动不计入。试跑比例仅为调度输入，不是站点测量或正式收益。
