@@ -2,6 +2,8 @@ import { digest, checkChange, checkPatch, Fault, id, metrics, relative, requireT
   safeText, snapshot } from "./policy.js";
 import { observation } from "./mcp.js";
 import { search } from "./pi.js";
+import { project, resetWindow, resultFor, revise } from "./context.js";
+import { adoption, prepareSkills, readSkill, reflect } from "./skills.js";
 import { Runtime } from "./runtime.js";
 
 function checkPassed(data) {
@@ -45,6 +47,7 @@ export class Optimizer extends Runtime {
     if (s.no_gain >= s.budget.no_gain) throw new Fault("no_gain");
     if (s.rounds.length >= s.budget.rounds) throw new Fault("rounds_limit");
     requireThat(s.used.model_calls < s.budget.model_calls, "model_calls_limit");
+    resetWindow(s);
     s.round_deadline = Date.now() + 1800000;
     s.rounds.push({ number: s.rounds.length + 1, start: structuredClone(s.current),
       baseline_id: s.original.bench.evidence_id, decision: "pending", rolled_back: false });
@@ -59,57 +62,79 @@ export class Optimizer extends Runtime {
     return observation(name, data, this.key);
   }
 
-  async act(name, args) {
+  async act(name, args, callId, recovering = false) {
     const s = this.state;
     const p = s.privateState;
+    if (!recovering) {
+      requireThat(!p.seenCalls.includes(digest(callId)), "duplicate_call");
+      p.seenCalls.push(digest(callId));
+    }
+    requireThat(!JSON.stringify(args).includes(this.key), "unsafe_context");
     if (name === "stop_search") {
       this.round.reason = "search_stopped";
       throw new Fault("search_stopped");
     }
-    requireThat(s.current.repos.some(r => r.repo_id === args.repo_id), "invalid_repo");
-    requireThat(!JSON.stringify(args).includes(this.key), "unsafe_context");
+    if (name.startsWith("source_")) {
+      requireThat(s.current.repos.some(r => r.repo_id === args.repo_id), "invalid_repo");
+    }
     if (name === "source_apply") {
       requireThat(safeText(args.hypothesis, this.key) && args.hypothesis.trim().length >= 5, "unsafe_hypothesis");
       checkPatch(args, p.reads.filter(r => r.name === "source_read").map(r => r.args), this.key);
-      requireThat(!args.patch.includes(this.task.goal) && !args.patch.includes(this.task.task_id),
-        "unsafe_patch");
+      const blocked = [this.task.goal, p.goal, ...p.notes, ...this.task.instructions ?? [],
+        this.task.task_id, this.task.run_id, this.task.attempt_id].filter(v => v?.length >= 5);
+      requireThat(!blocked.some(text => args.patch.includes(text)), "unsafe_patch");
       this.round.change = { repo_id: args.repo_id, patch_digest: digest(args.patch),
-        hypothesis_digest: digest(args.hypothesis) };
+        hypothesis_digest: digest(args.hypothesis), method: args.method ?? "other",
+        reuse: adoption(this, args.reuse) ?? null };
       p.proposal = { repo_id: args.repo_id, patch: args.patch };
-      p.reads = [];
       s.phase = "apply";
       this.save();
       return { terminate: true, output: { proposed: true } };
     }
-    requireThat(["source_list", "source_read"].includes(name)
-      && (args.path === undefined ? name === "source_list" : relative(args.path))
-      && (args.start_line ?? 1) >= 1 && (args.max_lines ?? 1) >= 1 && (args.max_lines ?? 1) <= 200,
-    "invalid_source_request");
-    p.reads.push({ name, args });
+    if (name === "update_plan") {
+      requireThat(args.steps.every(step => safeText(step, this.key) && step.trim()), "invalid_plan");
+    } else if (name === "skills_read") {
+      id(args.skill_id);
+    } else {
+      requireThat(["source_list", "source_read"].includes(name)
+        && (args.path === undefined ? name === "source_list" : relative(args.path))
+        && (args.start_line ?? 1) >= 1 && (args.max_lines ?? 1) >= 1 && (args.max_lines ?? 1) <= 200,
+      "invalid_source_request");
+    }
+    p.inflight = { name, args, callId };
     this.save();
-    return { terminate: false, output: await this.inspectSource(name, args) };
+    let result;
+    if (name === "update_plan") {
+      p.agentPlan = args.steps;
+      s.plan_revision++;
+      result = { revision: s.plan_revision };
+    } else if (name === "skills_read") {
+      result = await readSkill(this, args.skill_id);
+    } else {
+      result = await this.inspectSource(name, args);
+      p.reads.push({ name, args });
+    }
+    const output = resultFor(this.task, result);
+    p.pairs.push({ ...p.inflight, output });
+    delete p.inflight;
+    this.save();
+    return { terminate: false, output };
   }
 
   async search() {
     const s = this.state;
-    const prior = [];
-    // Rehydrate scoped reads against the very same snapshot. No transcript,
-    // prompt, source content or model secret is persisted.
-    for (const { name, args } of s.privateState.reads) {
-      prior.push({ name, args, result: await this.inspectSource(name, args) });
-    }
-    const previous = s.rounds.slice(-5, -1).map(r => ({
-      outcome: r.decision, reason: r.reason, diagnosis: r.profile?.summary,
-      measurement: r.candidate?.bench?.summary, patch_digest: r.change?.patch_digest,
-    }));
-    await search({
+    await prepareSkills(this);
+    const pending = s.privateState.inflight;
+    if (pending) await this.act(pending.name, pending.args, pending.callId, true);
+    const session = this.session ?? search;
+    await session({
       target: this.target, key: this.key, definitions: this.tools.definitions,
-      prompt: { goal: this.task.goal, round: this.round.number, rounds: s.budget.rounds,
-        calls_left: s.budget.model_calls - s.used.model_calls,
-        repos: s.current.repos.map(r => r.repo_id), original: s.original.bench.summary,
-        best: s.best.bench.summary, profile: this.round.profile.summary, previous, prior },
-      request: (body, signal) => this.request(body, signal),
-      act: (name, args) => this.act(name, args),
+      prompt: { goal: this.task.goal },
+      request: (body, signal) => {
+        revise(this);
+        return this.request(project(this, body), signal);
+      },
+      act: (name, args, id) => this.act(name, args, id),
     });
   }
 
@@ -134,6 +159,7 @@ export class Optimizer extends Runtime {
     } else {
       this.round.candidate = structuredClone(next);
       delete s.privateState.proposal;
+      resetWindow(s);
       s.phase = "candidate_build";
     }
   }
@@ -168,6 +194,8 @@ export class Optimizer extends Runtime {
       const input = { ...args, workload_id: s.workload_id };
       const data = await this.write(stage + "_run", input);
       assertBinding(data, input);
+      requireThat(![data, data.summary].some(part => part?.pending === true
+        || ["pending", "unavailable"].includes(part?.status)), "unavailable");
       if (stage === "profile") {
         this.round.profile = evidence(data);
         requireThat(Object.keys(this.round.profile.summary).length, "unavailable");
@@ -183,11 +211,7 @@ export class Optimizer extends Runtime {
           this.round.restored = structuredClone(v);
           this.round.reverified = true;
           s.no_gain++;
-          s.phase = "round";
-          if (this.round.stop_after_restore) {
-            s.status = this.round.stop_after_restore;
-            s.reason = this.round.reason;
-          }
+          s.phase = "learn";
         }
       } else if (kind === "baseline") {
         s.original = structuredClone(v);
@@ -209,6 +233,7 @@ export class Optimizer extends Runtime {
     const data = await this.write("compare_runs", args);
     assertBinding(data, args);
     const { decision } = data;
+    requireThat(data.pending !== true && data.status !== "pending", "unavailable");
     requireThat(["keep", "revert", "pending"].includes(decision)
       && typeof data.reason === "string" && data.reason.trim(), "invalid_receipt");
     this.round.comparison = { ...args, decision, summary: metrics(data) };
@@ -226,18 +251,17 @@ export class Optimizer extends Runtime {
       this.round.reason = "candidate_retained";
       s.best = structuredClone(s.current);
       s.no_gain = 0;
-      s.phase = "round";
+      s.phase = "learn";
       delete s.round_deadline;
-      if (data.goal_met === true) {
-        s.status = "pending";
-        s.reason = "external_review_required";
-      }
+      this.round.goal_met = data.goal_met === true;
     }
   }
 
   async step() {
     const s = this.state;
     this.guard();
+    if (["learn", "feedback"].includes(s.phase)) return reflect(this);
+    if (!s.pending && ["round", "search", "apply"].includes(s.phase)) revise(this);
     if (s.phase === "round") return this.startRound();
     if (s.phase === "search") return this.search();
     try {

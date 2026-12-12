@@ -3,7 +3,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { Fault, requireThat } from "./policy.js";
+import { Fault, requireThat, validateChange } from "./policy.js";
 
 function atomic(dir, file, text) {
   const tmp = join(dir, "." + file + "." + randomUUID());
@@ -74,6 +74,30 @@ export class Journal {
   }
   stopping() { return existsSync(this.stopFile); }
   resetStop() { rmSync(this.stopFile, { force: true }); }
+
+  // Separate durable mailbox. The CLI can steer an active owner without
+  // rewriting its state, disturbing a tool in progress or sending a prompt.
+  steer(change) {
+    validateChange(change);
+    const state = this.status();
+    requireThat(["running", "cancelled", "failed_retryable"].includes(state.status), "inactive");
+    const db = new DatabaseSync(join(this.dir, "guidance.sqlite"));
+    try {
+      db.exec("CREATE TABLE IF NOT EXISTS changes (seq INTEGER PRIMARY KEY, body TEXT NOT NULL)");
+      const row = db.prepare("INSERT INTO changes (body) VALUES (?)").run(JSON.stringify(change));
+      return { queued: row.lastInsertRowid };
+    } finally { db.close(); }
+  }
+
+  changes(after) {
+    const path = join(this.dir, "guidance.sqlite");
+    if (!existsSync(path)) return [];
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='changes'").get()) return [];
+      return db.prepare("SELECT seq,body FROM changes WHERE seq > ? ORDER BY seq").all(after);
+    } finally { db.close(); }
+  }
 
   save(state) {
     state.updated_at = Date.now();

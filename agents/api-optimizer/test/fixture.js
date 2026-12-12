@@ -8,7 +8,7 @@ const original = "def hot(): return sum([1,2])";
 export const read = ["source_read", { repo_id: "torch", path: "hot.py", max_lines: 20 }];
 export const list = ["source_list", { repo_id: "torch" }];
 export function apply(newLine = "def hot(): return 1+2", before = original) {
-  return ["source_apply", { repo_id: "torch", hypothesis: "Remove allocation in the hot loop.",
+  return ["source_apply", { repo_id: "torch", method: "reduce_allocations", hypothesis: "Remove allocation in the hot loop.",
     patch: ["diff --git a/hot.py b/hot.py", "--- a/hot.py", "+++ b/hot.py",
       "@@ -1 +1 @@", "-" + before, "+" + newLine, ""].join("\n") }];
 }

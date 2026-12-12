@@ -1,5 +1,7 @@
 import { Tools } from "./mcp.js";
 import { Journal, report } from "./journal.js";
+import { resetWindow } from "./context.js";
+import { recall } from "./skills.js";
 import { Optimizer } from "./loop.js";
 import { initial } from "./runtime.js";
 import { credential } from "./responses.js";
@@ -23,7 +25,8 @@ function halt(state, error) {
     state.status = "pending";
   } else state.status = "failed_fatal";
   if (!resumable.has(state.status)) {
-    state.privateState.reads = [];
+    resetWindow(state);
+    state.privateState.skillIndex = [];
     delete state.privateState.proposal;
   }
   const round = state.rounds.at(-1);
@@ -32,9 +35,10 @@ function halt(state, error) {
 
 export function status(stateDir) { return new Journal(stateDir).status(); }
 export function stop(stateDir) { return new Journal(stateDir).stop(); }
+export function steer(stateDir, change) { return new Journal(stateDir).steer(change); }
 
 export async function optimize({ mode = "run", task, target, stateDir, emit, signal,
-  env = process.env, tools = new Tools(), send }) {
+  env = process.env, tools = new Tools(), send, session }) {
   requireThat(mode === "run" || mode === "resume", "invalid_mode");
   validateTask(task);
   const journal = new Journal(stateDir, emit);
@@ -44,6 +48,10 @@ export async function optimize({ mode = "run", task, target, stateDir, emit, sig
     if (state) {
       requireThat(state.version === 1 && state.privateState.signature === digest([task, target]),
         "attempt_conflict");
+      if (state.pending?.name === "responses" && state.status === "running") {
+        halt(state, new Fault("unknown_model"));
+        journal.save(state);
+      }
       if (mode === "run" || !resumable.has(state.status) || state.retry_after > Date.now()
         || state.pending?.name === "responses") {
         journal.publish(state);
@@ -63,10 +71,11 @@ export async function optimize({ mode = "run", task, target, stateDir, emit, sig
       if (journal.stopping()) controller.abort();
     }, 50);
     const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    const loop = new Optimizer({ task, target, key, tools, journal, state, signal: combined, send });
+    const loop = new Optimizer({ task, target, key, tools, journal, state, signal: combined, send, session });
     try {
       try {
         await loop.connect();
+        if (!state.pending && state.phase === "baseline_build") await recall(loop);
       } catch (error) {
         loop.guard();
         throw error instanceof Fault ? error : new Fault("infra_error", true);
