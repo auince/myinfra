@@ -71,6 +71,22 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 
 #25、#27、#29、#31 的 `independent_base` 必须是各自与登记提交的唯一共同祖先。其他模块须从登记提交分出。逐模块对照固定起点和完整树，拒绝改写、删除、越界、链接与路径争用。新建的临时 Git 仓库逐项核对模式和 blob，生成无父提交的本地快照。来源以清单为准，入口和自检留在控制端。仅在两个试点均获批准时，为消费者保留这两个提交及其树，不带父历史。
 
+## 独立版本对照
+
+默认 `--variant primary` 保留上表的首次配套版本。对照只使用同一份清单中明确锁定的增量，输出的 `versions.variant` 标识所选组，`versions.modules` 只记录实际使用的版本。以下命令各生成一个新目录。
+
+```sh
+python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant host
+python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant host-selection
+```
+
+| 选择 | 相对主组合的变化 | 文件 |
+| --- | --- | ---: |
+| `host` | 使用 `comparisons.host` 的 #31 方法选读和 #34 宿主授权版本，经验仍为主版本 | 205 |
+| `host-selection` | 在 host 基础上应用 `comparisons.selection` 的 #37 选读增量，单列且不计入主结果 | 206 |
+
+当前两组对照使用主版本接线。预检会报告 API 和共用工具来源不符，第二组另有经验来源不符。不得跳过来源校验、替换期望摘要或将单独的宿主测试当成接线通过。待接线有相应的核准版本后再复验。主组合不用对照版本的 Git 对象。
+
 ## 验证与缺口
 
 普通用户核验期间临时移除组合根、Python 包与测试目录的写权限，退出时恢复，防止子进程缓存污染源码。仍检查忽略文件。`--check` 还会调用方法库自身的严格完整性检查，见 `skills.log`。在组合根复跑专项检查可用以下命令。
@@ -120,7 +136,7 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
 ```sh
 (
   set -eu
-  root=$("$PY" -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY")
+  root=$("$PY" -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant "${VARIANT:-primary}")
   work=$(mktemp -d /tmp/myinfra-clients.XXXXXXXX)
   cp -R "$root" "$work/src"
   cp -R "$CACHE" "$work/cache"
@@ -147,3 +163,5 @@ if not result.wasSuccessful() or not result.testsRun or result.skipped:
 ```
 
 主组合的接线专项用 `"$PY" -B -m unittest discover -s tests -p "test_integration_agent_tools*.py" -v` 在上述副本与相同环境执行。核对全部 27 项已实际运行。测试使用本地微型源码、脚本模型、协议客户端和合成测量，仍需分别记录正式缺口。
+
+设置 `VARIANT=host` 或 `VARIANT=host-selection` 复跑对照。完整依赖命令遇到跳过会退出非零。可在对应副本的同一环境单独运行 `"$PY" -B -m unittest discover -s tests -p test_optimizer_tools_host.py -v` 以及 `(cd agents/api-optimizer && "$NODE" --test test/*.test.js)`，分别核对授权与 API 包。不要把这些分项重复加入完整回归总数。

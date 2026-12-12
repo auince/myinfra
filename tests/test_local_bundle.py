@@ -179,6 +179,42 @@ class LocalBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(bundle.BundleError, "agent_tools: expected a full"):
             bundle.plan(self.repo, versions)
 
+    def test_comparisons_are_explicit_and_do_not_change_primary(self):
+        path = "integration/local_bundle/versions.json"
+        lock = deepcopy(self.lock)
+        for group, modules in bundle.EXTRA_FILES.items():
+            for name, paths in modules.items():
+                lock["comparisons"][group][name] = self.commit(
+                    self.commits[name], {file: group.encode() for file in paths})
+        commit = self.commit(self.entry, {path: bundle.encode(lock)})
+        for variant, changed in (
+            ("host-selection", {"api_agent", "optimizer_tools", "experience"}),
+            ("host", {"api_agent", "optimizer_tools"}),
+            ("primary", set()),
+        ):
+            with self.subTest(variant=variant):
+                versions = bundle.read_versions(self.repo, commit, {}, variant)
+                self.assertEqual(versions["variant"], variant)
+                self.assertEqual({k for k, sha in versions["modules"].items()
+                                  if sha != self.commits[k]}, changed)
+                _, owners = bundle.plan(self.repo, versions)
+                self.assertEqual("tests/test_optimizer_tools_host.py" in owners, bool(changed))
+                self.assertEqual("tests/test_experience_selection.py" in owners,
+                                 variant == "host-selection")
+        self.assertEqual(bundle.read_versions(self.repo, commit, {})["modules"], self.commits)
+        with self.assertRaisesRegex(bundle.BundleError, "unknown comparison"):
+            bundle.read_versions(self.repo, commit, {}, "latest")
+        for name in ("api_agent", "optimizer_tools"):
+            bad = deepcopy(lock)
+            bad["comparisons"]["host"][name] = self.commits[name]
+            commit = self.commit(self.entry, {path: bundle.encode(bad)})
+            with self.assertRaisesRegex(bundle.BundleError, "missing required paths"):
+                bundle.plan(self.repo, bundle.read_versions(self.repo, commit, {}, "host"))
+        lock["comparisons"]["host"]["bench"] = self.commits["bench"]
+        commit = self.commit(self.entry, {path: bundle.encode(lock)})
+        with self.assertRaisesRegex(bundle.BundleError, "unexpected comparison modules"):
+            bundle.read_versions(self.repo, commit, {}, "host")
+
     def test_missing_dependencies_and_out_of_scope_changes(self):
         for name, changes, error in (
             ("api_agent", {"agents/api-optimizer/package-lock.json": None}, "missing required"),

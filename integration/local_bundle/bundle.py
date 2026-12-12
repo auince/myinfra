@@ -59,6 +59,16 @@ SCOPES = {
                     "tests/test_integration_agent_tools_knowledge.py"),
 }
 ADAPTERS = ("measurements", "agent_tools")
+VARIANTS = {"primary": (), "host": ("host",), "host-selection": ("host", "selection")}
+# Exact files required only by the independently approved comparison commits.
+EXTRA_FILES = {
+    "host": {
+        "api_agent": ("agents/api-optimizer/test/methods.test.js",),
+        "optimizer_tools": ("agent_framework/optimizer_tools/host.py",
+                            "tests/test_optimizer_tools_host.py"),
+    },
+    "selection": {"experience": ("tests/test_experience_selection.py",)},
+}
 INDEPENDENT = ("numerics", "task_isolation", "profile", "api_agent")
 DEPENDENCIES = {
     "measurements": ("vllm", "grpo", "bench"),
@@ -106,7 +116,7 @@ def require_commit(repo, name, sha, base=None):
         raise BundleError(f"{name} {sha}: missing local commit or invalid ancestry: {exc}") from exc
 
 
-def read_versions(repo, entry, expected):
+def read_versions(repo, entry, expected, variant="primary"):
     require_commit(repo, "entry", entry)
     prefix = entry + ":integration/local_bundle/"
     if Path(__file__).read_bytes() != git(repo, "cat-file", "blob", prefix + "bundle.py"):
@@ -115,6 +125,15 @@ def read_versions(repo, entry, expected):
     modules = versions["modules"]
     if set(modules) != set(SCOPES):
         raise BundleError("versions.json does not match the approved module scopes")
+    if variant not in VARIANTS:
+        raise BundleError("unknown comparison")
+    comparisons = versions.pop("comparisons")
+    for group in VARIANTS[variant]:
+        pins = comparisons[group]
+        if set(pins) != set(EXTRA_FILES[group]):
+            raise BundleError(f"{group}: unexpected comparison modules")
+        modules.update(pins)
+    versions["variant"] = variant
     if sorted(versions["pending"]) != sorted(k for k, v in modules.items() if v is None):
         raise BundleError("pending list must identify exactly the unpinned modules")
     for name, dependencies in DEPENDENCIES.items():
@@ -177,6 +196,8 @@ def plan(repo, versions):
     files = original.copy()
     owners = dict.fromkeys(original, "base")
     for name, scope in SCOPES.items():
+        rules = scope + tuple(path for group in VARIANTS[versions["variant"]]
+                              for path in EXTRA_FILES[group].get(name, ()))
         sha = versions["modules"][name]
         if sha is None and name in versions["pending"]:
             continue
@@ -196,7 +217,7 @@ def plan(repo, versions):
         for path, blob in baseline.items():
             if current.get(path) != blob:
                 raise BundleError(f"{name} {sha}: deletion or rewrite of base path {path}")
-        missing = set(scope)
+        missing = set(rules)
         for path, blob in current.items():
             if path in baseline:
                 continue
@@ -204,10 +225,10 @@ def plan(repo, versions):
                 raise BundleError(f"path conflict at {path}: {owners[path]} vs {name} {sha}")
             if {".env", ".venv", "node_modules", "__pycache__"}.intersection(path.split("/")):
                 raise BundleError(f"{name} {sha}: forbidden local dependency or state: {path}")
-            match = next((s for s in scope if in_scope(path, s)), None)
-            if match is None:
+            matches = [rule for rule in rules if in_scope(path, rule)]
+            if not matches:
                 raise BundleError(f"{name} {sha}: outside approved scope: {path}")
-            missing.discard(match)
+            missing.difference_update(matches)
             files[path] = blob
             owners[path] = name
         if missing:
@@ -347,6 +368,8 @@ def check(root, versions):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--entry", required=True, help="approved full commit of this exporter")
+    parser.add_argument("--variant", choices=VARIANTS, default="primary",
+                        help="select one locked composition (default: primary)")
     parser.add_argument("--check", action="store_true", help="run Python tests, A0 and skills audit")
     for name in ADAPTERS:
         parser.add_argument("--" + name.replace("_", "-"), metavar="SHA",
@@ -356,7 +379,8 @@ def main():
     try:
         if not (repo / ".git").exists():
             raise BundleError("run from the project Git root")
-        versions = read_versions(repo, args.entry, {k: getattr(args, k) for k in ADAPTERS})
+        versions = read_versions(repo, args.entry, {k: getattr(args, k) for k in ADAPTERS},
+                                 args.variant)
         if versions["pending"]:
             print("excluded pending modules:", ", ".join(versions["pending"]), file=sys.stderr)
         root = export(repo, versions)
