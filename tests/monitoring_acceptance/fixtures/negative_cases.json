@@ -980,6 +980,688 @@
         "status": "running",
         "phase": "train"
       }
+    },
+    {
+      "case_id": "grouped_duplicate_task_id_across_pages",
+      "category": "task_grouping",
+      "validator": "task_grouped_pages",
+      "expected_code": "DUPLICATE_TASK_ID_ACROSS_PAGES",
+      "pages": [
+        {
+          "schema_version": "v0",
+          "data_kind": "simulated",
+          "items": [
+            {
+              "task_id": "task-neg-dup",
+              "run_count": 2,
+              "run_id": "NEG_GRP_2",
+              "attempt_id": "A1",
+              "type": "inference",
+              "model": "YOLO26n",
+              "modality": "vision",
+              "mode": "trial_batch",
+              "status": "succeeded",
+              "phase": "holdout_verified",
+              "gpu_ids": [0],
+              "started_at": "2026-12-10T05:10:00Z",
+              "updated_at": "2026-12-10T05:14:00Z",
+              "finished_at": "2026-12-10T05:14:00Z",
+              "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+              "freshness": "ended",
+              "last_sample_at": "2026-12-10T05:14:00Z",
+              "optimization_result": "passed",
+              "failure_reason": null
+            }
+          ],
+          "next_cursor": "offset:1"
+        },
+        {
+          "schema_version": "v0",
+          "data_kind": "simulated",
+          "items": [
+            {
+              "task_id": "task-neg-dup",
+              "run_count": 2,
+              "run_id": "NEG_GRP_1",
+              "attempt_id": "A1",
+              "type": "inference",
+              "model": "YOLO26n",
+              "modality": "vision",
+              "mode": "trial_batch",
+              "status": "succeeded",
+              "phase": "bcb_completed",
+              "gpu_ids": [0],
+              "started_at": "2026-12-10T05:00:00Z",
+              "updated_at": "2026-12-10T05:04:00Z",
+              "finished_at": "2026-12-10T05:04:00Z",
+              "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+              "freshness": "ended",
+              "last_sample_at": "2026-12-10T05:04:00Z",
+              "optimization_result": "failed",
+              "failure_reason": "speedup 0.94 must exceed 1.02"
+            }
+          ],
+          "next_cursor": null
+        }
+      ]
+    },
+    {
+      "case_id": "grouped_different_tasks_merged_by_model",
+      "category": "task_grouping",
+      "validator": "task_grouped_pages",
+      "expected_code": "DIFFERENT_TASKS_MERGED_BY_MODEL",
+      "all_ungrouped_runs": [
+        {
+          "run_id": "NEG_MOD_B",
+          "task_id": "task-neg-qwen-b",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "Qwen3-4B",
+          "modality": "text",
+          "mode": "trial_batch",
+          "status": "succeeded",
+          "phase": "done",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T03:05:00Z",
+          "updated_at": "2026-12-10T03:09:00Z",
+          "finished_at": "2026-12-10T03:09:00Z",
+          "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T03:09:00Z",
+          "optimization_result": "passed",
+          "failure_reason": null
+        },
+        {
+          "run_id": "NEG_MOD_A",
+          "task_id": "task-neg-qwen-a",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "Qwen3-4B",
+          "modality": "text",
+          "mode": "trial_batch",
+          "status": "succeeded",
+          "phase": "done",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T03:00:00Z",
+          "updated_at": "2026-12-10T03:08:00Z",
+          "finished_at": "2026-12-10T03:08:00Z",
+          "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T03:08:00Z",
+          "optimization_result": "passed",
+          "failure_reason": null
+        }
+      ],
+      "pages": [
+        {
+          "schema_version": "v0",
+          "data_kind": "simulated",
+          "items": [
+            {
+              "task_id": "task-neg-qwen-b",
+              "run_count": 2,
+              "run_id": "NEG_MOD_B",
+              "attempt_id": "A1",
+              "type": "inference",
+              "model": "Qwen3-4B",
+              "modality": "text",
+              "mode": "trial_batch",
+              "status": "succeeded",
+              "phase": "done",
+              "gpu_ids": [0],
+              "started_at": "2026-12-10T03:05:00Z",
+              "updated_at": "2026-12-10T03:09:00Z",
+              "finished_at": "2026-12-10T03:09:00Z",
+              "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+              "freshness": "ended",
+              "last_sample_at": "2026-12-10T03:09:00Z",
+              "optimization_result": "passed",
+              "failure_reason": null
+            }
+          ],
+          "next_cursor": null
+        }
+      ]
+    },
+    {
+      "case_id": "grouped_retry_counted_in_run_count",
+      "category": "task_grouping",
+      "validator": "task_grouped_pages",
+      "expected_code": "RETRY_COUNTED_IN_RUN_COUNT",
+      "context": {
+        "all_run_attempts": {
+          "NEG_RETRY_RUN": ["A1", "A2"]
+        }
+      },
+      "all_ungrouped_runs": [
+        {
+          "run_id": "NEG_RETRY_RUN",
+          "task_id": "task-neg-retry",
+          "attempt_id": "A2",
+          "type": "training",
+          "model": "GRPO-7B-Sim",
+          "modality": "text",
+          "mode": "training",
+          "status": "running",
+          "phase": "train",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T01:12:00Z",
+          "updated_at": "2026-12-10T01:16:00Z",
+          "finished_at": null,
+          "progress": {"current": 43, "total": null, "unit": "step"},
+          "freshness": "fresh",
+          "last_sample_at": "2026-12-10T01:15:55Z",
+          "optimization_result": "unevaluated",
+          "failure_reason": null
+        }
+      ],
+      "pages": [
+        {
+          "schema_version": "v0",
+          "data_kind": "simulated",
+          "items": [
+            {
+              "task_id": "task-neg-retry",
+              "run_count": 2,
+              "run_id": "NEG_RETRY_RUN",
+              "attempt_id": "A2",
+              "type": "training",
+              "model": "GRPO-7B-Sim",
+              "modality": "text",
+              "mode": "training",
+              "status": "running",
+              "phase": "train",
+              "gpu_ids": [0],
+              "started_at": "2026-12-10T01:12:00Z",
+              "updated_at": "2026-12-10T01:16:00Z",
+              "finished_at": null,
+              "progress": {"current": 43, "total": null, "unit": "step"},
+              "freshness": "fresh",
+              "last_sample_at": "2026-12-10T01:15:55Z",
+              "optimization_result": "unevaluated",
+              "failure_reason": null
+            }
+          ],
+          "next_cursor": null
+        }
+      ]
+    },
+    {
+      "case_id": "ungrouped_duplicate_run_row_on_retry",
+      "category": "task_grouping",
+      "validator": "runs_list",
+      "expected_code": "DUPLICATE_RUN_ID_IN_LIST",
+      "payload": {
+        "schema_version": "v0",
+        "data_kind": "simulated",
+        "items": [
+          {
+            "run_id": "NEG_DUP_RUN",
+            "attempt_id": "A2",
+            "type": "training",
+            "model": "GRPO-7B-Sim",
+            "modality": "text",
+            "mode": "training",
+            "status": "running",
+            "phase": "train",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T01:12:00Z",
+            "updated_at": "2026-12-10T01:16:00Z",
+            "finished_at": null,
+            "progress": {"current": 43, "total": null, "unit": "step"},
+            "freshness": "fresh",
+            "last_sample_at": "2026-12-10T01:15:55Z",
+            "optimization_result": "unevaluated",
+            "failure_reason": null
+          },
+          {
+            "run_id": "NEG_DUP_RUN",
+            "attempt_id": "A1",
+            "type": "training",
+            "model": "GRPO-7B-Sim",
+            "modality": "text",
+            "mode": "training",
+            "status": "failed",
+            "phase": "train",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T01:00:00Z",
+            "updated_at": "2026-12-10T01:10:00Z",
+            "finished_at": "2026-12-10T01:10:00Z",
+            "progress": {"current": 41, "total": null, "unit": "step"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T01:09:50Z",
+            "optimization_result": "unevaluated",
+            "failure_reason": "临时退出"
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    {
+      "case_id": "grouped_fallback_task_id_collision",
+      "category": "task_grouping",
+      "validator": "task_grouped_pages",
+      "expected_code": "FALLBACK_TASK_ID_COLLISION",
+      "all_ungrouped_runs": [
+        {
+          "run_id": "NEG_EXP_RUN",
+          "task_id": "standalone:NEG_NO_TASK_RUN",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "YOLO26n",
+          "modality": "vision",
+          "mode": "trial_batch",
+          "status": "succeeded",
+          "phase": "holdout_verified",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T09:00:00Z",
+          "updated_at": "2026-12-10T09:05:00Z",
+          "finished_at": "2026-12-10T09:05:00Z",
+          "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T09:05:00Z",
+          "optimization_result": "passed",
+          "failure_reason": null
+        },
+        {
+          "run_id": "NEG_NO_TASK_RUN",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "YOLO26n",
+          "modality": "vision",
+          "mode": "trial_batch",
+          "status": "succeeded",
+          "phase": "holdout_verified",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T09:01:00Z",
+          "updated_at": "2026-12-10T09:04:00Z",
+          "finished_at": "2026-12-10T09:04:00Z",
+          "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T09:04:00Z",
+          "optimization_result": "passed",
+          "failure_reason": null
+        }
+      ],
+      "pages": [
+        {
+          "schema_version": "v0",
+          "data_kind": "simulated",
+          "items": [
+            {
+              "task_id": "standalone:NEG_NO_TASK_RUN",
+              "run_count": 1,
+              "run_id": "NEG_EXP_RUN",
+              "attempt_id": "A1",
+              "type": "inference",
+              "model": "YOLO26n",
+              "modality": "vision",
+              "mode": "trial_batch",
+              "status": "succeeded",
+              "phase": "holdout_verified",
+              "gpu_ids": [0],
+              "started_at": "2026-12-10T09:00:00Z",
+              "updated_at": "2026-12-10T09:05:00Z",
+              "finished_at": "2026-12-10T09:05:00Z",
+              "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+              "freshness": "ended",
+              "last_sample_at": "2026-12-10T09:05:00Z",
+              "optimization_result": "passed",
+              "failure_reason": null
+            }
+          ],
+          "next_cursor": "offset:1"
+        },
+        {
+          "schema_version": "v0",
+          "data_kind": "simulated",
+          "items": [
+            {
+              "task_id": "standalone:NEG_NO_TASK_RUN",
+              "run_count": 1,
+              "run_id": "NEG_NO_TASK_RUN",
+              "attempt_id": "A1",
+              "type": "inference",
+              "model": "YOLO26n",
+              "modality": "vision",
+              "mode": "trial_batch",
+              "status": "succeeded",
+              "phase": "holdout_verified",
+              "gpu_ids": [0],
+              "started_at": "2026-12-10T09:01:00Z",
+              "updated_at": "2026-12-10T09:04:00Z",
+              "finished_at": "2026-12-10T09:04:00Z",
+              "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+              "freshness": "ended",
+              "last_sample_at": "2026-12-10T09:04:00Z",
+              "optimization_result": "passed",
+              "failure_reason": null
+            }
+          ],
+          "next_cursor": null
+        }
+      ]
+    },
+    {
+      "case_id": "grouped_missing_task_id",
+      "category": "task_grouping",
+      "validator": "task_grouped_list",
+      "expected_code": "MISSING_TASK_ID",
+      "payload": {
+        "schema_version": "v0",
+        "data_kind": "simulated",
+        "items": [
+          {
+            "run_count": 1,
+            "run_id": "NEG_MISSING_TID",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "succeeded",
+            "phase": "holdout_verified",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T09:00:00Z",
+            "updated_at": "2026-12-10T09:05:00Z",
+            "finished_at": "2026-12-10T09:05:00Z",
+            "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T09:05:00Z",
+            "optimization_result": "passed",
+            "failure_reason": null
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    {
+      "case_id": "grouped_invalid_run_count_zero",
+      "category": "task_grouping",
+      "validator": "task_grouped_list",
+      "expected_code": "INVALID_TASK_RUN_COUNT",
+      "payload": {
+        "schema_version": "v0",
+        "data_kind": "simulated",
+        "items": [
+          {
+            "task_id": "task-neg-zero",
+            "run_count": 0,
+            "run_id": "NEG_RC_ZERO",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "succeeded",
+            "phase": "holdout_verified",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T09:00:00Z",
+            "updated_at": "2026-12-10T09:05:00Z",
+            "finished_at": "2026-12-10T09:05:00Z",
+            "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T09:05:00Z",
+            "optimization_result": "passed",
+            "failure_reason": null
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    {
+      "case_id": "grouped_run_count_mismatch_page_only",
+      "category": "task_grouping",
+      "validator": "task_grouped_pages",
+      "expected_code": "TASK_RUN_COUNT_MISMATCH",
+      "all_ungrouped_runs": [
+        {
+          "run_id": "NEG_PG_2",
+          "task_id": "task-neg-pg",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "YOLO26n",
+          "modality": "vision",
+          "mode": "trial_batch",
+          "status": "succeeded",
+          "phase": "holdout_verified",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T09:02:00Z",
+          "updated_at": "2026-12-10T09:05:00Z",
+          "finished_at": "2026-12-10T09:05:00Z",
+          "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T09:05:00Z",
+          "optimization_result": "passed",
+          "failure_reason": null
+        },
+        {
+          "run_id": "NEG_PG_1",
+          "task_id": "task-neg-pg",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "YOLO26n",
+          "modality": "vision",
+          "mode": "trial_batch",
+          "status": "succeeded",
+          "phase": "bcb_completed",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T09:00:00Z",
+          "updated_at": "2026-12-10T09:01:00Z",
+          "finished_at": "2026-12-10T09:01:00Z",
+          "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T09:01:00Z",
+          "optimization_result": "failed",
+          "failure_reason": "speedup 0.91 must exceed 1.02"
+        }
+      ],
+      "pages": [
+        {
+          "schema_version": "v0",
+          "data_kind": "simulated",
+          "items": [
+            {
+              "task_id": "task-neg-pg",
+              "run_count": 1,
+              "run_id": "NEG_PG_2",
+              "attempt_id": "A1",
+              "type": "inference",
+              "model": "YOLO26n",
+              "modality": "vision",
+              "mode": "trial_batch",
+              "status": "succeeded",
+              "phase": "holdout_verified",
+              "gpu_ids": [0],
+              "started_at": "2026-12-10T09:02:00Z",
+              "updated_at": "2026-12-10T09:05:00Z",
+              "finished_at": "2026-12-10T09:05:00Z",
+              "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+              "freshness": "ended",
+              "last_sample_at": "2026-12-10T09:05:00Z",
+              "optimization_result": "passed",
+              "failure_reason": null
+            }
+          ],
+          "next_cursor": null
+        }
+      ]
+    },
+    {
+      "case_id": "task_rounds_cross_task_contamination",
+      "category": "task_grouping",
+      "validator": "task_rounds",
+      "expected_code": "CROSS_TASK_RUN_CONTAMINATION",
+      "context": {"expected_task_id": "task-neg-t1"},
+      "payload": {
+        "schema_version": "v0",
+        "data_kind": "simulated",
+        "items": [
+          {
+            "task_id": "task-neg-t2",
+            "run_id": "NEG_ROUND_LEAK",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "Qwen3-4B",
+            "modality": "text",
+            "mode": "trial_batch",
+            "status": "succeeded",
+            "phase": "done",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T09:00:00Z",
+            "updated_at": "2026-12-10T09:05:00Z",
+            "finished_at": "2026-12-10T09:05:00Z",
+            "progress": {"current": 4, "total": 4, "unit": "batches"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T09:05:00Z",
+            "optimization_result": "passed",
+            "failure_reason": null
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    {
+      "case_id": "final_result_conflicting_raw_verdict_and_verdict",
+      "category": "three_state",
+      "validator": "detail",
+      "expected_code": "FINAL_RESULT_VERDICT_CONFLICT",
+      "payload": {
+        "schema_version": "v0",
+        "data_kind": "simulated",
+        "selected_attempt_id": "A1",
+        "summary": {
+          "run_id": "NEG_DET_VC1",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "Qwen3-4B",
+          "modality": "text",
+          "mode": "final_judge",
+          "status": "succeeded",
+          "phase": "judged",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T01:00:00Z",
+          "updated_at": "2026-12-10T01:01:00Z",
+          "finished_at": "2026-12-10T01:01:00Z",
+          "progress": {"current": 1, "total": 1, "unit": "judge"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T01:01:00Z",
+          "optimization_result": "passed",
+          "failure_reason": null
+        },
+        "attempts": [{"attempt_id": "A1", "status": "succeeded", "last_seq": 2, "resumed_from": null}],
+        "selected": {
+          "run_id": "NEG_DET_VC1",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "Qwen3-4B",
+          "modality": "text",
+          "mode": "final_judge",
+          "status": "succeeded",
+          "phase": "judged",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T01:00:00Z",
+          "updated_at": "2026-12-10T01:01:00Z",
+          "finished_at": "2026-12-10T01:01:00Z",
+          "progress": {"current": 1, "total": 1, "unit": "judge"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T01:01:00Z",
+          "optimization_result": "passed",
+          "failure_reason": null,
+          "last_seq": 2,
+          "resumed_from": null
+        },
+        "final_result": {
+          "run_id": "NEG_DET_VC1",
+          "attempt_id": "A1",
+          "optimization_result": "passed",
+          "raw_verdict": "PASS",
+          "verdict": "REJECT"
+        }
+      }
+    },
+    {
+      "case_id": "final_result_conflicting_failure_verdicts",
+      "category": "three_state",
+      "validator": "detail",
+      "expected_code": "FINAL_RESULT_VERDICT_CONFLICT",
+      "payload": {
+        "schema_version": "v0",
+        "data_kind": "simulated",
+        "selected_attempt_id": "A1",
+        "summary": {
+          "run_id": "NEG_DET_VC2",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "YOLO26n",
+          "modality": "vision",
+          "mode": "trial_batch",
+          "status": "succeeded",
+          "phase": "bcb_completed",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T01:00:00Z",
+          "updated_at": "2026-12-10T01:01:00Z",
+          "finished_at": "2026-12-10T01:01:00Z",
+          "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T01:01:00Z",
+          "optimization_result": "failed",
+          "failure_reason": "speedup 0.94 must exceed 1.02"
+        },
+        "attempts": [{"attempt_id": "A1", "status": "succeeded", "last_seq": 2, "resumed_from": null}],
+        "selected": {
+          "run_id": "NEG_DET_VC2",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "YOLO26n",
+          "modality": "vision",
+          "mode": "trial_batch",
+          "status": "succeeded",
+          "phase": "bcb_completed",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T01:00:00Z",
+          "updated_at": "2026-12-10T01:01:00Z",
+          "finished_at": "2026-12-10T01:01:00Z",
+          "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T01:01:00Z",
+          "optimization_result": "failed",
+          "failure_reason": "speedup 0.94 must exceed 1.02",
+          "last_seq": 2,
+          "resumed_from": null
+        },
+        "final_result": {
+          "run_id": "NEG_DET_VC2",
+          "attempt_id": "A1",
+          "optimization_result": "failed",
+          "raw_verdict": "REJECT",
+          "verdict": "INCORRECT"
+        }
+      }
+    },
+    {
+      "case_id": "http_410_missing_first_available_seq",
+      "category": "replay",
+      "validator": "cursor_expired_410",
+      "expected_code": "MISSING_410_FIRST_AVAILABLE_SEQ",
+      "payload": {
+        "schema_version": "v0",
+        "data_kind": "replay",
+        "error": "cursor_expired",
+        "last_seq": 12
+      }
+    },
+    {
+      "case_id": "http_410_missing_last_seq",
+      "category": "replay",
+      "validator": "cursor_expired_410",
+      "expected_code": "MISSING_410_LAST_SEQ",
+      "payload": {
+        "schema_version": "v0",
+        "data_kind": "replay",
+        "error": "cursor_expired",
+        "first_available_seq": 6
+      }
     }
   ]
 }

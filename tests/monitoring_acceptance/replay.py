@@ -200,6 +200,7 @@ class AttemptReplayState:
     out_of_order_count: int = 0
     clock_skew_warnings: List[Dict[str, Any]] = field(default_factory=list)
     expired_gaps: List[Tuple[int, int]] = field(default_factory=list)
+    last_known_server_seq: Optional[int] = None
     sealed: bool = False
     _highest_arrival_seq: int = 0
     _last_arrival_ts_by_seq: Optional[Tuple[int, datetime]] = None
@@ -398,13 +399,32 @@ class RunMonitorStore:
                 resp = events_fetcher(run_id, attempt_id, after_seq, limit)
             except CursorExpiredError as exc:
                 first_avail = exc.first_available_seq
+                last_srv_seq = exc.last_seq
+                if (
+                    not isinstance(first_avail, int)
+                    or isinstance(first_avail, bool)
+                    or first_avail < 1
+                ):
+                    raise CursorExpiredError(
+                        "HTTP 410 missing valid top-level first_available_seq",
+                        first_available_seq=first_avail,
+                        last_seq=last_srv_seq,
+                    ) from exc
+                if (
+                    not isinstance(last_srv_seq, int)
+                    or isinstance(last_srv_seq, bool)
+                    or last_srv_seq < 0
+                    or last_srv_seq < first_avail - 1
+                ):
+                    raise CursorExpiredError(
+                        "HTTP 410 missing valid top-level last_seq",
+                        first_available_seq=first_avail,
+                        last_seq=last_srv_seq,
+                    ) from exc
                 if detail_fetcher is not None:
                     detail = detail_fetcher(run_id, attempt_id)
                     self.apply_detail_response(detail)
-                    if first_avail is None:
-                        first_avail = detail.get("first_available_seq")
-                if first_avail is None or first_avail < 1:
-                    raise
+                state.last_known_server_seq = last_srv_seq
                 state.reset_after_expired_cursor(first_avail)
                 continue
 

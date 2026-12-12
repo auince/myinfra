@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import threading
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 if __package__:
     from .replay import parse_jsonl_with_recovery
     from .validators import (
         SCHEMA_VERSION,
+        canonicalize_final_result_verdict,
         dumps_strict_json,
         loads_strict_json,
         parse_iso8601_utc,
@@ -27,6 +28,7 @@ else:
     from replay import parse_jsonl_with_recovery
     from validators import (
         SCHEMA_VERSION,
+        canonicalize_final_result_verdict,
         dumps_strict_json,
         loads_strict_json,
         parse_iso8601_utc,
@@ -58,6 +60,8 @@ class _StoredRun:
     attempts_order: List[str]
     attempts_by_id: Dict[str, _StoredAttempt]
     upstream_meta: Optional[Dict[str, Any]] = None
+    explicit_task_id: Optional[str] = None
+    task_name: Optional[str] = None
 
 
 def _sort_key_for_summary(summary: Dict[str, Any]) -> Tuple[float, str]:
@@ -77,6 +81,32 @@ class MockDataStore:
     def __init__(self, runs: Dict[str, _StoredRun], *, default_list_data_kind: str = "simulated") -> None:
         self._runs = runs
         self._default_list_data_kind = default_list_data_kind
+        self._effective_task_id_by_run: Dict[str, str] = {}
+        self._task_name_by_task_id: Dict[str, str] = {}
+        self._total_run_count_by_task_id: Dict[str, int] = {}
+
+        explicit_ids: Set[str] = {
+            run.explicit_task_id.strip()
+            for run in runs.values()
+            if isinstance(run.explicit_task_id, str) and run.explicit_task_id.strip()
+        }
+        used_fallbacks: Set[str] = set()
+        for rid in sorted(runs.keys()):
+            run = runs[rid]
+            if isinstance(run.explicit_task_id, str) and run.explicit_task_id.strip():
+                tid = run.explicit_task_id.strip()
+            else:
+                # Collision-free fallback task_id when source omits explicit task_id.
+                tid = f"standalone:{rid}"
+                suffix = 1
+                while tid in explicit_ids or tid in used_fallbacks:
+                    tid = f"standalone:{rid}~{suffix}"
+                    suffix += 1
+                used_fallbacks.add(tid)
+            self._effective_task_id_by_run[rid] = tid
+            self._total_run_count_by_task_id[tid] = self._total_run_count_by_task_id.get(tid, 0) + 1
+            if isinstance(run.task_name, str) and run.task_name.strip():
+                self._task_name_by_task_id.setdefault(tid, run.task_name.strip())
 
     @classmethod
     def from_fixtures_dir(cls, fixtures_dir: Optional[Path] = None) -> "MockDataStore":
@@ -89,6 +119,8 @@ class MockDataStore:
             rid = run_entry["run_id"]
             data_kind = run_entry["data_kind"]
             current_att = run_entry["current_attempt_id"]
+            entry_tid = run_entry.get("task_id")
+            entry_tname = run_entry.get("task_name")
             order: List[str] = []
             attempts_by_id: Dict[str, _StoredAttempt] = {}
             for att in run_entry["attempts"]:
@@ -96,23 +128,36 @@ class MockDataStore:
                 order.append(aid)
                 ev_path = root / att["events_file"]
                 parsed = parse_jsonl_with_recovery(ev_path.read_text(encoding="utf-8"))
+                att_summary = copy.deepcopy(att["summary"])
+                if entry_tid is not None and att_summary.get("task_id") is None:
+                    att_summary["task_id"] = entry_tid
+                if entry_tname is not None and att_summary.get("task_name") is None:
+                    att_summary["task_name"] = entry_tname
+                final_res = copy.deepcopy(att.get("final_result"))
+                if isinstance(final_res, dict):
+                    canonicalize_final_result_verdict(final_res)
                 attempts_by_id[aid] = _StoredAttempt(
                     attempt_id=aid,
-                    summary=copy.deepcopy(att["summary"]),
+                    summary=att_summary,
                     resumed_from=copy.deepcopy(att.get("resumed_from")),
                     first_available_seq=int(att.get("first_available_seq", 1)),
                     last_seq=int(att["last_seq"]),
                     sealed=bool(att["sealed"]),
-                    final_result=copy.deepcopy(att.get("final_result")),
+                    final_result=final_res,
                     events=parsed.events,
                     extra_selected_fields={},
                 )
+            cur_summary = attempts_by_id[current_att].summary
+            explicit_tid = entry_tid if entry_tid is not None else cur_summary.get("task_id")
+            task_name = entry_tname if entry_tname is not None else cur_summary.get("task_name")
             runs[rid] = _StoredRun(
                 run_id=rid,
                 data_kind=data_kind,
                 current_attempt_id=current_att,
                 attempts_order=order,
                 attempts_by_id=attempts_by_id,
+                explicit_task_id=explicit_tid if isinstance(explicit_tid, str) else None,
+                task_name=task_name if isinstance(task_name, str) else None,
             )
 
         return cls(runs, default_list_data_kind=catalog.get("data_kind", "simulated"))
@@ -125,15 +170,38 @@ class MockDataStore:
         default_dk = str(adapted_bundle.get("data_kind") or "replay")
 
         upstream_by_run: Dict[str, Optional[Dict[str, Any]]] = {}
+        list_item_by_run: Dict[str, Dict[str, Any]] = {}
         for item in runs_list.get("items", []):
             if isinstance(item, dict) and isinstance(item.get("run_id"), str):
                 upstream_by_run[item["run_id"]] = copy.deepcopy(item.get("upstream_meta"))
+                list_item_by_run[item["run_id"]] = item
 
         runs: Dict[str, _StoredRun] = {}
         for rid, detail in run_details.items():
             if not isinstance(detail, dict):
                 continue
             summary = copy.deepcopy(detail["summary"])
+            list_item = list_item_by_run.get(rid) or {}
+            list_tid = list_item.get("task_id")
+            sum_tid = summary.get("task_id")
+            if list_tid is not None and sum_tid is not None and list_tid != sum_tid:
+                raise ValueError(
+                    f"Conflicting task_id for run {rid!r}: runs_list={list_tid!r} vs summary={sum_tid!r}"
+                )
+            explicit_tid = sum_tid if sum_tid is not None else list_tid
+            if explicit_tid is not None and summary.get("task_id") is None:
+                summary["task_id"] = explicit_tid
+
+            list_tname = list_item.get("task_name")
+            sum_tname = summary.get("task_name")
+            task_name = sum_tname if sum_tname is not None else list_tname
+            if task_name is not None and summary.get("task_name") is None:
+                summary["task_name"] = task_name
+
+            final_res_raw = detail.get("final_result")
+            if isinstance(final_res_raw, dict):
+                canonicalize_final_result_verdict(final_res_raw)
+
             sel_id = str(detail.get("selected_attempt_id") or summary["attempt_id"])
             current_att = str(summary["attempt_id"])
             dk = str(detail.get("data_kind") or default_dk)
@@ -162,7 +230,7 @@ class MockDataStore:
                     first_available_seq=int(ev_payload.get("first_available_seq", 1)),
                     last_seq=int(att_meta.get("last_seq", ev_payload.get("last_seq", len(events)))),
                     sealed=bool(ev_payload.get("sealed", True)),
-                    final_result=copy.deepcopy(detail.get("final_result"))
+                    final_result=copy.deepcopy(final_res_raw)
                     if aid == sel_id
                     else None,
                     events=events,
@@ -176,6 +244,8 @@ class MockDataStore:
                 attempts_order=order or [current_att],
                 attempts_by_id=attempts_by_id,
                 upstream_meta=upstream_by_run.get(rid),
+                explicit_task_id=explicit_tid if isinstance(explicit_tid, str) else None,
+                task_name=task_name if isinstance(task_name, str) else None,
             )
 
         return cls(runs, default_list_data_kind=default_dk)
@@ -188,6 +258,15 @@ class MockDataStore:
                 "data_kind": self._default_list_data_kind,
                 "error": "invalid_sort",
                 "message": "sort must be -updated_at or updated_at",
+            }
+
+        group_by = params.get("group_by", [""])[0].strip()
+        if group_by not in {"", "task"}:
+            return 400, {
+                "schema_version": SCHEMA_VERSION,
+                "data_kind": self._default_list_data_kind,
+                "error": "invalid_group_by",
+                "message": "group_by must be empty or 'task'",
             }
 
         limit_raw = params.get("limit", ["50"])[0]
@@ -239,10 +318,14 @@ class MockDataStore:
         type_filter = params.get("type", [""])[0].strip()
         status_filter = params.get("status", [""])[0].strip()
         freshness_filter = params.get("freshness", [""])[0].strip()
+        task_id_filter = params.get("task_id", [""])[0].strip()
 
-        summaries: List[Dict[str, Any]] = []
+        filtered_entries: List[Tuple[Dict[str, Any], str]] = []
         data_kinds_in_view = set()
         for run in self._runs.values():
+            eff_tid = self._effective_task_id_by_run[run.run_id]
+            if task_id_filter and eff_tid != task_id_filter:
+                continue
             cur_att = run.attempts_by_id[run.current_attempt_id]
             s = copy.deepcopy(cur_att.summary)
             if run.upstream_meta is not None:
@@ -260,12 +343,36 @@ class MockDataStore:
                         str(s.get("run_id", "")),
                         str(s.get("model", "")),
                         str(s.get("phase", "")),
+                        str(run.explicit_task_id or ""),
+                        str(run.task_name or ""),
                     ]
                 ).lower()
                 if q_filter not in haystack:
                     continue
-            summaries.append(s)
+            filtered_entries.append((s, eff_tid))
             data_kinds_in_view.add(run.data_kind)
+
+        if group_by == "task":
+            grouped_by_tid: Dict[str, List[Dict[str, Any]]] = {}
+            for s, eff_tid in filtered_entries:
+                grouped_by_tid.setdefault(eff_tid, []).append(s)
+
+            summaries = []
+            for tid, group_items in grouped_by_tid.items():
+                rep = copy.deepcopy(max(group_items, key=_sort_key_for_summary))
+                rep["task_id"] = tid
+                rep["run_count"] = self._total_run_count_by_task_id[tid]
+                if tid in self._task_name_by_task_id:
+                    rep["task_name"] = self._task_name_by_task_id[tid]
+                summaries.append(rep)
+        else:
+            summaries = []
+            for s, eff_tid in filtered_entries:
+                if task_id_filter:
+                    s["task_id"] = eff_tid
+                    if eff_tid in self._task_name_by_task_id:
+                        s["task_name"] = self._task_name_by_task_id[eff_tid]
+                summaries.append(s)
 
         reverse_sort = sort_param == "-updated_at"
         summaries.sort(key=_sort_key_for_summary, reverse=reverse_sort)
@@ -435,6 +542,108 @@ def _has_path_traversal(raw_path: str) -> bool:
     return False
 
 
+def dispatch_store_request(
+    store: MockDataStore, method: str, raw_target: str
+) -> Tuple[int, Dict[str, Any], Dict[str, str]]:
+    """Route a read-only monitoring request against MockDataStore without HTTP transport."""
+    method_upper = method.upper()
+    if method_upper not in {"GET", "HEAD"}:
+        return (
+            405,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "data_kind": store._default_list_data_kind,
+                "error": "method_not_allowed",
+                "message": "Monitoring API is strictly read-only",
+            },
+            {"Allow": "GET, HEAD"},
+        )
+
+    parsed = urlparse(raw_target)
+    if _has_path_traversal(parsed.path):
+        return (
+            400,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "data_kind": store._default_list_data_kind,
+                "error": "invalid_path",
+                "message": "Invalid path characters rejected",
+            },
+            {},
+        )
+
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    for key in params.keys():
+        if key.lower() in _WRITE_ACTION_KEYS:
+            return (
+                400,
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "data_kind": store._default_list_data_kind,
+                    "error": "readonly_violation",
+                    "message": "Mutation/control parameters are forbidden",
+                },
+                {},
+            )
+
+    segments = [unquote(seg) for seg in parsed.path.split("/") if seg]
+    if segments == ["api", "v1", "runs"]:
+        code, payload = store.query_runs(params)
+        return code, payload, {}
+
+    if len(segments) == 4 and segments[:3] == ["api", "v1", "runs"]:
+        run_id = segments[3]
+        att_param = params.get("attempt_id", [""])[0] or None
+        code, payload = store.get_run_detail(run_id, att_param)
+        return code, payload, {}
+
+    if (
+        len(segments) == 7
+        and segments[:3] == ["api", "v1", "runs"]
+        and segments[4] == "attempts"
+        and segments[6] == "events"
+    ):
+        run_id = segments[3]
+        attempt_id = segments[5]
+        code, payload = store.get_attempt_events(run_id, attempt_id, params)
+        return code, payload, {}
+
+    return (
+        404,
+        {
+            "schema_version": SCHEMA_VERSION,
+            "data_kind": store._default_list_data_kind,
+            "error": "not_found",
+            "message": "Endpoint not found",
+        },
+        {},
+    )
+
+
+class MockStoreRequester:
+    """In-memory pluggable requester backed by MockDataStore (same interface as HttpJsonClient)."""
+
+    def __init__(self, store: Optional[MockDataStore] = None) -> None:
+        self.store = store if store is not None else MockDataStore.from_fixtures_dir()
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, Any, str]:
+        target = path
+        if query:
+            qs = urlencode({k: v for k, v in query.items() if v is not None})
+            if qs:
+                target = f"{path}?{qs}"
+        status, payload, _headers = dispatch_store_request(self.store, method, target)
+        raw = dumps_strict_json(payload)
+        parsed_body = loads_strict_json(raw) if raw.strip() else None
+        return status, parsed_body, raw
+
+
 class MockMonitoringServer:
     """Thread-backed loopback HTTP server on 127.0.0.1 for offline monitoring acceptance."""
 
@@ -489,95 +698,29 @@ class MockMonitoringServer:
                 if self.command != "HEAD":
                     self.wfile.write(body)
 
-            def _reject_write(self) -> None:
-                self._send_json(
-                    405,
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "data_kind": store._default_list_data_kind,
-                        "error": "method_not_allowed",
-                        "message": "Monitoring API is strictly read-only",
-                    },
-                    extra_headers={"Allow": "GET, HEAD"},
+            def _handle_request(self) -> None:
+                code, payload, extra_headers = dispatch_store_request(
+                    store, self.command, self.path
                 )
+                self._send_json(code, payload, extra_headers=extra_headers or None)
 
             def do_POST(self) -> None:
-                self._reject_write()
+                self._handle_request()
 
             def do_PUT(self) -> None:
-                self._reject_write()
+                self._handle_request()
 
             def do_PATCH(self) -> None:
-                self._reject_write()
+                self._handle_request()
 
             def do_DELETE(self) -> None:
-                self._reject_write()
+                self._handle_request()
 
             def do_HEAD(self) -> None:
-                self.do_GET()
+                self._handle_request()
 
             def do_GET(self) -> None:
-                parsed = urlparse(self.path)
-                if _has_path_traversal(parsed.path):
-                    self._send_json(
-                        400,
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "data_kind": store._default_list_data_kind,
-                            "error": "invalid_path",
-                            "message": "Invalid path characters rejected",
-                        },
-                    )
-                    return
-
-                params = parse_qs(parsed.query, keep_blank_values=True)
-                for key in params.keys():
-                    if key.lower() in _WRITE_ACTION_KEYS:
-                        self._send_json(
-                            400,
-                            {
-                                "schema_version": SCHEMA_VERSION,
-                                "data_kind": store._default_list_data_kind,
-                                "error": "readonly_violation",
-                                "message": "Mutation/control parameters are forbidden",
-                            },
-                        )
-                        return
-
-                segments = [unquote(seg) for seg in parsed.path.split("/") if seg]
-                if segments == ["api", "v1", "runs"]:
-                    code, payload = store.query_runs(params)
-                    self._send_json(code, payload)
-                    return
-
-                if len(segments) == 4 and segments[:3] == ["api", "v1", "runs"]:
-                    run_id = segments[3]
-                    att_param = params.get("attempt_id", [""])[0] or None
-                    code, payload = store.get_run_detail(run_id, att_param)
-                    self._send_json(code, payload)
-                    return
-
-                if (
-                    len(segments) == 7
-                    and segments[:3] == ["api", "v1", "runs"]
-                    and segments[4] == "attempts"
-                    and segments[6] == "events"
-                ):
-                    run_id = segments[3]
-                    attempt_id = segments[5]
-                    code, payload = store.get_attempt_events(run_id, attempt_id, params)
-                    self._send_json(code, payload)
-                    return
-
-                self._send_json(
-                    404,
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "data_kind": store._default_list_data_kind,
-                        "error": "not_found",
-                        "message": "Endpoint not found",
-                    },
-                )
+                self._handle_request()
 
         self._httpd = ThreadingHTTPServer((self.host, self.requested_port), _Handler)
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)

@@ -5,18 +5,21 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 if __package__:
     from .validators import (
         REQUIRED_SUMMARY_FIELDS,
         ValidationIssue,
+        VerdictConflictError,
+        canonicalize_final_result_verdict,
         loads_strict_json,
         parse_iso8601_utc,
         validate_anti_leakage,
         validate_events_response,
         validate_formal_acceptance_eligibility,
         validate_metric_comparison,
+        validate_opaque_id,
         validate_run_detail_response,
         validate_runs_list_response,
         validate_three_state_invariants,
@@ -31,12 +34,15 @@ else:
     from validators import (
         REQUIRED_SUMMARY_FIELDS,
         ValidationIssue,
+        VerdictConflictError,
+        canonicalize_final_result_verdict,
         loads_strict_json,
         parse_iso8601_utc,
         validate_anti_leakage,
         validate_events_response,
         validate_formal_acceptance_eligibility,
         validate_metric_comparison,
+        validate_opaque_id,
         validate_run_detail_response,
         validate_runs_list_response,
         validate_three_state_invariants,
@@ -102,7 +108,84 @@ def _contains_key_recursive(obj: Any, target_keys: Tuple[str, ...]) -> bool:
     return False
 
 
-def adapt_replay_bundle(raw_bundle: Dict[str, Any]) -> AdaptedReplayBundle:
+def parse_task_map_spec(spec: str) -> Dict[str, str]:
+    """Parse external 'run_a=task_1,run_b=task_1' mapping without hardcoding run IDs."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("Task map specification must be a non-empty string of run_id=task_id pairs")
+    mapping: Dict[str, str] = {}
+    for raw_pair in spec.split(","):
+        pair = raw_pair.strip()
+        if not pair:
+            continue
+        if "=" not in pair:
+            raise ValueError(f"Malformed task mapping entry {pair!r}; expected run_id=task_id")
+        raw_rid, raw_tid = pair.split("=", 1)
+        rid = raw_rid.strip()
+        tid = raw_tid.strip()
+        rid_issues = validate_opaque_id(rid, "$.task_map.run_id")
+        if rid_issues:
+            raise ValueError(f"Invalid run_id in task map: {rid_issues[0].message}")
+        tid_issues = validate_opaque_id(tid, "$.task_map.task_id")
+        if tid_issues:
+            raise ValueError(f"Invalid task_id in task map: {tid_issues[0].message}")
+        if rid in mapping and mapping[rid] != tid:
+            raise ValueError(
+                f"Conflicting task_id entries for run_id={rid!r}: {mapping[rid]!r} vs {tid!r}"
+            )
+        mapping[rid] = tid
+    if not mapping:
+        raise ValueError("Task map specification yielded zero entries")
+    return mapping
+
+
+def load_task_map_file(path: str) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Load external local JSON task mapping file (flat {run_id: task_id} or {run_to_task, task_names})."""
+    with open(path, "r", encoding="utf-8") as fh:
+        data = loads_strict_json(fh.read())
+    if not isinstance(data, dict):
+        raise ValueError("Task map file root must be a JSON object")
+
+    raw_names: Dict[str, Any] = {}
+    if "run_to_task" in data or "task_map" in data:
+        raw_map = data.get("run_to_task") if "run_to_task" in data else data.get("task_map")
+        if not isinstance(raw_map, dict):
+            raise ValueError("run_to_task/task_map in task map file must be an object")
+        if "task_names" in data and data["task_names"] is not None:
+            if not isinstance(data["task_names"], dict):
+                raise ValueError("task_names in task map file must be an object")
+            raw_names = data["task_names"]
+    else:
+        raw_map = data
+
+    mapping: Dict[str, str] = {}
+    for raw_rid, raw_tid in raw_map.items():
+        if not isinstance(raw_rid, str) or not isinstance(raw_tid, str):
+            raise ValueError(f"Task map entries must be string->string, got {raw_rid!r}: {raw_tid!r}")
+        rid = raw_rid.strip()
+        tid = raw_tid.strip()
+        rid_issues = validate_opaque_id(rid, "$.task_map.run_id")
+        if rid_issues:
+            raise ValueError(f"Invalid run_id in task map file: {rid_issues[0].message}")
+        tid_issues = validate_opaque_id(tid, "$.task_map.task_id")
+        if tid_issues:
+            raise ValueError(f"Invalid task_id in task map file: {tid_issues[0].message}")
+        mapping[rid] = tid
+
+    task_names: Dict[str, str] = {}
+    for raw_tid, raw_name in raw_names.items():
+        if not isinstance(raw_tid, str) or not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError(f"Invalid task_names entry: {raw_tid!r}: {raw_name!r}")
+        task_names[raw_tid.strip()] = raw_name.strip()
+
+    return mapping, task_names
+
+
+def adapt_replay_bundle(
+    raw_bundle: Dict[str, Any],
+    *,
+    task_map: Optional[Dict[str, str]] = None,
+    task_names: Optional[Dict[str, str]] = None,
+) -> AdaptedReplayBundle:
     """Normalize an external replay bundle into canonical v0 shapes without altering raw data."""
     adapted = copy.deepcopy(raw_bundle)
     findings: List[AdaptationFinding] = []
@@ -136,6 +219,10 @@ def adapt_replay_bundle(raw_bundle: Dict[str, Any]) -> AdaptedReplayBundle:
         for rid, detail in run_details.items():
             if not isinstance(detail, dict):
                 continue
+            final_res = detail.get("final_result")
+            if isinstance(final_res, dict):
+                # Director ruling #1: reject conflicting raw_verdict vs legacy verdict on ingestion.
+                canonicalize_final_result_verdict(final_res)
             summary = detail.get("summary")
             selected = detail.get("selected")
             if isinstance(summary, dict) and isinstance(selected, dict):
@@ -159,6 +246,68 @@ def adapt_replay_bundle(raw_bundle: Dict[str, Any]) -> AdaptedReplayBundle:
                                 ),
                             )
                         )
+
+    if task_map:
+        matched_run_ids: Set[str] = set()
+        assigned_task_ids: Set[str] = set()
+        if isinstance(runs_list, dict) and isinstance(runs_list.get("items"), list):
+            for item in runs_list["items"]:
+                if not isinstance(item, dict):
+                    continue
+                rid = item.get("run_id")
+                if isinstance(rid, str) and rid in task_map:
+                    tid = task_map[rid]
+                    existing_tid = item.get("task_id")
+                    if existing_tid is not None and existing_tid != tid:
+                        raise ValueError(
+                            f"External task_map conflicts with existing task_id for {rid!r}: "
+                            f"{existing_tid!r} vs {tid!r}"
+                        )
+                    item["task_id"] = tid
+                    if task_names and tid in task_names and item.get("task_name") is None:
+                        item["task_name"] = task_names[tid]
+                    matched_run_ids.add(rid)
+                    assigned_task_ids.add(tid)
+
+        if isinstance(run_details, dict):
+            for rid, detail in run_details.items():
+                if not isinstance(detail, dict) or rid not in task_map:
+                    continue
+                tid = task_map[rid]
+                for target_name in ("summary", "selected"):
+                    target_obj = detail.get(target_name)
+                    if isinstance(target_obj, dict):
+                        existing_tid = target_obj.get("task_id")
+                        if existing_tid is not None and existing_tid != tid:
+                            raise ValueError(
+                                f"External task_map conflicts with existing {target_name}.task_id "
+                                f"for {rid!r}: {existing_tid!r} vs {tid!r}"
+                            )
+                        target_obj["task_id"] = tid
+                        if task_names and tid in task_names and target_obj.get("task_name") is None:
+                            target_obj["task_name"] = task_names[tid]
+                matched_run_ids.add(rid)
+                assigned_task_ids.add(tid)
+
+        findings.append(
+            AdaptationFinding(
+                code="EXTERNAL_TASK_MAP_APPLIED",
+                path="$",
+                message=(
+                    f"Applied external in-memory task mapping to {len(matched_run_ids)} runs "
+                    f"across {len(assigned_task_ids)} tasks"
+                ),
+            )
+        )
+        unmatched = sorted(set(task_map.keys()) - matched_run_ids)
+        if unmatched:
+            findings.append(
+                AdaptationFinding(
+                    code="TASK_MAP_UNMATCHED_RUN_IDS",
+                    path="$",
+                    message=f"Task mapping entries did not match bundle run_ids: {unmatched}",
+                )
+            )
 
     if _contains_key_recursive(raw_bundle, ("source_ref", "upstream_meta")):
         findings.append(
@@ -443,10 +592,15 @@ def _check_vision_dual_timing_boundaries(bundle: Dict[str, Any]) -> Dict[str, An
     }
 
 
-def reconcile_replay_bundle(raw_bundle: Dict[str, Any]) -> Dict[str, Any]:
+def reconcile_replay_bundle(
+    raw_bundle: Dict[str, Any],
+    *,
+    task_map: Optional[Dict[str, str]] = None,
+    task_names: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
     """Run raw vs adapted replay validation and return cleanly separated findings."""
     raw_issues = _validate_bundle_surfaces(raw_bundle)
-    adapted = adapt_replay_bundle(raw_bundle)
+    adapted = adapt_replay_bundle(raw_bundle, task_map=task_map, task_names=task_names)
     adapted_issues = _validate_bundle_surfaces(adapted.adapted_bundle)
     contiguous_ok, contiguous_errors = _check_contiguous_events(adapted.adapted_bundle)
     formal_gate_issues = validate_formal_acceptance_eligibility(adapted.adapted_bundle)
@@ -480,6 +634,8 @@ def reconcile_replay_bundle(raw_bundle: Dict[str, Any]) -> Dict[str, Any]:
             "adaptation_required": any(
                 f.code != "UPSTREAM_METADATA_OBSERVED" for f in adapted.adaptation_findings
             ),
+            "task_map_applied": bool(task_map),
+            "task_map_run_count": len(task_map or {}),
             "findings": [
                 {"code": f.code, "path": f.path, "message": f.message}
                 for f in adapted.adaptation_findings

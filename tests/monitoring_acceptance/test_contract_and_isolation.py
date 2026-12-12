@@ -16,13 +16,18 @@ if __package__:
         issue_codes,
         loads_strict_json,
         validate_anti_leakage,
+        validate_cursor_expired_410_response,
         validate_envelope,
         validate_event,
         validate_formal_acceptance_eligibility,
         validate_metric_comparison,
         validate_request_conservation,
         validate_run_detail_response,
+        validate_runs_list_response,
         validate_summary,
+        validate_task_grouped_list_response,
+        validate_task_grouped_pages,
+        validate_task_rounds_response,
     )
 else:
     _DIR = str(Path(__file__).resolve().parent)
@@ -35,13 +40,18 @@ else:
         issue_codes,
         loads_strict_json,
         validate_anti_leakage,
+        validate_cursor_expired_410_response,
         validate_envelope,
         validate_event,
         validate_formal_acceptance_eligibility,
         validate_metric_comparison,
         validate_request_conservation,
         validate_run_detail_response,
+        validate_runs_list_response,
         validate_summary,
+        validate_task_grouped_list_response,
+        validate_task_grouped_pages,
+        validate_task_rounds_response,
     )
 
 
@@ -216,6 +226,30 @@ class ContractAndIsolationTests(unittest.TestCase):
                     buf.ingest_event(case["events"][0])
                     with self.assertRaises(SequencePayloadConflictError):
                         buf.ingest_event(case["events"][1])
+                elif validator_kind == "runs_list":
+                    issues = validate_runs_list_response(case["payload"])
+                    self.assertIn(expected_code, issue_codes(issues))
+                elif validator_kind == "task_grouped_list":
+                    issues = validate_task_grouped_list_response(case["payload"])
+                    self.assertIn(expected_code, issue_codes(issues))
+                elif validator_kind == "task_grouped_pages":
+                    ctx = case.get("context") or {}
+                    issues = validate_task_grouped_pages(
+                        case["pages"],
+                        all_ungrouped_runs=case.get("all_ungrouped_runs"),
+                        all_run_attempts=ctx.get("all_run_attempts"),
+                    )
+                    self.assertIn(expected_code, issue_codes(issues))
+                elif validator_kind == "task_rounds":
+                    ctx = case.get("context") or {}
+                    issues = validate_task_rounds_response(
+                        case["payload"],
+                        expected_task_id=ctx["expected_task_id"],
+                    )
+                    self.assertIn(expected_code, issue_codes(issues))
+                elif validator_kind == "cursor_expired_410":
+                    issues = validate_cursor_expired_410_response(case["payload"])
+                    self.assertIn(expected_code, issue_codes(issues))
                 else:
                     self.fail(f"Unhandled validator type {validator_kind!r}")
 

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import json
 import math
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 
 SCHEMA_VERSION = "v0"
@@ -220,6 +220,10 @@ _PATH_TRAVERSAL_PATTERNS = (
     re.compile(r"%2e%2e", re.IGNORECASE),
     re.compile(r"^/(etc|root)/"),
 )
+
+
+class VerdictConflictError(ValueError):
+    """Raised when final_result.raw_verdict and legacy final_result.verdict disagree."""
 
 
 @dataclass(frozen=True)
@@ -1271,6 +1275,49 @@ def validate_event(
     return issues
 
 
+def _summary_sort_tuple(item: Dict[str, Any]) -> Tuple[datetime, str]:
+    updated = item.get("updated_at")
+    dt = datetime.min.replace(tzinfo=timezone.utc)
+    if isinstance(updated, str):
+        try:
+            dt = parse_iso8601_utc(updated)
+        except ValueError:
+            pass
+    return (dt, str(item.get("run_id", "")))
+
+
+def _check_default_sort_order(
+    items: Sequence[Any], *, path: str = "$.items"
+) -> List[ValidationIssue]:
+    sort_keys: List[Tuple[datetime, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        rid = item.get("run_id")
+        updated_at = item.get("updated_at")
+        if isinstance(rid, str) and isinstance(updated_at, str):
+            try:
+                sort_keys.append((parse_iso8601_utc(updated_at), rid))
+            except ValueError:
+                pass
+    for idx in range(len(sort_keys) - 1):
+        cur_dt, cur_rid = sort_keys[idx]
+        nxt_dt, nxt_rid = sort_keys[idx + 1]
+        if (cur_dt < nxt_dt) or (cur_dt == nxt_dt and cur_rid < nxt_rid):
+            return [
+                ValidationIssue(
+                    code="INVALID_DEFAULT_SORT_ORDER",
+                    path=path,
+                    message=(
+                        f"Default order must be updated_at DESC, run_id DESC: "
+                        f"item {idx} ({cur_dt.isoformat()}, {cur_rid!r}) preceded "
+                        f"item {idx + 1} ({nxt_dt.isoformat()}, {nxt_rid!r})"
+                    ),
+                )
+            ]
+    return []
+
+
 def validate_runs_list_response(
     payload: Any,
     *,
@@ -1304,7 +1351,6 @@ def validate_runs_list_response(
         )
 
     seen_run_ids: Set[str] = set()
-    sort_keys: List[Tuple[datetime, str]] = []
     for idx, item in enumerate(payload["items"]):
         item_path = f"$.items[{idx}]"
         issues.extend(validate_summary(item, path=item_path, allowed_site_refs=allowed_site_refs))
@@ -1320,30 +1366,9 @@ def validate_runs_list_response(
                         )
                     )
                 seen_run_ids.add(rid)
-                updated_at = item.get("updated_at")
-                if isinstance(updated_at, str):
-                    try:
-                        sort_keys.append((parse_iso8601_utc(updated_at), rid))
-                    except ValueError:
-                        pass
 
-    if expected_default_sort and len(sort_keys) > 1:
-        for idx in range(len(sort_keys) - 1):
-            cur_dt, cur_rid = sort_keys[idx]
-            nxt_dt, nxt_rid = sort_keys[idx + 1]
-            if (cur_dt < nxt_dt) or (cur_dt == nxt_dt and cur_rid < nxt_rid):
-                issues.append(
-                    ValidationIssue(
-                        code="INVALID_DEFAULT_SORT_ORDER",
-                        path="$.items",
-                        message=(
-                            f"Default order must be updated_at DESC, run_id DESC: "
-                            f"item {idx} ({cur_dt.isoformat()}, {cur_rid!r}) preceded "
-                            f"item {idx + 1} ({nxt_dt.isoformat()}, {nxt_rid!r})"
-                        ),
-                    )
-                )
-                break
+    if expected_default_sort:
+        issues.extend(_check_default_sort_order(payload["items"], path="$.items"))
 
     return issues
 
@@ -1370,6 +1395,188 @@ def _validate_resumed_from(resumed_from: Any, path: str) -> List[ValidationIssue
                 message=f"resumed_from.global_step must be int >= 0, got {gs!r}",
             )
         )
+    return issues
+
+
+def canonicalize_final_result_verdict(
+    final_result: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve canonical final_result.raw_verdict vs legacy verdict without silent overwrite.
+
+    Director ruling #1:
+    - final_result.raw_verdict is canonical.
+    - Legacy final_result.verdict is accepted for backward-compatible ingestion.
+    - Conflicting raw_verdict vs verdict MUST raise VerdictConflictError.
+    """
+    raw_verdict = final_result.get("raw_verdict")
+    legacy_verdict = final_result.get("verdict")
+
+    raw_mapped: Optional[str] = None
+    legacy_mapped: Optional[str] = None
+
+    if raw_verdict is not None:
+        if not isinstance(raw_verdict, str) or raw_verdict not in _VERDICT_TO_OPTIMIZATION_RESULT:
+            raise VerdictConflictError(f"Unknown authoritative raw_verdict={raw_verdict!r}")
+        raw_mapped = _VERDICT_TO_OPTIMIZATION_RESULT[raw_verdict]
+
+    if legacy_verdict is not None:
+        if not isinstance(legacy_verdict, str) or legacy_verdict not in _VERDICT_TO_OPTIMIZATION_RESULT:
+            raise VerdictConflictError(f"Unknown legacy verdict={legacy_verdict!r}")
+        legacy_mapped = _VERDICT_TO_OPTIMIZATION_RESULT[legacy_verdict]
+
+    if raw_verdict is not None and legacy_verdict is not None:
+        same_case_insensitive = raw_verdict.lower() == legacy_verdict.lower()
+        canonical_equivalence = (
+            legacy_verdict == raw_mapped or raw_verdict == legacy_mapped
+        )
+        if raw_mapped != legacy_mapped or (not same_case_insensitive and not canonical_equivalence):
+            raise VerdictConflictError(
+                f"Conflicting final_result.raw_verdict={raw_verdict!r} and "
+                f"legacy verdict={legacy_verdict!r}"
+            )
+        return raw_verdict, raw_mapped
+
+    if raw_verdict is not None:
+        return raw_verdict, raw_mapped
+    if legacy_verdict is not None:
+        return legacy_verdict, legacy_mapped
+    return None, None
+
+
+def validate_final_result(
+    final_result: Any,
+    *,
+    selected: Optional[Dict[str, Any]] = None,
+    selected_attempt_id: Optional[str] = None,
+    path: str = "$.final_result",
+) -> List[ValidationIssue]:
+    """Validate final_result consistency, raw_verdict vs legacy verdict, and 3-state alignment."""
+    issues: List[ValidationIssue] = []
+    sel_opt = selected.get("optimization_result") if isinstance(selected, dict) else None
+    sel_status = selected.get("status") if isinstance(selected, dict) else None
+    sel_run_id = selected.get("run_id") if isinstance(selected, dict) else None
+    sel_att = (
+        selected_attempt_id
+        if selected_attempt_id is not None
+        else (selected.get("attempt_id") if isinstance(selected, dict) else None)
+    )
+
+    if final_result is None:
+        if sel_opt == "passed":
+            issues.append(
+                ValidationIssue(
+                    code="FINAL_RESULT_MISSING_ON_PASSED",
+                    path=path,
+                    message="optimization_result='passed' requires authoritative final_result reference",
+                )
+            )
+        return issues
+
+    if not isinstance(final_result, dict):
+        return [
+            ValidationIssue(
+                code="INVALID_FINAL_RESULT",
+                path=path,
+                message="final_result must be null or an object",
+            )
+        ]
+
+    fr_run_id = final_result.get("run_id")
+    if fr_run_id is not None and sel_run_id is not None and fr_run_id != sel_run_id:
+        issues.append(
+            ValidationIssue(
+                code="FINAL_RESULT_RUN_MISMATCH",
+                path=f"{path}.run_id",
+                message=f"final_result.run_id={fr_run_id!r} != selected run_id={sel_run_id!r}",
+            )
+        )
+    fr_attempt_id = final_result.get("attempt_id")
+    if fr_attempt_id is not None and sel_att is not None and fr_attempt_id != sel_att:
+        issues.append(
+            ValidationIssue(
+                code="FINAL_RESULT_ATTEMPT_MISMATCH",
+                path=f"{path}.attempt_id",
+                message=(
+                    f"final_result.attempt_id={fr_attempt_id!r} != "
+                    f"selected_attempt_id={sel_att!r}"
+                ),
+            )
+        )
+    fr_opt = final_result.get("optimization_result")
+    if fr_opt is not None:
+        if fr_opt not in VALID_OPTIMIZATION_RESULTS:
+            issues.append(
+                ValidationIssue(
+                    code="INVALID_OPTIMIZATION_RESULT",
+                    path=f"{path}.optimization_result",
+                    message=f"final_result.optimization_result={fr_opt!r} invalid",
+                )
+            )
+        elif sel_opt in VALID_OPTIMIZATION_RESULTS and fr_opt != sel_opt:
+            issues.append(
+                ValidationIssue(
+                    code="FINAL_RESULT_OPTIMIZATION_MISMATCH",
+                    path=f"{path}.optimization_result",
+                    message=(
+                        f"final_result.optimization_result={fr_opt!r} != "
+                        f"selected.optimization_result={sel_opt!r}"
+                    ),
+                )
+            )
+
+    raw_verdict = final_result.get("raw_verdict")
+    legacy_verdict = final_result.get("verdict")
+    if raw_verdict is not None and legacy_verdict is not None:
+        try:
+            canonicalize_final_result_verdict(final_result)
+        except VerdictConflictError as exc:
+            issues.append(
+                ValidationIssue(
+                    code="FINAL_RESULT_VERDICT_CONFLICT",
+                    path=path,
+                    message=str(exc),
+                )
+            )
+
+    for verdict_field in ("verdict", "raw_verdict"):
+        verdict = final_result.get(verdict_field)
+        if verdict is not None:
+            mapped = (
+                _VERDICT_TO_OPTIMIZATION_RESULT.get(verdict)
+                if isinstance(verdict, str)
+                else None
+            )
+            if mapped is None:
+                issues.append(
+                    ValidationIssue(
+                        code="INVALID_FINAL_RESULT_VERDICT",
+                        path=f"{path}.{verdict_field}",
+                        message=f"Unknown authoritative verdict {verdict!r}",
+                    )
+                )
+            else:
+                if sel_status is not None and sel_status != "succeeded" and mapped == "passed":
+                    issues.append(
+                        ValidationIssue(
+                            code="THREE_STATE_NON_SUCCEEDED_PASSED",
+                            path=f"{path}.{verdict_field}",
+                            message=(
+                                f"final_result.{verdict_field} cannot be PASS "
+                                "when selected status != succeeded"
+                            ),
+                        )
+                    )
+                if sel_opt in VALID_OPTIMIZATION_RESULTS and mapped != sel_opt:
+                    issues.append(
+                        ValidationIssue(
+                            code="FINAL_RESULT_OPTIMIZATION_MISMATCH",
+                            path=f"{path}.{verdict_field}",
+                            message=(
+                                f"final_result.{verdict_field}={verdict!r} (-> {mapped!r}) "
+                                f"contradicts selected.optimization_result={sel_opt!r}"
+                            ),
+                        )
+                    )
     return issues
 
 
@@ -1520,105 +1727,14 @@ def validate_run_detail_response(
         )
 
     final_result = payload.get("final_result")
-    if isinstance(selected, dict):
-        sel_opt = selected.get("optimization_result")
-        sel_status = selected.get("status")
-        sel_run_id = selected.get("run_id")
-        if final_result is None:
-            if sel_opt == "passed":
-                issues.append(
-                    ValidationIssue(
-                        code="FINAL_RESULT_MISSING_ON_PASSED",
-                        path="$.final_result",
-                        message="optimization_result='passed' requires authoritative final_result reference",
-                    )
-                )
-        elif not isinstance(final_result, dict):
-            issues.append(
-                ValidationIssue(
-                    code="INVALID_FINAL_RESULT",
-                    path="$.final_result",
-                    message="final_result must be null or an object",
-                )
-            )
-        else:
-            fr_run_id = final_result.get("run_id")
-            if fr_run_id is not None and fr_run_id != sel_run_id:
-                issues.append(
-                    ValidationIssue(
-                        code="FINAL_RESULT_RUN_MISMATCH",
-                        path="$.final_result.run_id",
-                        message=f"final_result.run_id={fr_run_id!r} != selected run_id={sel_run_id!r}",
-                    )
-                )
-            fr_attempt_id = final_result.get("attempt_id")
-            if fr_attempt_id is not None and fr_attempt_id != selected_attempt_id:
-                issues.append(
-                    ValidationIssue(
-                        code="FINAL_RESULT_ATTEMPT_MISMATCH",
-                        path="$.final_result.attempt_id",
-                        message=(
-                            f"final_result.attempt_id={fr_attempt_id!r} != "
-                            f"selected_attempt_id={selected_attempt_id!r}"
-                        ),
-                    )
-                )
-            fr_opt = final_result.get("optimization_result")
-            if fr_opt is not None:
-                if fr_opt not in VALID_OPTIMIZATION_RESULTS:
-                    issues.append(
-                        ValidationIssue(
-                            code="INVALID_OPTIMIZATION_RESULT",
-                            path="$.final_result.optimization_result",
-                            message=f"final_result.optimization_result={fr_opt!r} invalid",
-                        )
-                    )
-                elif sel_opt in VALID_OPTIMIZATION_RESULTS and fr_opt != sel_opt:
-                    issues.append(
-                        ValidationIssue(
-                            code="FINAL_RESULT_OPTIMIZATION_MISMATCH",
-                            path="$.final_result.optimization_result",
-                            message=(
-                                f"final_result.optimization_result={fr_opt!r} != "
-                                f"selected.optimization_result={sel_opt!r}"
-                            ),
-                        )
-                    )
-            for verdict_field in ("verdict", "raw_verdict"):
-                verdict = final_result.get(verdict_field)
-                if verdict is not None:
-                    mapped = _VERDICT_TO_OPTIMIZATION_RESULT.get(verdict)
-                    if mapped is None:
-                        issues.append(
-                            ValidationIssue(
-                                code="INVALID_FINAL_RESULT_VERDICT",
-                                path=f"$.final_result.{verdict_field}",
-                                message=f"Unknown authoritative verdict {verdict!r}",
-                            )
-                        )
-                    else:
-                        if sel_status != "succeeded" and mapped == "passed":
-                            issues.append(
-                                ValidationIssue(
-                                    code="THREE_STATE_NON_SUCCEEDED_PASSED",
-                                    path=f"$.final_result.{verdict_field}",
-                                    message=(
-                                        f"final_result.{verdict_field} cannot be PASS "
-                                        "when selected status != succeeded"
-                                    ),
-                                )
-                            )
-                        if sel_opt in VALID_OPTIMIZATION_RESULTS and mapped != sel_opt:
-                            issues.append(
-                                ValidationIssue(
-                                    code="FINAL_RESULT_OPTIMIZATION_MISMATCH",
-                                    path=f"$.final_result.{verdict_field}",
-                                    message=(
-                                        f"final_result.{verdict_field}={verdict!r} (-> {mapped!r}) "
-                                        f"contradicts selected.optimization_result={sel_opt!r}"
-                                    ),
-                                )
-                            )
+    issues.extend(
+        validate_final_result(
+            final_result,
+            selected=selected if isinstance(selected, dict) else None,
+            selected_attempt_id=selected_attempt_id if isinstance(selected_attempt_id, str) else None,
+            path="$.final_result",
+        )
+    )
     issues.extend(validate_anti_leakage(payload, path="$", allowed_site_refs=allowed_site_refs))
     return issues
 
@@ -1828,6 +1944,607 @@ def validate_formal_acceptance_eligibility(
     if isinstance(payload.get("items"), list):
         for idx, item in enumerate(payload["items"]):
             _check_trial_mode(item, f"{path}.items[{idx}]")
+
+    return issues
+
+
+def validate_cursor_expired_410_response(
+    payload: Any,
+    *,
+    after_seq: Optional[int] = None,
+    allowed_site_refs: Optional[Set[str]] = None,
+) -> List[ValidationIssue]:
+    """Validate HTTP 410 expired-cursor response (must expose top-level first_available_seq & last_seq)."""
+    issues = validate_envelope(payload, path="$")
+    if not isinstance(payload, dict):
+        return issues
+
+    first_avail = payload.get("first_available_seq")
+    last_seq = payload.get("last_seq")
+
+    first_ok = False
+    if "first_available_seq" not in payload or first_avail is None:
+        issues.append(
+            ValidationIssue(
+                code="MISSING_410_FIRST_AVAILABLE_SEQ",
+                path="$.first_available_seq",
+                message="HTTP 410 expired-cursor JSON must include top-level first_available_seq",
+            )
+        )
+    elif not _is_int(first_avail) or first_avail < 1:
+        issues.append(
+            ValidationIssue(
+                code="INVALID_410_SEQ_RANGE",
+                path="$.first_available_seq",
+                message=f"first_available_seq must be integer >= 1, got {first_avail!r}",
+            )
+        )
+    else:
+        first_ok = True
+
+    last_ok = False
+    if "last_seq" not in payload or last_seq is None:
+        issues.append(
+            ValidationIssue(
+                code="MISSING_410_LAST_SEQ",
+                path="$.last_seq",
+                message="HTTP 410 expired-cursor JSON must include top-level last_seq",
+            )
+        )
+    elif not _is_int(last_seq) or last_seq < 0:
+        issues.append(
+            ValidationIssue(
+                code="INVALID_410_SEQ_RANGE",
+                path="$.last_seq",
+                message=f"last_seq must be non-negative integer, got {last_seq!r}",
+            )
+        )
+    else:
+        last_ok = True
+
+    if first_ok and last_ok:
+        if last_seq < first_avail - 1:
+            issues.append(
+                ValidationIssue(
+                    code="INVALID_410_SEQ_RANGE",
+                    path="$",
+                    message=(
+                        f"HTTP 410 last_seq ({last_seq}) < first_available_seq - 1 "
+                        f"({first_avail - 1})"
+                    ),
+                )
+            )
+        if after_seq is not None and after_seq >= first_avail - 1:
+            issues.append(
+                ValidationIssue(
+                    code="INVALID_410_SEQ_RANGE",
+                    path="$.first_available_seq",
+                    message=(
+                        f"HTTP 410 returned even though after_seq ({after_seq}) >= "
+                        f"first_available_seq - 1 ({first_avail - 1})"
+                    ),
+                )
+            )
+
+    issues.extend(validate_anti_leakage(payload, path="$", allowed_site_refs=allowed_site_refs))
+    return issues
+
+
+def validate_task_grouped_list_response(
+    payload: Any,
+    *,
+    expected_default_sort: bool = False,
+    allowed_site_refs: Optional[Set[str]] = None,
+) -> List[ValidationIssue]:
+    """Validate one page of GET /api/v1/runs?group_by=task."""
+    issues = validate_runs_list_response(
+        payload,
+        expected_default_sort=expected_default_sort,
+        allowed_site_refs=allowed_site_refs,
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return issues
+
+    seen_task_ids: Set[str] = set()
+    for idx, item in enumerate(payload["items"]):
+        if not isinstance(item, dict):
+            continue
+        item_path = f"$.items[{idx}]"
+        tid = item.get("task_id")
+        if "task_id" not in item or tid is None or (isinstance(tid, str) and not tid.strip()):
+            issues.append(
+                ValidationIssue(
+                    code="MISSING_TASK_ID",
+                    path=f"{item_path}.task_id",
+                    message="Grouped task row requires non-empty task_id",
+                )
+            )
+        else:
+            issues.extend(validate_opaque_id(tid, f"{item_path}.task_id"))
+            if isinstance(tid, str) and tid.strip():
+                if tid in seen_task_ids:
+                    issues.append(
+                        ValidationIssue(
+                            code="DUPLICATE_TASK_ID_IN_GROUPED_LIST",
+                            path=f"{item_path}.task_id",
+                            message=f"Duplicate task_id={tid!r} on grouped page",
+                        )
+                    )
+                seen_task_ids.add(tid)
+
+        if "task_name" in item and item["task_name"] is not None:
+            tname = item["task_name"]
+            if not isinstance(tname, str) or not tname.strip() or tname != tname.strip():
+                issues.append(
+                    ValidationIssue(
+                        code="INVALID_TASK_NAME",
+                        path=f"{item_path}.task_name",
+                        message=f"task_name must be a non-empty trimmed string, got {tname!r}",
+                    )
+                )
+
+        rc = item.get("run_count")
+        if "run_count" not in item or not _is_int(rc) or rc < 1:
+            issues.append(
+                ValidationIssue(
+                    code="INVALID_TASK_RUN_COUNT",
+                    path=f"{item_path}.run_count",
+                    message=f"Grouped task run_count must be integer >= 1, got {rc!r}",
+                )
+            )
+    return issues
+
+
+def validate_task_grouped_pages(
+    pages: Sequence[Dict[str, Any]],
+    *,
+    all_ungrouped_runs: Optional[Sequence[Dict[str, Any]]] = None,
+    all_run_attempts: Optional[Dict[str, Sequence[Any]]] = None,
+    filter_predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    ungrouped_has_explicit_task_ids: bool = True,
+    expected_default_sort: bool = True,
+    allowed_site_refs: Optional[Set[str]] = None,
+) -> List[ValidationIssue]:
+    """Validate paginated GET /api/v1/runs?group_by=task across all pages against ungrouped runs."""
+    issues: List[ValidationIssue] = []
+    all_items: List[Dict[str, Any]] = []
+    seen_task_page: Dict[str, int] = {}
+    seen_run_page: Dict[str, int] = {}
+
+    for p_idx, page in enumerate(pages):
+        page_issues = validate_task_grouped_list_response(
+            page,
+            expected_default_sort=expected_default_sort,
+            allowed_site_refs=allowed_site_refs,
+        )
+        for iss in page_issues:
+            issues.append(
+                ValidationIssue(
+                    code=iss.code,
+                    path=f"$.pages[{p_idx}].{iss.path.lstrip('$.')}",
+                    message=iss.message,
+                )
+            )
+        if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+            continue
+        for i_idx, item in enumerate(page["items"]):
+            if not isinstance(item, dict):
+                continue
+            all_items.append(item)
+            item_path = f"$.pages[{p_idx}].items[{i_idx}]"
+            tid = item.get("task_id")
+            rid = item.get("run_id")
+            if isinstance(tid, str) and tid.strip():
+                if tid in seen_task_page and seen_task_page[tid] != p_idx:
+                    issues.append(
+                        ValidationIssue(
+                            code="DUPLICATE_TASK_ID_ACROSS_PAGES",
+                            path=f"{item_path}.task_id",
+                            message=(
+                                f"task_id={tid!r} duplicated across pages "
+                                f"({seen_task_page[tid]} and {p_idx}); per-page folding is forbidden"
+                            ),
+                        )
+                    )
+                seen_task_page.setdefault(tid, p_idx)
+            if isinstance(rid, str) and rid.strip():
+                if rid in seen_run_page and seen_run_page[rid] != p_idx:
+                    issues.append(
+                        ValidationIssue(
+                            code="DUPLICATE_RUN_ID_ACROSS_PAGES",
+                            path=f"{item_path}.run_id",
+                            message=(
+                                f"run_id={rid!r} duplicated across grouped pages "
+                                f"({seen_run_page[rid]} and {p_idx})"
+                            ),
+                        )
+                    )
+                seen_run_page.setdefault(rid, p_idx)
+
+    if expected_default_sort:
+        issues.extend(_check_default_sort_order(all_items, path="$.pages"))
+
+    if all_ungrouped_runs is None:
+        return issues
+
+    ungrouped_by_run_id: Dict[str, Dict[str, Any]] = {}
+    for run in all_ungrouped_runs:
+        if isinstance(run, dict) and isinstance(run.get("run_id"), str):
+            ungrouped_by_run_id[run["run_id"]] = run
+
+    for idx, item in enumerate(all_items):
+        rid = item.get("run_id")
+        if isinstance(rid, str) and rid not in ungrouped_by_run_id:
+            issues.append(
+                ValidationIssue(
+                    code="ORIGINAL_RUN_ID_MUTATED",
+                    path=f"$.all_items[{idx}].run_id",
+                    message=(
+                        f"Grouped item run_id={rid!r} does not match any original run_id; "
+                        "grouping must preserve original run_id intact"
+                    ),
+                )
+            )
+
+    if not ungrouped_has_explicit_task_ids:
+        return issues
+
+    pred = filter_predicate if filter_predicate is not None else (lambda _r: True)
+    explicit_runs_by_task: Dict[str, List[Dict[str, Any]]] = {}
+    matching_runs_by_task: Dict[str, List[Dict[str, Any]]] = {}
+    standalone_runs: Dict[str, Dict[str, Any]] = {}
+    matching_standalone_runs: Dict[str, Dict[str, Any]] = {}
+
+    for run in all_ungrouped_runs:
+        if not isinstance(run, dict) or not isinstance(run.get("run_id"), str):
+            continue
+        rid = run["run_id"]
+        raw_tid = run.get("task_id")
+        if isinstance(raw_tid, str) and raw_tid.strip():
+            explicit_runs_by_task.setdefault(raw_tid, []).append(run)
+            if pred(run):
+                matching_runs_by_task.setdefault(raw_tid, []).append(run)
+        else:
+            standalone_runs[rid] = run
+            if pred(run):
+                matching_standalone_runs[rid] = run
+
+    explicit_task_ids = set(explicit_runs_by_task.keys())
+    returned_by_task: Dict[str, Dict[str, Any]] = {}
+    returned_by_run: Dict[str, Dict[str, Any]] = {}
+    returned_by_model: Dict[str, List[Dict[str, Any]]] = {}
+    fallback_task_owners: Dict[str, Set[str]] = {}
+
+    for item in all_items:
+        tid = item.get("task_id")
+        rid = item.get("run_id")
+        model = item.get("model")
+        if isinstance(tid, str) and tid not in returned_by_task:
+            returned_by_task[tid] = item
+        if isinstance(rid, str) and rid not in returned_by_run:
+            returned_by_run[rid] = item
+        if isinstance(model, str):
+            returned_by_model.setdefault(model, []).append(item)
+
+        if isinstance(rid, str) and rid in standalone_runs:
+            if isinstance(tid, str):
+                fallback_task_owners.setdefault(tid, set()).add(rid)
+                if tid in explicit_task_ids:
+                    issues.append(
+                        ValidationIssue(
+                            code="FALLBACK_TASK_ID_COLLISION",
+                            path="$.all_items",
+                            message=(
+                                f"Standalone run {rid!r} received fallback task_id={tid!r} "
+                                "colliding with an existing explicit task_id"
+                            ),
+                        )
+                    )
+            rc = item.get("run_count")
+            if _is_int(rc) and rc != 1:
+                if (
+                    all_run_attempts is not None
+                    and rid in all_run_attempts
+                    and len(all_run_attempts[rid]) == rc
+                ):
+                    issues.append(
+                        ValidationIssue(
+                            code="RETRY_COUNTED_IN_RUN_COUNT",
+                            path="$.all_items",
+                            message=(
+                                f"Standalone run {rid!r} reported run_count={rc} matching its "
+                                "attempt count instead of 1 run"
+                            ),
+                        )
+                    )
+                issues.append(
+                    ValidationIssue(
+                        code="TASK_RUN_COUNT_MISMATCH",
+                        path="$.all_items",
+                        message=f"Standalone run {rid!r} must have run_count=1, got {rc!r}",
+                    )
+                )
+
+    for fb_tid, owners in fallback_task_owners.items():
+        if len(owners) > 1:
+            issues.append(
+                ValidationIssue(
+                    code="FALLBACK_TASK_ID_COLLISION",
+                    path="$.all_items",
+                    message=(
+                        f"Fallback task_id={fb_tid!r} collided across multiple standalone runs "
+                        f"{sorted(owners)}"
+                    ),
+                )
+            )
+
+    # Check explicit tasks with matching runs
+    for exp_tid, matching in matching_runs_by_task.items():
+        if exp_tid not in returned_by_task:
+            models = {r.get("model") for r in matching if isinstance(r.get("model"), str)}
+            merged_by_model = any(
+                other.get("task_id") != exp_tid
+                for m in models
+                for other in returned_by_model.get(m, [])
+            )
+            if merged_by_model:
+                issues.append(
+                    ValidationIssue(
+                        code="DIFFERENT_TASKS_MERGED_BY_MODEL",
+                        path="$.all_items",
+                        message=(
+                            f"Explicit task {exp_tid!r} (models={sorted(models)}) missing from grouped "
+                            "output because different tasks sharing the same model were merged"
+                        ),
+                    )
+                )
+            else:
+                issues.append(
+                    ValidationIssue(
+                        code="MISSING_EXPECTED_TASK_GROUP",
+                        path="$.all_items",
+                        message=f"Expected task_id={exp_tid!r} missing from grouped homepage results",
+                    )
+                )
+            continue
+
+        item = returned_by_task[exp_tid]
+        total_runs_for_task = explicit_runs_by_task[exp_tid]
+        expected_rc = len({r["run_id"] for r in total_runs_for_task if isinstance(r.get("run_id"), str)})
+        actual_rc = item.get("run_count")
+        if _is_int(actual_rc) and actual_rc != expected_rc:
+            if all_run_attempts is not None:
+                total_attempts = sum(
+                    len(all_run_attempts.get(str(r.get("run_id")), [1]))
+                    for r in total_runs_for_task
+                )
+                if actual_rc > expected_rc and total_attempts >= actual_rc and total_attempts > expected_rc:
+                    issues.append(
+                        ValidationIssue(
+                            code="RETRY_COUNTED_IN_RUN_COUNT",
+                            path="$.all_items",
+                            message=(
+                                f"Task {exp_tid!r} run_count={actual_rc} incorrectly includes retry "
+                                f"attempts (expected {expected_rc} runs across {total_attempts} attempts)"
+                            ),
+                        )
+                    )
+            issues.append(
+                ValidationIssue(
+                    code="TASK_RUN_COUNT_MISMATCH",
+                    path="$.all_items",
+                    message=(
+                        f"Task {exp_tid!r} run_count={actual_rc} != total task run count {expected_rc}"
+                    ),
+                )
+            )
+
+        expected_rep = max(matching, key=_summary_sort_tuple)
+        actual_rid = item.get("run_id")
+        if actual_rid != expected_rep.get("run_id"):
+            if isinstance(actual_rid, str) and actual_rid in ungrouped_by_run_id:
+                actual_src_tid = ungrouped_by_run_id[actual_rid].get("task_id")
+                if actual_src_tid and actual_src_tid != exp_tid:
+                    issues.append(
+                        ValidationIssue(
+                            code="CROSS_TASK_RUN_CONTAMINATION",
+                            path="$.all_items",
+                            message=(
+                                f"Task {exp_tid!r} returned representative run {actual_rid!r} "
+                                f"belonging to {actual_src_tid!r}"
+                            ),
+                        )
+                    )
+            issues.append(
+                ValidationIssue(
+                    code="GROUPED_REPRESENTATIVE_RUN_MISMATCH",
+                    path="$.all_items",
+                    message=(
+                        f"Task {exp_tid!r} representative run_id={actual_rid!r} != "
+                        f"latest matching {expected_rep.get('run_id')!r}"
+                    ),
+                )
+            )
+
+    # Check matching standalone runs were not merged into another model row or dropped
+    for s_rid, s_run in matching_standalone_runs.items():
+        if s_rid not in returned_by_run:
+            s_model = s_run.get("model")
+            if isinstance(s_model, str) and returned_by_model.get(s_model):
+                issues.append(
+                    ValidationIssue(
+                        code="DIFFERENT_TASKS_MERGED_BY_MODEL",
+                        path="$.all_items",
+                        message=(
+                            f"Standalone run {s_rid!r} (model={s_model!r}) missing from grouped "
+                            "output; suspected merge by model"
+                        ),
+                    )
+                )
+            else:
+                issues.append(
+                    ValidationIssue(
+                        code="MISSING_EXPECTED_TASK_GROUP",
+                        path="$.all_items",
+                        message=f"Standalone run {s_rid!r} missing from grouped homepage results",
+                    )
+                )
+
+    for ret_tid, item in returned_by_task.items():
+        if ret_tid in explicit_task_ids and ret_tid not in matching_runs_by_task:
+            issues.append(
+                ValidationIssue(
+                    code="UNEXPECTED_TASK_GROUP_AFTER_FILTER",
+                    path="$.all_items",
+                    message=(
+                        f"Explicit task {ret_tid!r} appeared in filtered grouped output despite "
+                        "having no matching runs"
+                    ),
+                )
+            )
+        if not pred(item):
+            issues.append(
+                ValidationIssue(
+                    code="FILTER_PREDICATE_VIOLATION",
+                    path="$.all_items",
+                    message=(
+                        f"Grouped item {item.get('run_id')!r} does not satisfy active filter"
+                    ),
+                )
+            )
+
+    return issues
+
+
+def validate_task_rounds_response(
+    payload: Any,
+    *,
+    expected_task_id: str,
+    known_task_by_run_id: Optional[Dict[str, str]] = None,
+    expected_default_sort: bool = True,
+    allowed_site_refs: Optional[Set[str]] = None,
+) -> List[ValidationIssue]:
+    """Validate one page of GET /api/v1/runs?task_id=<id> expansion."""
+    issues = validate_runs_list_response(
+        payload,
+        expected_default_sort=expected_default_sort,
+        allowed_site_refs=allowed_site_refs,
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return issues
+
+    for idx, item in enumerate(payload["items"]):
+        if not isinstance(item, dict):
+            continue
+        rid = item.get("run_id")
+        item_tid = item.get("task_id")
+        if "task_id" in item and item_tid is not None and item_tid != expected_task_id:
+            issues.append(
+                ValidationIssue(
+                    code="CROSS_TASK_RUN_CONTAMINATION",
+                    path=f"$.items[{idx}].task_id",
+                    message=(
+                        f"Task expansion for task_id={expected_task_id!r} leaked run "
+                        f"{rid!r} with task_id={item_tid!r}"
+                    ),
+                )
+            )
+        elif (
+            known_task_by_run_id is not None
+            and isinstance(rid, str)
+            and rid in known_task_by_run_id
+            and known_task_by_run_id[rid] != expected_task_id
+        ):
+            issues.append(
+                ValidationIssue(
+                    code="CROSS_TASK_RUN_CONTAMINATION",
+                    path=f"$.items[{idx}].run_id",
+                    message=(
+                        f"Task expansion for task_id={expected_task_id!r} leaked run "
+                        f"{rid!r} belonging to task_id={known_task_by_run_id[rid]!r}"
+                    ),
+                )
+            )
+    return issues
+
+
+def validate_task_rounds_pages(
+    pages: Sequence[Dict[str, Any]],
+    *,
+    expected_task_id: str,
+    known_task_by_run_id: Optional[Dict[str, str]] = None,
+    expected_run_ids: Optional[Sequence[str]] = None,
+    expected_run_count: Optional[int] = None,
+    expected_default_sort: bool = True,
+    allowed_site_refs: Optional[Set[str]] = None,
+) -> List[ValidationIssue]:
+    """Validate paginated GET /api/v1/runs?task_id=<id> across all pages."""
+    issues: List[ValidationIssue] = []
+    all_items: List[Dict[str, Any]] = []
+    seen_run_page: Dict[str, int] = {}
+
+    for p_idx, page in enumerate(pages):
+        page_issues = validate_task_rounds_response(
+            page,
+            expected_task_id=expected_task_id,
+            known_task_by_run_id=known_task_by_run_id,
+            expected_default_sort=expected_default_sort,
+            allowed_site_refs=allowed_site_refs,
+        )
+        for iss in page_issues:
+            issues.append(
+                ValidationIssue(
+                    code=iss.code,
+                    path=f"$.pages[{p_idx}].{iss.path.lstrip('$.')}",
+                    message=iss.message,
+                )
+            )
+        if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+            continue
+        for i_idx, item in enumerate(page["items"]):
+            if not isinstance(item, dict):
+                continue
+            all_items.append(item)
+            rid = item.get("run_id")
+            if isinstance(rid, str):
+                if rid in seen_run_page and seen_run_page[rid] != p_idx:
+                    issues.append(
+                        ValidationIssue(
+                            code="DUPLICATE_RUN_ID_ACROSS_PAGES",
+                            path=f"$.pages[{p_idx}].items[{i_idx}].run_id",
+                            message=f"run_id={rid!r} duplicated across task expansion pages",
+                        )
+                    )
+                seen_run_page.setdefault(rid, p_idx)
+
+    if expected_default_sort:
+        issues.extend(_check_default_sort_order(all_items, path="$.pages"))
+
+    if expected_run_count is not None and len(all_items) != expected_run_count:
+        issues.append(
+            ValidationIssue(
+                code="TASK_RUN_COUNT_MISMATCH",
+                path="$.pages",
+                message=(
+                    f"Expanded task {expected_task_id!r} returned {len(all_items)} runs, "
+                    f"expected {expected_run_count}"
+                ),
+            )
+        )
+
+    if expected_run_ids is not None:
+        actual_rids = [str(it.get("run_id")) for it in all_items]
+        if set(actual_rids) != set(expected_run_ids) or len(actual_rids) != len(expected_run_ids):
+            issues.append(
+                ValidationIssue(
+                    code="TASK_ROUNDS_RUN_SET_MISMATCH",
+                    path="$.pages",
+                    message=(
+                        f"Expanded task {expected_task_id!r} run_ids={actual_rids} != "
+                        f"expected {list(expected_run_ids)}"
+                    ),
+                )
+            )
 
     return issues
 

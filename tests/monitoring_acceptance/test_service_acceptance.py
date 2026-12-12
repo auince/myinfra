@@ -49,8 +49,11 @@ class ServiceAcceptanceTests(unittest.TestCase):
 
         self.assertEqual(before_hashes, after_hashes, "Read-only HTTP sweep modified fixture files")
         self.assertTrue(report["passed"], f"Mock acceptance failures: {report}")
-        self.assertEqual(report["summary"], {"pass": 8, "fail": 0, "skip": 0})
+        self.assertEqual(report["summary"], {"pass": 10, "fail": 0, "skip": 0})
         self.assertEqual(report["observed_data_kinds"], ["replay", "simulated"])
+        checks_by_name = {c["name"]: c["status"] for c in report["checks"]}
+        self.assertEqual(checks_by_name["task_grouped_homepage_and_pagination"], "PASS")
+        self.assertEqual(checks_by_name["task_rounds_expansion_and_drilldown"], "PASS")
 
     def test_synthetic_adapted_replay_bundle_over_loopback_http(self) -> None:
         synthetic_bundle = {
