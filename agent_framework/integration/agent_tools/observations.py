@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 from typing import Callable
 
+from .local import _INPUTS
+
 
 @dataclass(frozen=True, repr=False)
 class Capture:
@@ -100,6 +102,8 @@ def check_connections(*, context: dict | None, source: dict | None, build_id: st
         return unavailable("Missing trusted context or snapshot")
     stage = "trusted context"
     try:
+        # The blind comparison has no learned library, prior matches or cache hand-off.
+        _require(context.keys() <= _INPUTS | {"runtime"})
         identity = {key: context[key] for key in ("task_id", "run_id", "attempt_id")}
         _require(all(map(_text, identity.values())) and _text(context["state_dir"]))
         state = Path(context["state_dir"])

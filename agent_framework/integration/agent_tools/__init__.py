@@ -28,13 +28,25 @@ _PINS = {
         ("bench/gate0.py", "bench/timing.py", "bench/telemetry.py"),
         "28f37a85b2f2163dc02efe65bb390d7973620a8e9285be9995561d89109993d7",
     ),
+    "measurements": (
+        "e19f1edb58c8869b1dd4267ff585738f7b9e3f83", ("integration/measurements/*.py",),
+        "41d5cb44cb150616c628ebbf632c636db0653f66a52db97bf8b632ee2d72ea14",
+    ),
+    "source_revisions": (
+        "b929be3cf92f56c7c7ace7e2276291f68ad7e37f", ("source_revisions/*.py",),
+        "731d6b6e596b468d8e0f8ea60ac62a948f22c2a77d24be590dc7b97e77256479",
+    ),
+    "source_runtime": (
+        "b4b04b6ff363b766352d1bf235b37fcd2514f231", ("source_runtime/*.py",),
+        "fb5198bac965d24977c6270082128817ab19fc21a3cb8da207462278a225f346",
+    ),
 }
 
 
 def _files(patterns, expected):
     digest = sha256()
     try:
-        for pattern in patterns:
+        for pattern in sorted(patterns):
             directory = _ROOT
             for part in Path(pattern).parent.parts:
                 directory /= part
@@ -94,14 +106,16 @@ def preflight(*, context: dict | None = None, source: dict | None = None,
         name: {"pin": pin, "files": _files(patterns, digest)}
         for name, (pin, patterns, digest) in _PINS.items()
     }
-    for name in ("api_agent", "mcp_service", "source_revisions", "source_runtime"):
+    for name in ("api_agent", "mcp_service"):
         modules[name] = {"pin": None, "files": "no_fixed_version"}
+    missing_sources = [name for name in ("source_revisions", "source_runtime")
+                       if modules[name]["files"] != "match"]
 
     return {
         **unavailable("Shared optimization service and clients have no verified integration"),
         "modules": modules,
         "blocked": {
-            "composition": ["mcp_service", "source_revisions", "source_runtime", "trusted_config"],
+            "composition": ["mcp_service", *missing_sources, "trusted_config"],
             "api": ["api_agent", "composition"],
             "native_codex": ["native_mcp_config", "composition"],
             "execution": ["trusted_isolation", "engine", "verified_workload_process"],
@@ -115,6 +129,9 @@ def preflight(*, context: dict | None = None, source: dict | None = None,
         "kernel_analysis": {**_blocked("execution", "profiler", "kernel_trace", mock_call="profile_run"),
                             "optimization_potential": "unknown"},
         "skill_cards": _blocked("method_index", "task_isolation"),
+        "experience": {"mode": "cold_start", "project_read": False, "project_write": False,
+                       "reuse_matches": False, "builtin_skills": "separate",
+                       "service_tested": False},
         "numerics": _blocked("execution", "frozen_workload_and_rules", "numerical_validator",
                              mock_call="check_run"),
         "real_path": _blocked("execution", "inference_concurrency_and_cache_or_training_resume"),

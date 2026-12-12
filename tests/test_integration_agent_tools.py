@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -43,9 +44,9 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(report["error"]["code"], "unavailable")
         self.assertFalse(report["observations"]["ok"])
         self.assertEqual(report["modules"]["registry"]["files"], "match")
-        for name in ("inference", "training", "timing"):
+        for name in ("inference", "training", "timing", "measurements", "source_revisions", "source_runtime"):
             self.assertRegex(report["modules"][name]["pin"], r"^[0-9a-f]{40}$")
-        for name in ("api_agent", "mcp_service", "source_revisions", "source_runtime"):
+        for name in ("api_agent", "mcp_service"):
             self.assertEqual(report["modules"][name], {"pin": None, "files": "no_fixed_version"})
         for name in ("measurement", "kernel_analysis", "skill_cards", "numerics", "real_path",
                      "comparison", "final_review"):
@@ -58,6 +59,23 @@ class PreflightTests(unittest.TestCase):
         self.assertIsNone(report["skill_cards"]["selftest_mock_call"])
         self.assertIsNone(report["real_path"]["selftest_mock_call"])
 
+    def test_cold_start_requires_fresh_state_and_no_project_experience(self):
+        from agent_framework.integration.agent_tools.local import check_cold_start
+
+        with tempfile.TemporaryDirectory() as tmp:
+            context = dict(task_id="t", run_id="r", attempt_id="a", state_dir=tmp, repos={})
+            check_cold_start(context)
+            for key in ("experience", "matches", "allow_tools", "cache"):
+                with self.assertRaises(ValueError):
+                    check_cold_start({**context, key: {}})
+            Path(tmp, "previous").touch()
+            with self.assertRaises(ValueError):
+                check_cold_start(context)
+        self.assertEqual(preflight()["experience"], {
+            "mode": "cold_start", "project_read": False, "project_write": False,
+            "reuse_matches": False, "builtin_skills": "separate", "service_tested": False,
+        })
+
     def test_untrusted_or_absent_local_sources_are_not_loaded(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(agent_tools, "_ROOT", Path(tmp)):
             self.assertEqual(preflight()["modules"]["registry"]["files"], "missing")
@@ -67,6 +85,16 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(preflight()["modules"]["registry"]["files"], "mismatch")
             Path(tmp, "bench").symlink_to(path.parent)
             self.assertEqual(preflight()["modules"]["timing"]["files"], "unverified")
+
+    def test_fingerprint_is_in_file_order_not_pattern_order(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(agent_tools, "_ROOT", Path(tmp)):
+            (Path(tmp) / "bench").mkdir()
+            digest = sha256()
+            for name in ("bench/telemetry.py", "bench/timing.py"):
+                Path(tmp, name).write_bytes(b"# local")
+                digest.update(name.encode() + b"\0" + sha256(b"# local").digest())
+            patterns = ("bench/timing.py", "bench/telemetry.py")
+            self.assertEqual(agent_tools._files(patterns, digest.hexdigest()), "match")
 
 
 class CaptureTests(unittest.TestCase):
@@ -134,6 +162,7 @@ class CaptureTests(unittest.TestCase):
     def test_bad_context_stops_before_composition(self):
         for change in ({"run_id": " "}, {"attempt_id": None}, {"state_dir": "relative"},
                        {"state_dir": self.context["state_dir"] + "/absent"}, {"repos": {}},
+                       {"experience": {}}, {"matches": ["previous"]}, {"cache": "previous"},
                        {"repos": {"demo": {"path": "local", "commit": "brief"}}}):
             self.assertBlocked(context={**self.context, **change})
         self.compose.assert_not_called()

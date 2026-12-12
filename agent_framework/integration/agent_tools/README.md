@@ -19,14 +19,32 @@ CLI 只检查组合目录，未启用传输或执行。顶层 `ok=false` 和 `er
 | 计时 | `7ab42b7675b8411aea51d5c0ac24e3fb62767aaa` | `bench/{gate0,timing,telemetry}.py`。试点接入和登记由另一条集成任务负责 |
 | API 优化 Agent | `api_agent.pin=null` | 缺完整决策循环和实际 MCP 参数入口。A0 驱动仅请求 `run_a0` |
 | 共享工具服务 | `mcp_service.pin=null` | 缺本地 stdio 启动与配置、唯一组合入口、工具发现与权限。基点服务仅暴露 A0 |
-| Git 版本 | `source_revisions.pin=null` | 缺 `agent_framework.source_revisions.create_backend(context)`、快照与私有解析器 |
-| 源码运行环境 | `source_runtime.pin=null` | 缺 `agent_framework.source_runtime.create_backend(context)`、构建及实际进程证据 |
+| 计时适配 | `e19f1edb58c8869b1dd4267ff585738f7b9e3f83` | `integration/measurements/*.py`。仅核对源码指纹 |
+| Git 版本 | `b929be3cf92f56c7c7ace7e2276291f68ad7e37f` | `source_revisions/*.py`。已实测快照与私有解析器 |
+| 源码运行环境 | `b4b04b6ff363b766352d1bf235b37fcd2514f231` | `source_runtime/*.py`。已实测普通微型包构建和活进程 |
 
-最小复现为上述第一条命令。基点应只有登记 `match`，其余三个已定版组件为 `missing`。组合目录中每项按相对 `agent_framework/` 的文件名排序，依次串接 UTF-8 路径、零字节、文件 SHA-256 原始摘要，再算 SHA-256。只核对表中范围，不检查仓库历史、测试文件或运行结果。内容不符报 `mismatch`，链接或不可读文件无法确认时阻断。#18–21 的四份固定交付到齐后，再由本接线层依据各自实际入口补充校验。当前不通过推测包名、安装依赖或套用 A0 启动命令继续。
+最小复现为上述第一条命令。基点应只有登记 `match`，其余已定版组件为 `missing`。组合目录中每项按相对 `agent_framework/` 的文件名排序，依次串接 UTF-8 路径、零字节、文件 SHA-256 原始摘要，再算 SHA-256。只核对表中范围，不检查仓库历史、测试文件或运行结果。内容不符报 `mismatch`，链接或不可读文件无法确认时阻断。当前不通过推测包名、安装依赖或套用 A0 启动命令继续。
+
+## 版本到进程的直接复跑
+
+在含本包和专属测试、版本及运行模块的固定组合根目录执行。需要 CPython 3.11、随解释器提供的 pip wheel、Python.h、Git 和系统 cc。仅执行测试内预审的微型包，无外部源码、补丁或命令入口。
+
+```sh
+python3.11 -B -S -W error -m unittest discover -s tests -p 'test_integration_agent_tools*.py' -v
+python3.11 -B -S -W error -m tests.test_integration_agent_tools_source
+```
+
+未组合固定模块时，发现模式跳过依赖项，第二条直接返回 unavailable 和退出码 2。组合后第二条输出脱敏的五步 JSON。单次演练将受信源码预先写入独立样例库，用 Git 在启动后端前计算三种完整树。用版本服务保留引用里的原始提交对象重算完整 ID，核对父链、预期树及每个导出文件的内容。审核输入只限内置样例，禁止从模型或解析器自动批准新版本。
+
+`local.bind_runtime` 用同一上下文重开版本层，核对公开快照、独立审批的 `TrustedLocal.reviewed` 和 `exported_trees`，检查只读目录、普通文件、路径及链接。运行层接收真实 `resolve_revision`，复算 Git 树并使用独立副本建设新环境。清单、进程路径和原始观察只在控制端使用。每步核对源码副本的内容及独立 inode、wheel、加载的 Python 和映射的 C 扩展、返回的子进程号及其活句柄。输出应为 `[2,3] → [5,3] → [5,7] → [5,3] → [2,3]`。恢复生成新提交，保留旧历史。另用一次性构建替换旧扩展，取证、重启及复核必须拒绝。
+
+**含子模块时阻断。** 在第一条命令后加 `-k expanded_gitlink` 复现。版本层把树中模式 160000 的 Git 链接展开为无 `.git` 的只读文件，仍保留子模块提交与树。运行层 `snapshot._copy_tree` 只在子目录有 `.git` 时按 gitlink 计算，否则按普通目录复算，导致 `dirty or incomplete snapshot`，公开 `env_build` 返回 `unavailable`。需由运行环境作者与版本作者核准递归的 gitlink 提交、树和展开内容，不能改写预期树或补造 Git 元数据。
+
+**条目 34 冷启动。** 本地演练首次使用 `check_cold_start` 核查全新、空白、私有的状态目录和仅含任务身份、目录与仓库的输入。盲测不注入项目经验配置、授权、匹配或缓存，不复用会话。内置方法与项目经验库分开。正式经验读写、晋升及客户端隔离仍需服务验收。
 
 ## 受信启动与核对顺序
 
-1. 在专用临时组合目录按指定基点放入本包、配套测试与获准的模块增量。先核对组合清单和上表，再复跑预检。四个未定版入口需要各作者给出固定提交、运行依赖及离线用例。当前禁止执行真实 Agent。
+1. 在专用临时组合目录按指定基点放入本包、配套测试与获准的模块增量。先核对组合清单和上表，再复跑预检。当前禁止执行真实 Agent。
 2. 控制器为本次尝试独占一个可写绝对目录 `state_dir`，与源仓库、其他任务及正式账本分开。将非空字符串 `task_id/run_id/attempt_id`、`state_dir`、可信 `repos` 和可选 `runtime` 交给唯一服务组合层。由服务创建版本后端，私下将其 `resolve_revision` 传给运行环境，分别使用 `revisions/runtime/tools` 子目录。宿主路径、令牌和解析器不得进入模型参数。目录独占、隔离和服务授权由控制器与服务保障。
 3. 由服务作者提供唯一的本地 stdio 启动定义和受信配置引用。API 优化 Agent 把定义中的 `command` 和按序的 `args` 交给其 MCP 连接入口。原生 Codex 独立配置 `mcp_servers.myinfra.command`、`mcp_servers.myinfra.args` 为同一组值，要求该服务可用。两个入口各自打开 stdio 会话，使用相同的受信配置、工作目录和隔离状态。Codex 自己决策，不经 API Agent。模型凭证留在控制端。不要把 A0 的单工具过滤、审批覆盖或远端命令带入。若环境、配置引用或启动定义无法确认相同，停止。
 4. 初始化后各自读取全部 `tools/list`，以服务为准。核对完整描述、参数与返回 schema、权限声明、允许和拒绝的调用以及一致的错误。以相同冻结输入核对 `task_status` 与 `source_status`。每次切换版本重新核对，不能凭客户端名改变规则。审计和重放去重由服务负责。
