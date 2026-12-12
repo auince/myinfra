@@ -1,28 +1,24 @@
 {
   "base": "335c3c950b5f92c923050accd22797047a03a585",
   "modules": {
-    "vllm": null,
-    "grpo": null,
-    "bench": null,
+    "vllm": "f675c8f7261d65e78415652f4b11dde81cbe2775",
+    "grpo": "9087b44783f4892103d2f54206bee4063aec04ca",
+    "bench": "464fb9cc2fe70f9bc1f9daa0b2ba70a2b4ff9f40",
     "numerics": "025952379273e6c8fcadb5db0eec0a250cb3144f",
     "source_revisions": null,
     "source_runtime": null,
     "optimizer_tools": "a8329f1e6f4444b77bbeb04c77647a1218045c97",
     "api_agent": "9b95026a486bf46cccbebb0ba13890420d0c9d21",
-    "measurements": null,
+    "measurements": "8fd926c7b16bdae3484e74f4b650d5e8da2a369e",
     "agent_tools": null,
     "task_isolation": "5b4dedc6fbcd97118b9a807a13b39594e48c25a5",
     "profile": "416f97d1e8745f79a2af8ff74ae05c539a2bcdff",
-    "experience": "e7b95b9c99ad0ea6ec4438231800690b08dc2f10"
+    "experience": "549e298d224aee63f23b0eb4c0b7d97a24c0fe70"
   },
   "instructions": "integration/local_bundle/README.md",
   "pending": [
-    "vllm",
-    "grpo",
-    "bench",
     "source_revisions",
     "source_runtime",
-    "measurements",
     "agent_tools"
   ],
   "independent_base": "d9ab712725d5dc1f01f2356edf0af6b4baea1c4d"

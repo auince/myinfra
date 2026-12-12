@@ -106,6 +106,10 @@ def read_versions(repo, entry, expected):
         raise BundleError("versions.json does not match the approved module scopes")
     if sorted(versions["pending"]) != sorted(k for k, v in modules.items() if v is None):
         raise BundleError("pending list must identify exactly the unpinned modules")
+    if modules["measurements"] is not None:
+        missing = [k for k in ("vllm", "grpo", "bench") if modules[k] is None]
+        if missing:
+            raise BundleError(f"measurements requires pinned modules: {', '.join(missing)}")
     for name, sha in expected.items():
         if sha is not None and (name not in ADAPTERS or modules[name] != sha):
             raise BundleError(f"{name}: cannot replace a locked commit")

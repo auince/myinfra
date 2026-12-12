@@ -147,6 +147,11 @@ class LocalBundleTest(unittest.TestCase):
         self.assertNotIn("agent_tools", owners.values())
         with self.assertRaisesRegex(bundle.BundleError, "locked commit"):
             bundle.read_versions(self.repo, sha, {"agent_tools": self.commits["agent_tools"]})
+        lock["modules"]["bench"] = None
+        lock["pending"].append("bench")
+        sha = self.commit(self.entry, {path: bundle.encode(lock)})
+        with self.assertRaisesRegex(bundle.BundleError, "measurements requires.*bench"):
+            bundle.read_versions(self.repo, sha, {})
 
     def test_all_modules_required_and_pins_cannot_be_replaced(self):
         expected = {name: self.commits[name] for name in bundle.ADAPTERS}

@@ -58,16 +58,21 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 | #31 API 优化入口 | 独立模块的代码、文档、锁文件和模块测试 | 23 |
 | #34 共用工具 | 服务包及两份测试 | 18 |
 | #37 经验候选 | 经验包及三份测试 | 10 |
+| #35 公共计时 | 计时、遥测、有效性检查、说明与两份测试 | 6 |
+| #36 推理 | vLLM 基线及其测试 | 10 |
+| #39 训练 | GRPO 基线及其测试 | 11 |
+| #40 离线测量 | 测量适配及其测试 | 7 |
 
-本组共 126 个文件。推理、训练、公共计时、源码版本、源码运行环境、计时适配与 Agent 接线仍缺获批依赖，在清单中以 `null` 标记，须与 `pending` 逐项一致。缺项会输出到标准错误，不能从其他版本补齐。更新时先核准完整提交和累计差异，在新入口提交中同步更新锁和缺项，再从空目录复跑。两个适配参数只核对已锁定的版本，不能代替审批。
+本组共 160 个文件。源码版本、源码运行环境与 Agent 接线仍缺获批依赖，在清单中以 `null` 标记，须与 `pending` 逐项一致。缺项会输出到标准错误，不能从其他版本补齐。更新时先核准完整提交和累计差异，在新入口提交中同步更新锁和缺项，再从空目录复跑。两个适配参数只核对已锁定的版本，不能代替审批。测量适配要求推理、训练和公共计时同时有固定版本。
 
 #25、#27、#29、#31 的 `independent_base` 必须是各自与登记提交的唯一共同祖先。其他模块须从登记提交分出。逐模块对照固定起点和完整树，拒绝改写、删除、越界、链接与路径争用。新建的临时 Git 仓库逐项核对模式和 blob，生成无父提交的本地快照。来源以清单为准，入口和自检留在控制端。仅在两个试点均获批准时，为消费者保留这两个提交及其树，不带父历史。
 
 ## 验证与缺口
 
-普通用户核验期间临时移除组合源码目录的写权限，退出时恢复，防止子进程缓存污染源码。仍检查忽略文件。`--check` 还会调用方法库自身的严格完整性检查，见 `skills.log`。在组合根复跑专项检查可用以下命令。
+普通用户核验期间临时移除组合根、Python 包与测试目录的写权限，退出时恢复，防止子进程缓存污染源码。仍检查忽略文件。`--check` 还会调用方法库自身的严格完整性检查，见 `skills.log`。在组合根复跑专项检查可用以下命令。
 
 ```sh
+python3.11 -B -m agent_framework.integration.measurements
 PYTHONPATH="$PWD" python3.11 -B -S -P -m unittest discover -s tests -p 'test_numerics*.py' -v
 python3.11 -B -S -m unittest discover -s tests -p test_kernel_util.py -v
 python3.11 -B -S -m unittest discover -s tests -p test_skills_loader.py -v
@@ -75,6 +80,7 @@ python3.11 -B -S -m unittest discover -s tests -p 'test_task_*.py' -v
 python3.11 -B -S -m unittest discover -s tests -p 'test_experience*.py' -v
 ```
 
+- 离线测量只使用合成输入及临时账本。退出 0 表示完成采集、登记和回读，须另外检查每项状态与 `formal`。
 - 九组数值命令见数值包说明。退出 3 时按 JSON 区分缺证、未定与错误，均不能算通过。
 - 用已核实 `mcp==2.3.0` 和 `ClientSession` 的隔离环境解释器启动入口，避免协议测试因依赖缺失而跳过。可用核对过的离线 wheel 和哈希清单在专用环境中执行 `pip install --no-index --require-hashes`。入口不向调用方提供任意命令。
 - Node 测试单独统计。使用 Node 24，在独立临时副本的 `agents/api-optimizer` 下，以空用户及全局配置、独占的公开缓存副本运行 `npm ci --offline --ignore-scripts --no-audit --no-fund --no-update-notifier`，再运行 `node --test test/*.test.js`。不得在组合根安装依赖。
