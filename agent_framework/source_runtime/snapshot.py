@@ -29,16 +29,54 @@ def _commit_tree(root, commit, policy):
     return raw.splitlines()[0][5:].decode()
 
 
-def _copy_tree(root, dest, size, files, submodules, policy, prefix=""):
+def _bindings(item, tree_pins):
+    """Only the trusted resolver can associate an exported gitlink with its tree."""
+    size = len(item["commit"])
+    modules = item.get("submodules", [])
+    require(type(modules) is list, "invalid submodule metadata")
+    result = {}
+    for entry in modules:
+        require(type(entry) is dict and entry.keys() == {"path", "commit", "tree"},
+                "invalid submodule binding")
+        path, commit, tree = entry["path"], entry["commit"], entry["tree"]
+        require(isinstance(path, str) and path not in result and "\\" not in path and "\0" not in path
+                and all(p.casefold() not in ("", ".", "..", ".git") for p in path.split("/")),
+                "invalid submodule path")
+        for oid in (commit, tree):
+            require(isinstance(oid, str) and re.fullmatch(f"[0-9a-f]{{{size}}}", oid)
+                    and oid != "0" * size, "invalid submodule object")
+        require(tree_pins.setdefault(commit, tree) == tree, "conflicting tree pin")
+        result[path] = (commit, tree)
+    return result
+
+
+def _copy_tree(root, dest, size, files, pending, git_policy, prefix=""):
     records = []
     if dest:
         dest.mkdir()
     for path in root.iterdir():
-        if path.name == ".git":
+        if path.name == ".git" and git_policy and (not prefix or prefix[:-1] in pending):
+            require(not path.is_symlink(), "linked Git metadata")
             continue
         require(path.name.casefold() != ".git", "reserved path")
         relative = prefix + path.name
         out = dest / path.name if dest else None
+        if not path.is_symlink() and path.is_dir():
+            subtree = _copy_tree(path, out, size, files, pending, git_policy, relative + "/")
+            mode = "40000"
+            if relative in pending:
+                # Verify the expanded bytes first. The parent hashes the commit,
+                # never the expanded directory tree or a moving submodule HEAD.
+                commit, tree = pending.pop(relative)
+                require(subtree == tree, "expanded submodule differs from its tree")
+                if git_policy and (path / ".git").exists():
+                    require(_commit_tree(path, commit, git_policy) == tree, "submodule commit")
+                subtree, mode = commit, "160000"
+            records.append((os.fsencode(path.name), mode, subtree))
+            continue
+        require(relative not in pending and path.lstat().st_nlink == 1 and not re.search(
+            r"\.(?:py[co]|whl|egg|so(?:\.\d+)*|dylib|pyd|dll|o|a|cubin|fatbin)$",
+            path.name, re.I), "invalid source file or artifact")
         if path.is_symlink():
             link = os.readlink(path)
             require(not os.path.isabs(link), "absolute symlink")
@@ -46,27 +84,8 @@ def _copy_tree(root, dest, size, files, submodules, policy, prefix=""):
             mode = "120000"
             if out:
                 out.symlink_to(link)
-        elif path.is_dir():
-            subtree = _copy_tree(path, out, size, files, submodules, policy, relative + "/")
-            mode = "40000"
-            if (path / ".git").exists():
-                # A gitlink is the nested commit, not the nested tree.
-                sub = subprocess.check_output(
-                    ["git", "-C", str(path), "rev-parse", "--verify", "HEAD"],
-                    env={"PATH": os.defpath, "GIT_CONFIG_GLOBAL": os.devnull,
-                         "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": ""},
-                    timeout=15, stderr=subprocess.DEVNULL,
-                ).decode().strip()
-                require(re.fullmatch(f"[0-9a-f]{{{size}}}", sub)
-                        and _commit_tree(path, sub, policy) == subtree, "submodule mismatch")
-                submodules[relative] = sub
-                subtree, mode = sub, "160000"
-            records.append((os.fsencode(path.name), mode, subtree))
-            continue
         else:
-            require(path.is_file() and not re.search(
-                r"\.(?:py[co]|whl|egg|so(?:\.\d+)*|dylib|pyd|dll|o|a|cubin|fatbin)$",
-                path.name, re.I), "source contains a non-source artifact")
+            require(path.is_file(), "non-regular file")
             data = path.read_bytes()
             mode = "100755" if path.stat().st_mode & 0o100 else "100644"
             if out:
@@ -81,6 +100,53 @@ def _copy_tree(root, dest, size, files, submodules, policy, prefix=""):
     return _oid("tree", tree, size)
 
 
+def _check_links(root, files, bindings):
+    # Resolve each hop inside its owning tree, including submodules nested at the
+    # same basename. Reject links that leave and re-enter the tree.
+    links = {name: os.readlink(root / name) for name, (mode, _) in files.items()
+             if mode == "120000"}
+    for name, target in links.items():
+        parts = name.split("/")[:-1]
+        boundary = max((i for i in range(1, len(parts) + 1)
+                        if "/".join(parts[:i]) in bindings), default=0)
+        todo = target.split("/")[::-1]
+        follows = 0
+        while todo:
+            part = todo.pop()
+            if part == "..":
+                require(len(parts) > boundary, "escaping link")
+                parts.pop()
+            elif part not in ("", "."):
+                require(part.casefold() != ".git", "linked Git metadata")
+                parts.append(part)
+                link = links.get("/".join(parts))
+                if link is not None:
+                    follows += 1
+                    require(follows <= 40, "link cycle")
+                    parts.pop()
+                    todo.extend(link.split("/")[::-1])
+        require((root / name).resolve(strict=True).is_relative_to(root), "escaping link")
+
+
+def _contents(root, dest, tree, bindings, git_policy=None):
+    files, pending = {}, bindings.copy()
+    actual = _copy_tree(root, dest, len(tree), files, pending, git_policy)
+    require(not pending and tree == actual and files, "dirty or incomplete snapshot")
+    _check_links(dest or root, files, bindings)
+    return canonical_digest({"files": files, "submodules": {
+        name: {"commit": commit, "tree": tree_id} for name, (commit, tree_id) in bindings.items()
+    }})
+
+
+def verify_copy(root, record):
+    """Re-read the actual staged files before running any package code."""
+    bindings = {name: (commit, record["submodule_trees"][name])
+                for name, commit in record["submodules"].items()}
+    require(root.is_dir() and not root.is_symlink()
+            and _contents(root, None, record["tree"], bindings) == record["source_sha256"],
+            "unverified build copy")
+
+
 def snapshot(resolve, revision, policy, runtime, destination=None):
     doc = resolve(revision)
     require(doc["revision_id"] == revision, "wrong revision")
@@ -88,6 +154,7 @@ def snapshot(resolve, revision, policy, runtime, destination=None):
     require(len(repos) == len(doc["repos"]), "duplicate repo")
     policy.check({key: item["commit"] for key, item in repos.items()})
     result = {}
+    tree_pins = policy.exported_trees.copy()
     for key, project in policy.projects.items():
         item = repos[key]
         commit, tree = item["commit"], item["tree"]
@@ -96,17 +163,18 @@ def snapshot(resolve, revision, policy, runtime, destination=None):
         path = path.resolve(strict=True)
         require(not path.is_relative_to(runtime) and not runtime.is_relative_to(path),
                 "overlapping source and build roots")
-        require(_commit_tree(path, commit, policy) == tree, "commit/tree mismatch")
-        files, submodules = {}, {}
+        require(isinstance(tree, str) and len(tree) == len(commit)
+                and not (path / ".git").is_symlink()
+                and _commit_tree(path, commit, policy) == tree, "commit/tree mismatch")
+        require(tree_pins.setdefault(commit, tree) == tree, "conflicting tree pin")
+        bindings = _bindings(item, tree_pins)
         out = destination / key if destination else None
-        actual = _copy_tree(path, out, len(commit), files, submodules, policy)
-        require(tree == actual and files, "dirty or incomplete snapshot")
-        for name, (mode, _) in files.items():
-            if mode == "120000":
-                root = out or path
-                require((root / name).resolve(strict=True).is_relative_to(root), "escaping link")
+        git_policy = policy if (path / ".git").exists() else None
+        source_hash = _contents(path, out, tree, bindings, git_policy)
         result[project.name] = {
-            "repo_id": key, "commit": commit, "tree": tree, "submodules": submodules,
-            "source_sha256": canonical_digest({"files": files, "submodules": submodules}),
+            "repo_id": key, "commit": commit, "tree": tree,
+            "submodules": {name: binding[0] for name, binding in bindings.items()},
+            "submodule_trees": {name: binding[1] for name, binding in bindings.items()},
+            "source_sha256": source_hash,
         }
     return result

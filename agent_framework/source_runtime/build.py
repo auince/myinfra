@@ -12,7 +12,7 @@ import zipfile
 
 from agent_framework.schemas import canonical_digest
 from .policy import PILOT, digest, normalized, pip_archive, require
-from .snapshot import snapshot
+from .snapshot import snapshot, verify_copy
 
 
 def inventory(root):
@@ -54,9 +54,11 @@ def _wheel(path, name, version, *, dependency=False):
     return files
 
 
-def _install(project, repo, source, stage, root, pip, env):
+def _install(project, record, source, stage, root, pip, env):
+    repo = record["repo_id"]
     build = stage / repo
     shutil.copytree(source, build, symlinks=True)
+    verify_copy(build, record)
     dest = root / "wheels" / repo
     dest.mkdir(parents=True)
     if project.name == "vllm":
@@ -126,7 +128,7 @@ def build(root, scope, revision, resolve, policy):
         for repo, project in policy.projects.items():
             name = project.name
             require(not (site / name).exists(), "preinstalled project")
-            item = _install(project, repo, sources / repo, stage, root, pip, env)
+            item = _install(project, repos[name], sources / repo, stage, root, pip, env)
             item.update(repos[name])
             item["build_sha256"] = canonical_digest({
                 "package": {k: v for k, v in item.items() if k not in ("wheel", "source_root")},
