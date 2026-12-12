@@ -20,6 +20,10 @@ def _verify(report, manifest, imports, pid, challenge):
             and report["prefix"] == str(root) and report["executable"] == str(root / "bin/python")
             and report["python"] == manifest["lock"]["python"], "wrong process")
     loaded = report["packages"]
+    for path, checksum in report["images"].items():
+        member = Path(path).relative_to(site)
+        owner = manifest["packages"][member.parts[0]]
+        require(owner["files"].get(member.as_posix()) == checksum, "foreign native image")
     require({name for name in imports if imports[name]} <= loaded.keys() <= imports.keys(),
             "missing or unknown framework")
     for name, observed in loaded.items():
@@ -30,6 +34,9 @@ def _verify(report, manifest, imports, pid, challenge):
                 and direct["archive_info"]["hashes"]["sha256"] == package["wheel_sha256"],
                 "wrong installation")
         modules = observed["modules"]
+        if name == "torch" and manifest["lock"]["cuda"]:
+            require(observed["cuda"] == manifest["lock"]["cuda"]
+                    and type(observed["cxx11_abi"]) is bool, "wrong PyTorch ABI")
         require(set(package["required"]) <= modules.keys(), "missing imports")
         for module, item in modules.items():
             require(module.split(".", 1)[0] == name, "foreign module")
@@ -37,6 +44,8 @@ def _verify(report, manifest, imports, pid, challenge):
             relative = path.relative_to(site).as_posix()
             base = module.replace(".", "/")
             native = any(relative == base + suffix for suffix in EXTENSION_SUFFIXES)
+            if native:
+                require(report["images"].get(str(path)) == item["sha256"], "extension not mapped")
             require((native or relative in (base + ".py", base + "/__init__.py"))
                     and item["native"] is native and (native or module not in package["native"])
                     and package["files"].get(relative) == item["sha256"], "wrong module origin")
@@ -64,14 +73,15 @@ class _Channel:
         require(end["result"] is not None, "missing workload output")
         self.execution = {
             **self.identity, "before_sha256": canonical_digest(start),
-            "after_sha256": canonical_digest(end), "packages": end["packages"],
+            "after_sha256": canonical_digest(end), "packages": end["packages"], "images": end["images"],
         }
         return end["result"]
 
     def evidence(self):
         require(self.execution, "no execution in this child")
         current = self.observe()
-        require(current["packages"] == self.execution["packages"], "loaded modules changed")
+        require(all(current[k] == self.execution[k] for k in ("packages", "images")),
+                "loaded modules changed")
         return self.execution
 
 
@@ -95,7 +105,8 @@ def launch(manifest, policy, identity, entry=None):
         child.close()
         try:
             with parent.makefile("rb") as reader:
-                parent.sendall(json.dumps({"imports": imports, "entry": entry}).encode() + b"\n")
+                config = {"imports": imports, "entry": entry, "cuda": manifest["lock"]["cuda"]}
+                parent.sendall(json.dumps(config).encode() + b"\n")
                 yield _Channel(process, parent, reader, manifest, imports, identity)
         finally:
             parent.close()

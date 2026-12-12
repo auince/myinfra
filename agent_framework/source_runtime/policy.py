@@ -55,6 +55,12 @@ PILOT_COMMITS = {
     "vllm": "5df63a7203cdb9328d824a27b682e77c7b9928be",
     "trl": "3dc70fbaaf80c3fcf3fa1b2860f30f659dca0e81",
 }
+PILOT_CONSTRAINTS = {
+    "torchvision": "0.28.0+cu129", "torchaudio": "2.11.0+cu129",
+    "torchcodec": "0.16.0+cu129", "triton": "3.7.1",
+    "flashinfer-python": "0.7.0.post1", "nvidia-cutlass-dsl": "4.8.0",
+    "transformers": "5.19.0", "peft": "0.22.0", "accelerate": "1.16.0",
+}
 
 
 @dataclass(frozen=True)
@@ -99,13 +105,29 @@ class TrustedLocal:
                 require(item.startswith(name + ".") and all(x.isidentifier() for x in item.split(".")),
                         "invalid module")
             names.add(normalized(name))
+        for role, entry in self.entrypoints.items():
+            module, function = entry.split(":")
+            require(role in ("inference", "trainer", "rollout") and function.isidentifier()
+                    and all(x.isidentifier() for x in module.split("."))
+                    and module.split(".")[0] in {p.name for p in self.projects.values()},
+                    "entrypoint must belong to a reviewed project")
         require(all(Path(p).is_absolute() for p in self.tool_path.split(os.pathsep))
                 and self.max_jobs > 0 and self.timeout > 0, "toolchain")
+        versions = {}
         for wheel in self.dependencies:
             path = Path(wheel.path)
+            package, version, _ = path.name.split("-", 2)
+            name = normalized(package)
             require(path.is_absolute() and path.suffix == ".whl" and
-                    normalized(path.name.split("-")[0]) not in names | set(PILOT)
+                    name not in names | set(PILOT) | versions.keys()
                     and digest(path) == validate_sha256(wheel.sha256), "dependency lock")
+            versions[name] = version
+        selected = {p.name: p.version for p in self.projects.values()}
+        if selected.get("torch") == PILOT["torch"].version:
+            require(self.cuda_home and not any("cu13" in n for n in versions), "CUDA 12.9 lock")
+            for name, version in PILOT_CONSTRAINTS.items():
+                if name in versions or PILOT.keys() <= selected.keys():
+                    require(versions.get(name) == version, "pilot dependency version")
 
     def environment(self, home, venv):
         env = {
@@ -117,6 +139,7 @@ class TrustedLocal:
             "MAX_JOBS": str(self.max_jobs), "CMAKE_PREFIX_PATH": str(venv),
             "VLLM_WORKER_MULTIPROC_METHOD": "spawn", "CCACHE_DISABLE": "1",
             "TORCH_EXTENSIONS_DIR": str(home / "extensions"),
+            "SOURCE_DATE_EPOCH": "315532800",
         }
         for name, key in (("cc", "CC"), ("c++", "CXX")):
             if path := shutil.which(name, path=self.tool_path):
@@ -131,12 +154,14 @@ class TrustedLocal:
         for name in ("cc", "c++", "cmake", "ninja", "nvcc", "ld"):
             path = shutil.which(name, path=self.tool_path)
             if path:
-                result = subprocess.run([path, "--version"], env={"PATH": self.tool_path},
+                flag = "-v" if name == "ld" and sys.platform == "darwin" else "--version"
+                result = subprocess.run([path, flag], env={"PATH": self.tool_path},
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
                 tools[name] = {"path": path, "sha256": digest(Path(path)),
                                "version": result.stdout.decode(errors="replace").strip()}
         if self.cuda_home:
             require({"cc", "c++", "cmake", "ninja", "nvcc"} <= tools.keys() and
+                    "release 12.9," in tools["nvcc"]["version"] and
                     Path(tools["nvcc"]["path"]).samefile(Path(self.cuda_home) / "bin/nvcc"),
                     "missing CUDA toolchain")
         config = asdict(self)
@@ -145,7 +170,8 @@ class TrustedLocal:
             "policy": canonical_digest(json.loads(json.dumps(config))),
             "order": list(self.projects),
             "dependencies": [asdict(w) for w in self.dependencies],
-            "tools": tools, "pip_sha256": digest(pip_archive()),
+            "tools": tools, "cuda": "12.9" if self.cuda_home else None,
+            "pip_sha256": digest(pip_archive()),
             "python": python_lock(), "python_path": str(Path(sys.executable).resolve()),
             "python_sha256": digest(Path(sys.executable)),
             "runtime": {file.name: digest(file) for file in Path(__file__).parent.glob("*.py")},

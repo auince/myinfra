@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from agent_framework.source_runtime import Project, TrustedLocal, create_backend
+from agent_framework.source_runtime import PILOT, Project, TrustedLocal, Wheel, create_backend
 from agent_framework.source_runtime.policy import digest
 from agent_framework.source_runtime.backend import Job
 
@@ -149,6 +149,53 @@ class SourceRuntimeTest(unittest.TestCase):
             if filename == "init.py":
                 shutil.copyfile(self.repo / filename, self.root / "source" / filename)
 
+    def test_lock_rejects_wrong_order_and_binary_substitution(self):
+        commits = {name: "1" * 40 for name in PILOT}
+        with self.assertRaises(ValueError):
+            TrustedLocal(PILOT, (commits,)).check(commits)
+        projects = {name: replace(p, version="1.0") for name, p in PILOT.items()}
+        policy = TrustedLocal(projects, (commits,))
+        policy.check(commits)
+        with self.assertRaises(ValueError):
+            replace(policy, projects=dict(reversed(list(projects.items())))).check(commits)
+        for name in ("vllm", "torch", "trl", "other"):
+            path = self.root / (name + "-1-py3-none-any.whl")
+            path.write_bytes(b"untrusted")
+            sha = digest(path) if name != "other" else "0" * 64
+            with self.assertRaises(ValueError):
+                replace(policy, dependencies=(Wheel(str(path), sha),)).check(commits)
+
+    def test_wrong_origin_changed_toolchain_and_forged_registry(self):
+        (self.repo / "init.py").write_text(
+            "import pathlib\ndef exercise():\n"
+            "    global __file__\n"
+            "    __file__ = __spec__.origin = pathlib.__file__\n"
+            "    return 42\n")
+        ctx = context(self.root, {"test": [commit(self.repo, self.root / "copy")]},
+                      {"tiny": Project("tiny", "1.0")})
+        backend = create_backend(ctx)
+        data = build_verify(backend, "test")
+        request = {"request_id": "new", "revision_id": "test", "build_id": data["build_id"]}
+        changed = {"policy": replace(ctx["runtime"]["policy"], max_jobs=4)}
+        self.assertFalse(create_backend({**ctx, "runtime": changed}).call("env_verify", request)["ok"])
+        with process(backend, data) as job:
+            with self.assertRaises(ValueError):
+                job.run()
+            with self.assertRaises(ValueError):
+                job.evidence()
+        manifest = backend.inspect("test", data["build_id"])
+        pth = Path(manifest["site"]) / "editable.pth"
+        pth.write_text(str(self.repo))
+        with self.assertRaises(ValueError):
+            with process(backend, data):
+                self.fail()
+        pth.unlink()
+        index_path = self.root / "state/runtime/index"
+        index = json.loads(index_path.read_bytes())
+        index["data"]["proofs"][data["proof_id"]]["pid"] = 0
+        index_path.write_text(json.dumps(index))
+        self.assertFalse(backend.call("env_verify", dict(request, request_id="new2"))["ok"])
+
     def test_real_process_and_publication(self):
         item = commit(self.repo, self.root / "clean")
         (self.repo / "backend.py").write_text("raise RuntimeError('trusted build failure')\n")
@@ -180,6 +227,8 @@ class SourceRuntimeTest(unittest.TestCase):
                 job.evidence()
             self.assertEqual(job.run(), 1)
             evidence = job.evidence()
+            self.assertEqual(job.run(), 1)
+            self.assertNotEqual(job.evidence()["after_sha256"], evidence["after_sha256"])
             self.assertNotEqual(evidence["pid"], os.getpid())
             self.assertEqual(evidence["slot"], "inference:0")
             evidence["pid"] = 0
@@ -218,6 +267,7 @@ class SourceRuntimeTest(unittest.TestCase):
                 self.assertIs(loaded["native"], True)
                 path = Path(loaded["path"])
                 self.assertEqual(digest(path), loaded["sha256"])
+                self.assertEqual(proof["images"][str(path)], loaded["sha256"])
                 extensions.append(path)
                 if revision == "2":
                     self.assertNotEqual(digest(extensions[1]), digest(path))

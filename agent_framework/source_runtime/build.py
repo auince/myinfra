@@ -32,16 +32,19 @@ def inventory(root):
     return canonical_digest(files)
 
 
-def _wheel(path, name, version=None):
+def _wheel(path, name, version, *, dependency=False):
     """Check the actual distribution name, not just a dependency's filename."""
     files = {}
     with zipfile.ZipFile(path) as wheel:
         info, = [p for p in wheel.namelist() if p.endswith(".dist-info/METADATA")]
         metadata = BytesParser().parsebytes(wheel.read(info))
         require(normalized(metadata["Name"]) == normalized(name)
-                and (version is None or metadata["Version"] == version), "wheel identity")
+                and metadata["Version"] == version, "wheel identity")
         for item in wheel.infolist():
             member = item.filename
+            # Setuptools itself ships this hook. Remove it before the next venv launch.
+            if name == "setuptools" and member == "distutils-precedence.pth" and dependency:
+                continue
             require(not Path(member).is_absolute() and ".." not in Path(member).parts
                     and member not in files and not member.endswith((".pth", ".egg-link", ".pyc")),
                     "invalid wheel member")
@@ -60,9 +63,17 @@ def _install(project, repo, source, stage, root, pip, env):
         # This script edits dependency files. Never run it in the pinned source.
         subprocess.run([str(root / "venv/bin/python"), "-I", "-B", "tools/use_existing_torch.py"],
                        cwd=build, env=env, check=True, timeout=120,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     inputs = inventory(build)
-    pip("wheel", "--no-index", "--wheel-dir", str(dest), "--no-build-isolation", "--no-deps", str(build))
+    # The exported trees deliberately have no .git. Supply reviewed packaging labels
+    # independently of source/build identities and of actual ABI observations.
+    labels = {}
+    if project.name == "torch":
+        labels.update(PYTORCH_BUILD_VERSION=project.version, PYTORCH_BUILD_NUMBER="1")
+    if project.name == "vllm":
+        labels.update(VLLM_VERSION_OVERRIDE=project.version)
+    pip("wheel", "--no-index", "--wheel-dir", str(dest), "--no-build-isolation",
+        "--no-deps", str(build), labels=labels)
     wheel, = dest.glob("*.whl")
     files = _wheel(wheel, project.name, project.version)
     require(files and project.name + "/__init__.py" in files, "package absent from wheel")
@@ -87,17 +98,18 @@ def build(root, scope, revision, resolve, policy):
         stage.mkdir()
         env = policy.environment(home, venv)
 
-        def run(argv):
-            subprocess.run(argv, env=env, cwd=home, check=True, timeout=policy.timeout,
+        def run(argv, labels=None):
+            subprocess.run(argv, env={**env, **(labels or {})}, cwd=home, check=True, timeout=policy.timeout,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
 
         run([lock["python_path"], "-I", "-B", "-m", "venv", "--without-pip", str(venv)])
 
-        def pip(*args):
+        def pip(*args, labels=None):
             run([str(venv / "bin/python"), "-I", "-B", str(pip_archive() / "pip"),
-                 "--isolated", "--disable-pip-version-check", "--no-cache-dir", *args])
+                 "--isolated", "--disable-pip-version-check", "--no-cache-dir", *args], labels)
 
+        site, = (venv / "lib").glob("python*/site-packages")
         if policy.dependencies:
             deps = home / "deps"
             deps.mkdir()
@@ -106,17 +118,19 @@ def build(root, scope, revision, resolve, policy):
                 require(not path.exists(), "duplicate dependency")
                 shutil.copyfile(dep.path, path)
                 require(digest(path) == dep.sha256, "changed dependency")
-                _wheel(path, path.name.split("-")[0])
+                name, version, _ = path.name.split("-", 2)
+                _wheel(path, name, version, dependency=True)
             pip("install", "--no-index", "--no-compile", "--no-deps", *map(str, deps.iterdir()))
+            (site / "distutils-precedence.pth").unlink(missing_ok=True)
 
-        site, = (venv / "lib").glob("python*/site-packages")
         for repo, project in policy.projects.items():
             name = project.name
             require(not (site / name).exists(), "preinstalled project")
             item = _install(project, repo, sources / repo, stage, root, pip, env)
             item.update(repos[name])
             item["build_sha256"] = canonical_digest({
-                "package": item, "lock": lock,
+                "package": {k: v for k, v in item.items() if k not in ("wheel", "source_root")},
+                "lock": lock,
                 "upstream": {k: p["build_sha256"] for k, p in packages.items()},
             })
             packages[name] = item
