@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -72,36 +73,46 @@ def _sha256_file(path: Path) -> tuple[str, int]:
 
 
 def _compare_metric(
-    baseline_val: Any, candidate_val: Any, *, higher_is_better: bool | None
+    baseline_val: Any,
+    candidate_val: Any,
+    *,
+    higher_is_better: bool | None,
+    comparable: bool,
 ) -> dict[str, Any]:
-    if (
-        baseline_val is None
-        or candidate_val is None
-        or isinstance(baseline_val, bool)
-        or isinstance(candidate_val, bool)
-        or not isinstance(baseline_val, (int, float))
-        or not isinstance(candidate_val, (int, float))
-    ):
-        return {
-            "baseline": baseline_val,
-            "candidate": candidate_val,
-            "delta": None,
-            "speedup": None,
-        }
-
-    delta = candidate_val - baseline_val
-    speedup: float | None = None
-    if higher_is_better is True and baseline_val > 0:
-        speedup = candidate_val / baseline_val
-    elif higher_is_better is False and candidate_val > 0:
-        speedup = baseline_val / candidate_val
-
-    return {
+    result = {
         "baseline": baseline_val,
         "candidate": candidate_val,
-        "delta": delta,
-        "speedup": speedup,
+        "delta": None,
+        "speedup": None,
     }
+    if (
+        not comparable
+        or type(baseline_val) not in (int, float)
+        or type(candidate_val) not in (int, float)
+    ):
+        return result
+
+    try:
+        delta = candidate_val - baseline_val
+    except OverflowError:
+        delta = None
+    if isinstance(delta, int) or (delta is not None and math.isfinite(delta)):
+        result["delta"] = delta
+
+    if higher_is_better is None:
+        return result
+    numerator, denominator = (
+        (candidate_val, baseline_val) if higher_is_better else (baseline_val, candidate_val)
+    )
+    if denominator <= 0:
+        return result
+    try:
+        speedup = numerator / denominator
+    except OverflowError:
+        return result
+    if math.isfinite(speedup):
+        result["speedup"] = speedup
+    return result
 
 
 def _compare_section(
@@ -121,10 +132,8 @@ def _compare_section(
         c_val = cand_map.get(metric)
         if b_val is not None or c_val is not None:
             compared[metric] = _compare_metric(
-                b_val, c_val, higher_is_better=higher_is_better if comparable else None
+                b_val, c_val, higher_is_better=higher_is_better, comparable=comparable
             )
-            if not comparable:
-                compared[metric]["delta"] = None
     return compared
 
 
@@ -154,13 +163,14 @@ def _validate_bindings(doc: dict, spec: dict | None, site: dict | None) -> None:
         return
     if spec["site_ref"] != doc["site_ref"]:
         raise ContractError("site_ref does not match the registered workload")
+    if "workload_sha256" in provenance and provenance["workload_sha256"] != canonical_digest(spec):
+        raise ContractError("workload_sha256 does not match the frozen WorkloadSpec")
     if doc["status"] != "succeeded":
         return
-    if "task_profile" in spec or "workload_sha256" in provenance:
-        if provenance.get("workload_sha256") != canonical_digest(spec):
-            raise ContractError("workload_sha256 does not match the frozen WorkloadSpec")
-        if site is None:
-            raise ContractError("specialized runs require a registered site")
+    if "task_profile" in spec and "workload_sha256" not in provenance:
+        raise ContractError("workload_sha256 is required for a frozen task_profile")
+    if site is None and ("task_profile" in spec or "workload_sha256" in provenance):
+        raise ContractError("successful runs with a workload digest require a registered site")
     if doc["engine_refs"] != spec["engine_refs"]:
         raise ContractError("engine_refs differ from the registered workload")
     if len(devices) != spec["target_world_size"]:
@@ -178,6 +188,10 @@ def _validate_bindings(doc: dict, spec: dict | None, site: dict | None) -> None:
 
 def _comparison_reasons(baseline: dict, candidate: dict) -> list[str]:
     reasons = []
+    if baseline["run_id"] == candidate["run_id"]:
+        reasons.append("run_id must differ")
+    if candidate.get("comparison_run_id") not in (None, baseline["run_id"]):
+        reasons.append("candidate.comparison_run_id mismatch")
     for role, result in (("baseline", baseline), ("candidate", candidate)):
         judge = result["judge"]
         if result["status"] != "succeeded":
@@ -188,6 +202,8 @@ def _comparison_reasons(baseline: dict, candidate: dict) -> list[str]:
             reasons.append(f"{role}.window_spread_pct>10")
         if (result["inference"] or {}).get("slo_passed") is False:
             reasons.append(f"{role}.slo_failed")
+        if judge.get("real_path_passed") is False:
+            reasons.append(f"{role}.real_path_failed")
         if result["stability"].get("oom_hang_nan"):
             reasons.append(f"{role}.unstable")
     for key in ("site_ref", "workload_ref", "engine_refs"):
@@ -199,7 +215,8 @@ def _comparison_reasons(baseline: dict, candidate: dict) -> list[str]:
         ("workload", ("timing_boundary", "target_world_size", "global_batch_size",
                       "per_rank_batch", "steps", "train_token_budget", "cache_state")),
         ("provenance", ("gpu_uuids", "workload_sha256", "compile_cache_state",
-                        "dataset_hash", "seeds", "env_manifest", "constraints_file")),
+                        "workload_snapshot", "dataset_hash", "seeds", "env_manifest",
+                        "constraints_file")),
         ("judge", ("evaluator_sha256", "final_mode")),
     ):
         for key in keys:
@@ -296,6 +313,8 @@ class ArtifactRegistry:
         created_at = _timestamp()
 
         with self.connect() as db:
+            # Serialize the identity lookup and insert across concurrent writers.
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
                 "SELECT digest FROM site_profiles WHERE site_ref = ?",
                 (site_ref,),
@@ -343,6 +362,7 @@ class ArtifactRegistry:
         created_at = _timestamp()
 
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if require_site:
                 site_row = db.execute(
                     "SELECT 1 FROM site_profiles WHERE site_ref = ?",
@@ -413,6 +433,7 @@ class ArtifactRegistry:
             self._check_evidence(doc)
 
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
                 "SELECT digest, recorded_at FROM benchmark_results WHERE run_id = ?",
                 (run_id,),
@@ -626,9 +647,12 @@ class ArtifactRegistry:
         if row is None:
             return False
         blob_path = self.root_dir / row["blob_relpath"]
-        if not blob_path.is_file():
+        try:
+            if not blob_path.is_file():
+                return False
+            actual_sha256, actual_size = _sha256_file(blob_path)
+        except OSError:
             return False
-        actual_sha256, actual_size = _sha256_file(blob_path)
         return actual_size == row["size_bytes"] and actual_sha256 == row["sha256"]
 
     def _check_evidence(self, doc: dict) -> None:
@@ -641,8 +665,13 @@ class ArtifactRegistry:
                 raise ContractError("missing or corrupt evidence artifact")
             if artifact["run_id"] not in (None, doc["run_id"]):
                 raise ContractError("evidence artifact belongs to a different run")
-            for key in ("sha256", "size_bytes", "path", "rel_path", "run_id"):
-                if key in ref and ref[key] != artifact[key]:
+            for key in (
+                "sha256", "size_bytes", "path", "rel_path", "run_id", "kind",
+                "filename", "metadata", "created_at",
+            ):
+                if key in ref and (
+                    type(ref[key]) is not type(artifact[key]) or ref[key] != artifact[key]
+                ):
                     raise ContractError(f"evidence artifact {key} mismatch")
 
     def compare_runs(
@@ -660,9 +689,14 @@ class ArtifactRegistry:
         for role, result in (("baseline", baseline), ("candidate", candidate)):
             # Read old rows for diagnosis, but recheck them before crediting any speedup.
             spec = self.get_workload_spec(result["workload_ref"])
+            site = self.get_site_profile(result["site_ref"])
+            if spec is None:
+                reasons.append(f"{role}: workload_ref is not registered")
+            if site is None:
+                reasons.append(f"{role}: site_ref is not registered")
             try:
                 validate_benchmark_result(result)
-                _validate_bindings(result, spec, self.get_site_profile(result["site_ref"]))
+                _validate_bindings(result, spec, site)
                 self._check_evidence(result)
             except ContractError as error:
                 reasons.append(f"{role}: {error}")
@@ -670,6 +704,12 @@ class ArtifactRegistry:
             if spec is not None:
                 name, direction = _primary(spec)
                 metrics[spec["kind"]][name] = direction
+                if (
+                    spec["kind"] == "inference"
+                    and spec.get("slo")
+                    and (result["inference"] or {}).get("slo_passed") is None
+                ):
+                    reasons.append(f"{role}.slo_unverified")
         return {
             "comparable": not reasons,
             "reasons": reasons,

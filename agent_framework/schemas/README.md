@@ -35,8 +35,19 @@ registry.record_benchmark_result(result, require_refs=True)
 
 ## 读取结果
 
-使用 `compare_runs(baseline_id, candidate_id)` 读取 `comparable` 和 `reasons`。不可比时保留各自的原始值，差值和加速比均为空。常见原因有设备不一致、计时边界改变、编译缓存状态不同、窗口离散率超过 10%、服务指标不达标或裁判未通过。
+使用 `compare_runs(baseline_id, candidate_id)` 读取 `comparable` 和 `reasons`。两条运行须分别登记并关联已登记的站点与工作负载。候选结果填有 `comparison_run_id` 时，须与所选基线一致。工作负载快照有差异、设备不一致、计时边界改变、编译缓存状态不同、窗口离散率超过 10%、裁判未通过或 `real_path_passed` 为 `false` 时，保留各自的原始值，差值和加速比均为空。已设置 `slo` 的推理负载须有 `slo_passed: true`。
 
-比较结果只描述两条记录的差异。发布前还须独立复验原版、候选、原版，确认端到端质量和回滚。旧样例可以脱离登记库做格式测试。正式采集应启用 `require_refs=True`。失败、取消和阻塞可缺少实测值，不能同时声明通过。
+比较结果只描述两条记录的差异。发布前还须独立复验原版、候选、原版，确认端到端质量和回滚。旧样例可以脱离登记库做格式测试。正式采集应启用 `require_refs=True`。失败、取消和阻塞可缺少实测值，不能同时声明通过。失败记录提供 `workload_sha256` 时也须匹配登记的负载摘要。
 
 `put_artifact` 返回的对象可放入 `evidence_refs`。含 `artifact_id` 的本地引用在严格登记和重新比较时均复核文件内容和元数据。字符串形式的外部引用仍按历史格式保留，须由独立的证据审计器另行核实。
+
+## 在本地重放登记样例
+
+在仓库根目录，用项目的 Python 3.11 环境运行。
+
+```sh
+.venv/bin/python -B -m unittest discover -s tests -p test_benchmark_contract.py -k test_replay_inference -v
+.venv/bin/python -B -m unittest discover -s tests -p test_benchmark_contract.py -k test_replay_training -v
+```
+
+两项分别用合成数据创建临时登记库，存入站点、工作负载、基线、候选和带 SHA-256 的工件。重新打开 SQLite 后验证原始记录、幂等登记凭据和工件摘要，再比较推理的 `output_tok_s` 或训练的 `effective_completion_tok_s`。命令只检验登记与比较流程，实机验证按试点验收流程执行。
