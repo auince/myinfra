@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createClient, createLedger, groupKey, simulatedFreshness } from './data.mjs';
+import { createClient, createLedger, groupKey, nextTree, simulatedFreshness } from './data.mjs';
 import { axisLabels, chartSegments, chartSeries } from './charts.mjs';
 import { phaseName, statDetails, statScope } from './view.mjs';
 import { fixtureReply } from './fixtures.mjs';
@@ -213,4 +213,71 @@ test('simulated heartbeat thresholds preserve boundaries and unknowns', () => {
   assert.equal(simulatedFreshness(sample, time + 60_000), 'stale');
   assert.equal(simulatedFreshness(sample, time + 60_001), 'disconnected');
   assert.equal(simulatedFreshness(null, time), 'unknown');
+});
+
+test('tree snapshots use the complete public key, seconds and only verified pairs', async () => {
+  const task = '~space:t%7';
+  const node = { node_id: 'leaf', parent_node_id: 'base', source_node_id: 'peer', created_at: 0.125,
+    gain_unit: 'ratio', gain_vs_root: 0, run_id: 'round', private_field: 'PRIVATE_FIELD_SENTINEL' };
+  const body = { schema_version: 'v0', data_kind: 'replay', task_id: task, has_tree: true,
+    tree: { version: 'optimization-tree-v1', tree_id: 'tree', snapshot_cursor: 0, nodes: [node] } };
+  const client = createClient(async path => {
+    assert.equal(path, '/api/v1/tasks/~space%3At%257/optimization-tree');
+    return response(body);
+  });
+  const { tree, acceptanceEligible } = await client.tree(task);
+  assert.equal(acceptanceEligible, false);
+  const [first] = tree.nodes;
+  assert.equal(first.created, '1970-01-01T00:00:00.125Z');
+  assert.equal(first.vsRoot, 0);
+  assert.equal(first.vsParent, null);
+  assert.equal(first.rollback, null);
+  assert.equal(first.parentId, 'base');
+  assert.deepEqual(first.runs, []);
+  assert.doesNotMatch(JSON.stringify(tree), /PRIVATE_FIELD_SENTINEL/);
+  node.attempt_id = 'attempt';
+  const bound = nextTree(tree, (await client.tree(task)).tree);
+  assert.deepEqual(bound.nodes[0].runs, [{ runId: 'round', attemptId: 'attempt', linked: true }]);
+  assert.equal(nextTree(bound, (await client.tree(task)).tree), bound);
+  body.task_id = 'other';
+  await assert.rejects(client.tree(task), /所选任务不匹配/);
+  body.data_kind = 'live';
+  await assert.rejects(client.tree(task), /来源不一致/);
+});
+
+test('only the snapshot boundary advances a whole tree, independent of the event page', async () => {
+  const tree = { version: 'optimization-tree-v1', tree_id: 'tree', cursor: 2, nodes: [{ node_id: 'before' }] };
+  const client = createClient(async () => response({
+    schema_version: 'v0', data_kind: 'simulated', task_id: 'subject', has_tree: true, tree,
+  }));
+  const read = async () => (await client.tree('subject')).tree;
+  await assert.rejects(read(), /快照版本/);
+  tree.snapshot_cursor = 4;
+  const older = await read();
+  tree.snapshot_cursor++;
+  tree.nodes = [{ node_id: 'after' }];
+  const current = nextTree(older, await read());
+  assert.deepEqual(current.nodes.map(node => node.id), ['after']);
+  assert.equal(nextTree(current, older), current);
+  tree.cursor++;
+  assert.equal(nextTree(current, await read()), current);
+  tree.tree_id = 'another';
+  const foreign = await read();
+  assert.throws(() => nextTree(current, foreign), /绑定已变化/);
+});
+
+test('no tree and unsupported API preserve rounds, unknown tasks fail, late responses abort', async () => {
+  const header = { schema_version: 'v0', data_kind: 'simulated' };
+  const read = (payload, status) => createClient(async () => response({ ...header, ...payload }, status),
+    header.data_kind).tree('subject');
+  assert.equal((await read({ has_tree: false, task_id: 'subject', tree: null }, 200)).tree, null);
+  assert.equal((await read({ error: { code: 'route_not_found' } }, 404)).unsupported, true);
+  await assert.rejects(read({ error: { code: 'task_not_found' } }, 404), { status: 404 });
+  const controller = new AbortController();
+  let deliver;
+  const client = createClient(() => new Promise(resolve => { deliver = resolve; }));
+  const pending = client.tree('subject', controller.signal);
+  controller.abort();
+  deliver(response({ ...header, has_tree: false, task_id: 'subject', tree: null }));
+  await assert.rejects(pending, { name: 'AbortError' });
 });

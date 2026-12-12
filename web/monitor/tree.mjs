@@ -1,3 +1,4 @@
+import { nextTree } from './data.mjs';
 import { button, el, link, time } from './view.mjs';
 
 const EXECUTION = {
@@ -57,8 +58,7 @@ function runReference(node, run, detailHref) {
   const label = ['运行 ', run.runId ?? '未知', ' / 尝试 ', run.attemptId ?? '未知'];
   const href = run.linked && run.runId && run.attemptId && detailHref?.(run);
   return el('li', {}, href ? link(label, href, {
-    class: 'branch-link measured', 'data-run-id': run.runId, 'data-attempt-id': run.attemptId,
-    'data-branch-id': node.id,
+    class: 'branch-link measured', 'data-branch-id': node.id,
   }) : el('span', { class: 'measured' }, label));
 }
 
@@ -70,11 +70,13 @@ function nodeDetails(node, detailHref) {
       note('节点 ID', node.id), note('版本', node.revision),
       note('父节点', node.parentId), note('父版', node.parentRevision),
       note('来源节点', node.sourceId), note('改动摘要', node.change ?? '未知'), note('假设', node.hypothesis),
+      node.score != null && note('可比分值', String(node.score)),
       note('分析发现', node.findings),
       node.decision && note('分析建议', named(SUGGESTION, node.decision)),
       node.execution === 'failed' && !node.failure && note('失败原因', '未知'),
       node.execution === 'failed' && !node.rollback && note('回退目标', '未知'),
       node.rollback?.id && node.rollback.revision && note('回退依据', node.rollbackReason),
+      node.created && el('p', { class: 'muted' }, '创建时间 ', time(node.created)),
       node.updated && el('p', { class: 'muted' }, '更新时间 ', time(node.updated)),
       runs.length ? el('ul', { class: 'branch-runs' }, runs.map(run => runReference(node, run, detailHref))) : null));
 }
@@ -90,7 +92,7 @@ function branchRow(node, tree, depth, toggle) {
       el('div', {},
         el('div', { class: 'branch-tags' },
           root && el('strong', {}, '固定原版'),
-          best && el('strong', { class: 'state strong' }, '当前最佳'),
+          best && el('strong', { class: 'state strong' }, node.adoption === 'trial' ? '当前最佳（试跑）' : '当前最佳'),
           !root && el('span', { class: 'muted' }, '第 ' + depth + ' 层'),
           el('span', { class: 'compact-id measured' }, node.id)),
         label && el('strong', {}, label),
@@ -130,14 +132,93 @@ export function treeView(tree, { detailHref } = {}) {
       el('div', { class: 'branch-item level-' + Math.min(depth, 3) },
         branchRow(node, tree, depth, toggle), nodeDetails(node, detailHref)), nested));
   }
-  return el('section', { class: 'optimization-tree', 'aria-label': '优化分支' },
+  return el('section', { class: 'optimization-tree', 'aria-label': '优化分支', 'data-tree-key': tree.key },
     el('div', { class: 'section-heading' }, el('h3', {}, '优化分支'),
       el('span', { class: 'muted' }, named(TREE, tree.state))),
     el('p', { class: 'branch-caption muted' }, '树 ID ', el('span', { class: 'measured' }, tree.id),
-      tree.updated && [' · ', time(tree.updated)]),
+      tree.snapshot != null && [' · 快照 ', String(tree.snapshot)]),
     !tree.nodes.length && el('p', { class: 'inline-status' }, '当前树尚无节点。'),
     detached.length ? el('details', { class: 'branch-detached' },
       el('summary', {}, '有 ' + detached.length + ' 条记录无法确认父子关系，未纳入分支。'),
       el('ul', {}, detached.map(node => el('li', {}, '节点 ', node.id ?? '未知', ' / 父节点 ', node.parentId ?? '未知')))) : null,
     list);
+}
+
+// Capture disclosure and focus by full identity, never by DOM position.
+export function branchState(root, focus = document.activeElement) {
+  if (!root) return null;
+  const ids = selector => [...root.querySelectorAll(selector)].map(el => el.closest('[data-node-id]').dataset.nodeId);
+  const target = root.contains(focus) ? focus : null;
+  return {
+    key: root.dataset.treeKey, open: ids('.branch-details[open]'), collapsed: ids('.branch-toggle[aria-expanded="false"]'),
+    node: target?.closest('[data-node-id]')?.dataset.nodeId, href: target?.getAttribute('href'),
+    control: target?.tagName, scroll: window.scrollY,
+  };
+}
+
+function restoreBranches(root, state) {
+  if (!root || !state || state.key !== root.dataset.treeKey) return;
+  const open = new Set(state.open);
+  const collapsed = new Set(state.collapsed);
+  for (const item of root.querySelectorAll('[data-node-id]')) {
+    const id = item.dataset.nodeId;
+    const row = item.firstElementChild;
+    if (open.has(id)) row.querySelector('.branch-details').open = true;
+    if (collapsed.has(id)) row.querySelector('.branch-toggle')?.click();
+    if (id !== state.node) continue;
+    const target = state.href
+      ? [...row.querySelectorAll('.branch-link')].find(a => a.getAttribute('href') === state.href)
+      : state.control === 'BUTTON' && row.querySelector('.branch-toggle');
+    (target || row.querySelector('summary')).focus({ preventScroll: true });
+    window.scrollTo(0, state.scroll);
+  }
+}
+
+// A panel lives for one expanded task. Poll with the list and share its abort signal.
+export function treePanel(taskId, signal, returning, detailHref) {
+  const status = el('div', { class: 'inline-status', role: 'status', hidden: true });
+  const body = el('div');
+  const element = el('div', { hidden: true }, status, body);
+  let trusted;
+  let reading = false;
+  let unsupported = false;
+
+  async function refresh(client) {
+    if (reading || unsupported || signal.aborted) return;
+    reading = true;
+    const loading = setTimeout(() => {
+      if (trusted || signal.aborted || !element.isConnected) return;
+      status.textContent = '正在读取优化分支…';
+      element.hidden = status.hidden = false;
+    }, 300);
+    try {
+      const packet = await client.tree(taskId, signal);
+      if (signal.aborted || !element.isConnected) return;
+      const next = nextTree(trusted, packet.tree);
+      unsupported = packet.unsupported;
+      status.hidden = true;
+      element.hidden = !next;
+      if (trusted !== next) {
+        const state = returning ?? branchState(body.firstElementChild);
+        trusted = next;
+        body.replaceChildren(...(next ? [treeView(next, { detailHref })] : []));
+        restoreBranches(body.firstElementChild, state);
+      }
+      returning = null;
+    } catch (error) {
+      if (signal.aborted || !element.isConnected) return;
+      if (error.status === 404) {
+        trusted = null;
+        body.replaceChildren();
+      }
+      const retry = button('重试分支');
+      retry.addEventListener('click', () => refresh(client));
+      status.replaceChildren('优化分支读取失败。', error.message, trusted ? ' 显示上次读取的快照。' : '', retry);
+      element.hidden = status.hidden = false;
+    } finally {
+      clearTimeout(loading);
+      reading = false;
+    }
+  }
+  return { element, refresh };
 }

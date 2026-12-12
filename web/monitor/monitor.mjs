@@ -4,6 +4,7 @@ import {
   detailHeader, inference, eventTable,
 } from './view.mjs';
 import { training } from './charts.mjs';
+import { branchState, treePanel } from './tree.mjs';
 
 const view = document.querySelector('#view');
 const sourceSelect = document.querySelector('#source-select');
@@ -254,6 +255,12 @@ function openRounds(session, container, row, options) {
 
 function openList(session) {
   const { route, signal, options } = session;
+  let branches;
+  const branchReturn = options.restore?.branch;
+  if (branchReturn) {
+    options.restore = null;
+    options.focus = null;
+  }
   const title = el('h1', { id: 'view-title', tabindex: '-1' }, route.legacy ? '运行记录' : '试验任务');
   const refresh = button('刷新', { id: 'list-refresh' });
   const clear = () => navigate(clearFilters(route), { focus: null });
@@ -302,6 +309,7 @@ function openList(session) {
     trusted = packet;
     if (!change) return;
     if (packet.rows.length) {
+      const focusedBranch = branches?.element.contains(document.activeElement) && document.activeElement;
       focusReplacement(results, runTable(packet.rows, {
         sort: route.sort, detailHref: (run) => href({ ...route, run: run.runId }),
         sortHref,
@@ -310,7 +318,16 @@ function openList(session) {
           { focus: null, restore: { task: key, scroll: window.scrollY } }),
       }));
       const holder = results.querySelector('#task-rounds');
-      if (holder) openRounds(session, holder, packet.rows.find((row) => groupKey(row) === route.task), options);
+      if (holder) {
+        const row = packet.rows.find((item) => groupKey(item) === route.task);
+        openRounds(session, holder, row, options);
+        if (route.source === 'api' && row.taskId) {
+          branches ??= treePanel(row.taskId, signal, branchReturn,
+            (run) => href({ ...route, run: run.runId, attempt: run.attemptId }));
+          holder.prepend(branches.element);
+          if (focusedBranch) focusedBranch.focus({ preventScroll: true });
+        }
+      }
     } else {
       const action = filtered(route) ? button('清除筛选') : button('刷新列表');
       action.addEventListener('click', filtered(route) ? clear : load);
@@ -342,6 +359,7 @@ function openList(session) {
       sourceDisplay(route, packet);
       status(options.note ?? '');
       render(packet);
+      if (branches?.element.isConnected) branches.refresh(client);
       if (!(options.restore?.viaRound || options.restore?.id?.startsWith('round-')) && (options.restore || options.focus)) {
         restorable(options, title);
         options.restore = null;
@@ -578,12 +596,14 @@ document.addEventListener('click', (event) => {
     return;
   }
   let restore;
-  if (anchor.dataset.runId) {
+  if (anchor.dataset.branchId) {
+    restore = { branch: branchState(anchor.closest('.optimization-tree'), anchor) };
+  } else if (anchor.dataset.runId) {
     restore = { run: anchor.dataset.runId, scroll: window.scrollY, viaRound: Boolean(anchor.closest('[data-round-list]')) };
-    history.replaceState({ restore }, '', location.href);
   }
+  if (restore) history.replaceState({ restore }, '', location.href);
   history.pushState({ restore }, '', anchor.href);
-  mount({ focus: 'title', restore: anchor.dataset.runId ? restore : null });
+  mount({ focus: 'title', restore });
 });
 
 sourceSelect.addEventListener('change', () => navigate({ source: sourceSelect.value }, { focus: null }));

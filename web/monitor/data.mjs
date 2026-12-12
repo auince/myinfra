@@ -189,8 +189,61 @@ export function sameOrigin(path, signal) {
 }
 
 function segment(id) {
-  check(id !== '.' && id !== '..', '运行或尝试标识无法用作接口路径。');
+  check(id !== '.' && id !== '..', '标识无法用作接口路径。');
   return encodeURIComponent(id);
+}
+
+function unixTime(seconds) {
+  const date = new Date(num(seconds) === null ? NaN : seconds * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function branchNode(raw) {
+  const row = obj(raw);
+  const analysis = obj(row.analysis);
+  const rollback = obj(row.rollback);
+  const runId = str(row.run_id);
+  const attemptId = str(row.attempt_id);
+  const ratio = row.gain_unit === 'ratio';
+  return {
+    id: str(row.node_id), parentId: row.parent_node_id === null ? null : str(row.parent_node_id) || undefined,
+    revision: str(row.revision_id), parentRevision: str(row.parent_revision_id), sourceId: str(row.source_node_id),
+    hypothesis: str(row.hypothesis), change: str(row.change_summary), failure: str(row.failure_reason),
+    execution: str(row.execution_state), analysis: str(row.analysis_state), adoption: str(row.adoption),
+    decision: str(analysis.decision), findings: str(analysis.findings), next: str(analysis.next_steps),
+    rollback: str(rollback.node_id) && str(rollback.revision_id)
+      ? { id: rollback.node_id, revision: rollback.revision_id } : null,
+    vsRoot: ratio ? num(row.gain_vs_root) : null, vsParent: ratio ? num(row.gain_vs_parent) : null,
+    score: num(row.score), created: unixTime(row.created_at), updated: unixTime(row.updated_at),
+    // Only the monitoring projection can attest a binding. Never join to the latest round.
+    runs: runId && attemptId ? [{ runId, attemptId, linked: true }] : [],
+  };
+}
+
+function treeData(raw, { taskId }) {
+  check(raw.task_id === taskId, '优化树与所选任务不匹配。');
+  if (raw.has_tree === false && raw.tree === null) return { tree: null };
+  const tree = obj(raw.tree);
+  check(raw.has_tree === true && tree.version === 'optimization-tree-v1' && str(tree.tree_id)
+    && Array.isArray(tree.nodes), '优化树版本或内容无效。');
+  check(uint(tree.snapshot_cursor) !== null, '缺少有效的整树快照版本。');
+  return { tree: {
+    key: JSON.stringify([raw.data_kind, taskId, tree.version, tree.tree_id]),
+    id: tree.tree_id, rootId: str(tree.root_node_id), bestId: str(tree.best_node_id),
+    snapshot: tree.snapshot_cursor, state: str(tree.state), nodes: tree.nodes.map(branchNode),
+  } };
+}
+
+export function nextTree(previous, incoming) {
+  if (!previous || !incoming) return incoming;
+  check(previous.key === incoming.key, '优化树绑定已变化，请重新展开任务。');
+  if (incoming.snapshot !== previous.snapshot) return incoming.snapshot > previous.snapshot ? incoming : previous;
+  // The service verifies links at read time. Runs may arrive after the snapshot.
+  const bindings = tree => tree.nodes.flatMap(node =>
+    node.runs.map(run => JSON.stringify([node.id, run.runId, run.attemptId]))).sort();
+  const before = bindings(previous);
+  const after = bindings(incoming);
+  return before.length === after.length && before.every((value, i) => value === after[i]) ? previous : incoming;
 }
 
 export function createClient(transport = sameOrigin, initialKind = null) {
@@ -199,13 +252,20 @@ export function createClient(transport = sameOrigin, initialKind = null) {
     const query = new URLSearchParams(params);
     let response;
     try {
-      response = await transport(`/api/v1${path}?${query}`, signal);
+      response = await transport(`/api/v1${path}${params ? '?' + query : ''}`, signal);
       signal?.throwIfAborted();
     } catch (error) {
       if (signal?.aborted || error.name === 'AbortError') throw error;
       throw new MonitorError('无法连接数据接口，请检查浏览器网络与同源服务。');
     }
     if (!response.ok) {
+      if (decode === treeData && response.status === 404) {
+        const error = obj(await response.json().catch(() => null));
+        signal?.throwIfAborted();
+        if (error.schema_version === 'v0' && error.data_kind === kind && error.error?.code === 'route_not_found') {
+          return { kind, tree: null, unsupported: true };
+        }
+      }
       let firstAvailable;
       let lastSeq;
       if (response.status === 410) {
@@ -227,6 +287,8 @@ export function createClient(transport = sameOrigin, initialKind = null) {
   }
 
   return {
+    tree: (taskId, signal) =>
+      get(`/tasks/${segment(taskId)}/optimization-tree`, null, treeData, { taskId }, signal),
     list: ({ q = '', type = '', status = '', freshness = '', sort = '-updated_at', cursor = '', groupBy, taskId }, signal) => {
       check(!groupBy || !taskId, '任务分组游标与轮次游标必须分开使用。');
       const grouping = groupBy ? { group_by: groupBy } : taskId ? { task_id: taskId } : {};

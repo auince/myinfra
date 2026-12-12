@@ -30,17 +30,22 @@ node web/monitor/serve.mjs 8766 --fixture-api
 
 ## 同源集成
 
-用任意静态服务提供 `index.html`、`monitor.css`、`mark.svg` 和 `{monitor,data,view,charts,fixtures}.mjs`。资源相对于 `index.html`，可放到同源子路径，例如 `/web/monitor/`。用 HTTP(S) 打开页面，以便浏览器加载 ES 模块。
+用任意静态服务提供 `index.html`、`monitor.css`、`mark.svg` 和 `{monitor,data,view,charts,tree,fixtures}.mjs`。资源相对于 `index.html`，可放到同源子路径，例如 `/web/monitor/`。用 HTTP(S) 打开页面，以便浏览器加载 ES 模块。
 
 | 用途 | 同源 GET |
 | --- | --- |
 | 首页任务及最近匹配轮 | `/api/v1/runs?group_by=task` |
 | 指定任务的全部轮次 | `/api/v1/runs?task_id=…` |
+| 展开任务的优化分支 | `/api/v1/tasks/{task_id}/optimization-tree` |
 | 原按运行视图 | `/api/v1/runs` |
 | 运行与尝试详情 | `/api/v1/runs/{run_id}?attempt_id=…` |
 | 尝试增量事件 | `/api/v1/runs/{run_id}/attempts/{attempt_id}/events?after_seq=…&limit=200` |
 
 列表请求使用 v0 筛选、排序、游标和 `limit=50`。服务端先筛选、再取各任务最近匹配的轮次并分页。展开请求不带任务表筛选，独立翻页。缺少任务标识的运行显示为独立的一轮。
+
+展开同源任务时，客户端将列表的完整任务标识编码为单个路径段。旧服务返回 `route_not_found` 或任务没有树时仍显示原有轮次。当前入口仅能发现运行列表里的任务。
+
+优化分支按来源、任务、版本和树标识隔离。用 `snapshot_cursor` 比较完整快照，不拼接事件页。服务每次读取时重新核实运行与尝试绑定，同一快照也能补上已确认的详情入口。用键盘展开“节点依据”可查看完整标识和分析建议，按回车访问已绑定的尝试，返回时恢复展开状态和焦点。变化量仅将服务给出的比值变化换算为百分比，试跑最佳与分析建议均不代表正式采用。
 
 同源客户端确认首个有效响应的 `data_kind`。后续响应若来源不同会显示错误，重新载入页面才会确认新来源。模拟和回放使用独立客户端、游标和尝试记录。回放、模拟或标记 `acceptance_eligible: false` 的响应均不会作为正式验收。
 
