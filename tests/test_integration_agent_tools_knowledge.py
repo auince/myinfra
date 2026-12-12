@@ -13,7 +13,7 @@ import unittest
 
 from agent_framework.schemas import canonical_digest
 from tests.test_integration_agent_tools_mcp import (
-    API, CLIENT, CLIENT_COMMON, EXAMPLES, HAS_CLIENT, IMPORTS, MODULES, NODE, PINS, ROOT, SETUP, injected_service,
+    API, CLIENT, CLIENT_COMMON, EXAMPLES, HAS_CLIENT, IMPORTS, MODULES, NODE, PINS, PROFILE, ROOT, SETUP, injected_service,
     launch, run_node, setup_attempt,
 )
 
@@ -153,18 +153,34 @@ def rehearsal(root):
         _baseline, _body, _group, _trial, context, ok, register,
     )
 
-    producer, records = context(root, "producer")
-    edit = canonical_digest({"before": _body(_baseline), "after": _body(_group)})
-    ids, observed = _trial(producer, records, "group", random.Random(5).choices(range(512), k=8192),
-                           edit=edit)
-    if not observed["qualified"]:
-        raise ValueError("No qualified local history")
+    if PROFILE == "grant-select":
+        sys.path.insert(0, str(ROOT / "tests"))
+        try:
+            from test_experience_selection import _measure_selection, _session
+        finally:
+            sys.path.pop(0)
+        producer, records = _session(root, "producer")
+        ids = _measure_selection(producer, records, random.Random(91).sample(range(-50000, 50000), 8192))
+        consumer, _ = _session(root, "consumer")
+        cfg = consumer["experience"]
+        cfg["approved_edits"] = [dict(method="select", profile_sha256=canonical_digest(cfg["profile"]),
+                                      before=["sort", "first"], after=["min"])]
+        values = random.Random(17).sample(range(-50000, 50000), 8192)
+    else:
+        producer, records = context(root, "producer")
+        edit = canonical_digest({"before": _body(_baseline), "after": _body(_group)})
+        ids, observed = _trial(producer, records, "group", random.Random(5).choices(range(512), k=8192),
+                               edit=edit)
+        if not observed["qualified"]:
+            raise ValueError("No qualified local history")
+        consumer, _ = context(root, "consumer")
+        values = random.Random(17).choices(range(512), k=8192)
     original = ok(create_backend(producer), "recipe_register", **register(ids))
-    consumer, _ = context(root, "consumer")
+    if original["label"] != "supported":
+        raise ValueError("Unsupported rehearsal")
     config = {key: consumer[key] for key in ("task_id", "run_id", "attempt_id", "state_dir",
                                              "allow_tools", "experience")}
     # These are the rehearsal's target identifiers, never proofs of a build.
-    values = random.Random(17).choices(range(512), k=8192)
     config["experience"].update(
         allow_tools=list(config["allow_tools"]), allow_code=True,
         current=dict(build_id="build-r0", revision_id="r0",
@@ -273,6 +289,12 @@ async def fixture_flow(root, last):
                     raise ValueError("Unexpected sample response")
                 # Unmodified #34 attach writes only its own test records. No evidence
                 # is accepted via a tool argument, and no job process is attested.
+                if PROFILE == "grant-select":
+                    reviewed = {"before": "sorted(xs)[0]", "after": "min(xs)"}
+                    if any(event["candidate"][k] != v for k, v in reviewed.items()):
+                        raise ValueError("Wrong selection candidate")
+                    negative[code].setdefault("trial", {}).update(
+                        method="select", edit_sha256=canonical_digest(reviewed))
                 sample.attach(root, cfg, event["candidate"], **negative[code])
                 proc.stdin.write(b"ready\n")
             proc.stdin.close()
@@ -389,7 +411,7 @@ class MethodTests(unittest.TestCase):
             listing, replies = asyncio.run(native_probe(binding, calls))
             self.assertEqual(listing, result["listing"])
             self.assertEqual(replies, [entry[2] for entry in result["trace"]])
-            self.assertFalse(result["consumesIndex"])
+            self.assertEqual(result["consumesIndex"], PROFILE != "legacy")
             card, = replies[0]["data"]["skills"]
             self.assertEqual(card["skill_id"], "action-ladder")
             self.assertTrue(replies[1]["data"]["content"])
@@ -442,5 +464,5 @@ if __name__ == "__main__":
             if not result.wasSuccessful() or result.skipped:
                 print(json.dumps({"ok": False, "error": {"code": "unavailable"}}))
                 raise SystemExit(2)
-        print(json.dumps(dict(default_service=cli.report, rehearsal=replay.reports,
+        print(json.dumps(dict(profile=PROFILE, default_service=cli.report, rehearsal=replay.reports,
                               formal_measurement=False, native_codex="config_only"), sort_keys=True))

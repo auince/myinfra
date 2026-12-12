@@ -9,7 +9,28 @@ python3.11 -B -S -W error -m unittest discover -s tests -p 'test_integration_age
 
 CLI 只检查组合目录，未启用传输或执行。顶层 `ok=false` 和 `error.code=unavailable` 表示正式接入受阻。`modules` 区分版本未提供与文件未放入本目录，`blocked` 给出受阻步骤及依赖。各能力的 `backend_delivered` 专指可供共享服务组合的正式后端，`real_call` 表示真实调用，`selftest_mock_call` 仅标出单测覆盖的模拟消息。监控不参与计算。CLI 不读外部配置，不探测本机凭证、Codex 安装或运行站点。
 
-## 当前版本和责任边界
+## 显式选择固定组合
+
+默认 `legacy` 保留初版接线 `3967e094c5f997a9765bd1ee4c33930a0bcf3520` 的下表版本。需要完全相同的代码和输出时仍可归档该提交。新版共用下表其他模块，只替换以下项。每组需独立目录、控制端状态和依赖安装。未指定时不会根据文件内容切换版本。
+
+| MYINFRA_AGENT_TOOLS_PROFILE | API #31 | 工具 #34 | 经验 #37 |
+| --- | --- | --- | --- |
+| `grant-count` | `91a2ed33dc001dce8931d1dfabd1b3b21aa072b4` | `43083a9da5613f6d097fda298c9da35b917eb251` | `549e298d224aee63f23b0eb4c0b7d97a24c0fe70` |
+| `grant-select` | 同上 | 同上 | `36f44e828ee669437bc906fd5aa09020d5522583` |
+
+在选定的组合根执行。第二组将环境值替换为 `grant-select`，并放入对应的 `tests/test_experience_selection.py`。两组还需下文列出的原作者测试样例。使用同一进程环境选择预检和测试，单次预检也可指定 `--profile`。禁用真实执行的退出码仍为 2，须另外确认每项 files 都是 match。缺少模块导致的跳过不能计为联调通过。
+
+```sh
+export MYINFRA_AGENT_TOOLS_PROFILE=grant-count
+python3.11 -B -m agent_framework.integration.agent_tools || test $? = 2
+python3.11 -B -m unittest discover -s tests -p 'test_integration_agent_tools*.py' -v
+python3.11 -B -m tests.test_integration_agent_tools_mcp
+python3.11 -B -m tests.test_integration_agent_tools_knowledge
+```
+
+新版 API 客户端消费 18 项，增加内置方法索引。普通 JSON 的构建状态为 missing_policy。测量顺序测试在新版通过 Service 与宿主 RuntimeGrant 绑定真实版本和本地微型构建，测量和检查记录仍采用作者夹具。经验投影测试分别检查计数或最小值授权候选，改后记录由 #34 的 attach 模拟。下文中 17 项、缺 skills_list、旧服务只投影正文等历史描述仅适用于对应的旧版本。
+
+## 原固定版本和责任边界
 
 | 组件 | 固定提交或缺口 | 对接要求 |
 | --- | --- | --- |

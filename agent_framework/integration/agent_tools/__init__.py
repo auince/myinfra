@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
+import os
 from pathlib import Path
 from typing import Callable
 
@@ -68,6 +69,41 @@ _PINS = {
 }
 
 
+# Choose a whole reviewed set. Never select a version from observed file contents.
+PROFILE_ENV = "MYINFRA_AGENT_TOOLS_PROFILE"
+PROFILES = ("legacy", "grant-count", "grant-select")
+_GRANT = {
+    "mcp_service": (
+        "43083a9da5613f6d097fda298c9da35b917eb251", _PINS["mcp_service"][1],
+        "d3b1692d7ab51571a7e4991177d5b7551b82ef2e411630ca45dea3914a5d60fa",
+    ),
+    "api_agent": (
+        "91a2ed33dc001dce8931d1dfabd1b3b21aa072b4", _PINS["api_agent"][1],
+        "94b323113731a778513005e65842490dffb6f1dac79b0ed3e74cd97265ed5ccb",
+    ),
+}
+_SELECT = (
+    "36f44e828ee669437bc906fd5aa09020d5522583", _PINS["experience"][1],
+    "d79aefd1e1348f42cd68f5de997525ca367b66fa8564660bad6fef8c4c399976",
+)
+
+
+def profile_name(profile=None):
+    name = os.environ.get(PROFILE_ENV, "legacy") if profile is None else profile
+    if name not in PROFILES:
+        raise ValueError("Unknown integration profile")
+    return name
+
+
+def _pins(profile):
+    if profile == "legacy":
+        return _PINS
+    pins = {**_PINS, **_GRANT}
+    if profile == "grant-select":
+        pins["experience"] = _SELECT
+    return pins
+
+
 def _files(patterns, expected):
     digest = sha256()
     try:
@@ -124,21 +160,23 @@ def _blocked(*missing, mock_call=None):
             "selftest_mock_call": mock_call, "missing": list(missing)}
 
 
-def preflight(*, context: dict | None = None, source: dict | None = None,
+def preflight(*, profile: str | None = None, context: dict | None = None, source: dict | None = None,
               build_id: str | None = None, compose: Callable[[dict], Capture] | None = None,
               api: Capture | None = None, codex: Capture | None = None,
               original: VersionRef | None = None, best: VersionRef | None = None,
               candidate: VersionRef | None = None) -> dict:
     """Report local sources and optional capture parity separately from real readiness."""
+    profile = profile_name(profile)
     modules = {
         name: {"pin": pin, "files": _files(patterns, digest)}
-        for name, (pin, patterns, digest) in _PINS.items()
+        for name, (pin, patterns, digest) in _pins(profile).items()
     }
     missing_sources = [name for name in ("mcp_service", "source_revisions", "source_runtime")
                        if modules[name]["files"] != "match"]
 
     return {
         **unavailable("Shared optimization service and clients have no verified integration"),
+        **({"profile": profile} if profile != "legacy" else {}),
         "modules": modules,
         "blocked": {
             "composition": [*missing_sources, "trusted_runtime_policy_binding"],

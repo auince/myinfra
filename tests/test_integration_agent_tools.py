@@ -32,6 +32,18 @@ def call(name, result, **args):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_only_explicit_complete_profile_changes_the_pins(self):
+        legacy, count, select = [preflight(profile=p)["modules"] for p in agent_tools.PROFILES]
+        self.assertEqual({k for k in legacy if legacy[k]["pin"] != count[k]["pin"]},
+                         {"mcp_service", "api_agent"})
+        self.assertEqual({k for k in count if count[k]["pin"] != select[k]["pin"]}, {"experience"})
+        for left, right in ((legacy, count), (count, select)):
+            for name in left:
+                if left[name]["pin"] != right[name]["pin"]:
+                    self.assertNotEqual((left[name]["files"], right[name]["files"]), ("match", "match"))
+        with self.assertRaises(ValueError):
+            preflight(profile="auto")
+
     def test_offline_entry_point(self):
         run = subprocess.run(
             [sys.executable, "-B", "-S", "-m", "agent_framework.integration.agent_tools"],

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 import unittest
 
-from agent_framework.integration.agent_tools import Capture, preflight
+from agent_framework.integration.agent_tools import Capture, PROFILE_ENV, preflight, profile_name
 from agent_framework.integration.agent_tools.observations import unavailable
 from tests.test_integration_agent_tools_source import check_public, git, patch, seed
 
@@ -20,6 +20,7 @@ from tests.test_integration_agent_tools_source import check_public, git, patch, 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "agent_framework/optimizer_tools/examples"
 API = ROOT / "agents/api-optimizer"
+PROFILE = profile_name()
 MODULES = preflight()["modules"]
 PINS = all(MODULES[k]["files"] == "match" for k in ("source_runtime", "source_revisions", "mcp_service"))
 try:
@@ -135,10 +136,17 @@ def injected_service(path, config, trees, candidate=None, *, kernel=None):
         reviewed=tuple({"micro": commit} for commit in approved), exported_trees=approved,
     )
     fixture = Fixture()
+    adapters = Adapters(measurement=fixture, inspector=fixture, judge=fixture, kernel=kernel)
+    if PROFILE != "legacy":
+        from agent_framework.optimizer_tools.host import RuntimeGrant
+        from agent_framework.optimizer_tools.service import Service
+
+        identity = {key: config[key] for key in ("task_id", "run_id", "attempt_id", "state_dir")}
+        return Service(path, adapters=adapters, runtime_grant=RuntimeGrant(**identity, policy=policy))
     return fixture_service(
         path, fixture, source_factory=source_revisions.create_backend,
         runtime_factory=lambda ctx: source_runtime.create_backend({**ctx, "runtime": {"policy": policy}}),
-        adapters=Adapters(measurement=fixture, inspector=fixture, judge=fixture, kernel=kernel),
+        adapters=adapters,
     )
 
 
@@ -158,6 +166,8 @@ def launch(root, path=None):
     # The API transport starts in /. Set the same effective cwd in both child commands.
     args = ["-i", "-C", str(ROOT), "PATH=/usr/bin:/bin", "HOME=" + str(root), "LANG=C",
             sys.executable, "-EsB", "-m"]
+    if not path and PROFILE != "legacy":
+        args.insert(-3, PROFILE_ENV + "=" + PROFILE)
     args += (["agent_framework.optimizer_tools", "--config", str(path)] if path else
              ["tests.test_integration_agent_tools_mcp", "--injected-service"])
     return {"command": "/usr/bin/env", "args": args}
@@ -236,6 +246,12 @@ class ClientTests(unittest.TestCase):
         status = control.calls[0][1]["structuredContent"]["data"]
         self.assertFalse(status["capabilities"]["recipe_match"]["available"])
         self.assertFalse(status["capabilities"]["bench_run"]["available"])
+        if PROFILE != "legacy":
+            self.assertEqual(api_view["consumed"], 18)
+            for name in ("env_build", "env_verify"):
+                capability = status["capabilities"][name]
+                self.assertEqual(capability["state"], "missing_policy")
+                self.assertFalse(capability["available"])
         run = api(root, binding)
         events = read_events(config["state_dir"])
         check_public(events)
