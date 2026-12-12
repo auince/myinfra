@@ -646,6 +646,23 @@ class BenchmarkContractTest(unittest.TestCase):
             blocked["provenance"]["gpu_uuids"] = []
             registry.record_benchmark_result(blocked, require_refs=True)
 
+    def test_site_reservations_block_scores_but_preserve_diagnostics(self):
+        with TemporaryDirectory() as tmp:
+            registry = ArtifactRegistry(tmp)
+            site = _make_site_profile()
+            site["devices"][0]["protected"] = "false"
+            with self.assertRaises(ContractError):
+                registry.register_site_profile(site)
+            site["devices"][0]["protected"] = True
+            registry.register_site_profile(site)
+            registry.register_workload_spec(_make_infer_workload())
+            result = _make_infer_result("reserved")
+            with self.assertRaisesRegex(ContractError, "protected"):
+                registry.record_benchmark_result(result, require_refs=True)
+            blocked = _make_infer_result("reserved", status="blocked", verdict="pending")
+            blocked["inference"] = None
+            registry.record_benchmark_result(blocked, require_refs=True)
+
     def test_non_comparable_runs_keep_raw_values_without_credit(self):
         with TemporaryDirectory() as tmp:
             registry = ArtifactRegistry(tmp)

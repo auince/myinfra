@@ -142,8 +142,12 @@ def _validate_bindings(doc: dict, spec: dict | None, site: dict | None) -> None:
     """Bind measurements to the frozen recipe, not to a mutable candidate checkout."""
     provenance = doc["provenance"]
     devices = provenance["gpu_uuids"]
-    if site is not None and not set(devices) <= {d["uuid"] for d in site["devices"]}:
-        raise ContractError("gpu_uuids are not in the registered site")
+    if site is not None:
+        registered = {d["uuid"]: d for d in site["devices"]}
+        if not set(devices) <= registered.keys():
+            raise ContractError("gpu_uuids are not in the registered site")
+        if doc["status"] == "succeeded" and any(registered[d].get("protected") for d in devices):
+            raise ContractError("protected site device cannot receive a benchmark score")
     if spec is None:
         if "workload_sha256" in provenance:
             raise ContractError("workload_sha256 requires a registered workload")

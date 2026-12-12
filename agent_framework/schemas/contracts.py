@@ -203,6 +203,8 @@ def validate_site_profile(doc: dict[str, Any]) -> dict[str, Any]:
         dev = _require_mapping(device, field=f"site_profile.devices[{idx}]")
         _require_int(dev, "index", minimum=0, prefix=f"site_profile.devices[{idx}]")
         _require_non_empty_str(dev, "uuid", prefix=f"site_profile.devices[{idx}]")
+        if "protected" in dev and not isinstance(dev["protected"], bool):
+            raise ContractError(f"site_profile.devices[{idx}].protected must be boolean")
     for key in ("uuid", "index"):
         if len({device[key] for device in devices}) != len(devices):
             raise ContractError(f"site_profile.devices: duplicate {key}")

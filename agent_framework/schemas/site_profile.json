@@ -48,6 +48,10 @@
             "type": "string",
             "minLength": 1
           },
+          "protected": {
+            "type": "boolean",
+            "description": "Reserved by the site. Not eligible for a successful benchmark run."
+          },
           "memory_mib": {
             "type": "integer",
             "minimum": 1
