@@ -30,7 +30,7 @@ class Adapters:
 
 def latest(db, workload, tool, build, *, timing=None):
     row = db.execute(
-        """SELECT id FROM evidence WHERE workload=? AND tool=? AND revision=?
+        """SELECT id FROM evidence WHERE active=1 AND workload=? AND tool=? AND revision=?
            AND artifact=? AND proof=? AND generation=? AND timing IS ? AND mode IS ?
            ORDER BY rowid DESC LIMIT 1""",
         (workload, tool, build["revision"], build["artifact"], build["proof"], build["generation"],
@@ -51,6 +51,12 @@ def measure(db, adapters, identity, snapshot, build, name, args, repos, cancelle
         if not timing:
             return failure("invalid_evidence")
 
+    # A failed remeasurement must not leave the previous successful timing
+    # or normal check eligible as the latest outcome. Keep the audit evidence.
+    if name == "bench_run" or timing:
+        with db:
+            db.execute("UPDATE evidence SET active=0 WHERE generation=? AND workload=? "
+                       "AND tool=? AND mode IS ?", (build["generation"], workload, name, args.get("mode")))
     expected = {**identity, **args, **snapshot, "proof_id": build["proof"],
                 "operation": TOOLS[name].operation, "final": False,
                 "baseline_id": reference[0] if reference else None, "timing_id": timing}

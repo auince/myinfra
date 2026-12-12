@@ -6,6 +6,7 @@ from copy import deepcopy
 from difflib import unified_diff
 from importlib import import_module
 import json
+import sqlite3
 from threading import Event
 
 from agent_framework.schemas.contracts import canonical_digest
@@ -115,10 +116,13 @@ class Service:
             read_only = name in TOOLS and not TOOLS[name].writes
             with self.journal.session(read_only=read_only, stop=stop) as db:
                 return self._call(db, name, arguments)
-        except AdmissionCancelled:
-            return failure("cancelled")
-        except TimeoutError:
-            return failure("busy")
+        except (AdmissionCancelled, TimeoutError) as exc:
+            result = failure("cancelled" if isinstance(exc, AdmissionCancelled) else "busy")
+            try:
+                self.journal.rejected(name if name in TOOLS else "unknown", result)
+            except sqlite3.Error:
+                return failure("backend_error")
+            return result
         except Exception:
             return failure("backend_error")
         finally:

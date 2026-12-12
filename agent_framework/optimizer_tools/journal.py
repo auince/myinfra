@@ -76,7 +76,7 @@ class Journal:
                 id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT, snapshot TEXT, artifact TEXT, proof TEXT, generation TEXT);
             CREATE TABLE IF NOT EXISTS evidence (
                 id TEXT PRIMARY KEY, tool TEXT, workload TEXT, revision TEXT,
-                artifact TEXT, proof TEXT, mode TEXT, timing TEXT, generation TEXT, request_key TEXT);
+                artifact TEXT, proof TEXT, mode TEXT, timing TEXT, generation TEXT, request_key TEXT, active INTEGER);
             CREATE TABLE IF NOT EXISTS grants (
                 scope TEXT, skill TEXT, version TEXT, PRIMARY KEY(scope, skill));
             CREATE TABLE IF NOT EXISTS reference (
@@ -92,6 +92,12 @@ class Journal:
         code = result["error"]["code"] if result and not result["ok"] else None
         db.execute("INSERT INTO events VALUES (NULL, ?, ?, ?, ?, ?, ?)",
                    (timestamp(), self.caller, name, key, phase, code))
+
+    def rejected(self, name, result):
+        # Admission can fail while a different process holds dispatch.lock.
+        # Append an audit row without waiting on the backend.
+        with closing(sqlite3.connect(self.path, timeout=0.2)) as db, db:
+            self.event(db, name, "rejected", result=result)
 
     def claim(self, db, name, key, intent, scope):
         # Commit BEFORE dispatch. A killed worker leaves a visible unresolved
@@ -119,7 +125,7 @@ class Journal:
                     db.execute("UPDATE reference SET best=? WHERE original=?",
                                (args["candidate_id"], args["baseline_id"]))
                 elif "evidence_id" in data:
-                    db.execute("INSERT INTO evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT generation FROM build), ?)",
+                    db.execute("INSERT INTO evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT generation FROM build), ?, 1)",
                                (data["evidence_id"], name, args["workload_id"], args["revision_id"],
                                 args["build_id"], data["proof_id"], args.get("mode"), data.get("timing_id"), key))
                     if name == "bench_run":

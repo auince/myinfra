@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 from types import SimpleNamespace
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -169,6 +170,18 @@ class OptimizerToolsTest(unittest.TestCase):
         self.run.update(revision_id=revision, build_id="b" + revision)
         if verify:
             self.call("env_verify", revision_id=revision, build_id="b" + revision)
+
+    def test_client_examples_launch_identical_service(self):
+        examples = Path(__file__).resolve().parents[1] / "agent_framework/optimizer_tools/examples"
+        codex = tomllib.loads((examples / "codex.toml").read_text())
+        pi = json.loads((examples / "pi-mcp.json").read_text())
+        self.assertEqual(codex["sandbox_mode"], "read-only")
+        self.assertFalse(codex["features"]["shell_tool"])
+        self.assertFalse(pi["autoEnableCodemode"])
+        for key in ("command", "cwd", "args"):
+            self.assertEqual(codex["mcp_servers"]["myinfra"][key], pi["mcpServers"]["myinfra"][key])
+        self.assertLessEqual(set(json.loads((examples / "attempt.json").read_text())["allow_tools"]),
+                             TOOLS.keys())
 
     def test_config_binding_precedes_import_and_no_fallback_loader(self):
         for change in ({"task_id": "other"}, {"attempt_id": "other"}, {"run_id": "other"},
@@ -383,6 +396,21 @@ class OptimizerToolsTest(unittest.TestCase):
         self.call("bench_run", "unverified_build", **{**self.run, "revision_id": "r1"})
         self.build("r1")
         self.call("bench_run", "invalid_evidence", **self.run)
+
+    def test_failed_recheck_cannot_reuse_old_success(self):
+        self.build()
+        self.call("bench_run", request_id="base", **self.run)
+        self.call("source_apply", **self.apply)
+        self.build("r1")
+        self.call("bench_run", request_id="candidate", **self.run)
+        self.call("check_run", request_id="normal", **self.run)
+        self.fixture.tamper = {"evidence_id": "foreign"}
+        self.call("check_run", "invalid_evidence", **self.run)
+        self.call("compare_runs", "invalid_evidence", baseline_id="ev-base", candidate_id="ev-candidate")
+        self.call("bench_run", "invalid_evidence", **self.run)
+        self.fixture.tamper = None
+        self.call("check_run", "invalid_evidence", **self.run)
+        self.assertNotIn("compare_runs", self.fixture.calls)
 
     def test_baseline_best_and_normal_check_are_distinct(self):
         self.build()
