@@ -32,6 +32,18 @@ _PINS = {
         "e19f1edb58c8869b1dd4267ff585738f7b9e3f83", ("integration/measurements/*.py",),
         "41d5cb44cb150616c628ebbf632c636db0653f66a52db97bf8b632ee2d72ea14",
     ),
+    "mcp_service": (
+        "6fb3ebb7941bba340d2d00dd1d8a899e0684ca68",
+        ("optimizer_tools/*.py", "optimizer_tools/examples/codex.toml",
+         "optimizer_tools/examples/pi-mcp.json"),
+        "9d6de17b30c8698105ae3633932a8f73d816b881b1c4f3601ec4bde775a3b745",
+    ),
+    "api_agent": (
+        "fec484313841af20a74b1f4ff48cd7ea0d4d841f",
+        ("agents/api-optimizer/src/*.js", "agents/api-optimizer/cli.js",
+         "agents/api-optimizer/package.json", "agents/api-optimizer/package-lock.json"),
+        "b6ed4f21989f4e547859137babc10fe8a2c4bc5bcee2ddf18ce3a63b1f1e83e8",
+    ),
     "source_revisions": (
         "b929be3cf92f56c7c7ace7e2276291f68ad7e37f", ("source_revisions/*.py",),
         "731d6b6e596b468d8e0f8ea60ac62a948f22c2a77d24be590dc7b97e77256479",
@@ -46,8 +58,10 @@ _PINS = {
 def _files(patterns, expected):
     digest = sha256()
     try:
-        for pattern in sorted(patterns):
-            directory = _ROOT
+        root = _ROOT.parent if patterns[0].startswith("agents/") else _ROOT
+        selected = []
+        for pattern in patterns:
+            directory = root
             for part in Path(pattern).parent.parts:
                 directory /= part
                 if directory.is_symlink():
@@ -55,11 +69,12 @@ def _files(patterns, expected):
             paths = sorted(directory.glob(Path(pattern).name))
             if not paths:
                 return "missing"
-            for path in paths:
-                if path.is_symlink() or not path.is_file():
-                    return "unverified"
-                digest.update(path.relative_to(_ROOT).as_posix().encode() + b"\0")
-                digest.update(sha256(path.read_bytes()).digest())
+            selected.extend(paths)
+        for path in sorted(selected):
+            if path.is_symlink() or not path.is_file():
+                return "unverified"
+            digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+            digest.update(sha256(path.read_bytes()).digest())
     except OSError:
         return "unverified"
     return "match" if digest.hexdigest() == expected else "mismatch"
@@ -106,18 +121,17 @@ def preflight(*, context: dict | None = None, source: dict | None = None,
         name: {"pin": pin, "files": _files(patterns, digest)}
         for name, (pin, patterns, digest) in _PINS.items()
     }
-    for name in ("api_agent", "mcp_service"):
-        modules[name] = {"pin": None, "files": "no_fixed_version"}
-    missing_sources = [name for name in ("source_revisions", "source_runtime")
+    missing_sources = [name for name in ("mcp_service", "source_revisions", "source_runtime")
                        if modules[name]["files"] != "match"]
 
     return {
         **unavailable("Shared optimization service and clients have no verified integration"),
         "modules": modules,
         "blocked": {
-            "composition": ["mcp_service", *missing_sources, "trusted_config"],
-            "api": ["api_agent", "composition"],
-            "native_codex": ["native_mcp_config", "composition"],
+            "composition": [*missing_sources, "trusted_runtime_policy_binding"],
+            "api": (["api_agent"] if modules["api_agent"]["files"] != "match" else [])
+                   + ["composition", "normal_check_before_timing"],
+            "native_codex": ["native_session_unverified", "composition"],
             "execution": ["trusted_isolation", "engine", "verified_workload_process"],
         },
         "observations": check_connections(context=context, source=source, build_id=build_id,

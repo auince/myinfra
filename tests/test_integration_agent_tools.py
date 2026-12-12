@@ -47,7 +47,7 @@ class PreflightTests(unittest.TestCase):
         for name in ("inference", "training", "timing", "measurements", "source_revisions", "source_runtime"):
             self.assertRegex(report["modules"][name]["pin"], r"^[0-9a-f]{40}$")
         for name in ("api_agent", "mcp_service"):
-            self.assertEqual(report["modules"][name], {"pin": None, "files": "no_fixed_version"})
+            self.assertRegex(report["modules"][name]["pin"], r"^[0-9a-f]{40}$")
         for name in ("measurement", "kernel_analysis", "skill_cards", "numerics", "real_path",
                      "comparison", "final_review"):
             self.assertFalse(report[name]["ok"])
