@@ -1,0 +1,41 @@
+#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { Fault, requireThat } from "./src/policy.js";
+import { route } from "./src/responses.js";
+import { optimize, status, stop } from "./src/index.js";
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      state: { type: "string" }, task: { type: "string" }, model: { type: "string" },
+      "api-config": { type: "string" }, events: { type: "boolean" },
+    },
+  });
+  const [mode] = positionals;
+  requireThat(positionals.length === 1 && values.state, "invalid_arguments");
+  if (mode === "status") return status(values.state);
+  if (mode === "stop") return stop(values.state);
+  requireThat(values.task && ["run", "resume"].includes(mode), "invalid_arguments");
+  const task = JSON.parse(readFileSync(values.task, "utf8"));
+  const config = values["api-config"];
+  const target = route(values.model, config === undefined ? undefined
+    : readFileSync(config === "-" ? 0 : config, "utf8"));
+  const controller = new AbortController();
+  process.once("SIGTERM", () => controller.abort());
+  process.once("SIGINT", () => controller.abort());
+  return optimize({ mode, task, target, stateDir: values.state, signal: controller.signal,
+    emit: values.events ? event => console.error(JSON.stringify(event)) : undefined });
+}
+
+try {
+  const result = await main();
+  console.log(JSON.stringify(result));
+  if (["failed_fatal", "failed_retryable", "reconciliation_required"].includes(result.status)) {
+    process.exitCode = 1;
+  }
+} catch (error) {
+  console.error(JSON.stringify({ error: error instanceof Fault ? error.code : "invalid_input_or_state" }));
+  process.exitCode = 2;
+}
