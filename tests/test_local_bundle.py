@@ -259,7 +259,7 @@ class LocalBundleTest(unittest.TestCase):
 
         with self.assertRaisesRegex(bundle.BundleError, "edit-rollback unavailable"):
             select({"agent_tools": previous})
-        marker = "tests/test_fixture_only.py"
+        marker = bundle.ROLLBACK_TEST
         with patch.dict(bundle.EXTRA_FILES, rollback={"agent_tools": (marker,)}):
             for bad in (previous, self.commits["agent_tools"], "HEAD", None):
                 groups["rollback"] = {"agent_tools": bad}
@@ -281,6 +281,22 @@ class LocalBundleTest(unittest.TestCase):
             groups["rollback"]["optimizer_tools"] = self.commits["optimizer_tools"]
             with self.assertRaisesRegex(bundle.BundleError, "unexpected comparison"):
                 select()
+
+    def test_compatibility_lock_does_not_supply_rollback_evidence(self):
+        lock = self.comparison_fixture()
+        entry = self.commit(self.entry, {"integration/local_bundle/versions.json": bundle.encode(lock)})
+        search = bundle.read_versions(self.repo, entry, {}, "profile-search")
+        versions = bundle.read_versions(self.repo, entry, {}, "edit-rollback")
+        self.assertEqual(versions["modules"], {**search["modules"], **lock["comparisons"]["rollback"]})
+        self.assertNotIn("pending_tests", search)
+        self.assertEqual(versions["pending_tests"], [bundle.ROLLBACK_TEST])
+        _, owners = bundle.plan(self.repo, versions)
+        self.assertNotIn(bundle.ROLLBACK_TEST, owners)
+        self.assertEqual(owners["tests/test_integration_agent_tools_search.py"], "agent_tools")
+        with self.assertRaisesRegex(bundle.BundleError, "missing required test"):
+            bundle.read_versions(self.repo, entry, {}, "edit-rollback", require_rollback_test=True)
+        with self.assertRaisesRegex(bundle.BundleError, "requires --variant edit-rollback"):
+            bundle.read_versions(self.repo, entry, {}, "profile-search", require_rollback_test=True)
 
     def test_profile_is_confined_to_the_requested_check(self):
         key = "MYINFRA_AGENT_TOOLS_PROFILE"

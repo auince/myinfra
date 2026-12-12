@@ -59,6 +59,7 @@ SCOPES = {
                     "tests/test_integration_agent_tools_knowledge.py"),
 }
 ADAPTERS = ("measurements", "agent_tools")
+ROLLBACK_TEST = "tests/test_integration_agent_tools_rollback.py"
 VARIANTS = {
     "primary": (),
     "host": ("host",),
@@ -84,6 +85,7 @@ EXTRA_FILES = {
                             "agent_framework/optimizer_tools/journal.py",
                             "agent_framework/optimizer_tools/receipts.py"),
     },
+    "rollback": {"agent_tools": ("agent_framework/integration/agent_tools/README.md",)},
 }
 SEARCH_SOURCES = {
     "registry": "base", "inference": "vllm", "training": "grpo", "timing": "bench",
@@ -138,7 +140,7 @@ def require_commit(repo, name, sha, base=None):
         raise BundleError(f"{name} {sha}: missing local commit or invalid ancestry: {exc}") from exc
 
 
-def read_versions(repo, entry, expected, variant="primary"):
+def read_versions(repo, entry, expected, variant="primary", *, require_rollback_test=False):
     require_commit(repo, "entry", entry)
     prefix = entry + ":integration/local_bundle/"
     if Path(__file__).read_bytes() != git(repo, "cat-file", "blob", prefix + "bundle.py"):
@@ -149,6 +151,8 @@ def read_versions(repo, entry, expected, variant="primary"):
         raise BundleError("versions.json does not match the approved module scopes")
     if variant not in VARIANTS:
         raise BundleError("unknown comparison")
+    if require_rollback_test and variant != "edit-rollback":
+        raise BundleError("--require-rollback-test requires --variant edit-rollback")
     comparisons = versions.pop("comparisons")
     for group in VARIANTS[variant]:
         if group not in comparisons or group not in EXTRA_FILES:
@@ -160,9 +164,11 @@ def read_versions(repo, entry, expected, variant="primary"):
             previous = modules["agent_tools"]
             if not previous or set(pins) != {"agent_tools"} or pins["agent_tools"] == previous:
                 raise BundleError("edit-rollback requires new agent_tools beyond profile-search")
-            if not EXTRA_FILES[group]["agent_tools"]:
-                raise BundleError("edit-rollback requires dedicated tests")
             require_commit(repo, "edit-rollback agent_tools", pins["agent_tools"], previous)
+            if ROLLBACK_TEST not in EXTRA_FILES[group]["agent_tools"]:
+                if require_rollback_test:
+                    raise BundleError(f"edit-rollback unavailable: missing required test {ROLLBACK_TEST}")
+                versions["pending_tests"] = [ROLLBACK_TEST]
         modules.update(pins)
     versions["variant"] = variant
     if "search" in VARIANTS[variant]:
@@ -440,6 +446,8 @@ def main():
     parser.add_argument("--variant", choices=VARIANTS, default="primary",
                         help="select one locked composition (default: primary)")
     parser.add_argument("--check", action="store_true", help="run Python tests, A0 and skills audit")
+    parser.add_argument("--require-rollback-test", action="store_true",
+                        help="reject a compatibility-only edit-rollback export")
     for name in ADAPTERS:
         parser.add_argument("--" + name.replace("_", "-"), metavar="SHA",
                             help="assert that the pinned adapter has this exact SHA")
@@ -449,7 +457,9 @@ def main():
         if not (repo / ".git").exists():
             raise BundleError("run from the project Git root")
         versions = read_versions(repo, args.entry, {k: getattr(args, k) for k in ADAPTERS},
-                                 args.variant)
+                                 args.variant, require_rollback_test=args.require_rollback_test)
+        if versions.get("pending_tests"):
+            print("compatibility only, pending tests:", *versions["pending_tests"], file=sys.stderr)
         if versions["pending"]:
             print("excluded pending modules:", ", ".join(versions["pending"]), file=sys.stderr)
         root = export(repo, versions)

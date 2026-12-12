@@ -86,12 +86,13 @@ python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --varian
 | `grant-count` | `comparisons.host` 的 #31、#34 和 `comparisons.wiring` 的 #42，沿用主版本经验 | 205 |
 | `grant-select` | 在 grant-count 基础上应用 `comparisons.selection` 的 #37 选读增量，结果单列 | 206 |
 | `profile-search` | 在 grant-count 基础上仅用 `comparisons.search` 替换 #34 和 #42，保留计数版 #37 和 #31 方法选读版 | 207 |
+| `edit-rollback` | 在 profile-search 基础上仅用 `comparisons.rollback` 替换 #42，当前只检查兼容性 | 207 |
 | `host` | 使用 `comparisons.host` 的 #31 方法选读和 #34 宿主授权版本，经验仍为主版本 | 205 |
 | `host-selection` | 在 host 基础上应用 `comparisons.selection` 的 #37 选读增量，单列且不计入主结果 | 206 |
 
 `host` 和 `host-selection` 保留旧接线负例。预检应报告 API 和共用工具来源不符，后者另有经验来源不符。主组合不用对照版本的 Git 对象。不得跳过来源校验、替换期望摘要或将单独的宿主测试当成接线通过。
 
-`--check` 只为两个 grant 组合和 profile-search 的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
+`--check` 只为两个 grant 组合、profile-search 和 edit-rollback 的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
 
 ```sh
 MYINFRA_AGENT_TOOLS_PROFILE=profile-search python3.11 -B -m agent_framework.integration.agent_tools
@@ -101,13 +102,21 @@ MYINFRA_AGENT_TOOLS_PROFILE=profile-search python3.11 -B -m agent_framework.inte
 
 ### edit-rollback 的版本要求
 
-此选择需要 #42 在 profile-search 基础上交付新的固定接线和回退专测。当前清单没有该增量，下列命令应在导出前退出 2，不写组合根。传入旧接线 SHA、设置环境变量或指定分支都不能补齐缺项。
+当前 #42 的固定增量支持独立选择和搜索兼容测试。预检要求组名为 `edit-rollback` 且 12 项完整提交和文件指纹均匹配。请在项目根执行第一条命令。第二条命令要求导出包含回退专测，当前应在写入前退出 2。
 
 ```sh
 python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant edit-rollback
+python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant edit-rollback --require-rollback-test
 ```
 
-收到已核准提交后，仅在 `comparisons.rollback` 锁定新的 `agent_tools`，同时把审核过的专测加入对应的必需文件列表。其余版本沿用 profile-search。预检需核对所选组名与全部 12 项来源。旧组在读取方法后停止，不能证明修改、检错或回退。复验时需区分控制器触发的恢复与测试清理，逐步核实原版、错误候选和恢复版的提交、构建、进程输出及回执。
+标准错误和 `manifest.json` 的 `versions.pending_tests` 标明未交付的 `tests/test_integration_agent_tools_rollback.py`。缺项不计入发现或跳过数。传入旧组 SHA 或使用旧预检报告均会被拒绝。在下述装齐离线依赖的副本中，使用相同隔离环境复跑兼容专项，要求 18 项实际执行且无跳过。
+
+```sh
+MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback "$PY" -B -m unittest -v \
+  tests.test_integration_agent_tools tests.test_integration_agent_tools_search
+```
+
+搜索在读取方法后停止，不能证明修改、检错或回退。收到获准增量后，须更新接线锁和必需文件列表，复验时区分控制器触发的恢复与测试清理，逐步核实原版、错误候选和恢复版的提交、构建、进程输出及回执。
 
 ## 验证与缺口
 
@@ -162,7 +171,7 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
   root=$("$PY" -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant "$variant")
   set --
   case "$variant" in
-    grant-count|grant-select|profile-search) set -- "MYINFRA_AGENT_TOOLS_PROFILE=$variant" ;;
+    grant-count|grant-select|profile-search|edit-rollback) set -- "MYINFRA_AGENT_TOOLS_PROFILE=$variant" ;;
   esac
   work=$(mktemp -d /tmp/myinfra-clients.XXXXXXXX)
   cp -R "$root" "$work/src"
@@ -176,7 +185,7 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
     "$NODE" "$NPM_CLI" ci --offline --cache="$work/cache" --ignore-scripts \
     --no-audit --no-fund --no-update-notifier --logs-max=0
   cd "$work/src"
-  if [ "$variant" = profile-search ]; then
+  if [ "$variant" = profile-search ] || [ "$variant" = edit-rollback ]; then
     env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
       GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL='' \
       PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 "$@" "$PY" -B \

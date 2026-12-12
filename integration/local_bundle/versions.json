@@ -31,6 +31,9 @@
     "search": {
       "optimizer_tools": "e692e967067c8bac3e9e65853064983779482ecb",
       "agent_tools": "182f5b41b901d7a1d9204f028a422b01a9facd0b"
+    },
+    "rollback": {
+      "agent_tools": "f27fdf78b1287eb42e85dc59bbf22a8d6ba37fdb"
     }
   },
   "pending": [],
