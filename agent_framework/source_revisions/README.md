@@ -7,6 +7,7 @@
 在项目根目录用 Python 3.11 和系统 Git 运行。需要支持 `flock`、原子重命名和文件权限的本地文件系统。模块只依赖标准库。
 
 ```sh
+python3.11 -m unittest discover -s tests -p 'test_source_revisions*.py' -k legacy_git -k sha256 -k overlapping -v
 python3.11 -m unittest discover -s tests -p 'test_source_revisions*.py' -k submodule -k gitlink -v
 python3.11 -m unittest discover -s tests -p 'test_source_revisions*.py' -v
 python3.11 -m unittest discover -s tests -v
@@ -26,9 +27,15 @@ python3.11 -c 'from agent_framework.site import PACKAGE, verify; print(verify(PA
 
 测试逐步核对父提交、树、保留引用、旧目录和原仓库指纹。另有并发读写、子模块、越界、钩子、脏目录、部分写入、提交后进程退出和跨仓库发布中断用例。示例没有安装或编译真实框架，没有运行模型、GPU 负载或正式裁判。
 
+## 系统 Git 兼容性
+
+SHA-1 仓库使用普通 `git init`。SHA-256 仓库显式请求 `--object-format=sha256`。两种格式都用 `git hash-object --stdin` 计算空 blob 的完整 ID，核对私有仓库、来源仓库和各子模块的实际对象格式。系统 Git 无法初始化 SHA-256 或对象格式不符时返回 `unavailable`，不会降级或截断提交 ID。
+
+路径查询省略较新版本的 `--path-format`。服务以对应仓库目录解析相对路径，拒绝空值、多行和回显的选项，再核对工作树根、Git 管理目录、公共目录和对象目录的归属。测试使用临时普通仓库、独立 Git 管理目录、关联工作树和嵌套子模块。旧参数回显、退出码 129 和静默返回 SHA-1 的用例使用模拟。运行 `test_sha256_repository_or_explicit_rejection` 时，系统 Git 支持 SHA-256 则实测修改和检出，否则检查明确拒绝。并发读取用例独立使用 SHA-1。
+
 ## 服务接入
 
-只允许可信服务构造上下文。传入尝试独占的绝对路径和本地非裸 Git 仓库根目录。每个仓库都需要完整小写提交 ID，支持 SHA-1 和 SHA-256。可配置 `source_roots` 收窄到指定源码目录，建议生产站点明确列出允许目录。
+只允许可信服务构造上下文。传入尝试独占的绝对路径和本地非裸 Git 仓库根目录。每个仓库都需要系统 Git 支持的完整小写提交 ID。可配置 `source_roots` 收窄到指定源码目录，建议生产站点明确列出允许目录。
 
 ```python
 from agent_framework.source_revisions import create_backend

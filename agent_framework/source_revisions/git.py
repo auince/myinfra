@@ -28,6 +28,37 @@ def git(repo: Path, *args: str, data=b"", **env: str) -> bytes:
     ).stdout
 
 
+def _check_format(repo: Path, fmt: str):
+    # Older rev-parse can echo unknown options successfully. Check real object
+    # bytes instead, without writing a probe object or invoking filters.
+    expected = hashlib.new(fmt, b"blob 0\0").hexdigest().encode("ascii") + b"\n"
+    require(git(repo, "hash-object", "--stdin") == expected,
+            "unavailable", "Git object format differs from the pinned ID")
+
+
+def _init_store(repo: Path, fmt: str):
+    options = ("--object-format=sha256",) if fmt == "sha256" else ()
+    try:
+        git(repo, "init", "--bare", "--template=", *options, ".")
+    except subprocess.CalledProcessError:
+        if fmt == "sha256":
+            raise SourceError("unavailable", "System Git cannot initialize SHA-256 storage") from None
+        raise
+    _check_format(repo, fmt)
+
+
+def _git_directory(root: Path, *args: str) -> Path:
+    # Git 2.25 does not need --path-format: relative output is relative to
+    # this command's cwd, which need not be the service's working directory.
+    raw = git(root, "rev-parse", *args)
+    value = raw.removesuffix(b"\n").decode("utf-8")
+    require(value and value.isprintable() and not value.startswith("-"),
+            "unavailable", "Invalid Git directory response")
+    path = (root / value).resolve(strict=True)
+    require(path.is_dir(), "unavailable", "Expected a local Git directory")
+    return path
+
+
 @dataclass(frozen=True)
 class Entry:
     mode: str
@@ -75,56 +106,71 @@ def tree_id(repo: Path, commit: str) -> str:
     return tree
 
 
-def _check_module_root(root: Path, source: Path, common: Path):
-    """Permit an embedded repository or a local Git-managed submodule gitfile."""
+def _git_admin(root: Path) -> Path:
     admin = root / ".git"
-    require(not admin.is_symlink(), "unavailable", "Invalid submodule metadata")
+    require(not admin.is_symlink(), "unavailable", "Invalid Git metadata")
     if admin.is_dir():
-        return
+        return admin
     require(admin.is_file() and admin.stat().st_size <= 4096,
-            "unavailable", "Submodule is not initialized")
+            "unavailable", "Repository is not initialized")
     pointer = admin.read_text().rstrip("\n")
     require(pointer.startswith("gitdir: ") and "\n" not in pointer,
-            "unavailable", "Invalid submodule metadata")
-    directory = (root / pointer[8:]).resolve(strict=True)
-    require(directory.is_relative_to(common / "modules") or directory.is_relative_to(source),
-            "unavailable", "Submodule metadata outside repository")
+            "unavailable", "Invalid Git metadata")
+    return (root / pointer[8:]).resolve(strict=True)
+
+
+def _source_dirs(root: Path, source: Path, top_common: Path | None) -> tuple[Path, Path]:
+    """Bind Git's directory answers to this checkout, including linked worktrees."""
+    admin = _git_admin(root)
+    if top_common is not None:
+        require(admin.is_relative_to(top_common / "modules") or admin.is_relative_to(source),
+                "unavailable", "Submodule metadata outside repository")
+    expected = admin
+    pointer = admin / "commondir"
+    if pointer.exists():
+        require(pointer.is_file() and not pointer.is_symlink() and pointer.stat().st_size <= 4096,
+                "unavailable", "Invalid Git common directory")
+        expected = (admin / pointer.read_text().rstrip("\n")).resolve(strict=True)
+        if top_common is not None:
+            require(expected.is_relative_to(top_common / "modules") or expected.is_relative_to(source),
+                    "unavailable", "Submodule common directory outside repository")
+    require(_git_directory(root, "--show-toplevel") == root,
+            "unavailable", "Expected a local Git repository")
+    common = _git_directory(root, "--git-common-dir")
+    objects = _git_directory(root, "--git-path", "objects")
+    require(common == expected and objects == common / "objects" and ":" not in str(objects),
+            "unavailable", "Git directories do not belong to this checkout")
+    return common, objects
 
 
 def import_repo(repo: Path, repo_id: str, source: Path, commit: str) -> dict:
     """Copy only pinned commits and reachable trees. Never clone, fetch, or checkout upstream."""
     repo.mkdir()
     fmt = "sha1" if len(commit) == 40 else "sha256"
-    git(repo, "init", "--bare", "--template=", "--object-format=" + fmt, ".")
+    _init_store(repo, fmt)
     modules = []
-    common = Path(git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
-                  .decode().rstrip("\n")).resolve(strict=True)
 
-    def load(root, oid, prefix="", depth=0):
+    def load(root, oid, prefix="", depth=0, top_common=None):
         require(depth <= 12 and root.resolve(strict=True) == root,
                 "unavailable", "Submodule source is unavailable")
-        if prefix:
-            _check_module_root(root, source, common)
-        top = git(root, "rev-parse", "--show-toplevel").decode().rstrip("\n")
-        require(Path(top).resolve() == root, "unavailable", "Expected a local Git repository")
+        common, objects = _source_dirs(root, source, top_common)
+        _check_format(root, fmt)
         require(git(root, "cat-file", "-t", oid) == b"commit\n",
                 "unavailable", "Pinned commit is unavailable")
-        objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects")
-        objects = objects.decode().rstrip("\n")
-        require(":" not in objects and "\n" not in objects, "unavailable", "Invalid object store")
         # Alternates exist only for this pack operation. The resulting pack has no
         # external dependencies, including on the lifetime of upstream branches.
         with (repo / "shallow").open("a", encoding="ascii") as shallow:
             shallow.write(oid + "\n")
         git(repo, "pack-objects", "--revs", "objects/pack/pack", data=(oid + "\n").encode(),
-            GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
+            GIT_ALTERNATE_OBJECT_DIRECTORIES=str(objects))
         tree = tree_id(repo, oid)
         if prefix:
             modules.append({"path": prefix, "commit": oid, "tree": tree})
             retain(repo, oid)
         for path, entry in entries(repo, tree).items():
             if entry.mode == "160000":
-                load(root / path, entry.oid, (prefix + "/" if prefix else "") + path, depth + 1)
+                load(root / path, entry.oid, (prefix + "/" if prefix else "") + path,
+                     depth + 1, top_common or common)
         return tree
 
     tree = load(source, commit)

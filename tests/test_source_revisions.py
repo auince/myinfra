@@ -14,10 +14,11 @@ import unittest
 from unittest.mock import patch
 
 from agent_framework.source_revisions import SourceError, create_backend
-from agent_framework.source_revisions import checkout, store
+from agent_framework.source_revisions import checkout, git as source_git, store
 
 
-ENV = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+ENV = {"PATH": "/usr/bin:/bin", "HOME": "/dev/null", "LC_ALL": "C",
+       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ALLOW_PROTOCOL": "",
        "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
        "GIT_AUTHOR_EMAIL": "a@localhost", "GIT_COMMITTER_EMAIL": "a@localhost"}
 
@@ -30,10 +31,14 @@ def git(root, *args):
 def fixture(root, files, fmt="sha1", *, gitdir=None):
     root.mkdir(parents=True)
     options = []
+    if fmt == "sha256":
+        options.append("--object-format=sha256")
+    elif fmt != "sha1":
+        raise ValueError("Unknown test object format")
     if gitdir is not None:
         gitdir.parent.mkdir(parents=True, exist_ok=True)
         options.append("--separate-git-dir=" + str(gitdir))
-    git(root, "init", "-q", "--template=", "--object-format=" + fmt, *options)
+    git(root, "init", "-q", "--template=", *options)
     for path, content in files.items():
         dest = root / path
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -640,11 +645,151 @@ create_backend(context).call("source_apply", args)
         self.assertEqual(current["parent_revision_id"], base["revision_id"])
         self.assertEqual((self.resolve(current) / "pkg/main.py").read_text(), "print(1)\n")
 
-    def test_sha256_repo_and_overlapping_build_reader(self):
-        self.context["repos"] = {"vllm": fixture(
-            self.root / "sha256", {"pkg/main.py": "print(0)\n"}, "sha256")}
+    def test_legacy_git_sha1_commands_with_real_nested_repositories(self):
+        # Guard the argument subset shared with 2.25.1, using the actual system
+        # binary for all fixture and backend operations. Do not swap PATH.
+        run = subprocess.run
+        calls = []
+
+        def compatible(command, *args, **kwargs):
+            if Path(command[0]).name == "git":
+                calls.append(command)
+                self.assertFalse(any(arg.startswith(("--object-format", "--path-format"))
+                                     for arg in command))
+                env = kwargs["env"]
+                self.assertEqual(env["PATH"], "/usr/bin:/bin")
+                self.assertEqual(env["HOME"], "/dev/null")
+                self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+                self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "")
+            return run(command, *args, **kwargs)
+
+        with patch.object(subprocess, "run", compatible):
+            self.nested_modules()
+            base = self.multiple()
+            applied = self.call("source_apply", **apply_args(base))
+            restored = self.call("source_rollback", **rollback_args(applied, base))
+            self.assertEqual((self.resolve(restored) / "vendor/lib/deps/core/leaf.py").read_text(),
+                             "locked\n")
+        self.assertTrue(any("init" in call and "--bare" in call for call in calls))
+        self.assertTrue(any("init" in call and "--bare" not in call for call in calls))
+
+    def test_legacy_git_relative_paths_resolve_from_each_repository(self):
+        root = self.root / "separate checkout"
+        admin = self.root / "separate gitdir"
+        self.context["repos"] = {"vllm": fixture(root, {"pkg/main.py": "print(0)\n"}, gitdir=admin)}
+        original = source_git.git
+
+        def relative(cwd, *args, **kwargs):
+            if args == ("rev-parse", "--git-common-dir"):
+                return b"../separate gitdir\n"
+            if args == ("rev-parse", "--git-path", "objects"):
+                return b"../separate gitdir/objects\n"
+            if "GIT_ALTERNATE_OBJECT_DIRECTORIES" in kwargs:
+                self.assertEqual(kwargs["GIT_ALTERNATE_OBJECT_DIRECTORIES"], str(admin / "objects"))
+            return original(cwd, *args, **kwargs)
+
+        before = fingerprint(admin)
+        with patch.object(source_git, "git", relative):
+            base = self.start()
+            self.assertEqual((self.resolve(base) / "pkg/main.py").read_text(), "print(0)\n")
+        self.assertEqual(before, fingerprint(admin))
+
+    def test_legacy_git_echoed_option_and_foreign_paths_block_import(self):
+        self.backend = create_backend(self.context)
+        original = source_git.git
+        outside = self.root / "other"
+        (outside / "objects").mkdir(parents=True)
+        # Even a single echoed option must not be accepted as a relative directory.
+        (self.origin / "--git-common-dir").mkdir()
+        for flag, response in [
+            ("--git-common-dir", b"--path-format=absolute\n.git\n"),
+            ("--git-common-dir", b"--git-common-dir\n"),
+            ("--git-common-dir", b""),
+            ("--git-path", b"--path-format=absolute\n.git/objects\n"),
+            ("--git-path", b"../other/objects\n"),
+            ("--git-path", b".git/objects\n\n"),
+            ("--show-toplevel", b"../other\n"),
+        ]:
+            def echo(cwd, *args, **kwargs):
+                if args[:2] == ("rev-parse", flag):
+                    return response
+                return original(cwd, *args, **kwargs)
+
+            with self.subTest(flag=flag, response=response), patch.object(source_git, "git", echo):
+                self.fail("source_status", "unavailable")
+                self.assertFalse(self.backend.store.db.exists())
+
+        def foreign(cwd, *args, **kwargs):
+            if args == ("rev-parse", "--git-common-dir"):
+                return b"../other\n"
+            if args == ("rev-parse", "--git-path", "objects"):
+                return b"../other/objects\n"
+            return original(cwd, *args, **kwargs)
+
+        with patch.object(source_git, "git", foreign):
+            self.fail("source_status", "unavailable")
+            self.assertFalse(self.backend.store.db.exists())
+
+    def test_legacy_git_linked_fixture_uses_its_own_common_directory(self):
+        linked = self.root / "temp-linked-source"
+        git(self.origin, "worktree", "add", "-q", "--detach", str(linked), self.spec["commit"])
+        self.spec["path"] = str(linked)
+        before = fingerprint(self.origin), fingerprint(linked)
         base = self.start()
-        self.assertEqual(len(repos(base)["vllm"]["commit"]), 64)
+        applied = self.call("source_apply", **apply_args(base))
+        self.assertEqual((self.resolve(applied) / "pkg/main.py").read_text(), "print(1)\n")
+        self.assertEqual(before, (fingerprint(self.origin), fingerprint(linked)))
+
+    def test_legacy_git_sha256_rejection_and_silent_sha1_fallback(self):
+        self.spec["commit"] = "f" * 64
+        self.backend = create_backend(self.context)
+        original = source_git.git
+        for reject in (True, False):
+            attempts = []
+
+            def simulate(cwd, *args, **kwargs):
+                if args[0] == "init":
+                    attempts.append(args)
+                    self.assertIn("--object-format=sha256", args)
+                    if reject:
+                        raise subprocess.CalledProcessError(129, args)
+                    args = tuple(arg for arg in args if arg != "--object-format=sha256")
+                return original(cwd, *args, **kwargs)
+
+            with self.subTest(reject=reject), patch.object(source_git, "git", simulate):
+                result = self.backend.call("source_status", {})
+                self.assertEqual(result["error"]["code"], "unavailable")
+                self.assertIn("SHA-256" if reject else "format", result["error"]["message"])
+                self.assertEqual(len(attempts), 1)
+                self.assertFalse(self.backend.store.db.exists())
+
+    def test_sha256_repository_or_explicit_rejection(self):
+        try:
+            spec = fixture(self.root / "sha256", {"pkg/main.py": "print(0)\n"}, "sha256")
+        except subprocess.CalledProcessError as exc:
+            # Git 2.25 rejects init --object-format. Still exercise the
+            # production rejection path, and never skip unrelated failures.
+            if (exc.cmd[1] != "init" or exc.returncode not in (128, 129)
+                    or not any(term in exc.stderr for term in ("object-format", "sha256"))):
+                raise
+            self.spec["commit"] = "f" * 64
+            result = create_backend(self.context).call("source_status", {})
+            self.assertEqual(result["error"]["code"], "unavailable")
+            self.assertIn("SHA-256", result["error"]["message"])
+            return
+        self.assertEqual(len(spec["commit"]), 64)
+        self.context["repos"] = {"vllm": {**spec, "commit": spec["commit"][:40]}}
+        self.backend = create_backend(self.context)
+        self.fail("source_status", "unavailable")
+        self.assertFalse(self.backend.store.db.exists())
+        self.context["repos"] = {"vllm": spec}
+        base = self.start()
+        new = self.call("source_apply", **apply_args(base))
+        self.assertEqual(len(repos(new)["vllm"]["tree"]), 64)
+        self.assertEqual((self.resolve(new) / "pkg/main.py").read_text(), "print(1)\n")
+
+    def test_overlapping_build_reader(self):
+        base = self.start()
         old = self.resolve(base)
         script = """
 from pathlib import Path
@@ -659,7 +804,6 @@ print(source.read_text().strip())
             new = self.call("source_apply", **apply_args(base))
             self.assertEqual(reader.communicate("\n", timeout=10)[0], "print(0)\n")
             self.assertEqual(reader.returncode, 0)
-        self.assertEqual(len(repos(new)["vllm"]["tree"]), 64)
         self.assertEqual((self.resolve(new) / "pkg/main.py").read_text(), "print(1)\n")
         self.assertEqual(self.resolve(base), old)
 
