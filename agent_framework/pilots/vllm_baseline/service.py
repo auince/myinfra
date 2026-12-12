@@ -6,8 +6,8 @@ import json
 import math
 import re
 
-from agent_framework.schemas import canonical_digest
-from .freeze import MODEL, VERSION, load, require, snapshot
+from .binding import bind_source
+from .freeze import MODEL, VERSION, require, snapshot
 
 
 class StreamError(Exception):
@@ -20,17 +20,14 @@ def service_port(target):
     return int(match[1])
 
 
-def bind_service(frozen, target, attestation, model_dir):
+def bind_service(frozen, target, attestation, model_dir, *, task_id, source_proof):
     port = service_port(target)
     require(frozen["mode"] == "service" and attestation and model_dir, "service arguments")
     dep = frozen["workload"]["task_profile"]["deployment"]
-    expected = {"target": target, "deployment": dep, "exclusive": True, "bwrap": True,
-                "worker_start": "spawn", "workload_sha256": frozen["workload_sha256"]}
-    require(canonical_digest(load(attestation)) == canonical_digest(expected), "site attestation")
+    binding = bind_source(frozen, target, task_id, attestation, source_proof)
     for key, digest in snapshot(model_dir).items():
         require(dep[key] == digest, key)
-    return Service(port, dep["max_model_len"], workload_sha256=frozen["workload_sha256"],
-                   attestation_sha256=canonical_digest(expected))
+    return Service(port, dep["max_model_len"], binding=binding)
 
 
 async def _body(reader, headers):
@@ -158,13 +155,14 @@ def parse_metrics(text):
 class Service:
     mode = "service"
 
-    def __init__(self, port, context, *, workload_sha256=None, attestation_sha256=None):
+    def __init__(self, port, context, *, binding=None):
         self.port = port
         self.context = context
-        self.workload_sha256 = workload_sha256
-        self.attestation_sha256 = attestation_sha256
+        self.binding = binding
 
     async def check(self):
+        if self.binding:
+            self.binding.check()
         version = json.loads(await _get(self.port, "/version"))
         models = json.loads(await _get(self.port, "/v1/models"))["data"]
         require(version["version"] == VERSION and len(models) == 1 and
@@ -183,7 +181,7 @@ class Service:
 class Demo:
     """Protocol exercise only. No socket, model, hardware or cache estimates."""
     mode = "demo"
-    attestation_sha256 = None
+    binding = None
 
     async def check(self):
         pass

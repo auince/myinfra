@@ -78,6 +78,7 @@ def compare_outputs(windows, trace):
     """Compare independent greedy outputs by frozen request, excluding all timing data."""
     result = {"greedy_exact_match_rate": None, "different_ordinals": [], "complete": False}
     if (len(windows) != 2 or windows[0]["run_id"] == windows[1]["run_id"] or
+            windows[0].get("source_binding") != windows[1].get("source_binding") or
             windows[0]["workload_sha256"] != windows[1]["workload_sha256"]):
         return result
     for window in windows:

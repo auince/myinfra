@@ -24,6 +24,7 @@ PINNED = {
 }
 HASHES = ("weights_sha256", "tokenizer_sha256", "build_sha256",
           "env_manifest_sha256", "constraints_sha256")
+SOURCE_HASHES = ("vllm_source_sha256", "torch_source_sha256", "torch_build_sha256")
 BOUNDARY = "scheduled_arrival_to_stream_done_including_client_queue"
 FIXTURE = {"index": 0, "uuid": "fixture-cpu", "protected": False}
 SAMPLING = {
@@ -118,10 +119,15 @@ def prepare(plan):
     require(plan["mode"] in ("demo", "service"), "mode")
     demo = plan["mode"] == "demo"
     dep = deepcopy(plan["deployment"])
-    fields(dep, (*PINNED, *HASHES, "device", "prefix_cache", "max_model_len"))
+    hashes = HASHES if demo else HASHES + SOURCE_HASHES
+    required = (*PINNED, *hashes, "device", "prefix_cache", "max_model_len")
+    fields(dep, required if demo else (*required, "torch_commit"))
+    if not demo:
+        require(isinstance(dep["torch_commit"], str) and re.fullmatch("[a-f0-9]{40}", dep["torch_commit"]),
+                "PyTorch source commit")
     require(canonical_digest({k: dep[k] for k in PINNED}) == canonical_digest(PINNED),
             "native BF16 deployment")
-    for key in HASHES:
+    for key in hashes:
         require(isinstance(dep[key], str) and re.fullmatch("[a-f0-9]{64}", dep[key]), key)
     require(dep["prefix_cache"] in ("disabled", "isolated"), "prefix cache")
     integer(dep["max_model_len"], 2, 40960, "context length")
