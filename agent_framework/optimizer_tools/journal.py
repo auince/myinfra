@@ -77,8 +77,7 @@ class Journal:
             CREATE TABLE IF NOT EXISTS evidence (
                 id TEXT PRIMARY KEY, tool TEXT, workload TEXT, revision TEXT,
                 artifact TEXT, proof TEXT, mode TEXT, timing TEXT, generation TEXT, request_key TEXT, active INTEGER);
-            CREATE TABLE IF NOT EXISTS grants (
-                scope TEXT, skill TEXT, version TEXT, PRIMARY KEY(scope, skill));
+            CREATE TABLE IF NOT EXISTS changed (target_generation TEXT PRIMARY KEY, snapshot TEXT);
             CREATE TABLE IF NOT EXISTS reference (
                 workload TEXT PRIMARY KEY, original TEXT, best TEXT);
         """)

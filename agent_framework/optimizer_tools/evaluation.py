@@ -53,7 +53,7 @@ def measure(db, adapters, identity, snapshot, build, name, args, repos, cancelle
 
     # A failed remeasurement must not leave the previous successful timing
     # or normal check eligible as the latest outcome. Keep the audit evidence.
-    if name == "bench_run" or timing:
+    if name in ("bench_run", "check_run"):
         with db:
             db.execute("UPDATE evidence SET active=0 WHERE generation=? AND workload=? "
                        "AND tool=? AND mode IS ?", (build["generation"], workload, name, args.get("mode")))

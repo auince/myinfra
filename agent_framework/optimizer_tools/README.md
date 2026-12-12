@@ -61,18 +61,28 @@ python -m agent_framework.optimizer_tools --config /srv/myinfra/private/attempt.
 
 - `agent_framework.source_revisions` 额外接收 `repos`，例如 `{"torch":{"path":"/trusted/repo","commit":"完整提交"}}`。私有 `resolve_revision(revision_id)` 的本地检出路径只供构建后端使用。
 - `agent_framework.source_runtime` 接收 `resolve_revision` 和可信 `runtime` 字典。构建返回 build_id、revision_id，验证返回 verified=true 和 proof_id。引擎作业必须另外验证所有实际加载的源码与编译产物。
-- `agent_framework.experience` 需要可信 `experience` 配置对象和授权，额外接收 `context["experience"]` 与 `context["resolve_evidence"](evidence_id)`。后者仅返回本尝试已登记测量的公开数据和三项身份，缺失返回 None。控制器在可信配置内绑定环境与经验库。未配置时基础工具独立工作。
+- `agent_framework.experience` 需要可信 `experience` 配置对象和授权，额外接收 `context["experience"]`、`context["allow_tools"]` 与 `context["resolve_evidence"](evidence_id)`。最后一项只在当前同步调用中返回获准读取的独立试验或复核记录副本，其他场合返回 None。控制器在可信配置内绑定环境与经验库。未配置时基础工具独立工作。
 
 ### 历史经验与候选
 
 | 工具 | 往返约定 |
 | --- | --- |
 | `recipe_match(query?,limit?)` | 限 1–20 项。后端 `data.items` 每项需有 skill_id、version、description、reason，只能返回有权使用的历史技能。服务对公开 ID 加 `recipe:` 前缀，避免与内建卡混用。 |
-| `skills_read(skill_id)` | 使用索引原样返回的公开 ID。服务核对本尝试和配置范围的授权，去掉前缀后将 `{"skill_id":"原始ID"}` 传给经验后端。后端应复核当前授权和版本并给出 content，可回显 skill_id、version。其他 ID 仅送内建卡后端。 |
-| `recipe_register(request_id,evidence_ids,lesson)` | 只提交待审候选。lesson 为单行、最多 1024 字符的非可信文本，不能充当任何验收结果。 |
-| `recipe_feedback(request_id,skill_id,version,evidence_ids)` | 只关联已经匹配的技能版本与本次复用证据。两种写入都限定 1–32 个互异证据 ID，返回 submitted 和后端提供的 candidate_id 或 feedback_id。无证据、自报审核字段、跨任务或版本不符均拒绝。 |
+| `skills_read(skill_id)` | 使用索引原样返回的公开 ID。服务核对本尝试和配置范围的授权，去掉前缀后将 `{"skill_id":"原始ID"}` 传给经验后端。后端应复核当前授权和版本并给出 content、原始 skill_id 与 version。公开结果恢复前缀。其他 ID 仅送内建卡后端。 |
+| `recipe_register(request_id,evidence_ids,lesson)` | 只提交待审候选。lesson 为单行、服务上限 1024 字符，演练库另限 240 字符的非可信文本，不能充当任何验收结果。 |
+| `recipe_feedback(request_id,skill_id,version,evidence_ids)` | 只关联已经匹配的技能版本与本次复用证据。两种写入都限定 服务上限 32 个互异证据 ID，演练库仅接收 1–2 个，返回 submitted 和后端提供的 candidate_id 或 feedback_id。无证据、自报审核字段、跨任务或版本不符均拒绝。 |
 
 后端负责在读取时复核权限、候选与正式库隔离及内容审核。服务不提供发布、覆盖、删除或执行技能脚本的能力。自动经验总结和复用决策由上层 Agent 负责。
+
+### 具体经验与改后复测
+
+部署方通过可信 `experience` 绑定演练目录和项目授权。参考 #37 的 `context` 夹具。普通开发要求 purpose=development、mode=rehearsal、history 和 learning 为真、blind 和 cold_start 为假。经验库只授权环境精确匹配且可分享的历史例子。提供代码还需 allow_code=true、profile、current 和有效期限。current 为读取时的 revision_id、build_id、workload_sha256。服务把它和已验证的当前源码、构建核对。任务内每个连接独立匹配，重新匹配、重启、撤回、换版或超时后不能沿用旧授权。
+
+1. `skills_read.data.candidate` 可省略。若提供，含公开 skill_id、version、before、after、source_ref、candidate_id、profile_sha256、target_sha256、edit_sha256、retest_required=true、adoption_allowed=false。后端保留原始 ID。三项指纹分别对 profile、current、{after,before} 作规范 JSON 的 SHA-256。单行改法供复测试用，服务不执行正文。
+2. 经 source_apply 从读取时的已验证构建修改后重新构建、验证，依次快检、计时、普通检查。两次检查应以 summary.passed 或 summary.correct 明确通过。调用 `recipe_feedback(request_id,skill_id,version,evidence_ids)`，证据按 [本轮计时 ID, 本轮普通检查 ID] 排序。重建、重新验证或重新计时后不得混入先前记录。
+3. 独立 `inspector.inspect(id)` 在原进程记录上额外提供私有 `experience` 字典，按 #37 的 evidence.py 返回未经改写的 trial 或 review。trial.reuse 含原始 skill_id、version 与 candidate_id，另需改后 revision_id 和 build_id、相同 workload_sha256、edit_sha256 和 share_code=false。review 含 mode=normal、timing_id、trial_sha256 和对改后三元组计算的 retested_sha256，以及独立判定所需字段。服务重新核实任务、尝试、快照、构建代次、时效和证据配对。缺记录不得用公开摘要填补。
+4. 经验库负责核验并判定，服务仅在核对通过后投影 `{submitted:true,candidate_id,adoption_allowed:true}`。这只允许进入独立比较。request_status 不返回缓存的采纳许可，重试原反馈会重新核验。普通记录提交不授予许可。未部署独立证据适配时，默认 CLI 无法给出许可。
+5. 在同时包含 #37 的独立副本运行 `python -B -m unittest discover -s tests -p 'test_optimizer_tools_retest.py' -v`。含真实经验库的双客户端用例需要 #37 的 tests/test_experience_replay.py，缺失时明确跳过。两种协议客户端使用临时合成输入和测试专用源码、构建、测量与独立记录替身，不证明真实负载或外部验收通过。
 
 ### 实机阻断与后续适配
 

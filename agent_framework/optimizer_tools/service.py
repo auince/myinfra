@@ -14,7 +14,7 @@ from agent_framework.schemas.contracts import canonical_digest
 from .config import load
 from .evaluation import Adapters, compare, measure
 from .journal import AdmissionCancelled, Journal
-from .knowledge import PREFIX, experience
+from .knowledge import PREFIX, Experience
 from .receipts import failure, project, success
 from .registry import TOOLS
 
@@ -63,9 +63,11 @@ class Service:
             self.missing["runtime"] = "Current source snapshot resolver not configured."
         options = self.config.get("experience")
         if "experience" in enabled and isinstance(options, dict):
+            self.experience = Experience(self)
             self._install("experience", "agent_framework.experience",
                           {**context, "experience": deepcopy(options),
-                           "resolve_evidence": self.journal.resolve_evidence})
+                           "allow_tools": list(self.config["allow_tools"]),
+                           "resolve_evidence": self.experience.resolve_evidence})
         else:
             self.missing["experience"] = "Experience backend not configured."
         for name in ("skills", "kernel", "measurement", "judge"):
@@ -96,7 +98,14 @@ class Service:
             return None
         if name in ("source_search", "source_diff") and self.reason("source_read"):
             return "Source read access required."
-        if name == "recipe_feedback" and self.reason("recipe_match"):
+        if kind == "experience":
+            options = self.config.get("experience") or {}
+            if isinstance(options, dict) and (options.get("blind") or options.get("cold_start")
+                                              or options.get("history") is False
+                                              or options.get("learning") is False
+                                              or options.get("purpose", "development") != "development"):
+                return "Historical experience disabled."
+        if name == "recipe_feedback" and (self.reason("recipe_match") or self.reason("skills_read")):
             return "Experience lookup access required."
         if kind in self.missing:
             return self.missing[kind]
@@ -113,7 +122,8 @@ class Service:
             return failure("unavailable", self.problem)
         token = _stop.set(stop)
         try:
-            read_only = name in TOOLS and not TOOLS[name].writes
+            # Match and read update a session grant. They must not race each other.
+            read_only = name in TOOLS and not TOOLS[name].writes and name not in ("recipe_match", "skills_read")
             with self.journal.session(read_only=read_only, stop=stop) as db:
                 return self._call(db, name, arguments)
         except (AdmissionCancelled, TimeoutError) as exc:
@@ -156,7 +166,11 @@ class Service:
                     return record(failure("not_found"))
                 if not row["result"]:
                     return record(failure("interrupted"))
-                return record(success(tool=row["tool"], receipt=json.loads(row["result"])), "recovered", key)
+                receipt = json.loads(row["result"])
+                if receipt.get("data", {}).get("adoption_allowed") is True:
+                    # An audit record cannot authorize use. Recheck the original intent.
+                    return record(failure("unavailable"), key=key)
+                return record(success(tool=row["tool"], receipt=receipt), "recovered", key)
             if name == "check_run":
                 args = {"mode": "normal", **args}
             scope = self.journal.experience_scope if spec.backend == "experience" else None
@@ -166,7 +180,16 @@ class Service:
                     return record(failure("conflict"), key=key)
                 if not row["result"]:
                     return record(failure("interrupted"), key=key)
-                return record(json.loads(row["result"]), "replayed", key)
+                receipt = json.loads(row["result"])
+                if name == "recipe_feedback" and receipt.get("data", {}).get("adoption_allowed") is True:
+                    # The library revalidates grants and evidence on an idempotent replay.
+                    try:
+                        current = self.experience.call(db, name, args)
+                    except Exception:
+                        return record(failure("invalid_evidence"), key=key)
+                    if current != receipt:
+                        return record(failure("invalid_evidence"), key=key)
+                return record(receipt, "replayed", key)
             if db.execute("SELECT 1 FROM requests WHERE result IS NULL").fetchone():
                 return record(failure("interrupted"), key=key)
             self.journal.claim(db, name, key, intent, scope)
@@ -241,11 +264,11 @@ class Service:
             if args["skill_id"].startswith(PREFIX):
                 if self.reason("recipe_match"):
                     return failure("unavailable")
-                return experience(db, self.journal, self.backends["experience"], name, args)
+                return self.experience.call(db, name, args)
             if "skills" in self.missing:
                 return failure("unavailable", self.missing["skills"])
         if spec.backend == "experience":
-            return experience(db, self.journal, self.backends["experience"], name, args)
+            return self.experience.call(db, name, args)
         if not spec.writes:
             return self._invoke(name, args)
 
@@ -256,6 +279,12 @@ class Service:
             return failure("cancelled")
         if name in ("source_apply", "source_rollback", "env_build"):
             with db:
+                # Bind the edit to the actual verified target, before retiring it.
+                if name != "env_build":
+                    db.execute("DELETE FROM changed")
+                if name == "source_apply":
+                    db.execute("INSERT INTO changed SELECT generation, NULL FROM build "
+                               "WHERE proof IS NOT NULL AND snapshot=?", (canonical_digest(snapshot),))
                 db.execute("DELETE FROM build")
         if spec.backend == "source":
             result = self._invoke(name, args)
@@ -263,6 +292,9 @@ class Service:
                 result["data"]["repos"].sort(key=lambda r: r["repo_id"])
                 if result["data"] != self._snapshot() or result["data"]["revision_id"] == snapshot["revision_id"]:
                     return failure("backend_error")
+                if name == "source_apply":
+                    with db:
+                        db.execute("UPDATE changed SET snapshot=?", (canonical_digest(result["data"]),))
             return result
         build = db.execute("SELECT * FROM build").fetchone()
         if name != "env_build" and (not build or build["snapshot"] != canonical_digest(snapshot)

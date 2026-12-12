@@ -162,6 +162,8 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
 
         async with clients(self.path, FIXTURE_CLI) as (sdk, raw, _):
             await both("source_apply", **self.edit)
+            await both("skills_read", "not_found", **skill)
+            await both("recipe_match")
             await both("skills_read", **skill)
             await both("recipe_register", request_id="learn", lesson="fixture", evidence_ids=evidence)
             recovered = await both("request_status", request_id="decision")

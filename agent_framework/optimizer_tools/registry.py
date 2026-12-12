@@ -13,6 +13,7 @@ MESSAGES = {
     "stale_revision": "Refresh the current source snapshot.",
     "unverified_build": "Build and verify the current revision before measuring.",
     "invalid_evidence": "Trusted matching process or comparison evidence is missing.",
+    "rematch": "Match the current skill version again.",
     "not_found": "No matching record in this attempt.",
     "backend_error": "The backend failed or returned an invalid receipt.",
     "busy": "Attempt is busy. Retry the same request.",
@@ -79,6 +80,7 @@ class Tool:
     required: tuple[str, ...] = ()
     optional: tuple[str, ...] = ()
     operation: str | None = None
+    optional_outputs: tuple[str, ...] = ()
 
     @property
     def writes(self):
@@ -87,7 +89,7 @@ class Tool:
     @property
     def output_schema(self):
         data = {"type": "object", "required": list(self.outputs),
-                "properties": {k: OUTPUT_TYPES.get(k, ID) for k in self.outputs}}
+                "properties": {k: OUTPUT_TYPES.get(k, ID) for k in self.outputs + self.optional_outputs}}
         error = {"type": "object", "required": ["code", "message", "retryable"],
                  "properties": {"code": {"enum": list(MESSAGES)}, "message": {"type": "string"},
                                 "retryable": {"type": "boolean"}}}
@@ -136,7 +138,17 @@ class Tool:
         return True
 
 
+DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+FRAGMENT = {"type": "string", "pattern": r"^[ -~]{1,1024}$"}
+CANDIDATE = {
+    "skill_id": ID, "version": ID, "before": FRAGMENT, "after": FRAGMENT,
+    **{k: DIGEST for k in ("candidate_id", "profile_sha256", "target_sha256", "source_ref", "edit_sha256")},
+    "adoption_allowed": {"const": False}, "retest_required": {"const": True},
+}
 OUTPUT_TYPES = {
+    "candidate": {"type": "object", "properties": CANDIDATE, "required": list(CANDIDATE),
+                  "additionalProperties": False},
+    "adoption_allowed": {"type": "boolean"},
     **{k: {"type": "object"} for k in ("summary", "capabilities", "progress", "receipt")},
     **{k: {"type": "array"} for k in ("repos", "entries", "skills", "matches")},
     "revision_id": {"anyOf": [ID, {"type": "null"}]},
@@ -185,13 +197,15 @@ TOOLS = {
     "compare_runs": Tool("judge", "Compare original timing to a candidate with matching normal check.",
                          ("decision", "reason"), ("request_id", "baseline_id", "candidate_id")),
     "skills_list": Tool("skills", "List approved skill IDs and summaries on demand.", ("skills",)),
-    "skills_read": Tool("skills", "Read one approved skill card.", ("content",), ("skill_id",)),
+    "skills_read": Tool("skills", "Read a matched card. Optional edits require independent retesting.",
+                        ("content",), ("skill_id",), optional_outputs=("skill_id", "version", "candidate")),
     "recipe_match": Tool("experience", "Find authorized experience cards for this task.",
                          ("items",), (), ("query", "limit")),
     "recipe_register": Tool("experience", "Submit a short unverified candidate against local evidence.",
                             ("submitted",), ("request_id", "evidence_ids", "lesson")),
     "recipe_feedback": Tool("experience", "Record evidence for a matched skill version.",
-                            ("submitted",), ("request_id", "skill_id", "version", "evidence_ids")),
+                            ("submitted",), ("request_id", "skill_id", "version", "evidence_ids"),
+                            optional_outputs=("candidate_id", "feedback_id", "adoption_allowed")),
     "kernel_util_analyze": Tool("kernel", "Analyze registered profile evidence from this build.",
                                 ("summary",), ("request_id", "evidence_id")),
 }

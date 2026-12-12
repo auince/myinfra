@@ -125,14 +125,16 @@ class Recipes:
             return ok(skill_id=args["skill_id"], content="Historical fixture", version="v1", private=SECRET)
         for eid in args["evidence_ids"]:
             receipt = self.context["resolve_evidence"](eid)
-            if receipt["attempt_id"] != self.context["attempt_id"] or receipt["evidence_id"] != eid:
+            if receipt is not None and (receipt["attempt_id"] != self.context["attempt_id"]
+                                        or receipt["evidence_id"] != eid):
                 raise ValueError
         return ok(candidate_id="pending", private=SECRET)
 
 
-def fixture_service(path, fixture, *, source_factory=Source, runtime_factory=Runtime, adapters=None):
+def fixture_service(path, fixture, *, source_factory=Source, runtime_factory=Runtime, adapters=None,
+                    experience_factory=Recipes):
     factories = {"agent_framework.source_revisions": source_factory,
-                 "agent_framework.source_runtime": runtime_factory, "agent_framework.experience": Recipes}
+                 "agent_framework.source_runtime": runtime_factory, "agent_framework.experience": experience_factory}
 
     def module(name):
         return SimpleNamespace(create_backend=factories[name])
