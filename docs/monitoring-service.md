@@ -104,6 +104,18 @@ curl -fsS --get 'http://127.0.0.1:8765/api/v1/runs' \
 
 每个 SQLite 文件固定一种 `data_kind`，模拟、回放和 live 使用不同文件。所有响应标明 `schema_version="v0"`、`data_kind` 和 `acceptance_eligible=false`。回放裁剪设备标识、来源私有引用、任意嵌套扩展和未授权自由文本，不推定引擎。停服后可删除本节创建的临时副本及 SQLite 文件。
 
+## 任务发现
+
+`GET /api/v1/tasks` 同源、只读，默认合并现有可见运行的任务和已绑定公开树的任务。同一个公共任务 ID 只出现一次。树先于运行到达时可列出该任务，`run_count=0`、`latest_run=null`，原运行列表和运行总数仍只计已导入的真实运行。按返回的公共 `task_id` 查询单任务树。
+
+集合响应中每项含 `task_id`、`task_name`、`data_kind`、`has_tree`、`run_count`、`latest_run`、`updated_at`。名称缺失为 `null`。实际运行总数不受筛选影响，`latest_run` 为最新匹配运行摘要。更新时间来自该运行和公开树节点的时间，均缺失时为 `null`。
+
+沿用 `type`、`status`、`freshness`、`task_id`、`sort`、`limit` 和 `cursor`。现有运行搜索 `q` 另匹配公共任务 ID 或可见名称。运行属性筛选要求具备该属性的匹配运行。可传 `has_tree=true` 或 `has_tree=false`。相同更新时间按公共任务 ID 稳定排序，未知时间置末。分页在任务筛选和去重后进行，新导入的数据可通过刷新第一页看到。
+
+```sh
+curl -fsS 'http://127.0.0.1:8765/api/v1/tasks?has_tree=true&limit=50'
+```
+
 ## 优化树的只读视图
 
 `GET /api/v1/tasks/{task_id}/optimization-tree` 接受运行分组返回的公共任务 ID，无查询参数。已知任务没有树时返回 HTTP 200、`has_tree=false` 和 `tree=null`，未知任务返回 HTTP 404。旧运行列表、详情和事件接口保持原契约。前端可轮询同一地址，按 `(data_kind, task_id, tree.version, tree.tree_id)` 隔离，再比较 `tree.snapshot_cursor` 更新树状态。监控验证的运行链接也可能随之后导入的尝试而更新。

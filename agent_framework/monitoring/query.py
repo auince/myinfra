@@ -45,20 +45,19 @@ def cursor_payload(token, key):
     return schema.loads(raw)
 
 
-def list_runs(db, key, filters, sort, limit, cursor, now, as_of, task_id=None, group_by=None):
-    revision = store.latest_revision(db)
-    position = 0
-    scope = hashlib.sha256(schema.dumps([filters, sort, task_id, group_by]).encode()).hexdigest()
+def listing_window(key, cursor, dimensions, now, as_of, **versions):
+    scope = hashlib.sha256(schema.dumps(dimensions).encode()).hexdigest()
     if cursor:
         payload = cursor_payload(cursor, key)
         schema.require(payload["scope"] == scope, "cursor_filters_changed")
         if schema.seconds_between(now, payload["created"]) > LIST_CURSOR_SECONDS:
             raise schema.MonitorError("cursor_expired", 410)
-        revision, position, as_of = payload["revision"], payload["position"], payload["as_of"]
-    else:
-        payload = {"revision": revision, "as_of": as_of, "created": now, "scope": scope}
+        return payload
+    return dict(versions, as_of=as_of, created=now, scope=scope)
 
-    items = select_runs(store.run_snapshot(db, revision), filters, sort, as_of, task_id, group_by)
+
+def listing_page(key, payload, items, limit):
+    position = payload.get("position", 0)
     end = position + limit
     next_cursor = None
     if end < len(items):
@@ -69,25 +68,46 @@ def list_runs(db, key, filters, sort, limit, cursor, now, as_of, task_id=None, g
     return {"items": items[position:end], "next_cursor": next_cursor}
 
 
-def select_runs(snapshots, filters, sort, as_of, task_id=None, group_by=None):
-    items, counts = [], {}
-    search = filters.get("q")
+def list_runs(db, key, filters, sort, limit, cursor, now, as_of, task_id=None, group_by=None):
+    payload = listing_window(key, cursor, [filters, sort, task_id, group_by], now, as_of,
+                             revision=store.latest_revision(db))
+    items = select_runs(store.run_snapshot(db, payload["revision"]), filters, sort, payload["as_of"],
+                        task_id, group_by)
+    return listing_page(key, payload, items, limit)
+
+
+def visible_runs(snapshots, as_of):
     for data in snapshots:
         body = public_summary(data["summary"], data["state"], data["sealed"], as_of, data.get("result_summary"))
-        group = body.setdefault("task_id", f"~run.{body['run_id']}")
+        body.setdefault("task_id", f"~run.{body['run_id']}")
         body.setdefault("source_task_id", None)
+        yield body
+
+
+def text_matches(search, *values):
+    return any(search in (value or "").casefold() for value in values)
+
+
+def matches_run(body, filters):
+    search = filters.get("q")
+    return (not search or text_matches(search, body.get("run_id"), body.get("model"))) and all(
+        body.get(field) == value for field, value in filters.items() if field != "q"
+    )
+
+
+def run_order(body):
+    return schema.time_key(body["updated_at"]), body["run_id"]
+
+
+def select_runs(snapshots, filters, sort, as_of, task_id=None, group_by=None):
+    items, counts = [], {}
+    for body in visible_runs(snapshots, as_of):
+        group = body["task_id"]
         counts[group] = counts.get(group, 0) + 1
-        if task_id is not None and task_id != group:
-            continue
-        if search and not any(search in (body[field] or "").casefold() for field in ("run_id", "model")):
-            continue
-        if all(body[field] == value for field, value in filters.items() if field != "q"):
+        if (task_id is None or task_id == group) and matches_run(body, filters):
             items.append(body)
 
-    def updated(body):
-        return schema.time_key(body["updated_at"]), body["run_id"]
-
-    items.sort(key=updated, reverse=True)
+    items.sort(key=run_order, reverse=True)
     if group_by == "task":
         representatives = {}
         for body in items:
@@ -96,6 +116,53 @@ def select_runs(snapshots, filters, sort, as_of, task_id=None, group_by=None):
         items = [dict(body, run_count=counts[body["task_id"]]) for body in representatives.values()]
     if sort == "updated_at":
         items.reverse()
+    return items
+
+
+def list_tasks(db, meta, filters, sort, limit, cursor, now, as_of, task_id=None, has_tree=None):
+    data_kind = meta["data_kind"]
+    key = meta["cursor_key"]
+    payload = listing_window(key, cursor, ["tasks", data_kind, filters, sort, task_id, has_tree], now, as_of,
+                             revision=store.latest_revision(db), tree_revision=store.latest_tree_revision(db))
+    snapshots = store.run_snapshot(db, payload["revision"])
+    times = store.tree_times(db, payload["tree_revision"])
+    items = select_tasks(visible_runs(snapshots, payload["as_of"]), times, data_kind, filters, sort, task_id, has_tree)
+    return listing_page(key, payload, items, limit)
+
+
+def select_tasks(runs, tree_times, data_kind, filters, sort, task_id, has_tree):
+    groups = {}
+    for run in runs:
+        groups.setdefault(run["task_id"], []).append(run)
+
+    items = []
+    search = filters.get("q")
+    for group in groups.keys() | tree_times.keys():
+        if task_id is not None and task_id != group:
+            continue
+        has_snapshot = group in tree_times
+        if has_tree is not None and has_tree != has_snapshot:
+            continue
+        candidates = sorted(groups.get(group, ()), key=run_order, reverse=True)
+        name = next((row["task_name"] for row in candidates if row.get("task_name") is not None), None)
+        run_filters = filters
+        if search and text_matches(search, group, name):
+            run_filters = {field: value for field, value in filters.items() if field != "q"}
+        latest = next((row for row in candidates if matches_run(row, run_filters)), None)
+        if latest is None and run_filters:
+            continue
+        summary = None
+        if latest is not None:
+            summary = {field: value for field, value in latest.items() if field != "source_task_id"}
+        updated = max((tree_times.get(group), latest["updated_at"] if latest else None), key=schema.time_key)
+        items.append({
+            "task_id": group, "task_name": name, "data_kind": data_kind, "has_tree": has_snapshot,
+            "run_count": len(candidates), "latest_run": summary, "updated_at": updated,
+        })
+
+    items.sort(key=lambda item: (schema.time_key(item["updated_at"]), item["task_id"]),
+               reverse=sort == "-updated_at")
+    items.sort(key=lambda item: item["updated_at"] is None)
     return items
 
 

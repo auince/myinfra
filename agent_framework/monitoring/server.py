@@ -42,9 +42,11 @@ def query_integer(args, name, default, minimum, maximum):
 
 
 def response_body(db, meta, route, query, now, as_of):
-    if route == ["runs"]:
+    if route in (["runs"], ["tasks"]):
+        is_tasks = route == ["tasks"]
+        extra = "has_tree" if is_tasks else "group_by"
         args = parameters(query, {"q", "type", "status", "freshness", "sort", "cursor", "limit",
-                                  "group_by", "task_id"})
+                                  "task_id", extra})
         filters = {}
         for field, allowed in (("type", schema.TYPES), ("status", schema.STATUSES),
                                ("freshness", schema.FRESHNESS)):
@@ -57,8 +59,12 @@ def response_body(db, meta, route, query, now, as_of):
         limit = query_integer(args, "limit", 50, 1, 200)
         cursor = args.get("cursor")
         schema.require(cursor is None or len(cursor) <= 4096, "invalid_cursor")
-        group = schema.optional(args.get("group_by"), lambda value: schema.choice(value, {"task"}))
         task = schema.optional(args.get("task_id"), schema.task_handle)
+        if is_tasks:
+            has_tree = schema.optional(args.get("has_tree"),
+                                       lambda value: schema.choice(value, {"true", "false"}) == "true")
+            return read_model.list_tasks(db, meta, filters, sort, limit, cursor, now, as_of, task, has_tree)
+        group = schema.optional(args.get("group_by"), lambda value: schema.choice(value, {"task"}))
         return read_model.list_runs(db, meta["cursor_key"], filters, sort, limit, cursor, now, as_of, task, group)
     if len(route) == 2 and route[0] == "runs":
         args = parameters(query, {"attempt_id"})

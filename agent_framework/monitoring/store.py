@@ -4,6 +4,7 @@ import hashlib
 import secrets
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import schema
@@ -65,6 +66,12 @@ CREATE TABLE IF NOT EXISTS monitor_trees (
     snapshot_cursor INTEGER NOT NULL,
     payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_tree_versions (
+    revision INTEGER NOT NULL,
+    task_id TEXT NOT NULL,
+    updated_at TEXT,
+    PRIMARY KEY (task_id, revision)
+);
 CREATE TABLE IF NOT EXISTS run_versions (
     revision INTEGER PRIMARY KEY,
     run_id TEXT NOT NULL,
@@ -93,6 +100,11 @@ def database(path, write_kind=None):
             for statement in DDL.split(";"):
                 if statement.strip():
                     connection.execute(statement)
+            if "task_tree_versions" not in names and "monitor_trees" in names:
+                # Revision zero is the view read-only clients saw before the upgrade.
+                connection.executemany(
+                    "INSERT INTO task_tree_versions VALUES (0,?,?)", legacy_tree_times(connection)
+                )
             connection.execute(
                 "INSERT OR IGNORE INTO monitor_meta VALUES (1, ?, ?)",
                 (write_kind, secrets.token_bytes(32)),
@@ -151,9 +163,14 @@ def qualified_task_id(db, raw_task_id, origin):
     return f"~source.{namespace}.{raw_task_id}"
 
 
+def has_table(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
 def tree_row(db, task_id):
-    table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_trees'").fetchone()
-    return db.execute("SELECT * FROM monitor_trees WHERE task_id=?", (task_id,)).fetchone() if table else None
+    if has_table(db, "monitor_trees"):
+        return db.execute("SELECT * FROM monitor_trees WHERE task_id=?", (task_id,)).fetchone()
+    return None
 
 
 def monitor_task(db, task_id):
@@ -188,7 +205,51 @@ def save_tree_snapshot(db, task_id, origin, source_task_id, body):
            ON CONFLICT(task_id) DO UPDATE SET snapshot_cursor=excluded.snapshot_cursor,payload=excluded.payload""",
         (task_id, origin, source_task_id, body["tree_id"], body["snapshot_cursor"], payload),
     )
+    updated_at = tree_time(body)
+    if existing is None or tree_time(schema.loads(existing["payload"])) != updated_at:
+        db.execute(
+            "INSERT INTO task_tree_versions VALUES (?,?,?)",
+            (latest_tree_revision(db) + 1, task_id, updated_at),
+        )
     return True
+
+
+def tree_time(body):
+    times = []
+    for node in body["nodes"]:
+        for field in ("updated_at", "created_at"):
+            value = node.get(field)
+            if value is not None:
+                try:
+                    times.append(datetime.fromtimestamp(value, tz=timezone.utc))
+                except (OverflowError, OSError, ValueError):
+                    continue
+                break
+    return max(times).isoformat().replace("+00:00", "Z") if times else None
+
+
+def legacy_tree_times(db):
+    if has_table(db, "monitor_trees"):
+        for row in db.execute("SELECT task_id,payload FROM monitor_trees"):
+            yield row["task_id"], tree_time(schema.loads(row["payload"]))
+
+
+def latest_tree_revision(db):
+    if has_table(db, "task_tree_versions"):
+        return db.execute("SELECT COALESCE(MAX(revision),0) FROM task_tree_versions").fetchone()[0]
+    return 0
+
+
+def tree_times(db, revision):
+    if not has_table(db, "task_tree_versions"):
+        return dict(legacy_tree_times(db))
+    return dict(db.execute(
+        """SELECT t.task_id,t.updated_at FROM task_tree_versions t JOIN (
+               SELECT task_id,MAX(revision) AS revision FROM task_tree_versions
+               WHERE revision<=? GROUP BY task_id
+           ) snapshot ON t.task_id=snapshot.task_id AND t.revision=snapshot.revision""",
+        (revision,),
+    ))
 
 
 def tree_snapshot(db, task_id):
