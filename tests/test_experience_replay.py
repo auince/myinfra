@@ -46,16 +46,19 @@ def context(root, name="A", project="project"):
 
 
 def evidence(ctx, records, key, method="group", *, reuse=None, correct=True,
-             baseline=100, candidate=50, workload="fixture", simulated=False):
+             baseline=100, candidate=50, workload="fixture", simulated=False, edit=None):
     common = {k: ctx[k] for k in ("task_id", "run_id", "attempt_id")}
     common.update(authorized=True, simulated=simulated, observed_at=time.time(),
                   expires_at=time.time() + 3600)
     trial = dict(common, kind="trial", evidence_id=key, attempted=True, reuse=reuse,
                  profile_sha256=canonical_digest(ctx["experience"]["profile"]),
                  workload_sha256=canonical_digest({"input": workload}),
-                 revision_id="revision-" + key, build_id="build-" + key,
+                 revision_id=ctx["task_id"] + "-revision-" + key,
+                 build_id=ctx["task_id"] + "-build-" + key,
                  baseline_run_id="original-" + key, candidate_run_id="candidate-" + key,
                  method=method, baseline_ns=baseline, candidate_ns=candidate)
+    if edit:
+        trial.update(edit_sha256=edit, share_code=reuse is None)
     review = dict(common, kind="review", evidence_id=key + "-check", independent=True,
                   trial_sha256=canonical_digest(trial), comparable=True, correct=correct,
                   decision="keep" if correct and candidate < baseline else "revert")
@@ -84,7 +87,7 @@ def _measure(function, values):
     return result, sorted(samples)[1]
 
 
-def _trial(ctx, records, method, values, reuse=None, inject=False):
+def _trial(ctx, records, method, values, reuse=None, inject=False, edit=None):
     # The independent oracle sorts and groups. Neither implementation is used
     # as its own correctness check. Only the candidate computation is timed.
     oracle = {k: len(list(group)) for k, group in itertools.groupby(sorted(values))}
@@ -93,16 +96,18 @@ def _trial(ctx, records, method, values, reuse=None, inject=False):
         raise AssertionError("bad baseline")
     if method == "group":
         def candidate(xs):
-            return dict(Counter(xs[1:] if inject else xs))
+            return dict(Counter(xs))
     elif method == "deduplicate":
         def candidate(xs):
             return dict.fromkeys(xs, 1)
     else:
         raise AssertionError(method)
     output, elapsed = _measure(candidate, values)
+    if inject:
+        output[values[0]] -= 1
     correct = output == oracle
     ids = evidence(ctx, records, "observed-" + method, method, reuse=reuse, correct=correct,
-                   baseline=base_ns, candidate=elapsed, workload=values)
+                   baseline=base_ns, candidate=elapsed, workload=values, edit=edit)
     return ids, {"method": method, "correct": correct, "baseline_ns": base_ns,
                  "candidate_ns": elapsed, "qualified": correct and elapsed < base_ns}
 

@@ -120,7 +120,13 @@ def resolve(context, ids, profile_hash, reuse=None, after=0.0):
         require(isinstance(item, dict) and item.get("evidence_id") == key)
         kind = item.get("kind")
         require(kind in ("trial", "review") and kind not in records)
-        require(item.keys() == (_TRIAL if kind == "trial" else _REVIEW))
+        if kind == "trial":
+            require(item.keys() in (_TRIAL, _TRIAL | {"edit_sha256", "share_code"}))
+            if "edit_sha256" in item:
+                validate_sha256(item["edit_sha256"])
+                require(type(item["share_code"]) is bool)
+        else:
+            require(item.keys() == _REVIEW)
         require(all(item[k] == context[k] for k in ("task_id", "run_id", "attempt_id")))
         require(item["authorized"] is True and type(item["simulated"]) is bool)
         require(number(item["observed_at"]) and number(item["expires_at"])
@@ -152,6 +158,12 @@ def resolve(context, ids, profile_hash, reuse=None, after=0.0):
     )}
     facts.update(baseline_ns=trial["baseline_ns"], candidate_ns=trial["candidate_ns"],
                  trial_digest=canonical_digest(trial), simulated=trial["simulated"])
+    if "edit_sha256" in trial:
+        facts.update(share_code=trial["share_code"], edit_sha256=trial["edit_sha256"],
+                     target_sha256=canonical_digest({k: trial[k] for k in
+                                                     ("revision_id", "build_id", "workload_sha256")}))
+    if reuse:
+        facts["reuse"] = reuse
     if review:
         facts.update(review_digest=canonical_digest(review), correct=review["correct"],
                      independent=review["independent"], comparable=review["comparable"],

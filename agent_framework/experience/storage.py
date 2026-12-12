@@ -9,6 +9,7 @@ import time
 
 from agent_framework.schemas import canonical_digest
 
+from .candidate import target
 from .evidence import OPERATIONS, conditions, identifier, number, require
 
 
@@ -22,6 +23,7 @@ class Binding:
     policy: str
     methods: frozenset
     ttl: float
+    target: str | None
 
 
 def _directory(value):
@@ -76,7 +78,7 @@ def authorize(context, tool=None):
     policy = canonical_digest({"revision": cfg["policy_revision"], "allowed": sorted(allowed),
                                "expires_at": cfg["expires_at"], "curate": cfg.get("curate", False)})
     return Binding(project, state, canonical_digest(ids), group, fingerprint,
-                   policy, frozenset(methods), ttl)
+                   policy, frozenset(methods), ttl, target(cfg))
 
 
 _SCHEMA = (

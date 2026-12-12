@@ -7,7 +7,7 @@ import time
 
 from agent_framework.schemas import canonical_digest
 
-from . import library
+from . import candidate, library
 from .evidence import Refused, identifier, require, resolve, validate_draft
 from .storage import authorize, transaction
 
@@ -18,6 +18,7 @@ class _Grant:
     epoch: int
     deadline: float
     viewed_at: float = 0.0
+    candidate_id: str | None = None
 
 
 def _error(code):
@@ -114,27 +115,43 @@ class _Backend:
                 grant.viewed_at = time.time()
             library.event(db, binding, skill, row["version"], "viewed", source=row["source"])
             self._authorized_row(db, skill)
-            return {"skill_id": skill, "version": grant.version, "content": content}
+            data = {"skill_id": skill, "version": grant.version, "content": content}
+            edit = candidate.offer(db, row, binding, self._context["experience"]["profile"])
+            if edit:
+                grant.candidate_id = edit["candidate_id"]
+                data["candidate"] = edit
+            return data
 
         request = canonical_digest({"request_id": args["request_id"]})
         intent = canonical_digest({"tool": tool, "args": {**args, "evidence_ids": sorted(args["evidence_ids"])},
-                                   "profile": binding.profile, "group": binding.group,
+                                   "profile": binding.profile, "group": binding.group, "target": binding.target,
                                    "methods": sorted(binding.methods), "policy": binding.policy})
         previous = db.execute("SELECT * FROM private.receipts WHERE actor=? AND request_hash=?",
                               (binding.actor, request)).fetchone()
         if previous:
             require(intent == previous["intent"], "conflict")
-            return json.loads(previous["result"])
+            receipt = json.loads(previous["result"])
+            if not receipt.get("adoption_allowed"):
+                return receipt
 
         if tool == "recipe_feedback":
             skill = args["skill_id"]
             row, grant = self._authorized_row(db, skill)
             require(grant.viewed_at and grant.version == args["version"], "rematch")
             reuse = {"skill_id": skill, "version": grant.version}
-            obs = resolve(self._context, args["evidence_ids"], binding.profile, reuse, grant.viewed_at)
+            if grant.candidate_id:
+                reuse["candidate_id"] = grant.candidate_id
+            obs = resolve(self._context, args["evidence_ids"], binding.profile, reuse,
+                          0 if previous else grant.viewed_at)
             require(row["method"] == obs.method)
             self._authorized_row(db, skill)
+            adopt = bool(grant.candidate_id and candidate.check_retest(obs, binding))
+            if previous:
+                require(adopt and receipt["source_ref"] == obs.source)
+                return receipt
             result = library.record(db, binding, obs, feedback=True)
+            if grant.candidate_id:
+                result.update(candidate_id=grant.candidate_id, adoption_allowed=adopt)
         else:
             obs = resolve(self._context, args["evidence_ids"], binding.profile)
             draft = canonical_digest({"draft": args["lesson"]})
