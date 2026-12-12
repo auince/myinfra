@@ -10,7 +10,7 @@ import time
 
 from agent_framework.schemas import canonical_digest
 
-from .candidate import target
+from .candidate import ApprovedEdit, approved_edits, target
 from .evidence import OPERATIONS, conditions, identifier, number, require
 
 
@@ -25,6 +25,7 @@ class Binding:
     methods: frozenset
     ttl: float
     target: str | None
+    edits: tuple[ApprovedEdit, ...]
 
 
 def _directory(value):
@@ -80,9 +81,9 @@ def authorize(context, tool=None):
     require(all(package != p and package not in p.parents for p in (project, state)))
     policy = canonical_digest({"revision": cfg["policy_revision"], "allowed": sorted(allowed),
                                "expires_at": cfg["expires_at"], "curate": cfg.get("curate", False)})
+    edits = approved_edits(cfg, fingerprint) if "recipe_feedback" in allowed else ()
     return Binding(project, state, canonical_digest(ids), group, fingerprint,
-                   policy, frozenset(methods), ttl,
-                   target(cfg) if "recipe_feedback" in allowed else None)
+                   policy, frozenset(methods), ttl, target(cfg) if edits else None, edits)
 
 
 _SCHEMA = (

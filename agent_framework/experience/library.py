@@ -66,8 +66,10 @@ def render(row, environment):
     method = row["method"]
     require(re.fullmatch("[0-9a-f]{64}", row["source"]))
     require(type(row["version"]) is int)
-    details = ""
-    if environment:
+    if "software_sha256" in environment:
+        details = (f"输入形状 {environment['shape']}。框架与依赖指纹 "
+                   f"{environment['software_sha256']}。")
+    else:
         details = (f"计数任务，目标为降低计算耗时。单 CPU，toy@1、stdlib-v1、整数输入，"
                    f"形状 {environment['shape']}，热缓存。先确认相同数据被反复扫描。")
     return f"""---

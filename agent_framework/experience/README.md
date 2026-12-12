@@ -10,6 +10,7 @@
 
 ```sh
 python3.11 -B -m unittest discover -s tests -p 'test_experience*.py' -v
+python3.11 -B -m unittest discover -s tests -p test_experience_selection.py -v
 PYTHONPATH=. python3.11 -B tests/test_experience_replay.py --demo
 python3.11 -B -m unittest discover -s tests -v
 python3.11 -B -c 'from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))'
@@ -113,13 +114,38 @@ ID 使用短 ASCII 标识。每次提交一个实际尝试 ID，可再给一条�
 
 ## 具体改法与复测
 
-普通摘要默认不带代码。唯一可展示的改法为已审定的合成计数表达式。
+普通摘要默认不带代码。具体改法由受信配置中的操作序列生成，只用于隔离演练。
 来源 trial 需包含 `share_code=True` 和对应 `edit_sha256`，由独立复核覆盖。
 接收方须有明确的 `allow_code=True`、`purpose="development"` 及受信
 `current={"revision_id": ..., "build_id": ..., "workload_sha256": ...}`。
 这些字段都在 `experience` 配置内。条件、软件版本、方法版本和来源须全部匹配。
 候选包含变更前后的表达式、脱敏环境、来源摘要和绑定本次身份与目标的 `candidate_id`。
 `skills_read` 的候选总是 `adoption_allowed=False`。服务不得直接应用候选。
+
+受信服务通过 `experience.approved_edits` 提供已审定的表示。下例适用于非空整数序列求最小值。
+配置中的 `methods` 须包含 `select`，`profile` 是当前任务的完整条件，包含软件版本。
+
+```python
+experience["approved_edits"] = [{
+    "profile_sha256": canonical_digest(experience["profile"]),
+    "method": "select",
+    "before": ["sort", "first"],
+    "after": ["min"],
+}]
+```
+
+每侧从固定输入符号 `xs` 开始，按顺序组合 1 到 4 个操作。可用操作为 `sort`、
+`first`、`last`、`min`、`max`、`sum`、`length`、`unique`、`list`、`tuple`。
+原计数例的 `scan_counts` 和 `group_counts` 各自只能单独用。为兼容原演练，省略列表时
+只保留旧计数条件下的原授权方式。显式空列表撤销所有改法，包含旧例。
+操作、输入名和语法均来自模块内固定词表。服务不能通过此字段传入源代码、字面值、文件、
+命令或任意函数名。模块只生成文本，从不执行这些表达式。
+
+示例生成 `sorted(xs)[0]` 和 `min(xs)`。只有方法、完整条件及生成的改法摘要与已获授权的
+独立历史证据一致时，才会展示这一对表达式。新环境的私有软件标签仅展示指纹。
+另一个同样在列表中的改法也不能替代本轮已读改法。
+`test_experience_selection.py` 用不同输入和分离的尝试记录，实际计时预置函数，用独立遍历核对结果。
+注入错误输出会冻结原推荐。通过仅表示可以提交下一步独立比较。
 
 在本轮应用前重新匹配并读取。授权期间 `current` 固定为读卡时的目标，目标变化须重建授权。
 `target_sha256` 是该字典的标准摘要，`edit_sha256` 是 `{"after": ..., "before": ...}` 的标准摘要。

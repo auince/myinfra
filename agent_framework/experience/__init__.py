@@ -20,6 +20,7 @@ class _Grant:
     deadline: float
     viewed_at: float = 0.0
     candidate_id: str | None = None
+    edit_sha256: str | None = None
 
 
 def _error(code):
@@ -122,6 +123,7 @@ class _Backend:
             edit = candidate.offer(db, row, binding, profile)
             if edit:
                 grant.candidate_id = edit["candidate_id"]
+                grant.edit_sha256 = edit["edit_sha256"]
                 data["candidate"] = edit
             return data
 
@@ -149,7 +151,8 @@ class _Backend:
             require(row["method"] == obs.method)
             self._authorized_row(db, skill)
             adopt = bool(grant.candidate_id and
-                         candidate.check_retest(obs, self._context["experience"]["current"]))
+                         candidate.check_retest(obs, self._context["experience"]["current"],
+                                                grant.edit_sha256))
             if previous:
                 require(adopt and receipt["source_ref"] == obs.source)
                 return receipt

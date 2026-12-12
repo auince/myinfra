@@ -15,6 +15,7 @@ OPERATIONS = {
     "deduplicate": "合并重复项后只处理唯一项",
     "reuse": "复用相同形状的临时存储",
     "batch": "合并相邻的小批次调用",
+    "select": "只选取所需元素，避免不必要的完整排序",
 }
 LABELS = {
     "supported": "演练对照支持，须在本任务复验",
