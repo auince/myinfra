@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import statistics
+import zlib
 import sys
 from typing import Any, Optional
 
@@ -56,6 +57,11 @@ class KernelEvent:
     cbid: Optional[int] = None
     graph_id: Optional[int] = None
     graph_node_id: Optional[int] = None
+    stream_position: int | None = None
+    grid: tuple[int, ...] | None = None
+    stage: str | None = None
+    module: str | None = None
+    op: str | None = None
 
 
 def _is_number(value: Any) -> bool:
@@ -67,46 +73,45 @@ def _to_int(value: Any) -> Optional[int]:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, float) and math.isfinite(value):
+    if isinstance(value, float) and value.is_integer():
         return int(value)
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        try:
-            return int(float(text))
-        except ValueError:
-            return None
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+        return int(value)
     return None
 
 
-def _parse_dim_product(value: Any) -> Optional[int]:
-    if value is None or isinstance(value, bool):
+def _grid(value: Any) -> tuple[int, ...] | None:
+    if isinstance(value, str):
+        value = re.split(r"[\s,xX*]+", value.strip())
+    if not isinstance(value, (list, tuple)):
+        value = [value]
+    dims = [_to_int(d) for d in value]
+    if not 1 <= len(dims) <= 3 or any(d is None or d <= 0 for d in dims):
         return None
-    if isinstance(value, (int, float)):
-        return int(value) if math.isfinite(value) else None
-    if isinstance(value, (list, tuple)):
-        if not value:
-            return None
-        prod = 1
-        for item in value:
-            num = _to_int(item)
-            if num is None:
-                return None
-            prod *= num
-        return prod
-    if isinstance(value, str):
-        parts = [p for p in re.split(r"[\s,xX*]+", value.strip()) if p]
-        if not parts:
-            return None
-        prod = 1
-        for part in parts:
-            num = _to_int(part)
-            if num is None:
-                return None
-            prod *= num
-        return prod
-    return None
+    return tuple(dims + [1] * (3 - len(dims)))
+
+
+def _label(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _select_device(events, properties, device, missing_device):
+    seen = {e.device_id for e in events}
+    if device is None and len(seen) > 1:
+        raise TraceProblem("ambiguous_device")
+    if not seen:
+        raise TraceProblem("missing_device" if missing_device else "no_kernel_events")
+    if device is None:
+        device = next(iter(seen))
+    if device not in seen:
+        raise TraceProblem("device_not_found")
+    return [e for e in events if e.device_id == device], {
+        **properties.get(device, {}), "id": device, "excluded_missing_device": missing_device
+    }
+
+
+class TraceProblem(ValueError):
+    """Stable, path-free reason for an unusable diagnostic."""
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -163,11 +168,22 @@ def _load_kineto_trace(
         raise ValueError(f"Unsupported Kineto trace format in {path}")
 
     events: list[KernelEvent] = []
-    seen_devices: set[int] = set()
+    if not isinstance(raw_events, list) or not isinstance(device_props, list):
+        raise TraceProblem("malformed_trace")
+    missing_device = 0
+    # Only unambiguous external IDs can link asynchronous launches to CPU ops.
+    cpu_ops = {}
+    for ev in raw_events:
+        if not isinstance(ev, dict) or ev.get("cat") != "cpu_op" or ev.get("ph") != "X":
+            continue
+        args = ev.get("args") or {}
+        key = _to_int(args.get("External id"))
+        if key is not None and key > 0:
+            cpu_ops[key] = None if key in cpu_ops else {**args, "op": ev.get("name")}
 
     for ev in raw_events:
         if not isinstance(ev, dict):
-            continue
+            raise TraceProblem("malformed_trace")
         if ev.get("ph") != "X":
             continue
         cat = str(ev.get("cat") or "").strip().lower()
@@ -175,8 +191,9 @@ def _load_kineto_trace(
             continue
         ts = ev.get("ts")
         dur = ev.get("dur")
-        if not _is_number(ts) or not _is_number(dur) or float(dur) < 0.0:
-            continue
+        if (not _is_number(ts) or not _is_number(dur) or dur <= 0
+                or not math.isfinite(ts + dur) or ts + dur <= ts):
+            raise TraceProblem("invalid_kernel_interval")
 
         args = ev.get("args")
         if not isinstance(args, dict):
@@ -185,14 +202,15 @@ def _load_kineto_trace(
         ev_dev = _to_int(args.get("device"))
         if ev_dev is None:
             ev_dev = _to_int(args.get("deviceId"))
-        if ev_dev is not None:
-            seen_devices.add(ev_dev)
-            if device is not None and ev_dev != device:
-                continue
-
-        stream_val = args.get("stream")
-        if stream_val is None:
-            stream_val = ev.get("tid", 0)
+        elif "deviceId" in args and _to_int(args["deviceId"]) != ev_dev:
+            raise TraceProblem("ambiguous_device")
+        if ev_dev is None or ev_dev < 0:
+            missing_device += 1
+            continue
+        stream_val = args.get("stream", ev.get("tid"))
+        linked = cpu_ops.get(_to_int(args.get("External id"))) or {}
+        grid = _grid(args.get("grid"))
+        block = _grid(args.get("block"))
 
         regs = _to_int(args.get("registers per thread"))
         if regs is None:
@@ -228,10 +246,14 @@ def _load_kineto_trace(
                 start_us=start_us,
                 end_us=start_us + dur_us,
                 dur_us=dur_us,
-                stream=str(stream_val),
+                stream="" if stream_val is None else str(stream_val),
                 device_id=ev_dev,
-                blocks=_parse_dim_product(args.get("grid")),
-                threads_per_block=_parse_dim_product(args.get("block")),
+                grid=grid,
+                blocks=math.prod(grid) if grid else None,
+                threads_per_block=math.prod(block) if block else None,
+                stage=_label(args.get("stage", linked.get("stage"))),
+                module=_label(args.get("module", linked.get("module"))),
+                op=_label(args.get("op", linked.get("op"))),
                 regs_per_thread=regs,
                 shared_mem_bytes=smem,
                 queued=_to_int(args.get("queued")),
@@ -248,23 +270,11 @@ def _load_kineto_trace(
         pid = _to_int(prop.get("id"))
         props_by_id[idx if pid is None else pid] = prop
 
-    target_device = device
-    if target_device is None:
-        if seen_devices:
-            target_device = min(seen_devices)
-        elif props_by_id:
-            target_device = next(iter(props_by_id))
-
-    if target_device is not None and len(seen_devices) > 1:
-        events = [ev for ev in events if ev.device_id is None or ev.device_id == target_device]
-
-    selected_prop = props_by_id.get(target_device, {}) if target_device is not None else {}
-    device_meta = {
-        "id": target_device,
-        "name": selected_prop.get("name"),
-        "sm_count": _to_int(selected_prop.get("multiProcessorCount")),
+    properties = {
+        key: {"name": _label(prop.get("name")), "sm_count": _to_int(prop.get("multiProcessorCount"))}
+        for key, prop in props_by_id.items()
     }
-    return events, device_meta
+    return _select_device(events, properties, device, missing_device)
 
 
 def _sqlite_table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -280,13 +290,10 @@ def _sqlite_columns(conn: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _load_nsys_sqlite(path: Path, *, device: Optional[int]) -> tuple[list[KernelEvent], dict[str, Any]]:
-    resolved = path.resolve()
+    # Only standalone, completed exports. Never create a DB, journal or WAL sidecars.
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
-        conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
-    except sqlite3.OperationalError:
-        conn = sqlite3.connect(str(resolved))
-
-    try:
+        conn.execute("PRAGMA trusted_schema=OFF")
         if not _sqlite_table_exists(conn, "CUPTI_ACTIVITY_KIND_KERNEL"):
             raise ValueError(f"Missing CUPTI_ACTIVITY_KIND_KERNEL table in {path}")
 
@@ -334,27 +341,24 @@ def _load_nsys_sqlite(path: Path, *, device: Optional[int]) -> tuple[list[Kernel
             "sharedMemoryExecuted",
             "graphId",
             "graphNodeId",
+            "stage",
+            "module",
+            "op",
+            "name",
         )
         for col in optional_cols:
             select_cols.append(f"k.{col}" if col in k_cols else f"NULL AS {col}")
-
-        where_clause = ""
-        params: tuple[Any, ...] = ()
-        if device is not None and "deviceId" in k_cols:
-            where_clause = "WHERE k.deviceId = ?"
-            params = (device,)
 
         query = (
             f"SELECT {', '.join(select_cols)} "
             f"FROM CUPTI_ACTIVITY_KIND_KERNEL k "
             f"{' '.join(joins)} "
-            f"{where_clause} "
             f"ORDER BY k.start ASC"
         )
 
         events: list[KernelEvent] = []
-        seen_devices: set[int] = set()
-        for row in conn.execute(query, params):
+        missing_device = 0
+        for row in conn.execute(query):
             (
                 start_ns,
                 end_ns,
@@ -375,19 +379,21 @@ def _load_nsys_sqlite(path: Path, *, device: Optional[int]) -> tuple[list[Kernel
                 exec_smem,
                 graph_id,
                 graph_node_id,
+                stage,
+                module,
+                op,
+                direct_name,
             ) = row
 
-            if start_ns is None or end_ns is None or end_ns < start_ns:
-                continue
-
+            if not _is_number(start_ns) or not _is_number(end_ns) or end_ns <= start_ns:
+                raise TraceProblem("invalid_kernel_interval")
             ev_dev = _to_int(dev_id)
-            if ev_dev is not None:
-                seen_devices.add(ev_dev)
-
-            name = demangled_name or short_name or mangled_name or "<unknown>"
-            blocks = None
-            if gx is not None:
-                blocks = int(gx) * int(1 if gy is None else gy) * int(1 if gz is None else gz)
+            if ev_dev is None or ev_dev < 0:
+                missing_device += 1
+                continue
+            name = demangled_name or short_name or mangled_name or direct_name or "<unknown>"
+            grid = _grid([gx, 1 if gy is None else gy, 1 if gz is None else gz])
+            blocks = math.prod(grid) if grid else None
 
             threads_per_block = None
             if bx is not None:
@@ -406,8 +412,12 @@ def _load_nsys_sqlite(path: Path, *, device: Optional[int]) -> tuple[list[Kernel
                     name=str(name),
                     start_us=start_us,
                     end_us=end_us,
-                    dur_us=end_us - start_us,
-                    stream=str(0 if stream_id is None else stream_id),
+                    dur_us=(end_ns - start_ns) / 1000.0,
+                    stream="" if stream_id is None else str(stream_id),
+                    grid=grid,
+                    stage=_label(stage),
+                    module=_label(module),
+                    op=_label(op),
                     device_id=ev_dev,
                     blocks=blocks,
                     threads_per_block=threads_per_block,
@@ -418,7 +428,6 @@ def _load_nsys_sqlite(path: Path, *, device: Optional[int]) -> tuple[list[Kernel
                 )
             )
 
-        target_device = device
         gpu_props: dict[int, dict[str, Any]] = {}
         if _sqlite_table_exists(conn, "TARGET_INFO_GPU"):
             t_cols = _sqlite_columns(conn, "TARGET_INFO_GPU")
@@ -432,22 +441,7 @@ def _load_nsys_sqlite(path: Path, *, device: Optional[int]) -> tuple[list[Kernel
                 key = idx if gid is None else int(gid)
                 gpu_props[key] = {"name": gname, "sm_count": _to_int(gsm)}
 
-        if target_device is None:
-            if seen_devices:
-                target_device = min(seen_devices)
-            elif gpu_props:
-                target_device = min(gpu_props)
-
-        if target_device is not None and len(seen_devices) > 1:
-            events = [ev for ev in events if ev.device_id is None or ev.device_id == target_device]
-
-        selected_gpu = gpu_props.get(target_device, {}) if target_device is not None else {}
-        device_meta = {
-            "id": target_device,
-            "name": selected_gpu.get("name"),
-            "sm_count": selected_gpu.get("sm_count"),
-        }
-        return events, device_meta
+        return _select_device(events, gpu_props, device, missing_device)
     finally:
         conn.close()
 
@@ -481,6 +475,9 @@ def load_bytes_model(path: Optional[str | Path]) -> list[dict[str, Any]]:
     for entry in raw:
         if not isinstance(entry, dict) or "match" not in entry or "bytes" not in entry:
             raise ValueError(f"Invalid bytes-model rule: {entry!r}")
+        if any(not _is_number(entry[k]) or entry[k] < 0 for k in ("bytes", "flops")
+               if entry.get(k) is not None):
+            raise TraceProblem("invalid_bytes_model")
         rules.append(
             {
                 "regex": re.compile(str(entry["match"])),
@@ -554,9 +551,10 @@ def mine_chains(
     if not events or min_chain < 1 or max_chain < min_chain:
         return [], 0.0
 
-    by_stream: dict[str, list[KernelEvent]] = {}
+    by_stream: dict[tuple[int | None, str], list[KernelEvent]] = {}
     for ev in events:
-        by_stream.setdefault(ev.stream, []).append(ev)
+        if ev.stream:
+            by_stream.setdefault((ev.device_id, ev.stream), []).append(ev)
 
     runs: list[list[KernelEvent]] = []
     for stream_events in by_stream.values():
@@ -568,7 +566,9 @@ def mine_chains(
                     runs.append(current)
                 current = []
                 continue
-            if current and (ev.start_us - current[-1].end_us) > chain_gap_us:
+            if current and (ev.start_us - current[-1].end_us > chain_gap_us
+                            or (ev.stream_position is not None
+                                and current[-1].stream_position != ev.stream_position - 1)):
                 if len(current) >= min_chain:
                     runs.append(current)
                 current = [ev]
@@ -675,37 +675,27 @@ def compute_plateau_veto(
     short_us: float,
     chains_time_pct: float,
 ) -> dict[str, Any]:
-    """Evaluate plateau-veto diagnostic against untried short/under-filled/chain time."""
-    if total_kernel_us <= 0.0:
-        return {
-            "vetoed": False,
-            "short_time_pct": 0.0,
-            "short_major_classes": 0,
-            "under_filled_time_pct": 0.0,
-            "top_chains_count": 0,
-            "top_chains_time_pct": 0.0,
-            "reasons": [],
-        }
+    """Report warnings only. Attempt history belongs to the caller."""
+    if total_kernel_us <= 0.0 or not kernel_classes:
+        raise TraceProblem("no_kernel_events")
 
-    short_time_us = sum(k["total_us"] for k in kernel_classes if "short" in k["flags"])
-    short_time_pct = round(100.0 * short_time_us / total_kernel_us, 2)
-    short_major_classes = sum(
-        1 for k in kernel_classes if "short" in k["flags"] and k["pct_total"] >= 1.0
-    )
+    def share(field):
+        return 100 * sum(k[field] for k in kernel_classes) / total_kernel_us
 
-    under_filled_us = sum(k["total_us"] for k in kernel_classes if "under-filled" in k["flags"])
-    under_filled_time_pct = round(100.0 * under_filled_us / total_kernel_us, 2)
-
+    short_time_pct = share("short_us")
+    short_major_classes = sum(100 * k["short_us"] >= total_kernel_us for k in kernel_classes)
+    unknown_pct = share("unknown_grid_us")
+    under_filled_time_pct = share("under_filled_us")
     top_chains_count = len(chains)
     reasons: list[str] = []
 
     if short_time_pct >= 10.0:
         reasons.append(
-            f"short kernels (median < {short_us:g} us) consume {short_time_pct:.1f}% (>= 10.0%) of kernel time"
+            f"short kernels (duration < {short_us:g} us) consume {short_time_pct:.1f}% (>= 10.0%) of kernel time"
         )
     elif short_major_classes >= 3:
         reasons.append(
-            f"{short_major_classes} major short kernel classes (median < {short_us:g} us, >= 1.0% each) remain untried"
+            f"{short_major_classes} major short kernel classes (duration < {short_us:g} us, >= 1.0% each) observed"
         )
 
     if under_filled_time_pct >= 15.0:
@@ -725,17 +715,38 @@ def compute_plateau_veto(
         )
 
     return {
-        "vetoed": bool(reasons),
-        "short_time_pct": short_time_pct,
+        "status": "vetoed" if reasons else "unverified",
+        "attempt_history": "unverified",
+        "vetoed": True if reasons else None,
+        "short_time_pct": round(short_time_pct, 2),
+        "unknown_coverage_time_pct": round(unknown_pct, 2),
         "short_major_classes": short_major_classes,
-        "under_filled_time_pct": under_filled_time_pct,
+        "under_filled_time_pct": round(under_filled_time_pct, 2) if unknown_pct < 100 else None,
         "top_chains_count": top_chains_count,
         "top_chains_time_pct": chains_time_pct,
-        "reasons": reasons,
+        "reasons": reasons or ["attempt_history_unverified"],
     }
 
 
-def analyze_trace(
+def _hierarchy(events: list[KernelEvent], top: int) -> dict:
+    """Aggregate kernel duration by explicit ancestry, retaining missing levels."""
+    totals = {}
+    missing = dict.fromkeys(("stage", "module", "op", "kernel"), 0)
+    for e in events:
+        key = e.stage, e.module, e.op, e.name if e.name != "<unknown>" else None
+        for layer, label in zip(missing, key):
+            if not label:
+                missing[layer] += 1
+        totals[key] = totals.get(key, 0.0) + e.dur_us
+    rows = sorted(totals.items(), key=lambda row: -row[1])
+    return {
+        "missing_calls": missing,
+        "paths": [{**dict(zip(missing, key)), "kernel_us": round(us, 3)}
+                  for key, us in rows[:top or None]],
+    }
+
+
+def _analyze(
     trace_path: str | Path,
     *,
     device: Optional[int] = None,
@@ -750,8 +761,23 @@ def analyze_trace(
     min_chain: int = 3,
     max_chain: int = 16,
     top: int = 40,
+    top_chains: int | None = None,
+    stream: str | int | None = None,
+    graph_id: int | None = None,
+    graph_node_id: int | None = None,
 ) -> dict[str, Any]:
     """Load, filter, aggregate, mine chains, and evaluate plateau veto for a GPU trace."""
+    if (any(v is not None and (not _is_number(v) or v < 0) for v in (start_ms, end_ms))
+            or (end_ms is not None and end_ms <= (start_ms or 0))):
+        raise TraceProblem("invalid_window")
+    if (any(v is not None and (type(v) is not int or v < 0)
+            for v in (device, graph_id, graph_node_id, top, top_chains))
+            or (sm_count is not None and (type(sm_count) is not int or sm_count < 1))
+            or any(not _is_number(v) or v <= 0 for v in (short_us, chain_kernel_us))
+            or not _is_number(chain_gap_us) or chain_gap_us < 0
+            or (peak_bw_gbs is not None and (not _is_number(peak_bw_gbs) or peak_bw_gbs <= 0))
+            or not 1 <= min_chain <= max_chain):
+        raise TraceProblem("invalid_options")
     events, device_meta, fmt = load_trace(trace_path, device=device)
     total_before_window = len(events)
 
@@ -770,16 +796,30 @@ def analyze_trace(
 
     trace_start_us = min((ev.start_us for ev in events), default=0.0)
     filtered: list[KernelEvent] = []
-    for ev in events:
+    positions = {}
+    for ev in sorted(events, key=lambda e: (e.start_us, e.end_us)):
+        # A node filter must not create new adjacency within a stream.
+        positions[ev.stream] = positions.get(ev.stream, 0) + 1
+        ev.stream_position = positions[ev.stream]
+        if stream is not None and ev.stream != str(stream):
+            continue
+        if graph_id is not None and ev.graph_id != graph_id:
+            continue
+        if graph_node_id is not None and ev.graph_node_id != graph_node_id:
+            continue
         rel_start_ms = (ev.start_us - trace_start_us) / 1000.0
         if start_ms is not None and rel_start_ms < start_ms:
             continue
-        if end_ms is not None and rel_start_ms > end_ms:
+        if end_ms is not None and rel_start_ms >= end_ms:
             continue
         filtered.append(ev)
 
+    if not filtered:
+        raise TraceProblem("no_events_in_selection")
     bytes_rules = load_bytes_model(bytes_model_path)
     total_kernel_us = sum(ev.dur_us for ev in filtered)
+    if not math.isfinite(total_kernel_us) or total_kernel_us <= 0:
+        raise TraceProblem("invalid_kernel_interval")
     gpu_busy_us = _compute_gpu_busy_us(filtered)
     wall_span_us = (
         max(ev.end_us for ev in filtered) - min(ev.start_us for ev in filtered)
@@ -787,13 +827,13 @@ def analyze_trace(
         else 0.0
     )
 
-    by_name: dict[str, list[KernelEvent]] = {}
+    by_class: dict[tuple[str, tuple | None], list[KernelEvent]] = {}
     graph_ids: set[int] = set()
     graph_nodes: set[tuple[Optional[int], Optional[int]]] = set()
     graph_kernel_calls = 0
 
     for ev in filtered:
-        by_name.setdefault(ev.name, []).append(ev)
+        by_class.setdefault((ev.name, ev.grid), []).append(ev)
         in_graph = (ev.graph_id is not None and ev.graph_id != 0) or (
             ev.graph_node_id is not None and ev.graph_node_id != 0
         )
@@ -801,28 +841,20 @@ def analyze_trace(
             graph_kernel_calls += 1
             if ev.graph_id is not None and ev.graph_id != 0:
                 graph_ids.add(ev.graph_id)
-            graph_nodes.add((ev.graph_id, ev.graph_node_id))
+            if ev.graph_node_id:
+                graph_nodes.add((ev.graph_id, ev.graph_node_id))
 
     all_classes: list[dict[str, Any]] = []
-    for name, group in by_name.items():
+    for (name, grid), group in by_class.items():
         durs = sorted(ev.dur_us for ev in group)
         class_total_us = sum(durs)
         pct_total = (100.0 * class_total_us / total_kernel_us) if total_kernel_us > 0 else 0.0
         median_us = float(statistics.median(durs))
         p90_us = _percentile(durs, 90.0)
 
-        blocks_vals = [ev.blocks for ev in group if ev.blocks is not None]
-        median_blocks: Optional[int | float] = (
-            statistics.median(blocks_vals) if blocks_vals else None
-        )
-        if isinstance(median_blocks, float) and median_blocks.is_integer():
-            median_blocks = int(median_blocks)
-
-        sm_coverage: Optional[float] = None
-        waves: Optional[int] = None
-        if median_blocks is not None and resolved_sm is not None and resolved_sm > 0:
-            sm_coverage = round(float(median_blocks) / float(resolved_sm), 4)
-            waves = int(math.ceil(float(median_blocks) / float(resolved_sm))) if median_blocks > 0 else 0
+        median_blocks = group[0].blocks
+        sm_coverage = median_blocks / resolved_sm if median_blocks and resolved_sm else None
+        waves = math.ceil(sm_coverage) if sm_coverage is not None else None
 
         regs_vals = [ev.regs_per_thread for ev in group if ev.regs_per_thread is not None]
         smem_vals = [ev.shared_mem_bytes for ev in group if ev.shared_mem_bytes is not None]
@@ -837,21 +869,21 @@ def analyze_trace(
         if sm_coverage is not None and 1.0 < sm_coverage < 1.5:
             flags.append("tail")
 
-        achieved_bw_gbs: Optional[float] = None
+        estimated_bw_gbs: Optional[float] = None
         bw_pct_peak: Optional[float] = None
-        achieved_tflops: Optional[float] = None
+        estimated_tflops: Optional[float] = None
         bytes_note: Optional[str] = None
         for rule in bytes_rules:
             if rule["regex"].search(name):
                 bytes_note = rule["note"]
                 if median_us > 0 and rule["bytes"] > 0:
-                    achieved_bw_gbs = round(rule["bytes"] / (median_us * 1000.0), 3)
+                    estimated_bw_gbs = round(rule["bytes"] / (median_us * 1000.0), 3)
                     if resolved_bw and resolved_bw > 0:
-                        bw_pct_peak = round(100.0 * achieved_bw_gbs / resolved_bw, 2)
-                        if achieved_bw_gbs < 0.30 * resolved_bw:
+                        bw_pct_peak = round(100.0 * estimated_bw_gbs / resolved_bw, 2)
+                        if estimated_bw_gbs < 0.30 * resolved_bw:
                             flags.append("bw-poor")
                 if median_us > 0 and rule["flops"] is not None and rule["flops"] > 0:
-                    achieved_tflops = round(rule["flops"] / (median_us * 1e6), 4)
+                    estimated_tflops = round(rule["flops"] / (median_us * 1e6), 4)
                 break
 
         class_graph_calls = sum(
@@ -864,20 +896,24 @@ def analyze_trace(
         all_classes.append(
             {
                 "name": name,
+                "grid": list(grid) if grid else None,
                 "calls": len(group),
+                "short_us": sum(d for d in durs if d < short_us),
+                "under_filled_us": class_total_us if "under-filled" in flags else 0.0,
+                "unknown_grid_us": class_total_us if sm_coverage is None else 0.0,
                 "total_us": round(class_total_us, 3),
                 "pct_total": round(pct_total, 2),
                 "median_us": round(median_us, 3),
                 "p90_us": round(p90_us, 3),
                 "median_blocks": median_blocks,
-                "sm_coverage": sm_coverage,
+                "sm_coverage": round(sm_coverage, 4) if sm_coverage is not None else None,
                 "waves": waves,
                 "regs": regs,
                 "smem": smem,
                 "flags": flags,
-                "achieved_bw_gbs": achieved_bw_gbs,
+                "estimated_bw_gbs": estimated_bw_gbs,
                 "bw_pct_peak": bw_pct_peak,
-                "achieved_tflops": achieved_tflops,
+                "estimated_tflops": estimated_tflops,
                 "bytes_model_note": bytes_note,
                 "graph_calls": class_graph_calls,
             }
@@ -903,7 +939,10 @@ def analyze_trace(
     )
 
     return {
-        "trace_path": str(trace_path),
+        "status": "diagnostic",
+        "estimates": ["sm_coverage", "waves", "estimated_bw_gbs", "bw_pct_peak", "estimated_tflops"],
+        "hierarchy": _hierarchy(filtered, top),
+        "trace_path": Path(trace_path).name,
         "format": fmt,
         "device": {
             "id": device_meta.get("id"),
@@ -912,6 +951,10 @@ def analyze_trace(
             "peak_bw_gbs": resolved_bw,
         },
         "window": {
+            "stream": stream,
+            "graph_id": graph_id,
+            "graph_node_id": graph_node_id,
+            "excluded_missing_device": device_meta["excluded_missing_device"],
             "start_ms": start_ms,
             "end_ms": end_ms,
             "trace_start_us": round(trace_start_us, 3),
@@ -931,9 +974,63 @@ def analyze_trace(
             },
         },
         "kernels": displayed_classes,
-        "chains": chains,
+        "chains": chains[:(top if top_chains is None else top_chains) or None],
         "plateau_veto": veto,
     }
+
+
+def analyze_trace(trace_path: str | Path, **options) -> dict[str, Any]:
+    """Turn unusable evidence into an explicit non-verdict, including in the CLI."""
+    try:
+        report = _analyze(trace_path, **options)
+        json.dumps(report, allow_nan=False)
+        return report
+    except TraceProblem as exc:
+        reason = str(exc)
+    except FileNotFoundError:
+        reason = "missing_input"
+    except sqlite3.Error:
+        reason = "unreadable_sqlite"
+    except (OSError, EOFError, zlib.error, ValueError, OverflowError, TypeError,
+            AttributeError, RecursionError, re.error):
+        reason = "malformed_input"
+    return {
+        "status": "unverified", "reason": reason,
+        "plateau_veto": {"status": "unverified", "vetoed": None, "reasons": [reason]},
+    }
+
+
+class KernelBackend:
+    """Inject a trusted evidence resolver per attempt. No client paths or options."""
+
+    def __init__(self, resolve_profile):
+        self.resolve_profile = resolve_profile
+
+    def call(self, name, arguments):
+        if (name != "kernel_util_analyze" or not isinstance(arguments, dict)
+                or arguments.keys() != {"request_id", "evidence_id"}
+                or not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9][\w.:@-]{0,159}", v, re.ASCII)
+                           for v in arguments.values())):
+            return {"ok": False, "error": {"code": "invalid_arguments"}}
+        try:
+            options = self.resolve_profile(arguments["evidence_id"])
+            if not options or type(options.get("device")) is not int:
+                return {"ok": False, "error": {"code": "invalid_evidence"}}
+            report = analyze_trace(**options)
+        except Exception:
+            return {"ok": False, "error": {"code": "backend_error"}}
+        if report["status"] != "diagnostic":
+            return {"ok": False, "error": {"code": "invalid_evidence", "reason": report["reason"]}}
+        veto = report["plateau_veto"]
+        summary = {k: report["summary"][k] for k in
+                   ("total_calls", "total_kernel_us", "gpu_busy_us", "wall_span_us")}
+        summary.update({k: veto[k] for k in ("short_time_pct", "under_filled_time_pct",
+                        "unknown_coverage_time_pct", "top_chains_count", "top_chains_time_pct")
+                        if veto[k] is not None})
+        summary.update({f"missing_{k}_calls": v for k, v in report["hierarchy"]["missing_calls"].items()})
+        summary["plateau_unverified"] = True
+        summary["has_trace_warning"] = veto["vetoed"] is True
+        return {"ok": True, "data": {"summary": summary}}
 
 
 def _truncate_name(name: str, width: int = 48) -> str:
@@ -944,6 +1041,8 @@ def _truncate_name(name: str, width: int = 48) -> str:
 
 def format_markdown(report: dict[str, Any]) -> str:
     """Render analysis dictionary as a readable Markdown report."""
+    if report["status"] == "unverified":
+        return f"# Kernel diagnostic unverified\n\nReason: {report['reason']}\n"
     dev = report["device"]
     win = report["window"]
     summary = report["summary"]
@@ -976,17 +1075,22 @@ def format_markdown(report: dict[str, Any]) -> str:
         "",
         "## Plateau Veto Diagnostic",
         "",
-        f"- **Vetoed**: `{veto['vetoed']}`",
+        f"- **Plateau status**: {veto['status']}. Attempt history unverified.",
+        "- Grid coverage, waves and bandwidth are model estimates.",
+        f"- Missing labels by tier: {report['hierarchy']['missing_calls']}",
         f"- **Short Kernel Time**: {veto['short_time_pct']:.2f}% ({veto['short_major_classes']} major classes)",
-        f"- **Under-Filled Kernel Time**: {veto['under_filled_time_pct']:.2f}%",
+        f"- **Under-Filled Kernel Time (%)**: {veto['under_filled_time_pct']}",
+        f"- **Unknown coverage time (%)**: {veto['unknown_coverage_time_pct']}",
         f"- **Repeated Short-Kernel Chains**: {veto['top_chains_count']} ({veto['top_chains_time_pct']:.2f}% total)",
     ]
     if veto["reasons"]:
         lines.append("- **Reasons**:")
         for reason in veto["reasons"]:
             lines.append(f"  - {reason}")
-    else:
-        lines.append("- **Reasons**: none (no untried short/under-filled/chain plateau blockers detected)")
+    lines.extend(["", "## Stage / Module / Op / Kernel (kernel time only)", ""])
+    for path in report["hierarchy"]["paths"]:
+        labels = [path[k] or "?" for k in ("stage", "module", "op", "kernel")]
+        lines.append(f"- {' / '.join(labels)} ({path['kernel_us']} us)")
 
     lines.extend(
         [
@@ -1003,7 +1107,7 @@ def format_markdown(report: dict[str, Any]) -> str:
         waves_str = str(k["waves"]) if k["waves"] is not None else "-"
         regs_str = str(k["regs"]) if k["regs"] is not None else "-"
         smem_str = str(k["smem"]) if k["smem"] is not None else "-"
-        bw_str = f"{k['achieved_bw_gbs']:.1f}" if k["achieved_bw_gbs"] is not None else "-"
+        bw_str = f"{k['estimated_bw_gbs']:.1f}" if k["estimated_bw_gbs"] is not None else "-"
         flags_str = ", ".join(k["flags"]) if k["flags"] else "-"
         safe_name = _truncate_name(k["name"]).replace("|", "\\|")
         lines.append(
@@ -1039,6 +1143,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("trace", help="Path to Kineto .json/.json.gz or nsys SQLite trace")
     parser.add_argument("--device", type=int, default=None, help="GPU device index to analyze")
+    parser.add_argument("--stream")
+    parser.add_argument("--graph-id", type=int)
+    parser.add_argument("--graph-node-id", type=int)
+    parser.add_argument("--top-chains", type=int, help="Chain limit, defaults to --top (0 shows all)")
     parser.add_argument("--sm-count", type=int, default=None, help="Override GPU SM count")
     parser.add_argument("--start-ms", type=float, default=None, help="Window start in ms from trace start")
     parser.add_argument("--end-ms", type=float, default=None, help="Window end in ms from trace start")
@@ -1071,6 +1179,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         min_chain=args.min_chain,
         max_chain=args.max_chain,
         top=args.top,
+        top_chains=args.top_chains,
+        stream=args.stream,
+        graph_id=args.graph_id,
+        graph_node_id=args.graph_node_id,
     )
     markdown = format_markdown(report)
     if args.out:
@@ -1084,7 +1196,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         json_path = Path(args.json)
         json_path.parent.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-    return 0
+    return 2 if report["status"] == "unverified" else 0
 
 
 if __name__ == "__main__":

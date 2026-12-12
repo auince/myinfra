@@ -4,48 +4,46 @@ description: Analyze Kineto and nsys SQLite GPU traces for SM coverage, short/un
 scope: generic
 ---
 
-# Kernel Utilization Analysis (`scripts/kernel_util.py`)
+# Offline kernel diagnosis
 
-Use `scripts/kernel_util.py` (pure Python 3.11 stdlib) during Stage->Module->Op->Kernel profiling to quantify GPU saturation, roofline bandwidth floor, repeated short-kernel chains, and whether an optimization plateau claim is valid.
-
-## 1. CLI Usage
+Use a completed Kineto JSON or gzip file, or a standalone SQLite export from
+Nsight Systems with CUDA graph nodes when available. Keep profiling separate
+from benchmark timing. The script reads files only. Supply device specifications
+from the task when trace metadata is incomplete.
 
 ```sh
-# PyTorch Kineto Chrome trace (.json or .json.gz)
-python3 skills/kernel-utilization-analysis/scripts/kernel_util.py trace.json.gz \
-  --sm-count 142 --peak-bw-gbs 864 \
-  --start-ms 100 --end-ms 500 \
-  --bytes-model bytes_model.json \
-  --out report.md --json report.json
-
-# Nsight Systems SQLite export (captured with --cuda-graph-trace=node)
-nsys export --type sqlite --output trace.sqlite trace.nsys-rep
-python3 skills/kernel-utilization-analysis/scripts/kernel_util.py trace.sqlite \
-  --device 0 --out report.md --json report.json
+python3.11 skills/kernel-utilization-analysis/scripts/kernel_util.py trace.json.gz \
+  --device 0 --start-ms 100 --end-ms 500 --top 20 --top-chains 5 \
+  --bytes-model bytes.json --out report.md --json report.json
 ```
 
-Key flags:
-- `--device N`: Select GPU device index.
-- `--sm-count S`, `--peak-bw-gbs B`: Override hardware lookup table (`L40`/`L40S` = 142 SMs & 864 GB/s, `H100` = 132 SMs & 3350 GB/s, `H200` = 132 SMs & 4800 GB/s, `A100` = 108 SMs & 2039 GB/s, `B300` = 8000 GB/s).
-- `--start-ms A --end-ms B`: Filter window in milliseconds relative to `min(start)`.
-- `--short-us 5`: Threshold for `short` kernel median duration.
-- `--chain-kernel-us 20 --chain-gap-us 10 --min-chain 3 --max-chain 16`: Repeated short-kernel chain mining parameters.
+- Select a device explicitly on multi-device traces. Untagged launches are
+  excluded and counted. Add `--stream`, `--graph-id` and `--graph-node-id`
+  to intersect filters. Windows use launch starts in [start, end) relative
+  to the first launch of the selected device. Durations include the full launch.
+- Compare summed durations with the union of kernel intervals and their outer
+  span. Concurrent streams can make the sum exceed the span. Check missing
+  stage, module and op labels before attributing a hotspot to host code.
+- Classes group one kernel name and grid shape. Median duration below 5 µs
+  flags a short class. The short share sums individual durations below 5 µs.
+  Grid blocks divided by SM count estimate coverage. Values below 0.5 flag
+  under-fill and values between 1 and 1.5 flag a tail. Missing grid or SM
+  data contributes separately to unknown time. All shares use kernel time.
+- Override `--sm-count` and `--peak-bw-gbs` only with verified inputs.
+  For a model such as `[{"match":"^A$", "bytes":400000}]`, estimated GB/s
+  equals modeled bytes divided by median µs and 1000. The existing
+  `bw-poor` heuristic flags estimates below 30% of peak. Grid and byte
+  estimates cannot establish measured SM occupancy or memory traffic.
+- Inspect repeated contiguous launches within a stream. Defaults allow
+  durations up to 20 µs, gaps up to 10 µs and lengths 3 through 16.
+  Chains rank by cumulative duration. The combined share counts each event
+  once. Limits affect display only. Zero shows all and the chain limit
+  defaults to the class limit.
 
-## 2. Per-Kernel Classification & Flags
-
-- **`sm_coverage = median_blocks / sm_count`**, **`waves = ceil(median_blocks / sm_count)`** (on L40, compare against 142 SMs).
-- **`short`**: `median_us < --short-us` (default `5 us`). Launch/dispatch overhead often dominates.
-- **`under-filled`**: `sm_coverage < 0.5` (under half of GPU SMs active).
-- **`tail`**: `1.0 < sm_coverage < 1.5` (partial final wave leaves SMs idle during the tail wave).
-- **`bw-poor`**: Requires `--bytes-model FILE` (`[{"match": "<regex>", "bytes": <int>, "flops": <opt>, "note": "<opt>"}]`). Flags kernels whose achieved bandwidth `bytes / (median_us * 1000)` is `< 0.30 * peak_bw_gbs`.
-
-## 3. Repeated Short-Kernel Chain Miner
-
-Groups kernels by stream, extracts contiguous runs where every kernel has `dur <= --chain-kernel-us` and inter-kernel gap `next.start - prev.end <= --chain-gap-us`, mines non-overlapping sequences of length `--min-chain`..`--max-chain` occurring `>= 2` times, deduplicates strict sub-sequences and cyclic rotations, and ranks by cumulative time (`us`).
-
-## 4. Plateau Veto Rule
-
-Never declare optimization plateau while `plateau_veto.vetoed` is `True`:
-- `short_time_pct >= 10%` or `>= 3` major short kernel classes (`>= 1%` each), OR
-- `under_filled_time_pct >= 15%`, OR
-- `>= 1` repeated short-kernel chain `>= 5%` of kernel time, OR `>= 2` recurring chains.
+Exit 2 and `unverified` indicate unusable evidence. Exit 0 means a diagnostic
+was produced. The existing warnings cover short time at least 10%, three
+short classes with at least 1% each, under-fill time at least 15%, a repeated
+chain at least 5% or two recurring chains. They can block a plateau claim.
+Even without a warning the claim remains unverified. Check the attempt log,
+missing attribution, workload identity and trace coverage with the reviewer.
+This report grants no benchmark or correctness verdict.
