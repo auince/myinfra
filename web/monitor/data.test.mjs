@@ -4,12 +4,38 @@ import { createClient, createLedger, groupKey, simulatedFreshness } from './data
 import { axisLabels, chartSegments, chartSeries } from './charts.mjs';
 import { phaseName, statDetails, statScope } from './view.mjs';
 import { fixtureReply } from './fixtures.mjs';
+import { gainText, hierarchy } from './tree.mjs';
 
 const response = (body, status = 200) => new Response(JSON.stringify(body), { status });
 const mock = (options) => async (path) => {
   const result = fixtureReply(path, options);
   return response(result.body, result.status);
 };
+
+test('branch layout follows explicit parent IDs, including later parents, without joining detached nodes', () => {
+  const nodes = [
+    { id: 'leaf', parentId: 'parent', sourceId: 'other' },
+    { id: 'parent', parentId: 'root' },
+    { id: 'other', parentId: 'root' },
+    { id: 'root', parentId: null },
+    { id: 'detached', parentId: 'missing' },
+    { id: 'cycle', parentId: 'cycle' },
+    { id: 'duplicate', parentId: 'root' },
+    { id: 'duplicate', parentId: 'parent' },
+    { id: 'child', parentId: 'duplicate' },
+  ];
+  const { ordered, detached } = hierarchy({ rootId: 'root', nodes });
+  assert.deepEqual(ordered.map(({ node, depth }) => [node.id, depth]),
+    [['root', 0], ['parent', 1], ['leaf', 2], ['other', 1]]);
+  assert.deepEqual(detached, nodes.slice(4));
+  assert.equal(hierarchy({ rootId: 'absent', nodes }).ordered.length, 0);
+  assert.equal(hierarchy({ rootId: 'parent', nodes }).ordered.length, 0);
+});
+
+test('branch gains are signed proportions, with unknown separate from zero', () => {
+  assert.deepEqual([null, undefined, NaN, 0, -0.015, 0.08].map(gainText),
+    ['未知', '未知', '未知', '0%', '-1.5%', '+8%']);
+});
 
 test('the v0 client isolates source by client and projects only known public fields', async () => {
   let kind = 'simulated';
