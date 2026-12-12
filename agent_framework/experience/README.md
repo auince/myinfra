@@ -43,7 +43,8 @@ def attach(project, state, resolve_evidence, cancelled, expires_at):
         "resolve_evidence": resolve_evidence,
         "allow_tools": ["recipe_match", "skills_read", "recipe_register", "recipe_feedback"],
         "experience": {
-            "mode": "rehearsal", "project_dir": str(project), "project_id": "local",
+            "mode": "rehearsal", "purpose": "development",
+            "project_dir": str(project), "project_id": "local",
             "scope": "group1", "policy_revision": "r1", "expires_at": expires_at,
             "history": True, "learning": True, "blind": False, "cold_start": False,
             "methods": ["group", "deduplicate", "batch", "reuse"],
@@ -66,7 +67,7 @@ def read_selected(backend, skill_id):
 
 | 工具 | 仅允许的参数 | 成功时 data |
 | --- | --- | --- |
-| `recipe_match` | 可选 `query` 和整数 `limit`，1 到 100 | `items` 含 `skill_id, version, description, reason, source, method, label` |
+| `recipe_match` | 可选 `query` 和整数 `limit`，1 到 20 | `items` 含 `skill_id, version, description, reason, source, method, label, status` |
 | `skills_read` | `skill_id` | 同一身份和版本的虚拟 `SKILL.md` 正文 `content`，可选 `candidate` |
 | `recipe_register` | `request_id, evidence_ids, lesson` | 方法 ID、版本、证据摘要、演练标签和冻结状态 |
 | `recipe_feedback` | `request_id, skill_id, version, evidence_ids` | 同上，具体改法另附本次采纳判定 |
@@ -74,11 +75,14 @@ def read_selected(backend, skill_id):
 返回 `{"ok":true,"data":{...}}` 或 `{"ok":false,"error":{"code":"...","message":"...","retryable":false}}`。
 `unavailable` 表示授权、证据或业务不可用。`invalid_arguments` 表示参数不符合约定。
 `conflict` 表示请求或修订冲突。`cancelled` 会中止事务。`rematch` 要求重新检索。
-`allow_tools` 也可放在 `experience` 下，两处同时存在时取交集。缺授权不开放。
+`allow_tools` 也可放在 `experience` 下，两处同时存在时取交集。服务若只转交
+`experience`，必须在其中提供该授权列表。缺授权或未指定开发用途时不开放。
 `expires_at` 是 Unix 秒，`grant_ttl_s` 是单次索引的有效秒数，默认 300。
 
 服务在规划和出现新瓶颈时发起匹配。所有条件精确匹配，不能用 query 改条件。
-显式点名使用完整 `exp-` ID，也支持前置美元符号。描述匹配只缩小候选集。
+显式点名使用完整 `exp-` ID，也支持前置美元符号。服务对外添加 `recipe:` 前缀，
+分发前移除一次，内部索引、`candidate` 和证据内统一用原 ID。描述匹配只缩小候选集。
+模拟及待核实项标为 `status=pending`，供服务在返回给 Agent 前过滤。
 内置方法另走既有索引、授权和目录。共用服务对同名项须展示来源并按唯一 ID 分发，
 不能用名字猜测来源，也不能在经验读取拒绝后换来源重试。没有新增工具注册表。
 最近一次成功匹配替换本实例的索引。重启、撤权、更换条件或版本、过期和归档后恢复都需重查。
@@ -117,9 +121,24 @@ ID 使用短 ASCII 标识。每次提交一个实际尝试 ID，可再给一条�
 候选包含变更前后的表达式、脱敏环境、来源摘要和绑定本次身份与目标的 `candidate_id`。
 `skills_read` 的候选总是 `adoption_allowed=False`。服务不得直接应用候选。
 
-仅在本任务的隔离副本中复测。新 trial 的 `reuse` 还须包含该 `candidate_id`，
-并记录实测 `edit_sha256`、`share_code=False` 以及与 current 一致的三个标识。
-`recipe_feedback` 只有在独立复测支持时才返回 `adoption_allowed=True`。
+在本轮应用前重新匹配并读取。授权期间 `current` 固定为读卡时的目标，目标变化须重建授权。
+`target_sha256` 是该字典的标准摘要，`edit_sha256` 是 `{"after": ..., "before": ...}` 的标准摘要。
+仅在本任务的隔离副本中复测。服务负责核验本轮真实来源、构建、快检、计时和普通检查，
+并把两条公开证据投影给后端。不得由工具参数提供证明。最小字段增量如下。
+
+```python
+# trial 和 review 已有上节列出的共同字段。计时 ID 对应 trial，普通检查 ID 对应 review。
+trial.update(reuse={"skill_id": skill_id, "version": version, "candidate_id": candidate_id},
+             edit_sha256=measured_edit_sha256, share_code=False,
+             revision_id="r1", build_id="build-r1", workload_sha256=workload_sha256)
+review.update(trial_sha256=canonical_digest(trial), mode="normal", timing_id=trial["evidence_id"],
+              retested_sha256=canonical_digest({"revision_id": "r1", "build_id": "build-r1",
+                                                "workload_sha256": workload_sha256}))
+```
+
+新版本、新构建都必须区别于读卡目标，负载保持一致。反馈时 `evidence_ids` 为本轮计时和
+普通检查 ID。只有独立复测支持才会同时返回 `submitted=True`、相同的 `candidate_id` 和
+`adoption_allowed=True`，另附新构建的 `retested_sha256`。上游仍须独立比较，决定是否保留。
 缺失该字段、失败、未复测或错绑都不得采纳。复用成功回执时重查授权、有效索引与当前证据。
 服务应在实际使用时重查，不得缓存此布尔值作为后续任务的凭据。
 本模块不应用补丁，不签发正式结果。真实构建证明、隔离执行和独立裁判仍由上游提供。

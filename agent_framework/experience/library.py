@@ -54,6 +54,7 @@ def index(db, binding, query, limit):
             continue
         item = {"skill_id": skill, "version": str(row["version"]), "description": description,
                 "source": "experience", "method": method, "label": row["label"],
+                "status": "pending" if row["label"] in UNVERIFIED else row["label"],
                 "reason": "任务、目标、环境、框架、设备、负载、计时与瓶颈一致。"
                           + LABELS[row["label"]]}
         matches.append((item, row["epoch"], row["source"]))
@@ -180,5 +181,5 @@ def record(db, binding, obs, *, feedback=False, revision=False, draft=None):
 
 def _receipt(row, obs):
     return {"skill_id": row["skill"], "version": str(row["version"]),
-            "label": obs.label, "source_ref": obs.source, "rehearsal": True,
+            "label": obs.label, "source_ref": obs.source, "rehearsal": True, "submitted": True,
             "frozen": bool(row["frozen"]), "archived": bool(row["archived"])}

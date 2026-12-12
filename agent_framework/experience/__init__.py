@@ -39,8 +39,8 @@ def _validate(tool, args):
     if tool == "recipe_match":
         query, limit = args.get("query", ""), args.get("limit", 10)
         require(args.keys() <= {"query", "limit"} and isinstance(query, str)
-                and len(query) <= 240 and query.isprintable()
-                and type(limit) is int and 1 <= limit <= 100, "invalid_arguments")
+                and len(query) <= 256 and query.isprintable()
+                and type(limit) is int and 1 <= limit <= 20, "invalid_arguments")
     elif tool == "skills_read":
         require(args.keys() == {"skill_id"}, "invalid_arguments")
         library.validate_skill(args["skill_id"])
@@ -148,13 +148,15 @@ class _Backend:
                           0 if previous else grant.viewed_at)
             require(row["method"] == obs.method)
             self._authorized_row(db, skill)
-            adopt = bool(grant.candidate_id and candidate.check_retest(obs, binding))
+            adopt = bool(grant.candidate_id and
+                         candidate.check_retest(obs, self._context["experience"]["current"]))
             if previous:
                 require(adopt and receipt["source_ref"] == obs.source)
                 return receipt
             result = library.record(db, binding, obs, feedback=True)
             if grant.candidate_id:
-                result.update(candidate_id=grant.candidate_id, adoption_allowed=adopt)
+                result.update(candidate_id=grant.candidate_id, adoption_allowed=adopt,
+                              retested_sha256=obs.facts["retested_sha256"])
         else:
             obs = resolve(self._context, args["evidence_ids"], binding.profile)
             draft = canonical_digest({"draft": args["lesson"]})

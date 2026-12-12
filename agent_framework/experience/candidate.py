@@ -61,7 +61,11 @@ def offer(db, row, binding, profile):
             "adoption_allowed": False, "retest_required": True}
 
 
-def check_retest(obs, binding):
-    require(obs.facts.get("edit_sha256") == EDIT_DIGEST and binding.target
-            and obs.facts["target_sha256"] == binding.target)
+def check_retest(obs, current):
+    # candidate_id already binds the offered target. Applying the change
+    # must produce a different revision and build on that same workload.
+    require(obs.facts.get("edit_sha256") == EDIT_DIGEST and obs.facts["share_code"] is False)
+    for key in ("revision_id", "build_id", "workload_sha256"):
+        unchanged = obs.facts[key] == canonical_digest({key: current[key]})
+        require(unchanged == (key == "workload_sha256"))
     return obs.label == "supported"

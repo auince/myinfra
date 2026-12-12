@@ -38,7 +38,7 @@ def authorize(context, tool=None):
     cfg = context["experience"]
     require(cfg["mode"] == "rehearsal" and cfg["history"] is True and cfg["learning"] is True)
     require(cfg["blind"] is False and cfg["cold_start"] is False)
-    require(cfg.get("purpose", "development") in ("development", "evaluation"))
+    require(cfg.get("purpose") == "development")
     for key in ("blind", "cold_start"):
         require(context.get(key, False) is False)
     for key in ("history", "learning"):
@@ -81,7 +81,8 @@ def authorize(context, tool=None):
     policy = canonical_digest({"revision": cfg["policy_revision"], "allowed": sorted(allowed),
                                "expires_at": cfg["expires_at"], "curate": cfg.get("curate", False)})
     return Binding(project, state, canonical_digest(ids), group, fingerprint,
-                   policy, frozenset(methods), ttl, target(cfg))
+                   policy, frozenset(methods), ttl,
+                   target(cfg) if "recipe_feedback" in allowed else None)
 
 
 _SCHEMA = (

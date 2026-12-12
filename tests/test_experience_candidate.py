@@ -1,5 +1,7 @@
 """Candidate mode replays synthetic CPU work; no model adjudicates adoption."""
 
+import hashlib
+import json
 import random
 from tempfile import TemporaryDirectory
 import unittest
@@ -26,8 +28,8 @@ class CandidateTest(unittest.TestCase):
         self.values = random.Random(17).choices(range(512), k=8192)
         self.cfg = self.ctx["experience"]
         self.cfg.update(allow_code=True, purpose="development", current={
-            "revision_id": "task-consumer-revision-observed-group",
-            "build_id": "task-consumer-build-observed-group",
+            "revision_id": "r0",
+            "build_id": "build-r0",
             "workload_sha256": canonical_digest({"input": self.values}),
         })
         self.skill = self.original["skill_id"]
@@ -67,6 +69,7 @@ class CandidateTest(unittest.TestCase):
         ids, measured = _trial(self.ctx, self.records, "group", self.values, self.reuse, edit=EDIT)
         self.assertTrue(measured["qualified"])
         result = self.feedback(ids)
+        self.assertTrue(result["data"]["submitted"])
         self.assertTrue(result["data"]["adoption_allowed"])
         self.assertEqual(self.feedback(ids), result)
         self.assertNotEqual(result["data"]["source_ref"], self.original["source_ref"])
@@ -90,7 +93,7 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(ok(self.backend, "recipe_match")["items"], [])
 
     def test_no_implicit_code_access_or_condition_override(self):
-        for opt in ({"allow_code": False}, {"allow_code": "true"}, {"purpose": "evaluation"}):
+        for opt in ({"allow_code": False}, {"allow_code": "true"}):
             with self.subTest(opt=opt):
                 self.cfg.update(allow_code=True, purpose="development")
                 self.cfg.update(opt)
@@ -148,10 +151,71 @@ class CandidateTest(unittest.TestCase):
         ids, _ = _trial(self.ctx, self.records, "group", self.values, self.reuse, edit=EDIT)
         self.cfg["current"]["build_id"] = "new"
         self.assertFalse(self.feedback(ids)["ok"])
-        self.cfg["current"]["build_id"] = "task-consumer-build-observed-group"
+        self.cfg["current"]["build_id"] = "build-r0"
         self.read()
         ids, _ = _trial(self.ctx, self.records, "group", self.values, self.reuse, edit=EDIT)
         self.records[ids[1]]["simulated"] = True
         reply = self.feedback(ids)["data"]
         self.assertEqual(reply["label"], "simulated")
         self.assertFalse(reply["adoption_allowed"])
+
+    def test_missing_purpose_blind_and_revoked_feedback(self):
+        for purpose in (None, "blind", "evaluation"):
+            self.cfg.pop("purpose", None)
+            if purpose:
+                self.cfg["purpose"] = purpose
+            self.assertFalse(create_backend(self.ctx).call("recipe_match", {})["ok"])
+        self.cfg["purpose"] = "development"
+        self.ctx["allow_tools"].remove("recipe_feedback")
+        self.assertNotIn("candidate", self.read())
+
+    def test_service_scoped_fields_reauthorization_and_new_build(self):
+        # Service composition may inject allow_tools inside experience only.
+        self.cfg["allow_tools"] = self.ctx.pop("allow_tools")
+        self.backend = create_backend(self.ctx)
+
+        def lookup():
+            item, = ok(self.backend, "recipe_match", query=self.skill, limit=20)["items"]
+            self.assertEqual(item["skill_id"], self.skill)
+            self.assertEqual(item["version"], "1")
+            return ok(self.backend, "skills_read", skill_id=item["skill_id"])["candidate"]
+
+        def digest(obj):
+            return hashlib.sha256(json.dumps(obj, separators=(",", ":")).encode()).hexdigest()
+
+        first = lookup()
+        again = lookup()
+        self.assertEqual(first, again)
+        self.assertEqual(first["profile_sha256"], canonical_digest(self.cfg["profile"]))
+        self.assertEqual(first["target_sha256"], digest({
+            "build_id": "build-r0", "revision_id": "r0",
+            "workload_sha256": self.cfg["current"]["workload_sha256"],
+        }))
+        self.assertEqual(first["edit_sha256"], digest({"after": first["after"], "before": first["before"]}))
+        reuse = {key: first[key] for key in ("skill_id", "version", "candidate_id")}
+        ids, _ = _trial(self.ctx, self.records, "group", self.values, reuse, edit=EDIT)
+        receipt = self.feedback(ids)["data"]
+        self.assertTrue(receipt["submitted"] and receipt["adoption_allowed"])
+        self.assertEqual(receipt["candidate_id"], first["candidate_id"])
+        self.assertEqual(receipt["retested_sha256"], self.records[ids[1]]["retested_sha256"])
+        self.assertNotEqual(receipt["retested_sha256"], first["target_sha256"])
+
+    def test_only_normal_check_of_current_timing_and_new_build_can_authorize(self):
+        for field, value in (("mode", "quick"), ("timing_id", "wrong"),
+                             ("retested_sha256", "f" * 64), ("mode", None),
+                             ("revision_id", "r0"), ("build_id", "build-r0"),
+                             ("workload_sha256", "f" * 64)):
+            with self.subTest(field=field):
+                self.read()
+                ids, _ = _trial(self.ctx, self.records, "group", self.values, self.reuse, edit=EDIT)
+                trial, review = (self.records[key] for key in ids)
+                if field in self.cfg["current"]:
+                    trial[field] = value
+                    review["trial_sha256"] = canonical_digest(trial)
+                    review["retested_sha256"] = canonical_digest({k: trial[k] for k in self.cfg["current"]})
+                elif value is None:
+                    for k in ("mode", "timing_id", "retested_sha256"):
+                        del review[k]
+                else:
+                    review[field] = value
+                self.assertFalse(self.feedback(ids)["ok"])

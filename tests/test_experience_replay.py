@@ -30,7 +30,8 @@ def context(root, name="A", project="project"):
         path.mkdir(exist_ok=True, mode=0o700)
     records = {}
     cfg = {
-        "mode": "rehearsal", "project_dir": str(directory), "project_id": "local",
+        "mode": "rehearsal", "purpose": "development",
+        "project_dir": str(directory), "project_id": "local",
         "scope": "group1", "policy_revision": "r1", "expires_at": 4102444800,
         "history": True, "learning": True, "cold_start": False, "blind": False,
         "methods": ["group", "deduplicate", "batch", "reuse"],
@@ -64,6 +65,9 @@ def evidence(ctx, records, key, method="group", *, reuse=None, correct=True,
     review = dict(common, kind="review", evidence_id=key + "-check", independent=True,
                   trial_sha256=canonical_digest(trial), comparable=True, correct=correct,
                   decision="keep" if correct and candidate < baseline else "revert")
+    if reuse and "candidate_id" in reuse:
+        measured = {k: trial[k] for k in ("revision_id", "build_id", "workload_sha256")}
+        review.update(mode="normal", timing_id=key, retested_sha256=canonical_digest(measured))
     records[key] = trial
     records[key + "-check"] = review
     return [key, key + "-check"]

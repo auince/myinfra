@@ -43,7 +43,7 @@ def require(condition, code="unavailable"):
 
 
 def identifier(value):
-    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:@-]{0,127}", value)
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:@-]{0,159}", value)
 
 
 def number(value):
@@ -95,6 +95,7 @@ _TRIAL = _COMMON | {"profile_sha256", "workload_sha256", "revision_id", "build_i
                     "baseline_run_id", "candidate_run_id", "baseline_ns", "candidate_ns",
                     "method", "reuse", "attempted"}
 _REVIEW = _COMMON | {"trial_sha256", "independent", "correct", "comparable", "decision"}
+_NORMAL = {"mode", "timing_id", "retested_sha256"}
 
 
 def _classify(trial, review):
@@ -126,7 +127,7 @@ def resolve(context, ids, profile_hash, reuse=None, after=0.0):
                 validate_sha256(item["edit_sha256"])
                 require(type(item["share_code"]) is bool)
         else:
-            require(item.keys() == _REVIEW)
+            require(item.keys() in (_REVIEW, _REVIEW | _NORMAL))
         require(all(item[k] == context[k] for k in ("task_id", "run_id", "attempt_id")))
         require(item["authorized"] is True and type(item["simulated"]) is bool)
         require(number(item["observed_at"]) and number(item["expires_at"])
@@ -150,6 +151,12 @@ def resolve(context, ids, profile_hash, reuse=None, after=0.0):
                 and review["observed_at"] >= trial["observed_at"])
         require(all(type(review[k]) is bool for k in ("independent", "correct", "comparable")))
         require(review["decision"] in ("keep", "revert", "pending"))
+        if "mode" in review or (reuse and "candidate_id" in reuse):
+            # The service projects a fresh normal check of the *new* build.
+            # A quick check or a receipt for another timing is insufficient.
+            measured = {k: trial[k] for k in ("revision_id", "build_id", "workload_sha256")}
+            require(review.get("mode") == "normal" and review["timing_id"] == trial["evidence_id"]
+                    and review["retested_sha256"] == canonical_digest(measured))
 
     # The ledger stores equality tokens for foreign references, never raw IDs,
     # workload data, resolver payloads, prompts or paths.
@@ -162,8 +169,8 @@ def resolve(context, ids, profile_hash, reuse=None, after=0.0):
                  trial_digest=canonical_digest(trial), simulated=trial["simulated"])
     if "edit_sha256" in trial:
         facts.update(share_code=trial["share_code"], edit_sha256=trial["edit_sha256"],
-                     target_sha256=canonical_digest({k: trial[k] for k in
-                                                     ("revision_id", "build_id", "workload_sha256")}))
+                     retested_sha256=canonical_digest({k: trial[k] for k in
+                                                       ("revision_id", "build_id", "workload_sha256")}))
     if reuse:
         facts["reuse"] = reuse
     if review:
