@@ -58,6 +58,7 @@ for (const [name, config, reason, last] of [
   ["normal check rejected", { normalFailure: "r1" }, "incorrect", "check_run"],
   ["quick substituted for normal", { quickOnly: "r1" }, "receipt_mismatch", "check_run"],
   ["normal references stale timing", { staleTiming: "r1" }, "receipt_mismatch", "check_run"],
+  ["failed normal references stale timing", { staleTiming: "r1", normalFailure: "r1" }, "receipt_mismatch", "check_run"],
   ["judge references wrong check", { wrongCheck: "r1" }, "receipt_mismatch", "compare_runs"],
   ["judge references wrong best", { wrongBest: "r1" }, "receipt_mismatch", "compare_runs"],
   ["no explicit correctness", { missingCheck: "r1" }, "unverified_check", "check_run"],
@@ -66,12 +67,33 @@ for (const [name, config, reason, last] of [
 ]) {
   test(name + " rolls back and re-verifies in a new revision", async t => {
     const f = fixture(t, config);
+    f.task.budget.no_gain = 1;
     const result = await optimize(f.options);
     assert.equal(result.best.revision_id, "r0");
     assert.equal(result.current.revision_id, "r2");
     assert.equal(result.current.proof_id, "proof-r2");
     assert.equal(result.rounds[0].reason, reason);
     assert.equal(result.rounds[0].reverified, true);
+    assert.equal(result.no_gain, 0);
+    if (last === "check_run") {
+      const { candidate, comparison } = result.rounds[0];
+      const request = f.tools().calls.at(-7);
+      const receipt = result.requests.find(r => r.request_id === request.args.request_id);
+      assert.equal(comparison, undefined);
+      if (reason === "incorrect") {
+        assert.equal(receipt.outcome, "confirmed");
+        assert.equal(result.reason, "rounds_limit");
+        const quick = request.args.mode === "quick";
+        const verdict = quick ? candidate.quick : candidate.check;
+        assert.equal(verdict.passed, false);
+        assert.equal(verdict.mode, request.args.mode);
+        assert.equal(verdict.timing_id, quick ? null : candidate.bench.evidence_id);
+        if (quick) assert.equal(candidate.bench, undefined);
+      } else {
+        assert.equal(receipt.outcome, "invalid_receipt");
+        assert.equal(result.status, "pending");
+      }
+    }
     if (reason === "comparison_pending") assert.equal(result.status, "pending");
     if (reason === "judge_rejected") assert.equal(result.status, "failed_fatal");
     assert.deepEqual(f.tools().calls.slice(-7).map(c => c.name),
@@ -87,8 +109,24 @@ test("no gain cap after rollback, never trust a mismatched rollback tree", async
     f.task.budget.no_gain = 1;
     const state = await optimize(f.options);
     assert.equal(state.reason, badRollback ? "rollback_mismatch" : "no_gain");
+    assert.equal(state.rounds[0].reason, "no_benefit");
+    assert.equal(state.rounds[0].comparison.candidate_id, state.rounds[0].candidate.bench.evidence_id);
+    assert.equal(state.no_gain, badRollback ? 0 : 1);
     if (badRollback) assert.equal(state.status, "reconciliation_required");
   }
+});
+
+test("reconciled negative check confirms the original request without repeating it", async t => {
+  const f = fixture(t, { incorrect: "r0", drop: "check_run" });
+  const lost = await optimize(f.options);
+  assert.equal(lost.status, "reconciliation_required");
+  f.configure({ receipts: true });
+  const result = await optimize({ ...f.options, mode: "resume" });
+  assert.equal(result.reason, "incorrect");
+  assert.equal(result.current.quick.passed, false);
+  assert.equal(result.requests.find(r => r.request_id === lost.pending.request_id).outcome, "confirmed");
+  assert.equal(f.tools().calls.filter(c => c.name === "check_run").length, 1);
+  assert.equal(result.used.model_calls, 0);
 });
 
 for (const [name, config, reason] of [

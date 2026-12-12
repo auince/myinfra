@@ -187,11 +187,16 @@ export class Runtime {
     return this.checkResult(result.data, entry.request_id);
   }
 
-  commitReceipt() {
+  settleReceipt(outcome) {
+    // After a restart pending and the request log are separate JSON objects.
     const s = this.state;
     const entry = s.requests.find(r => r.request_id === s.pending?.request_id);
     requireThat(entry && entry.name !== "responses", "reconcile");
-    this.settle(entry, "confirmed");
+    this.settle(entry, outcome);
+  }
+
+  commitReceipt() {
+    this.settleReceipt("confirmed");
     this.save();
   }
 

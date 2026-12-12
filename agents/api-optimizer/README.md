@@ -71,6 +71,10 @@ node cli.js resume --state .state --task task.local.json --api-config provider.l
 3. 基线、每次修改和恢复版本都依次执行 `env_build`、`env_verify`、`check_run(mode=quick)`、`bench_run`、`check_run(mode=normal)`。若服务未声明 mode 则跳过快速筛查，仍要求普通检查绑定最新计时。检查必须有证据号和明确通过信号，例如 `summary.passed=true`。候选再调用 `compare_runs`，核对原始计时、候选计时、普通检查和先前最佳四个标识。快速检查不能替代普通检查。指标摘要支持 `latency_ms`、`throughput`、`speedup` 等。拒绝或结论待定时回到本轮起点，核对树、重建并重验。失败和无收益均入记录。
 4. `keep` 只保留候选。共用 v1 未提供外部终审和真实流程验收回执，所以 `accepted=false`，`final_review` 与 `real_path` 均为 `pending`。不得据此发布实测增益。
 
+检查请求的 `outcome=confirmed` 表示回执有效。若 `passed=false`，候选保留检查证据和否定结论，轮次记 `incorrect`，回退后重新验证。快检失败跳过候选计时，普通检查失败保留已有计时，两者都不进入比较。结论缺失、互相矛盾或与计时不符时，回执记 `invalid_receipt`，撤回候选并待核验。
+
+只有计时和普通检查通过、独立比较后判定 `no_benefit` 且回退重验成功，才累计 `no_gain`。保留新最佳时清零。会话因该计数达到预算停止时记 `no_gain`，因总轮数耗尽停止时记 `rounds_limit`。失败轮次也占总轮数。
+
 ## 内置优化方法
 
 普通任务在剖析后调用共用服务的 `skills_list({})`，仅向模型提供 `methods` 中最多 8 条授权编号与摘要。模型根据目标和实测问题决定是否调用 `skills_read({skill_id})`，每轮最多选一项。任务 `skills` 中的内置编号只影响排序。控制器不传站点、路径或授权信息，不执行卡片脚本。下一次请求将选中正文作为不可信工具结果与调用号配对，超长正文截断并保留引用。窗口不足先裁减索引。

@@ -9,13 +9,16 @@ import { Runtime } from "./runtime.js";
 function checkPassed(data) {
   const flags = [data.passed, data.summary?.passed, data.correct, data.summary?.correct]
     .filter(v => v !== undefined);
-  const statuses = [data.status, data.summary?.status, data.verdict, data.summary?.verdict]
-    .filter(v => v !== undefined).map(v => String(v).toLowerCase());
-  if (flags.includes(false) || statuses.some(v => ["fail", "failed", "incorrect", "invalid"].includes(v))) {
-    throw new Fault("incorrect");
+  for (const value of [data.status, data.summary?.status, data.verdict, data.summary?.verdict]) {
+    if (value === undefined) continue;
+    requireThat(typeof value === "string", "unverified_check");
+    const status = value.toLowerCase();
+    const pass = ["pass", "passed", "ok"].includes(status);
+    requireThat(pass || ["fail", "failed", "incorrect"].includes(status), "unverified_check");
+    flags.push(pass);
   }
-  requireThat((flags.length || statuses.length) && flags.every(v => v === true)
-    && statuses.every(v => ["pass", "passed", "ok"].includes(v)), "unverified_check");
+  requireThat(typeof flags[0] === "boolean" && flags.every(v => v === flags[0]), "unverified_check");
+  return flags[0];
 }
 
 function assertBinding(data, expected) {
@@ -216,29 +219,39 @@ export class Optimizer extends Runtime {
         s.phase = "search";
         return;
       }
-      v[stage] = evidence(data);
+      const receipt = evidence(data);
+      if (checking) {
+        const quick = stage === "quick";
+        if (quick) {
+          requireThat(data.mode === "quick" && data.timing_id == null, "receipt_mismatch");
+        } else {
+          requireThat((data.mode === "normal" || (!this.checkModes && data.mode === undefined))
+            && data.timing_id === v.bench.evidence_id
+            && ![v.quick?.evidence_id, v.bench.evidence_id].includes(receipt.evidence_id),
+          "receipt_mismatch");
+        }
+        v[stage] = { ...receipt, mode: quick ? "quick" : "normal", timing_id: data.timing_id ?? null,
+          passed: checkPassed(data) };
+        if (!v[stage].passed) {
+          // A verified negative verdict is a valid receipt. Save its outcome
+          // together with the rejection, never as a separate resume point.
+          this.settleReceipt("confirmed");
+          throw new Fault("incorrect");
+        }
+      }
       if (stage === "quick") {
-        requireThat(data.mode === "quick" && data.timing_id == null, "receipt_mismatch");
-        checkPassed(data);
-        v.quick.passed = true;
         s.phase = kind + "_bench";
       } else if (stage === "bench") {
-        requireThat(!s.original || (v.bench.evidence_id !== s.original.bench.evidence_id
-          && !s.rounds.some(r => r.candidate?.bench?.evidence_id === v.bench.evidence_id
-            || r.restored?.bench?.evidence_id === v.bench.evidence_id)), "receipt_mismatch");
+        requireThat(!s.original || (receipt.evidence_id !== s.original.bench.evidence_id
+          && !s.rounds.some(r => r.candidate?.bench?.evidence_id === receipt.evidence_id
+            || r.restored?.bench?.evidence_id === receipt.evidence_id)), "receipt_mismatch");
+        v.bench = receipt;
         s.phase = kind + "_check";
       } else {
-        requireThat((!this.checkModes || data.mode === "normal")
-          && (data.mode === undefined || data.mode === "normal")
-          && data.timing_id === v.bench.evidence_id
-          && ![v.quick?.evidence_id, v.bench.evidence_id].includes(v.check.evidence_id),
-        "receipt_mismatch");
-        checkPassed(data);
-        Object.assign(v.check, { passed: true, mode: "normal", timing_id: data.timing_id });
         if (kind === "restore") {
           this.round.restored = structuredClone(v);
           this.round.reverified = true;
-          s.no_gain++;
+          if (this.round.comparison && this.round.reason === "no_benefit") s.no_gain++;
           s.phase = "learn";
         } else if (kind === "baseline") {
           s.original = structuredClone(v);
@@ -344,7 +357,7 @@ export class Optimizer extends Runtime {
       if (!(error instanceof Fault) || ["cancelled", "wall_limit", "write_timeout", "unknown_write",
         "timeout", "request_conflict", "revision_conflict", "identity_mismatch", "reconcile"].includes(error.code)) throw error;
       if (s.pending && !["source_apply", "source_rollback"].includes(s.pending.name)) {
-        this.settle(s.pending, "invalid_receipt");
+        this.settleReceipt("invalid_receipt");
       }
       if (!s.phase.startsWith("candidate_") && s.phase !== "compare") throw error;
       this.round.candidate = structuredClone(s.current);
