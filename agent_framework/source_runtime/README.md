@@ -9,6 +9,7 @@
 在仓库根目录用带 `venv` 和 `ensurepip/_bundled/pip-*.whl` 的 CPython 3.11 运行。无需网络、外部依赖、模型或显卡。C 扩展用系统 `cc` 和当前解释器的 `Python.h`，缺少时对应测试会显示跳过。macOS 使用 dyld，Linux 需要可读的 `/proc/self/maps`。
 
 ```sh
+python3.11 -B -m unittest discover -s tests -p 'test_source_runtime_submodules.py' -v
 python3.11 -B -m unittest discover -s tests -p 'test_source_runtime*.py' -v
 python3.11 -B -m unittest discover -s tests -v
 python3.11 -B -c 'from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))'
@@ -52,6 +53,26 @@ with backend.process(revision_id, built["data"]["build_id"], checked["data"]["pr
 - `env_verify` 新请求启动独立导入自检，返回 `verified` 和 `proof_id`。仅允许服务端通过 `inspect(revision_id, build_id)` 读取内部清单。自检凭证不包含作业执行结论。
 - `process` 只运行策略中固定的无参函数，返回非空的 JSON 结果。由实际执行该函数的子进程在调用前后报告解释器、模块路径、加载器、文件 SHA-256、安装来源、映射的框架原生库和适用的 PyTorch ABI。父进程用独占 socket、随机挑战、Popen PID、实例随机数、任务三元组、版本、构建、角色、目标和负载摘要核对。重复调用前后与取证时都重新检查，关闭或校验失败后句柄失效。遇到不能关联本地 wheel 的动态模块、JIT 库或导入别名时保守拒绝。该通道不能证明不受信任的进程自行上报的内容，也不能证明某个 GPU 内核确实执行。
 - `adapters.deployment_fields(manifest)` 给出 #4 冻结前的部署字段。以 `canonical_digest(frozen["workload"])` 绑定服务，`inference_projection(backend, job, revision_id, build_id, frozen, target)` 返回本地 `source_proof` 格式，不签发站点授权。#5 用 `source_lock(manifest, {"trainer:0": ["trl","torch"], "rollout:0": ["trl","torch","vllm"]})` 预登记各进程。每个 rank 独立启动并以 `canonical_digest(plan)` 绑定，`grpo_projection(backend, jobs_by_slot, revision_id, build_id, plan)` 核对全部槽位和活进程后返回本地 `receipts`。两种封装均标记 `kind=local_exercise`，只用于格式对接。禁止将投影或自检写成正式站点证据。真实服务另需站点核实服务所有者、全部工作进程、存活区间、独占和运行隔离条件。
+
+## 只读 Git 子模块
+
+构建端直接消费 `b929be3` 的私有 `resolve_revision(revision_id)`。下例省略了完整对象哈希，实际值必须是与顶仓格式一致的 40 或 64 位小写十六进制串。
+
+```python
+{"revision_id": revision_id, "repos": [{
+    "repo_id": "tiny", "path": checkout, "commit": top_commit, "tree": top_tree,
+    "submodules": [
+        {"path": "vendor/calc", "commit": calc_commit, "tree": calc_tree},
+        {"path": "vendor/calc/vendor/calc", "commit": leaf_commit, "tree": leaf_tree},
+    ],
+}]}
+```
+
+普通仓库可以省略 `submodules` 或传空列表。路径为相对顶仓的规范 POSIX 路径，嵌套模块扁平列出。解析器必须从其受控 Git 对象库确认每个目标提交及对应根树。没有 `.git` 的展开目录本身无法证明提交与树的关系。策略仍要审核顶仓提交并设置 `exported_trees`，若另有子模块的树锁则必须一致。构建端不会从客户端、`.gitmodules`、子目录的 HEAD 或未经核验的清单推断绑定。对外工具只应返回合同规定的公开字段，必须剔除内部检出路径和子模块表。
+
+构建端从叶子向上复算每层展开内容。子树匹配后，父树以 `160000` 和子模块提交计算对应项。普通目录仍按 `040000` 和子树计算。顶仓树和所有绑定均须核验，文件、执行位、符号链接和路径均参与校验。符号链接不能离开所属子模块。构建前复查实际暂存副本，框架准备脚本和 wheel 构建完成后再次检查子模块。子模块改动、额外文件、失配或缺失均阻止安装或复用。需要生成文件时使用独立构建目录。
+
+[专项测试](../../tests/test_source_runtime_submodules.py)用本地 Git 初始化两个嵌套同名子模块。若本地包含指定的 `b929be3` 提交，则临时导出该版本端，实际调用修改和回退，再分别安装并启动三个新进程，预期输出 `[1,7,13] → [5,7,13] → [1,7,13]`。缺少指定对象时仅跳过该联调项，其余校验用可信解析器夹具。全程不补拉对象。
 
 ## 三类源码构建
 
