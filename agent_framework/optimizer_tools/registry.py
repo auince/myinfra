@@ -78,7 +78,6 @@ class Tool:
     outputs: tuple[str, ...]
     required: tuple[str, ...] = ()
     optional: tuple[str, ...] = ()
-
     operation: str | None = None
 
     @property
@@ -139,8 +138,12 @@ class Tool:
 
 OUTPUT_TYPES = {
     **{k: {"type": "object"} for k in ("summary", "capabilities", "progress", "receipt")},
-    **{k: {"type": "array"} for k in ("repos", "entries", "skills", "items", "matches")},
-    "revision_id": {"type": ["string", "null"]},
+    **{k: {"type": "array"} for k in ("repos", "entries", "skills", "matches")},
+    "revision_id": {"anyOf": [ID, {"type": "null"}]},
+    "items": {"type": "array", "items": {"type": "object",
+              "required": ["skill_id", "version", "description", "reason"],
+              "properties": {"skill_id": ID, "version": ID, "description": {"type": "string"},
+                             "reason": {"type": "string"}}}},
     "content": {"type": "string"},
     "submitted": {"const": True},
     "verified": {"const": True},

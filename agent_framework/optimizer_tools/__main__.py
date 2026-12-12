@@ -28,9 +28,15 @@ def make_server(service):
 
     async def call_tool(ctx, params):
         stop = Event()
+        # The SDK accepts unknown envelope fields. Neither misplaced arguments
+        # (e.g. final) nor explicit null substitutes for an argument object.
+        fields = ctx.params or {}
+        arguments = fields.get("arguments", {})
+        if fields.keys() - {"name", "arguments", "_meta"}:
+            arguments = None
         try:
             result = await anyio.to_thread.run_sync(
-                service.call, params.name, params.arguments or {}, stop, abandon_on_cancel=True)
+                service.call, params.name, arguments, stop, abandon_on_cancel=True)
         except anyio.get_cancelled_exc_class():
             stop.set()
             raise

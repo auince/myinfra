@@ -68,7 +68,7 @@ class Journal:
             CREATE TABLE IF NOT EXISTS owner (
                 id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT, identity TEXT);
             CREATE TABLE IF NOT EXISTS requests (
-                key TEXT PRIMARY KEY, intent TEXT, tool TEXT, result TEXT);
+                key TEXT PRIMARY KEY, intent TEXT, tool TEXT, scope TEXT, result TEXT);
             CREATE TABLE IF NOT EXISTS events (
                 seq INTEGER PRIMARY KEY, at TEXT, caller TEXT, tool TEXT,
                 request_digest TEXT, phase TEXT, code TEXT);
@@ -93,11 +93,11 @@ class Journal:
         db.execute("INSERT INTO events VALUES (NULL, ?, ?, ?, ?, ?, ?)",
                    (timestamp(), self.caller, name, key, phase, code))
 
-    def claim(self, db, name, key, intent):
+    def claim(self, db, name, key, intent, scope):
         # Commit BEFORE dispatch. A killed worker leaves a visible unresolved
         # claim. Never infer that an unacknowledged side effect didn't happen.
         with db:
-            db.execute("INSERT INTO requests VALUES (?, ?, ?, NULL)", (key, intent, name))
+            db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, NULL)", (key, intent, name, scope))
             self.event(db, name, "started", key)
 
     def resolve_evidence(self, evidence_id):

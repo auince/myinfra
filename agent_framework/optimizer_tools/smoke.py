@@ -12,10 +12,13 @@ from tempfile import TemporaryDirectory
 from mcp import ClientSession, StdioServerParameters, stdio_client
 
 
+from .config import trusted_json
+
+
 CLI = ["-m", "agent_framework.optimizer_tools", "--config"]
 ENV = {"LANG": "C", "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": "/dev/null", "CUDA_VISIBLE_DEVICES": ""}
-PATCH = "diff --git a/model.py b/model.py\n--- a/model.py\n+++ b/model.py\n@@ -1 +1 @@\n-old\n+new\n"
+PATCH = "diff --git a/model.py b/model.py\n--- a/model.py\n+++ b/model.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
 
 
 def check_receipt(raw):
@@ -106,7 +109,7 @@ def fixture(root, runtime):
                                        cwd=repo, env={**ENV, "HOME": str(root)}, text=True).strip()
 
     git("init", "-q")
-    (repo / "model.py").write_text("old\n")
+    (repo / "model.py").write_text("VALUE = 1\n")
     git("add", "model.py")
     git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
     allow = ["task_status", "request_status", "source_status", "source_list", "source_read",
@@ -116,14 +119,14 @@ def fixture(root, runtime):
     config = dict(task_id="smoke", run_id="run1", attempt_id="attempt1",
                   state_dir=str(root / "attempt"), allow_tools=allow,
                   repos={"demo": {"path": str(repo), "commit": git("rev-parse", "HEAD")}},
-                  runtime=json.loads(runtime.read_text()) if runtime else {})
+                  runtime=trusted_json(runtime) if runtime else {})
     path = root / "config.json"
     path.write_text(json.dumps(config))
     path.chmod(0o600)
     return path
 
 
-async def exercise(path, build):
+async def exercise(path, build, require_source=False):
     async with clients(path) as (sdk, raw, listing):
         status = await sdk("task_status")
         if not status["ok"] or status != await raw.call("task_status"):
@@ -136,8 +139,8 @@ async def exercise(path, build):
                 raise AssertionError("Accepted foreign task")
         print(f"Both handshakes, {len(listing)} tools, status and negative checks passed.")
         if not status["data"]["capabilities"]["source_status"]["available"]:
-            if build:
-                raise RuntimeError("Source module required for runtime smoke")
+            if build or require_source:
+                raise RuntimeError("Source module unavailable")
             print("Source backend unavailable. No edit or build exercised.")
             return
         original = (await sdk("source_status"))["data"]["revision_id"]
@@ -147,7 +150,7 @@ async def exercise(path, build):
             raise AssertionError("Concurrent write failed or results differ")
         current = left["data"]["revision_id"]
         read = await sdk("source_read", repo_id="demo", revision_id=current, path="model.py")
-        if read["data"]["content"].strip() != "new":
+        if read["data"]["content"].strip() != "VALUE = 2":
             raise AssertionError("Snapshot content mismatch")
         if build:
             result = await sdk("env_build", request_id="build", revision_id=current)
@@ -163,14 +166,15 @@ async def exercise(path, build):
                                       expected_revision_id=current, target_revision_id=original)
         restored = await restarted.call("source_read", repo_id="demo", path="model.py",
                                         revision_id=rolled["data"]["revision_id"])
-        if restored["data"]["content"].strip() != "old":
+        if restored["data"]["content"].strip() != "VALUE = 1":
             raise AssertionError("Restore mismatch")
         print("Managed Git edit, replay after restart and rollback passed.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--require-source", action="store_true")
     parser.add_argument("--runtime", type=Path, help="Trusted local CPU fixture runtime JSON for demo/model.py")
     args = parser.parse_args()
     with TemporaryDirectory() as directory:
-        asyncio.run(exercise(fixture(Path(directory), args.runtime), bool(args.runtime)))
+        asyncio.run(exercise(fixture(Path(directory), args.runtime), bool(args.runtime), args.require_source))

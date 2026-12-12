@@ -89,6 +89,9 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
         write_config(self.root, self.config)
         async with clients(self.path) as (sdk, raw, listing):
             capabilities = await self.common_cases(sdk, raw, listing)
+            for extra in ({"task_id": "other"}, {"arguments": None}, {"final": True}):
+                denied = await raw.rpc("tools/call", {"name": "task_status", **extra})
+                self.assertEqual(denied["structuredContent"]["error"]["code"], "invalid_arguments")
             for call in (sdk, raw.call):
                 for name, args in (("source_apply", self.edit), ("profile_run", dict(request_id="p", **self.run)),
                                    ("skills_list", {}), ("bench_run", dict(request_id="b", **self.run))):

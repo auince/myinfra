@@ -1,5 +1,6 @@
 """Synchronous, transport-independent dispatch for a single trusted attempt."""
 
+from asyncio import CancelledError
 from contextvars import ContextVar
 from copy import deepcopy
 from difflib import unified_diff
@@ -146,16 +147,16 @@ class Service:
             key = canonical_digest({"request_id": args["request_id"]})
             row = db.execute("SELECT * FROM requests WHERE key=?", (key,)).fetchone()
             if name == "request_status":
-                if not row or row["tool"] not in self.config["allow_tools"]:
+                if (not row or row["tool"] not in self.config["allow_tools"]
+                        or row["scope"] not in (None, self.journal.experience_scope)):
                     return record(failure("not_found"))
                 if not row["result"]:
                     return record(failure("interrupted"))
                 return record(success(tool=row["tool"], receipt=json.loads(row["result"])), "recovered", key)
             if name == "check_run":
                 args = {"mode": "normal", **args}
-            intent = canonical_digest({"tool": name, "arguments": args,
-                                       "scope": self.journal.experience_scope
-                                       if spec.backend == "experience" else None})
+            scope = self.journal.experience_scope if spec.backend == "experience" else None
+            intent = canonical_digest({"tool": name, "arguments": args, "scope": scope})
             if row:
                 if row["intent"] != intent:
                     return record(failure("conflict"), key=key)
@@ -164,9 +165,11 @@ class Service:
                 return record(json.loads(row["result"]), "replayed", key)
             if db.execute("SELECT 1 FROM requests WHERE result IS NULL").fetchone():
                 return record(failure("interrupted"), key=key)
-            self.journal.claim(db, name, key, intent)
+            self.journal.claim(db, name, key, intent, scope)
         try:
             result = failure("cancelled") if cancelled() else self._dispatch(db, name, args)
+        except CancelledError:
+            result = failure("cancelled")
         except Exception:
             result = failure("backend_error")
         self.journal.finish(db, name, args, key, result)
@@ -185,8 +188,10 @@ class Service:
         return snapshot
 
     def _status(self, db):
-        capabilities = {k: {"available": reason is None, "reason": reason}
-                        for k in TOOLS for reason in [self.reason(k)]}
+        capabilities = {}
+        for name in TOOLS:
+            reason = self.reason(name)
+            capabilities[name] = {"available": reason is None, "reason": reason}
         snapshot = {}
         if capabilities["source_status"]["available"]:
             try:

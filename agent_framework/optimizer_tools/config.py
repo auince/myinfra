@@ -23,10 +23,13 @@ def _unique(pairs):
 def _trusted_parent(path):
     # Resolve OS aliases such as macOS /var. Do not accept redirects in a
     # writable parent. The operator controls the launcher and deployment root.
-    for parent in path.parents:
+    resolved = path.parent.resolve(strict=True)
+    for parent in {*path.parents, resolved, *resolved.parents}:
         info = parent.lstat()
-        if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and
-                not info.st_mode & stat.S_ISVTX and not stat.S_ISLNK(info.st_mode)):
+        if stat.S_ISLNK(info.st_mode):
+            if info.st_uid != 0:
+                raise ValueError
+        elif info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
             raise ValueError
 
 
@@ -39,7 +42,7 @@ def private_directory(path):
     return path.resolve(strict=True)
 
 
-def load(path):
+def trusted_json(path):
     path = Path(path).absolute()
     _trusted_parent(path)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
@@ -47,7 +50,11 @@ def load(path):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 1048576):
             raise ValueError
-        config = json.load(handle, object_pairs_hook=_unique)
+        return json.load(handle, object_pairs_hook=_unique)
+
+
+def load(path):
+    config = trusted_json(path)
     if (type(config) is not dict or config.keys() - KEYS
             or not all(valid_id(config.get(k)) for k in IDENTITY)
             or not valid_id(config.get("caller", "local"))):
