@@ -65,6 +65,7 @@ VARIANTS = {
     "host-selection": ("host", "selection"),
     "grant-count": ("host", "wiring"),
     "grant-select": ("host", "wiring", "selection"),
+    "profile-search": ("host", "wiring", "search"),
 }
 # Exact files required only by the independently approved comparison commits.
 EXTRA_FILES = {
@@ -75,6 +76,18 @@ EXTRA_FILES = {
     },
     "selection": {"experience": ("tests/test_experience_selection.py",)},
     "wiring": {"agent_tools": ("agent_framework/integration/agent_tools/__init__.py",)},
+    "search": {
+        "agent_tools": ("tests/test_integration_agent_tools_host.py",),
+        "optimizer_tools": ("agent_framework/optimizer_tools/evaluation.py",
+                            "agent_framework/optimizer_tools/journal.py",
+                            "agent_framework/optimizer_tools/receipts.py"),
+    },
+}
+SEARCH_SOURCES = {
+    "registry": "base", "inference": "vllm", "training": "grpo", "timing": "bench",
+    "measurements": "measurements", "mcp_service": "optimizer_tools",
+    "source_revisions": "source_revisions", "source_runtime": "source_runtime",
+    "api_agent": "api_agent", "experience": "experience", "methods": "profile", "kernel": "profile",
 }
 INDEPENDENT = ("numerics", "task_isolation", "profile", "api_agent")
 DEPENDENCIES = {
@@ -141,6 +154,10 @@ def read_versions(repo, entry, expected, variant="primary"):
             raise BundleError(f"{group}: unexpected comparison modules")
         modules.update(pins)
     versions["variant"] = variant
+    if variant == "profile-search":
+        for key in ("agent_tools", *SEARCH_SOURCES.values()):
+            if key != "base" and modules[key] is None:
+                raise BundleError(f"profile-search requires pinned module: {key}")
     if sorted(versions["pending"]) != sorted(k for k, v in modules.items() if v is None):
         raise BundleError("pending list must identify exactly the unpinned modules")
     for name, dependencies in DEPENDENCIES.items():
@@ -348,9 +365,34 @@ def check_environment(root, variant):
     return env
 
 
+def check_search_sources(report, versions):
+    """The blocked offline preflight can still verify all locked file sources."""
+    if (not isinstance(report, dict) or report.get("profile") != "profile-search"
+            or report.get("ok") is not False or not isinstance(report.get("error"), dict)
+            or report["error"].get("code") != "unavailable"):
+        raise BundleError("expected a blocked profile-search preflight")
+    observed = report.get("modules")
+    if not isinstance(observed, dict) or set(observed) != set(SEARCH_SOURCES):
+        raise BundleError("unexpected profile-search sources")
+    pins = {**versions["modules"], "base": versions["base"]}
+    for name, module in SEARCH_SOURCES.items():
+        if observed[name]["pin"] != pins[module] or observed[name]["files"] != "match":
+            raise BundleError(f"profile-search source mismatch: {name}")
+
+
 def check(root, versions):
     head = git(root, "rev-parse", "HEAD")
     env = check_environment(root, versions["variant"])
+    if versions["variant"] == "profile-search":
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "agent_framework.integration.agent_tools"],
+            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+        )
+        with (root.parent / "preflight.json").open("xb") as output:
+            output.write(result.stdout)
+        if result.returncode != 2 or result.stderr:
+            raise BundleError(f"unexpected profile-search preflight exit {result.returncode}")
+        check_search_sources(json.loads(result.stdout), versions)
     checks = {
         "unittest": ["-m", "unittest", "discover", "-s", "tests", "-v"],
         "a0": ["-c", "from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))"],

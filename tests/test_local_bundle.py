@@ -185,10 +185,15 @@ class LocalBundleTest(unittest.TestCase):
         lock = deepcopy(self.lock)
         for group, modules in bundle.EXTRA_FILES.items():
             for name, paths in modules.items():
+                parent = self.commits[name]
+                if group == "search":
+                    source = "wiring" if name == "agent_tools" else "host"
+                    parent = lock["comparisons"][source][name]
                 lock["comparisons"][group][name] = self.commit(
-                    self.commits[name], {file: group.encode() for file in paths})
+                    parent, {file: group.encode() for file in paths})
         commit = self.commit(self.entry, {path: bundle.encode(lock)})
         for variant, changed in (
+            ("profile-search", {"api_agent", "optimizer_tools", "agent_tools"}),
             ("grant-count", {"api_agent", "optimizer_tools", "agent_tools"}),
             ("grant-select", {"api_agent", "optimizer_tools", "agent_tools", "experience"}),
             ("host-selection", {"api_agent", "optimizer_tools", "experience"}),
@@ -206,6 +211,14 @@ class LocalBundleTest(unittest.TestCase):
                                  "experience" in changed)
                 self.assertEqual(owners.get("agent_framework/integration/agent_tools/__init__.py"),
                                  "agent_tools" if "agent_tools" in changed else None)
+                self.assertEqual("tests/test_integration_agent_tools_host.py" in owners,
+                                 variant == "profile-search")
+                if variant == "profile-search":
+                    self.assertEqual(owners["tests/test_source_runtime.py"], "source_runtime")
+                    self.assertEqual(owners["tests/test_optimizer_tools_host.py"], "optimizer_tools")
+                    self.assertEqual(versions["modules"]["experience"], self.commits["experience"])
+                    for name, sha in lock["comparisons"]["search"].items():
+                        self.assertEqual(versions["modules"][name], sha)
         self.assertEqual(bundle.read_versions(self.repo, commit, {})["modules"], self.commits)
         with self.assertRaisesRegex(bundle.BundleError, "unknown comparison"):
             bundle.read_versions(self.repo, commit, {}, "latest")
@@ -223,11 +236,31 @@ class LocalBundleTest(unittest.TestCase):
     def test_profile_is_confined_to_the_requested_check(self):
         key = "MYINFRA_AGENT_TOOLS_PROFILE"
         with patch.dict(os.environ, {key: "untrusted"}):
-            for name in ("grant-count", "primary", "grant-select", "host", "host-selection"):
+            for name in ("grant-count", "primary", "grant-select", "profile-search", "host", "host-selection"):
                 env = bundle.check_environment(self.repo, name)
-                self.assertEqual(env.get(key), name if name.startswith("grant-") else None)
+                enabled = name in ("grant-count", "grant-select", "profile-search")
+                self.assertEqual(env.get(key), name if enabled else None)
                 self.assertEqual(os.environ[key], "untrusted")
                 self.assertNotIn(key, bundle.OFFLINE)
+
+    def test_profile_search_checks_pin_and_file_status_independently(self):
+        pins = {**self.commits, "base": self.base}
+        report = {"profile": "profile-search", "ok": False, "error": {"code": "unavailable"},
+                  "modules": {k: {"pin": pins[name], "files": "match"}
+                              for k, name in bundle.SEARCH_SOURCES.items()}}
+        self.assertEqual(len(report["modules"]), 12)
+        bundle.check_search_sources(report, self.versions)
+        for field, value in (("profile", "grant-count"), ("ok", True), ("error", None)):
+            with self.assertRaisesRegex(bundle.BundleError, "blocked profile-search"):
+                bundle.check_search_sources({**report, field: value}, self.versions)
+        for field, value in (("pin", self.base), ("files", "mismatch")):
+            bad = deepcopy(report)
+            bad["modules"]["mcp_service"][field] = value
+            with self.assertRaisesRegex(bundle.BundleError, "mcp_service"):
+                bundle.check_search_sources(bad, self.versions)
+        del report["modules"]["kernel"]
+        with self.assertRaisesRegex(bundle.BundleError, "unexpected profile-search sources"):
+            bundle.check_search_sources(report, self.versions)
 
     def test_missing_dependencies_and_out_of_scope_changes(self):
         for name, changes, error in (

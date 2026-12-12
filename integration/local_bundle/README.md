@@ -78,22 +78,26 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 ```sh
 python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant grant-count
 python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant grant-select
+python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant profile-search --check
 ```
 
 | 选择 | 相对主组合的变化 | 文件 |
 | --- | --- | ---: |
 | `grant-count` | `comparisons.host` 的 #31、#34 和 `comparisons.wiring` 的 #42，沿用主版本经验 | 205 |
 | `grant-select` | 在 grant-count 基础上应用 `comparisons.selection` 的 #37 选读增量，结果单列 | 206 |
+| `profile-search` | 在 grant-count 基础上仅用 `comparisons.search` 替换 #34 和 #42，保留计数版 #37 和 #31 方法选读版 | 206 |
 | `host` | 使用 `comparisons.host` 的 #31 方法选读和 #34 宿主授权版本，经验仍为主版本 | 205 |
 | `host-selection` | 在 host 基础上应用 `comparisons.selection` 的 #37 选读增量，单列且不计入主结果 | 206 |
 
 `host` 和 `host-selection` 保留旧接线负例。预检应报告 API 和共用工具来源不符，后者另有经验来源不符。主组合不用对照版本的 Git 对象。不得跳过来源校验、替换期望摘要或将单独的宿主测试当成接线通过。
 
-`--check` 只为两个 grant 组合的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。例如在 grant-count 根执行以下命令。在 grant-select 根须将命令中的值改为 grant-select，切勿全局导出。主组合和两个旧接线负例不传该变量。
+`--check` 只为两个 grant 组合和 profile-search 的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
 
 ```sh
-MYINFRA_AGENT_TOOLS_PROFILE=grant-count python3.11 -B -m agent_framework.integration.agent_tools
+MYINFRA_AGENT_TOOLS_PROFILE=profile-search python3.11 -B -m agent_framework.integration.agent_tools
 ```
+
+在 profile-search 根执行上面的预检，预期退出 2。`--check` 在组合根旁保存 `preflight.json`。它要求预检明确返回 `unavailable`，且 12 个来源的完整提交与当前清单一致、文件全部为 `match`。任一来源缺失或不符都会使检查失败。缺少受信宿主、实际测量与独立核验仍会阻断正式运行。此接线版本只验证来源和现有授权样例，未提供可复跑的控制器从有效分析记录进入搜索的专测。
 
 ## 验证与缺口
 
@@ -148,7 +152,7 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
   root=$("$PY" -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant "$variant")
   set --
   case "$variant" in
-    grant-count|grant-select) set -- "MYINFRA_AGENT_TOOLS_PROFILE=$variant" ;;
+    grant-count|grant-select|profile-search) set -- "MYINFRA_AGENT_TOOLS_PROFILE=$variant" ;;
   esac
   work=$(mktemp -d /tmp/myinfra-clients.XXXXXXXX)
   cp -R "$root" "$work/src"
@@ -175,6 +179,6 @@ if not result.wasSuccessful() or not result.testsRun or result.skipped:
 )
 ```
 
-选择 `VARIANT=grant-count` 或 `VARIANT=grant-select` 各执行一次以上命令。接线专项用 `"$PY" -B -m unittest discover -s tests -p "test_integration_agent_tools*.py" -v` 在上述副本与相同环境执行。核对主组合 27 项、两种 grant 组合各 28 项是否实际运行。测试使用本地微型源码、脚本模型、协议客户端和合成测量，仍需分别记录正式缺口。
+选择 `VARIANT=grant-count`、`VARIANT=grant-select` 或 `VARIANT=profile-search` 各执行一次以上命令。接线专项用 `"$PY" -B -m unittest discover -s tests -p "test_integration_agent_tools*.py" -v` 在上述副本与相同环境执行。核对主组合 27 项、两种 grant 组合各 28 项、profile-search 29 项是否实际运行。profile-search 需要 #42 的 `tests/test_integration_agent_tools_host.py`、#34 的 `tests/test_optimizer_tools_host.py` 和 #44 的 `tests/test_source_runtime.py` 同树存在。测试使用本地微型源码、脚本模型、协议客户端和合成测量，仍需分别记录正式缺口。
 
 设置 `VARIANT=host` 或 `VARIANT=host-selection` 复跑来源不符的对照。完整依赖命令遇到跳过会退出非零。可在对应副本的同一环境单独运行 `"$PY" -B -m unittest discover -s tests -p test_optimizer_tools_host.py -v` 以及 `(cd agents/api-optimizer && "$NODE" --test test/*.test.js)`，分别核对授权与 API 包。不要把这些分项重复加入完整回归总数。

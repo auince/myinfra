@@ -27,6 +27,10 @@
     },
     "wiring": {
       "agent_tools": "8d34ad9fcf199e70280e821f47f021b2d3f511a8"
+    },
+    "search": {
+      "optimizer_tools": "e692e967067c8bac3e9e65853064983779482ecb",
+      "agent_tools": "ee8f845ed1011e41ac2fd44d70ac6325fb47eb84"
     }
   },
   "pending": [],
