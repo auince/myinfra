@@ -129,7 +129,16 @@ class Job:
 
     @property
     def job_id(self) -> str:
-        return digest(self.identity)
+        return digest(self.receipt)
+
+    @cached_property
+    def receipt(self) -> dict:
+        # Detect a swapped tree even if its replacement has the same name, uid and mode.
+        mounts = {}
+        for path in (*self.directories, *self.candidates):
+            st = private_directory(path).stat()
+            mounts[str(path)] = [st.st_dev, st.st_ino]
+        return {**self.identity, "mounts_sha256": digest(mounts)}
 
     @cached_property
     def read_only(self) -> tuple[Path, ...]:
@@ -215,8 +224,6 @@ def load_job(task_root: str | Path, job_id: str, profile=None) -> Job:
                clone_repos=data["clone_repos"], native=data["native"])
     if job.job_id != job_id:
         raise PermissionError("Job ownership, location, site or version mismatch")
-    for path in (*job.directories, *job.candidates):
-        private_directory(path)
     for name in ("GOAL.md", "GOAL_LINE.txt", "WORK_LOG.md", "FINAL.json"):
         read_private(job.ws / name)
     if read_private(root / "sandbox.env") != job.render_environment().encode():
@@ -260,9 +267,9 @@ def init_task(work_root, task_name, profile=None, *, run_id: str, attempt_id: st
         else:
             candidate.mkdir(mode=0o700)
     _write_new(root / "sandbox.env", job.render_environment())
-    _write_new(root / "job.json", json.dumps(job.identity, sort_keys=True))
+    _write_new(root / "job.json", json.dumps(job.receipt, sort_keys=True))
     return {
-        **job.identity, "job_id": job.job_id, "task_root": str(root), "task_name": task_name,
+        **job.receipt, "job_id": job.job_id, "task_root": str(root), "task_name": task_name,
         "ws": str(job.ws), "home": str(job.home), "output": str(job.output),
         "logs": str(root / "logs"), "harness": str(root / "harness"), "build": str(job.build),
         "local_tmp": str(job.tmp), "ipc": str(job.tmp / "ipc"),

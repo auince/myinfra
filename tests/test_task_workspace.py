@@ -195,3 +195,99 @@ class WorkspaceTest(unittest.TestCase):
         with self.assertRaises(PermissionError):
             preview(jobs[0])
         self.assertTrue(preview(jobs[1])["dry_run"])
+
+    def test_mount_swap_and_environment_drift_are_rejected(self):
+        a, b = self.create(), self.create(base=self.other)
+        self.configure(a)
+        self.configure(b)
+        backup = self.base / "backup"
+        Path(a["build"]).rename(backup)
+        Path(b["build"]).rename(a["build"])
+        with self.assertRaises(PermissionError):
+            preview(a)
+        Path(a["build"]).rename(b["build"])
+        backup.rename(a["build"])
+        Path(a["sandbox_env"]).write_text("export MAX_JOBS=99\n")
+        with self.assertRaises(PermissionError):
+            preview(a)
+        self.assertTrue(preview(b)["dry_run"])
+
+    def test_scoped_bundle_duplicated_exactly_then_revoked_on_new_attempt(self):
+        first = self.create()
+        second = self.create(attempt="two")
+        files = {"index.json": b"[]", "example/SKILL.md": b"synthetic",
+                 "example/scripts/sample.py": b"# no execution"}
+        def provider(scope):
+            self.assertEqual(scope["site_ref"], first["site_ref"])
+            self.assertEqual(scope["job_id"], first["job_id"])
+            return dict(scope=scope, files=files)
+        self.configure(first, skill_provider=provider)
+        self.configure(second)
+        for folder in workspace.skill_roots("codex"):
+            dest = Path(first["home"]) / folder
+            observed = {str(p.relative_to(dest)): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+            self.assertEqual(observed, files)
+            self.assertEqual(list((Path(second["home"]) / folder).iterdir()), [])
+        self.assertTrue(preview(first)["dry_run"])
+        self.assertNotIn(first["home"], json.dumps(preview(second)))
+
+    def test_skill_bundle_rejects_wrong_scope_bad_paths_and_missing_index(self):
+        for i, (scope_change, files) in enumerate((
+            ({"task_id": "other"}, {"index.json": b"[]"}),
+            ({"site_ref": "unknown@rev"}, {"index.json": b"[]"}),
+            ({"engine": "api"}, {"index.json": b"[]"}),
+            ({}, {"index.json": b"[]", "../escape": b"bad"}),
+            ({}, {"unindexed/SKILL.md": b"bad"}),
+        )):
+            job = self.create(attempt=str(i))
+            def provider(scope):
+                return dict(scope={**scope, **scope_change}, files=files)
+            with self.assertRaises((PermissionError, ValueError)):
+                self.configure(job, skill_provider=provider)
+            self.assertFalse(list(Path(job["home"]).iterdir()))
+            with self.assertRaises(OSError):
+                preview(job)
+
+    def test_mock_checkout_requires_sha_branch_and_clean_state(self):
+        sha = "a" * 40
+        spec = dict(path=str(self.base / "source"), commit=sha)
+        for i, (head, branch, status) in enumerate((
+            ("f" * 40, "opt", ""), (sha, "wrong", ""), (sha, "opt", " M changed"),
+            (sha, "opt", "?? untracked"), (sha, "opt", ""),
+        )):
+            ref = self.base / f"ref{i}"
+            candidate = self.base / f"candidate{i}"
+            answers = ["", "", sha, "HEAD", "", "", "", head, branch, status]
+            with patch.object(workspace, "host_cmd", side_effect=answers):
+                if i == 4:
+                    record = workspace._clone_task_repo("example", spec, ref, candidate)
+                    self.assertEqual(record["commit"], sha)
+                else:
+                    with self.assertRaises(PermissionError):
+                        workspace._clone_task_repo("example", spec, ref, candidate)
+            with self.assertRaises(FileExistsError):
+                workspace._clone_task_repo("example", spec, ref, candidate)
+
+    def test_python_extension_link_and_native_skip(self):
+        pkg = self.base / "vllm"
+        pkg.mkdir()
+        extension = pkg / "example.abi3.so"
+        extension.write_bytes(b"synthetic")
+        expected = "vllm/example.abi3.so"
+        for native in (False, True):
+            ref = self.tmp / f"ref{native}"
+            candidate = self.tmp / f"candidate{native}"
+            spec = dict(path=str(self.base), commit="a" * 40)
+            answers = ["", "", spec["commit"], "HEAD", "", "", "", spec["commit"], "opt", ""]
+            with patch.object(workspace, "host_cmd", side_effect=answers):
+                workspace._clone_task_repo("vllm", spec, ref, candidate, native=native)
+            link = candidate / expected
+            if native:
+                self.assertFalse(link.exists())
+            else:
+                self.assertFalse(os.path.isabs(os.readlink(link)))
+                self.assertEqual(link.resolve(), extension)
+                link.unlink()
+                link.symlink_to(self.tmp)
+                with self.assertRaises(PermissionError):
+                    workspace.link_vllm_abi3_extensions(self.base, candidate)
