@@ -56,15 +56,16 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 | #27 任务隔离 | 三个隔离脚本、四个 harness 文件、站点描述与两份测试 | 10 |
 | #29 性能分析与方法库 | 加载器、八张方法卡、索引、说明、分析脚本与两份测试 | 14 |
 | #31 API 优化入口 | 独立模块的代码、文档、锁文件和模块测试 | 23 |
-| #34 共用工具 | 服务包及两份测试 | 18 |
+| #34 共用工具 | 服务包、复测逻辑及三份测试 | 20 |
 | #37 经验候选 | 经验包及三份测试 | 10 |
 | #35 公共计时 | 计时、遥测、有效性检查、说明与两份测试 | 6 |
 | #36 推理 | vLLM 基线及其测试 | 10 |
 | #38 外部核验 | 外部候选核验包、合成样例及专测 | 11 |
 | #39 训练 | GRPO 基线及其测试 | 11 |
 | #40 离线测量 | 测量适配及其测试 | 7 |
+| #42 Agent 接线 | 隔离预检与三份专项测试 | 8 |
 
-本组共 171 个文件。源码版本、源码运行环境与 Agent 接线仍缺获批依赖，在清单中以 `null` 标记，须与 `pending` 逐项一致。缺项会输出到标准错误，不能从其他版本补齐。更新时先核准完整提交和累计差异，在新入口提交中同步更新锁和缺项，再从空目录复跑。两个适配参数只核对已锁定的版本，不能代替审批。测量适配要求推理、训练和公共计时同时有固定版本。
+本组共 181 个文件。源码版本与源码运行环境仍缺获批依赖，在清单中以 `null` 标记，须与 `pending` 逐项一致。缺项会输出到标准错误，不能从其他版本补齐。更新时先核准完整提交和累计差异，在新入口提交中同步更新锁和缺项，再从空目录复跑。两个适配参数只核对已锁定的版本，不能代替审批。测量适配要求推理、训练和公共计时同时有固定版本。
 
 #25、#27、#29、#31 的 `independent_base` 必须是各自与登记提交的唯一共同祖先。其他模块须从登记提交分出。逐模块对照固定起点和完整树，拒绝改写、删除、越界、链接与路径争用。新建的临时 Git 仓库逐项核对模式和 blob，生成无父提交的本地快照。来源以清单为准，入口和自检留在控制端。仅在两个试点均获批准时，为消费者保留这两个提交及其树，不带父历史。
 
@@ -74,6 +75,7 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 
 ```sh
 python3.11 -B -m agent_framework.integration.measurements
+python3.11 -B -m agent_framework.integration.agent_tools
 PYTHONPATH="$PWD" python3.11 -B -S -P -m unittest discover -s tests -p 'test_numerics*.py' -v
 python3.11 -B -S -m unittest discover -s tests -p test_external_review.py -v
 python3.11 -B -S -m unittest discover -s tests -p test_kernel_util.py -v
@@ -83,6 +85,7 @@ python3.11 -B -S -m unittest discover -s tests -p 'test_experience*.py' -v
 ```
 
 - 外部核验要求同时锁定数值、计时和共用工具。合成正例仅能得到 `offline_verified`，生产状态仍为 `blocked`。
+- 接线预检按自身声明的来源核对，可能与本轮清单不同。若返回 `unavailable`，保留阻断和各组件的核验状态，不以文件存在或其他模块单测代替。
 - 离线测量只使用合成输入及临时账本。退出 0 表示完成采集、登记和回读，须另外检查每项状态与 `formal`。
 - 九组数值命令见数值包说明。退出 3 时按 JSON 区分缺证、未定与错误，均不能算通过。
 - 用已核实 `mcp==2.3.0` 和 `ClientSession` 的隔离环境解释器启动入口，避免协议测试因依赖缺失而跳过。可用核对过的离线 wheel 和哈希清单在专用环境中执行 `pip install --no-index --require-hashes`。入口不向调用方提供任意命令。

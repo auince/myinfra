@@ -179,6 +179,8 @@ class LocalBundleTest(unittest.TestCase):
             ("source_runtime", {"tests/test_source_runtime_adapters.py": None}, "missing required"),
             ("optimizer_tools", {"agent_framework/optimizer_tools/requirements.txt": None},
              "missing module file"),
+            ("optimizer_tools", {"tests/test_optimizer_tools_retest.py": None}, "missing required"),
+            ("agent_tools", {"tests/test_integration_agent_tools_mcp.py": None}, "missing required"),
             ("agent_tools", {"agent_framework/integration/__init__.py": b""}, "outside approved"),
             ("numerics", {"tests/numerics_examples.py": None}, "missing required"),
             ("numerics", {"registry": b"other"}, "conflict at registry"),

@@ -46,14 +46,15 @@ SCOPES = {
     "source_runtime": ("agent_framework/source_runtime/", "tests/test_source_runtime.py",
                        "tests/test_source_runtime_adapters.py"),
     "optimizer_tools": ("agent_framework/optimizer_tools/", "tests/test_optimizer_tools.py",
-                        "tests/test_optimizer_tools_stdio.py"),
+                        "tests/test_optimizer_tools_stdio.py", "tests/test_optimizer_tools_retest.py"),
     "api_agent": tuple("agents/api-optimizer/" + name for name in (
         ".gitignore", "CAPABILITIES.md", "README.md", "cli.js", "package.json",
         "package-lock.json", "src/", "test/")),
     "measurements": ("agent_framework/integration/measurements/",
                      "tests/test_integration_measurements.py"),
     "agent_tools": ("agent_framework/integration/agent_tools/",
-                    "tests/test_integration_agent_tools.py"),
+                    "tests/test_integration_agent_tools.py", "tests/test_integration_agent_tools_mcp.py",
+                    "tests/test_integration_agent_tools_source.py"),
 }
 ADAPTERS = ("measurements", "agent_tools")
 INDEPENDENT = ("numerics", "task_isolation", "profile", "api_agent")
@@ -67,9 +68,9 @@ REQUIRED = {
     "external": ("__init__.py", "__main__.py", "review.py"),
     "source_revisions": ("__init__.py",),
     "source_runtime": ("__init__.py",),
-    "optimizer_tools": ("__main__.py", "requirements.txt"),
+    "optimizer_tools": ("__main__.py", "requirements.txt", "retest.py"),
     "measurements": ("__main__.py",),
-    "agent_tools": ("__main__.py",),
+    "agent_tools": ("__main__.py", "local.py"),
 }
 OFFLINE = {
     "PATH": os.defpath, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
