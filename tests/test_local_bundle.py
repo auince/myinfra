@@ -56,8 +56,10 @@ class LocalBundleTest(unittest.TestCase):
         cls.commits = {}
         for name, scope in bundle.SCOPES.items():
             files = {s + "__main__.py" if s.endswith("/") else s: name.encode() for s in scope}
+            for required in bundle.REQUIRED.get(name, ()):
+                files[scope[0] + required] = name.encode()
             cls.commits[name] = cls.commit(first if name == "vllm" else cls.base, files)
-            cls.lock["modules"][name] = None if name in bundle.OPTIONAL else cls.commits[name]
+            cls.lock["modules"][name] = cls.commits[name]
         cls.lock["pending"] = [k for k, v in cls.lock["modules"].items() if v is None]
         cls.entry = cls.commit(cls.base, {
             "integration/local_bundle/bundle.py": Path(bundle.__file__).read_bytes(),
@@ -78,7 +80,7 @@ class LocalBundleTest(unittest.TestCase):
 
         rejected = invoke("--measurements", "HEAD")
         self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("measurements: expected a full", rejected.stderr)
+        self.assertIn("measurements: cannot replace a locked commit", rejected.stderr)
         self.assertEqual(rejected.stdout, "")
         # The fixture contains inert file markers and no A0 package.
         failed = invoke("--check")
@@ -119,16 +121,40 @@ class LocalBundleTest(unittest.TestCase):
         self.assertEqual(bundle.git(b, "status", "--porcelain"), b"")
         self.assertFalse((b / ".git/objects/info/alternates").exists())
         self.assertFalse((b / "integration").exists())
+        self.assertEqual(bundle.git(b, "rev-list", "--count", "HEAD"), b"1\n")
+        self.assertEqual(manifest["pilot_objects"], [self.commits[k] for k in ("vllm", "grpo")])
+        for commit in manifest["pilot_objects"]:
+            self.assertEqual(bundle.tree(b, commit), bundle.tree(self.repo, commit))
+        with self.assertRaises(bundle.BundleError):
+            bundle.require_commit(b, "parent", self.base)
 
-    def test_optional_pins_independently_and_together(self):
-        for pair in (("agent_tools",), ("measurements",), bundle.OPTIONAL):
-            overrides = {name: self.commits[name] for name in pair}
-            versions = bundle.read_versions(self.repo, self.entry, overrides)
-            _, owners = bundle.plan(self.repo, versions)
-            for name in bundle.OPTIONAL:
-                self.assertEqual(name in owners.values(), name in pair)
+    def test_all_modules_required_and_pins_cannot_be_replaced(self):
+        expected = {name: self.commits[name] for name in bundle.ADAPTERS}
+        versions = bundle.read_versions(self.repo, self.entry, expected)
+        _, owners = bundle.plan(self.repo, versions)
+        self.assertEqual(set(owners.values()), {"base", *self.commits})
+        self.assertEqual(owners["agents/api-optimizer/package-lock.json"], "api_agent")
         with self.assertRaisesRegex(bundle.BundleError, "locked commit"):
-            bundle.read_versions(self.repo, self.entry, {"bench": self.entry})
+            bundle.read_versions(self.repo, self.entry, {"agent_tools": self.entry})
+        versions["modules"]["agent_tools"] = None
+        with self.assertRaisesRegex(bundle.BundleError, "agent_tools: expected a full"):
+            bundle.plan(self.repo, versions)
+
+    def test_missing_dependencies_and_out_of_scope_changes(self):
+        for name, changes, error in (
+            ("api_agent", {"agents/api-optimizer/package-lock.json": None}, "missing required"),
+            ("api_agent", {"agents/api-optimizer/src/node_modules/x": b""}, "forbidden"),
+            ("api_agent", {"agents/another/cli.js": b""}, "outside approved scope"),
+            ("source_runtime", {"tests/test_source_runtime_adapters.py": None}, "missing required"),
+            ("optimizer_tools", {"agent_framework/optimizer_tools/requirements.txt": None},
+             "missing module file"),
+            ("agent_tools", {"agent_framework/integration/__init__.py": b""}, "outside approved"),
+        ):
+            with self.subTest(changes=changes):
+                versions = deepcopy(self.versions)
+                versions["modules"][name] = self.commit(self.commits[name], changes)
+                with self.assertRaisesRegex(bundle.BundleError, error):
+                    bundle.plan(self.repo, versions)
 
     def test_reject_missing_symbolic_short_wrong_type_and_unrelated_versions(self):
         tree = self.fixture_git("rev-parse", self.base + "^{tree}")

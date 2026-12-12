@@ -20,12 +20,27 @@ SCOPES = {
     "bench": ("agent_framework/bench/gate0.py", "agent_framework/bench/timing.py",
               "agent_framework/bench/telemetry.py", "agent_framework/bench/README.md",
               "tests/test_bench_timing.py", "tests/test_bench_telemetry.py"),
+    "source_revisions": ("agent_framework/source_revisions/", "tests/test_source_revisions.py"),
+    "source_runtime": ("agent_framework/source_runtime/", "tests/test_source_runtime.py",
+                       "tests/test_source_runtime_adapters.py"),
+    "optimizer_tools": ("agent_framework/optimizer_tools/", "tests/test_optimizer_tools.py",
+                        "tests/test_optimizer_tools_stdio.py"),
+    "api_agent": tuple("agents/api-optimizer/" + name for name in (
+        ".gitignore", "CAPABILITIES.md", "README.md", "cli.js", "package.json",
+        "package-lock.json", "src/", "test/")),
     "measurements": ("agent_framework/integration/measurements/",
                      "tests/test_integration_measurements.py"),
     "agent_tools": ("agent_framework/integration/agent_tools/",
                     "tests/test_integration_agent_tools.py"),
 }
-OPTIONAL = ("measurements", "agent_tools")
+ADAPTERS = ("measurements", "agent_tools")
+REQUIRED = {
+    "source_revisions": ("__init__.py",),
+    "source_runtime": ("__init__.py",),
+    "optimizer_tools": ("__main__.py", "requirements.txt"),
+    "measurements": ("__main__.py",),
+    "agent_tools": ("__main__.py",),
+}
 OFFLINE = {
     "PATH": os.defpath, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_REPLACE_OBJECTS": "1",
@@ -37,9 +52,8 @@ class BundleError(ValueError):
     pass
 
 
-def git(repo, *args, env=OFFLINE):
-    result = subprocess.run(["git", *args],
-                            cwd=repo, env=env, capture_output=True)
+def git(repo, *args, env=OFFLINE, data=b""):
+    result = subprocess.run(["git", *args], cwd=repo, env=env, input=data, capture_output=True)
     if result.returncode:
         detail = result.stderr.decode(errors="replace").strip() or f"exit {result.returncode}"
         raise BundleError(f"git {' '.join(args)}: {detail}")
@@ -58,7 +72,7 @@ def require_commit(repo, name, sha, base=None):
         raise BundleError(f"{name} {sha}: missing local commit or invalid ancestry: {exc}") from exc
 
 
-def read_versions(repo, entry, overrides):
+def read_versions(repo, entry, expected):
     require_commit(repo, "entry", entry)
     prefix = entry + ":integration/local_bundle/"
     if Path(__file__).read_bytes() != git(repo, "cat-file", "blob", prefix + "bundle.py"):
@@ -67,11 +81,9 @@ def read_versions(repo, entry, overrides):
     modules = versions["modules"]
     if set(modules) != set(SCOPES):
         raise BundleError("versions.json does not match the approved module scopes")
-    for name, sha in overrides.items():
-        if sha is not None:
-            if name not in OPTIONAL or modules[name] not in (None, sha):
-                raise BundleError(f"{name}: cannot replace a locked commit")
-            modules[name] = sha
+    for name, sha in expected.items():
+        if sha is not None and (name not in ADAPTERS or modules[name] != sha):
+            raise BundleError(f"{name}: cannot replace a locked commit")
     versions["entry"] = entry
     return versions
 
@@ -140,6 +152,8 @@ def plan(repo, versions):
                 continue
             if path in files:
                 raise BundleError(f"path conflict at {path}: {owners[path]} vs {name} {sha}")
+            if {".env", ".venv", "node_modules", "__pycache__"}.intersection(path.split("/")):
+                raise BundleError(f"{name} {sha}: forbidden local dependency or state: {path}")
             match = next((s for s in scope if in_scope(path, s)), None)
             if match is None:
                 raise BundleError(f"{name} {sha}: outside approved scope: {path}")
@@ -148,8 +162,9 @@ def plan(repo, versions):
             owners[path] = name
         if missing:
             raise BundleError(f"{name} {sha}: missing required paths: {sorted(missing)}")
-        if name in OPTIONAL and scope[0] + "__main__.py" not in current:
-            raise BundleError(f"{name} {sha}: missing module entry {scope[0]}__main__.py")
+        for required in REQUIRED.get(name, ()):
+            if scope[0] + required not in current:
+                raise BundleError(f"{name} {sha}: missing module file {scope[0]}{required}")
     check_collisions(owners)
     return files, owners
 
@@ -168,6 +183,31 @@ def snapshot(root, files):
     if tree(root, commit) != files or git(root, "status", "--porcelain", "--ignored"):
         raise BundleError("snapshot differs from the planned paths, modes or Git blobs")
     return {"commit": commit, "tree": git(root, "rev-parse", "HEAD^{tree}").decode().strip()}
+
+
+def include_pilot_objects(repo, root, modules):
+    """Runtime's consumer test reads two exact Git commits, even in a combined tree.
+
+    All their blobs were checked into the local snapshot already. Import just the
+    two commits and their directory trees, without parents, branches or alternates.
+    """
+    pins = [modules[key] for key in ("vllm", "grpo")]
+    trees = set()
+    for sha in pins:
+        trees.add(git(repo, "rev-parse", sha + "^{tree}").decode().strip())
+        for row in git(repo, "ls-tree", "-rdz", sha).split(b"\0"):
+            if row:
+                trees.add(row.split(b"\t", 1)[0].split()[2].decode())
+    for kind, ids in (("tree", sorted(trees)), ("commit", pins)):
+        for oid in ids:
+            raw = git(repo, "cat-file", kind, oid)
+            actual = git(root, "hash-object", "-w", "-t", kind, "--stdin", data=raw)
+            if actual.decode().strip() != oid:
+                raise BundleError(f"pilot {kind} digest mismatch: {oid}")
+    with (root / ".git/shallow").open("x") as shallow:
+        shallow.writelines(sha + "\n" for sha in pins)
+    git(root, "fsck", "--no-dangling", *pins, "HEAD")
+    return pins
 
 
 def encode(value):
@@ -195,6 +235,8 @@ def export(repo, versions):
                            "sha256": hashlib.sha256(data).hexdigest()}
     manifest = {"versions": versions, "files": inventory, "local_snapshot": snapshot(root, files),
                 "inventory_sha256": hashlib.sha256(encode(inventory)).hexdigest()}
+    if versions["modules"]["vllm"] and versions["modules"]["grpo"]:
+        manifest["pilot_objects"] = include_pilot_objects(repo, root, versions["modules"])
     with (run / "manifest.json").open("xb") as handle:
         handle.write(encode(manifest))
     return root
@@ -216,6 +258,10 @@ def check(root):
             result = subprocess.run([sys.executable, "-B", *args], cwd=root, env=env,
                                     stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         print(f"{name} exit={result.returncode} {log}", file=sys.stderr)
+        if name == "unittest":
+            for line in log.read_text(errors="replace").splitlines():
+                if line.startswith(("Ran ", "OK (skipped=", "FAILED (")):
+                    print(line, file=sys.stderr)
         if result.returncode:
             failed.append(name)
     if git(root, "rev-parse", "HEAD") != head or git(root, "status", "--porcelain", "--ignored"):
@@ -228,14 +274,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--entry", required=True, help="approved full commit of this exporter")
     parser.add_argument("--check", action="store_true", help="run offline unit tests and verify A0")
-    for name in OPTIONAL:
-        parser.add_argument("--" + name.replace("_", "-"), metavar="SHA")
+    for name in ADAPTERS:
+        parser.add_argument("--" + name.replace("_", "-"), metavar="SHA",
+                            help="assert that the pinned adapter has this exact SHA")
     args = parser.parse_args()
     repo = Path.cwd()
     try:
         if not (repo / ".git").exists():
             raise BundleError("run from the project Git root")
-        versions = read_versions(repo, args.entry, {k: getattr(args, k) for k in OPTIONAL})
+        versions = read_versions(repo, args.entry, {k: getattr(args, k) for k in ADAPTERS})
         root = export(repo, versions)
         print(root, flush=True)
         if args.check:

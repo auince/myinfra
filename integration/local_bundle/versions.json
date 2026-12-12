@@ -4,6 +4,10 @@
     "vllm": null,
     "grpo": null,
     "bench": null,
+    "source_revisions": null,
+    "source_runtime": null,
+    "optimizer_tools": null,
+    "api_agent": null,
     "measurements": null,
     "agent_tools": null
   },
@@ -12,6 +16,10 @@
     "vllm",
     "grpo",
     "bench",
+    "source_revisions",
+    "source_runtime",
+    "optimizer_tools",
+    "api_agent",
     "measurements",
     "agent_tools"
   ]

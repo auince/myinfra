@@ -24,13 +24,13 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 )
 ```
 
-标准输出只给组合根 `src/` 的绝对路径。先检查退出码，回归失败也会保留路径和日志。去掉 `--check` 可仅导出。每次都新建私有目录，拒绝输出到来源仓库内。调用方保留需要的证据后可自行清理本次临时目录。
+使用已装的 Python 3.11、Git 和系统编译器。入口不下载或安装依赖。标准输出只给组合根 `src/` 的绝对路径。先检查退出码，回归失败也会保留路径和日志。去掉 `--check` 可仅导出。每次都新建私有目录，拒绝输出到来源仓库内。调用方保留需要的证据后可自行清理本次临时目录。
 
 | 组合根的同级文件或目录 | 用途 |
 | --- | --- |
 | `manifest.json` | `versions` 锁定入口、基点、模块和缺项。`files` 逐路径列出归属、Git 模式、blob 和 SHA-256。`inventory_sha256` 对排序后的文件清单取摘要。`local_snapshot` 记录独立快照提交及 tree |
 | `state/` | 本次回归专用的 HOME 和 TMPDIR，子进程使用最小环境，不继承用户凭证或外部 Python 搜索路径 |
-| `unittest.log`、`a0.log` | `--check` 分别执行 Python 3.11 的 `-B -m unittest discover -s tests -v` 和 `agent_framework.site.verify(PACKAGE)`。任一失败、快照提交变化或工作树变脏均返回非零 |
+| `unittest.log`、`a0.log` | `--check` 分别执行 Python 3.11 的 `-B -m unittest discover -s tests -v` 和 `agent_framework.site.verify(PACKAGE)`。任一失败、快照提交变化或工作树变脏均返回非零。另查日志中的跳过项，退出 0 不能证明所有依赖都已实测 |
 
 在入口所在项目根可单独验证导出器，再对比两次导出的完整清单。自检只用临时 Git 数据，不依赖试点提交已在 CI 内。
 
@@ -49,3 +49,5 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 ## 范围与证据
 
 仅导出清单内已批准的版本。模块值为 `null` 且列在 `pending` 中的部分没有纳入本次回归。不同来源分别核对固定起点与提交的完整树差异，拒绝改写、删除、路径争用、越界与链接。新建临时 Git 仓库后逐项核对模式和 blob，生成无父提交的本地快照。来源以清单为准。入口和自检留在控制端。
+
+模块范围覆盖双试点、共享计时、源码版本、源码运行环境、共享工具、API 入口与两项适配。文件范围不代表实际交付。两个适配参数仅核对期望提交，不能替换已锁定的提交。仅在两个试点均已锁定时，为运行环境测试在临时对象库保留两个试点提交及其树，不带父历史。
