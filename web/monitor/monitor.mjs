@@ -25,7 +25,8 @@ function readRoute() {
   const type = params.get('type');
   const status = params.get('status');
   const freshness = params.get('freshness');
-  const cursor = params.get('cursor') || '';
+  const taskCursor = params.get('view') !== 'runs' && params.get('task_cursor');
+  const cursor = taskCursor || params.get('cursor') || '';
   const page = Number(params.get('page'));
   const roundsCursor = params.get('round_cursor') || '';
   const roundsPage = Number(params.get('round_page'));
@@ -36,7 +37,7 @@ function readRoute() {
     status: Object.hasOwn(JOB, status) ? status : '',
     freshness: Object.hasOwn(FRESH, freshness) ? freshness : '',
     sort: params.get('sort') === 'updated_at' ? 'updated_at' : defaultSort,
-    cursor, page: cursor ? Number.isSafeInteger(page) && page >= 2 ? page : 2 : 1,
+    cursor, taskCursor: Boolean(taskCursor), page: cursor ? Number.isSafeInteger(page) && page >= 2 ? page : 2 : 1,
     legacy, task: legacy ? null : params.get('task') || null,
     roundsCursor, roundsPage: roundsCursor && Number.isSafeInteger(roundsPage) && roundsPage >= 2 ? roundsPage : 1,
     run: params.get('run') || null,
@@ -48,9 +49,10 @@ function readRoute() {
 function href(route) {
   const params = new URLSearchParams();
   if (route.source && route.source !== 'api') params.set('source', route.source);
-  for (const key of ['q', 'type', 'status', 'freshness', 'cursor', 'run', 'attempt']) {
+  for (const key of ['q', 'type', 'status', 'freshness', 'run', 'attempt']) {
     if (route[key]) params.set(key, route[key]);
   }
+  if (route.cursor) params.set(route.taskCursor ? 'task_cursor' : 'cursor', route.cursor);
   if (route.sort && route.sort !== defaultSort) params.set('sort', route.sort);
   if (route.cursor && route.page > 1) params.set('page', route.page);
   if (route.legacy) params.set('view', 'runs');
@@ -67,7 +69,7 @@ function href(route) {
 }
 
 const listRoute = (route) => ({ ...route, run: null, attempt: null });
-const firstPage = (route) => ({ ...route, cursor: '', page: 1, task: null, roundsCursor: '', roundsPage: 1 });
+const firstPage = (route) => ({ ...route, cursor: '', taskCursor: false, page: 1, task: null, roundsCursor: '', roundsPage: 1 });
 const clearFilters = (route) => firstPage({ ...route, q: '', type: '', status: '', freshness: '' });
 const filtered = (route) => Boolean(route.q || route.type || route.status || route.freshness);
 
@@ -210,6 +212,10 @@ function pageControls({ session, packet, query, page, trail, move, prefix = '' }
 
 function openRounds(session, container, row, options) {
   const { route, signal } = session;
+  if (row.runCount === 0) {
+    container.replaceChildren(taskIdentifier(row.taskId));
+    return;
+  }
   const body = el('div', {}, skeleton('detail'));
   const paging = el('nav', { class: 'paging', 'aria-label': '任务轮次分页' });
   container.replaceChildren(el('div', { class: 'section-heading' }, el('h3', {}, '全部轮次'),
@@ -297,8 +303,10 @@ function openList(session) {
       listStatus, results, paging),
   );
 
-  const query = { ...route, groupBy: route.legacy ? undefined : 'task' };
-  const key = JSON.stringify([route.source, route.empty, route.legacy ? 'runs' : 'groups',
+  // Keep existing run/group page URLs readable without sending their cursors to /tasks.
+  const discover = route.source === 'api' && !route.legacy && (!route.cursor || route.taskCursor);
+  const query = { ...route, groupBy: route.legacy ? undefined : 'task', discover };
+  const key = JSON.stringify([route.source, route.empty, route.legacy ? 'runs' : discover ? 'tasks' : 'groups',
     route.q, route.type, route.status, route.freshness, route.sort]);
   const trail = cursorTrail(key);
   let trusted;
@@ -308,6 +316,7 @@ function openList(session) {
     const change = JSON.stringify(trusted) !== JSON.stringify(packet);
     trusted = packet;
     if (!change) return;
+    if (packet.collection) form.querySelector('label[for=q]').textContent = '任务名、任务 ID、运行 ID 或模型';
     if (packet.rows.length) {
       const focusedBranch = branches?.element.contains(document.activeElement) && document.activeElement;
       focusReplacement(results, runTable(packet.rows, {
@@ -321,23 +330,27 @@ function openList(session) {
       if (holder) {
         const row = packet.rows.find((item) => groupKey(item) === route.task);
         openRounds(session, holder, row, options);
-        if (route.source === 'api' && row.taskId) {
+        if (route.source === 'api' && row.taskId && row.hasTree !== false) {
           branches ??= treePanel(row.taskId, signal, branchReturn,
             (run) => href({ ...route, run: run.runId, attempt: run.attemptId }));
           holder.prepend(branches.element);
           if (focusedBranch) focusedBranch.focus({ preventScroll: true });
+        } else {
+          branches = null;
         }
       }
     } else {
       const action = filtered(route) ? button('清除筛选') : button('刷新列表');
       action.addEventListener('click', filtered(route) ? clear : load);
-      results.replaceChildren(panelMessage(filtered(route) ? '没有匹配的运行' : '暂无运行记录',
+      const empty = packet.collection ? (filtered(route) ? '没有匹配的任务' : '暂无任务')
+        : (filtered(route) ? '没有匹配的运行' : '暂无运行记录');
+      results.replaceChildren(panelMessage(empty,
         filtered(route) ? '试试清除筛选条件。' : '数据来源返回了空列表。', action));
     }
     summaryText.textContent = `本页 ${packet.rows.length} ${route.legacy ? '条运行' : '个任务'}`;
     focusReplacement(paging, pageControls({
       session, packet, query, page: route.page, trail,
-      move: (cursor, page) => navigate({ ...firstPage(route), cursor: cursor ?? '', page: cursor ? page : 1 }, {
+      move: (cursor, page) => navigate({ ...firstPage(route), cursor: cursor ?? '', taskCursor: packet.collection, page: cursor ? page : 1 }, {
         note: cursor === null ? '上一页游标已不可用，已返回首页。' : null,
       }),
     }));

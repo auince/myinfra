@@ -168,6 +168,9 @@ export function fixtureReply(path, { kind = 'simulated', empty = false, privateF
   const route = url.pathname.split('/').slice(1).map(decodeURIComponent);
   const ok = (body) => ({ status: 200, body: { schema_version: 'v0', data_kind: kind, ...body } });
   const error = (status, body = {}) => ({ status, body });
+  if (url.pathname === '/api/v1/tasks') {
+    return error(404, { schema_version: 'v0', data_kind: kind, error: { code: 'route_not_found' } });
+  }
   if (route.length === 5 && route.slice(0, 3).join('/') === 'api/v1/tasks' && route[4] === 'optimization-tree') {
     return !empty && current.some(item => item.task_id === route[3])
       ? ok({ task_id: route[3], has_tree: false, tree: null }) : error(404);

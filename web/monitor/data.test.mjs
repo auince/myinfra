@@ -281,3 +281,57 @@ test('no tree and unsupported API preserve rounds, unknown tasks fail, late resp
   deliver(response({ ...header, has_tree: false, task_id: 'subject', tree: null }));
   await assert.rejects(pending, { name: 'AbortError' });
 });
+
+test('the task collection retains zero rounds, service order, match, total and task time', async () => {
+  const updated_at = '2026-01-01T00:00:12.345678Z';
+  const zero = { task_id: 't:0', task_name: null, data_kind: 'replay', updated_at: null,
+    has_tree: true, run_count: 0, latest_run: null };
+  const task = { ...zero, task_id: 't:1', has_tree: false, task_name: 'Batch', updated_at, run_count: 3,
+    latest_run: { run_id: 'matched', attempt_id: 'attempt', task_id: 't:1', updated_at: null } };
+  const body = { schema_version: 'v0', data_kind: 'replay', items: [zero, task], next_cursor: 'next' };
+  const query = { discover: true, groupBy: 'task', q: 't:', cursor: 'page', taskCursor: true };
+  const client = createClient(async path => {
+    const url = new URL(path, 'http://127.0.0.1');
+    assert.equal(url.pathname, '/api/v1/tasks');
+    assert.equal(url.searchParams.has('group_by'), false);
+    assert.equal(url.searchParams.get('q'), query.q);
+    assert.equal(url.searchParams.get('cursor'), query.cursor);
+    return response(body);
+  });
+  const { rows, next } = await client.list(query);
+  assert.equal(next, 'next');
+  assert.deepEqual(rows.map(t => [t.taskId, t.runCount, t.hasTree, t.runId, t.updatedAt]),
+    [['t:0', 0, true, undefined, null], ['t:1', 3, false, 'matched', updated_at]]);
+  task.latest_run.task_id = zero.task_id;
+  await assert.rejects(client.list(query), /匹配轮/);
+  body.items = [zero, zero];
+  await assert.rejects(client.list(query), /重复标识/);
+  zero.data_kind = 'live';
+  await assert.rejects(client.list(query), /来源/);
+});
+
+test('only an explicit unsupported task route permits grouped fallback, never a task cursor', async () => {
+  const header = { schema_version: 'v0', data_kind: 'simulated' };
+  const query = { groupBy: 'task', discover: true };
+  const paths = [];
+  let answer;
+  const read = (options = {}) => createClient(async path => {
+    paths.push(path);
+    if (path.startsWith('/api/v1/runs?')) return mock()(path);
+    if (!answer) throw new Error('offline');
+    return answer;
+  }).list({ ...query, ...options });
+  await assert.rejects(read(), /无法连接/);
+  for (answer of [response({}, 404), response(header, 503), response({ ...header, items: null })]) {
+    await assert.rejects(read());
+  }
+  answer = response({ ...header, items: [], next_cursor: null });
+  assert.deepEqual((await read()).rows, []);
+  const unsupported = () => response({ ...header, error: { code: 'route_not_found' } }, 404);
+  answer = unsupported();
+  await assert.rejects(read({ taskCursor: true, cursor: 'collection' }), { status: 410 });
+  assert.ok(paths.every(path => path.startsWith('/api/v1/tasks?')));
+  answer = unsupported();
+  assert.ok((await read()).rows.length);
+  assert.match(paths.at(-1), /runs\?.*group_by=task/);
+});

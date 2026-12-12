@@ -132,7 +132,8 @@ try {
   await visible(task('视觉吞吐试验'));
   await text(page.locator('#source-status'), '同源接口 / 模拟数据');
   assert.equal(await page.locator('.group-table > tbody > tr').count(), 6);
-  assert.match(requests[0], /limit=50&group_by=task$/);
+  assert.match(requests[0], /^\/api\/v1\/tasks\?/);
+  assert.match(requests[1], /limit=50&group_by=task$/);
   assert.doesNotMatch(await page.locator('body').innerText(), /PRIVATE_FIELD_SENTINEL/);
   await shot('01-dashboard-same-origin-simulated.png');
   await noOverflow('group home');

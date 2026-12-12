@@ -64,8 +64,9 @@ function runReference(node, run, detailHref) {
 
 function nodeDetails(node, detailHref) {
   const runs = node.runs ?? [];
+  const label = runs.length ? '节点依据与运行（' + runs.length + '）' : '节点依据';
   return el('details', { class: 'branch-details' },
-    el('summary', {}, runs.length ? '节点依据与运行（' + runs.length + '）' : '节点依据'),
+    el('summary', { 'aria-label': label + ' · ' + node.id }, label),
     el('div', { class: 'branch-notes' },
       note('节点 ID', node.id), note('版本', node.revision),
       note('父节点', node.parentId), note('父版', node.parentRevision),

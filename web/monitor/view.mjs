@@ -205,16 +205,21 @@ export function runTable(rows, { sort, detailHref, sortHref, grouped, expandedKe
       toggle.addEventListener('click', () => toggleTask(key));
       return [toggle, el('small', { class: 'task-count' }, `${row.runCount ?? 1} 轮`)];
     })()] : []),
-    runIdentifier(row, { detailHref, grouped, rounds }),
-    [el('strong', {}, printed(row.model, '未提供模型')), el('small', {}, TYPE[row.type])],
-    [badge(row.status, JOB, JOB_TONE), row.rawStatus && el('small', {}, row.rawStatus),
-      row.status !== 'succeeded' && row.failureReason && el('small', {}, row.failureReason)],
-    badge(row.freshness, FRESH, FRESH_TONE),
-    [badge(row.outcome.status, RESULT, RESULT_TONE), row.outcome.reason && el('small', {}, row.outcome.reason)],
-    ...(rounds ? [reportedSpeedup(row)] : []),
-    phaseName(row.phase), progressValue(row.progress),
-    row.gpuIds.length ? row.gpuIds.join(', ') : '—',
-    time(row.startedAt, true), time(row.updatedAt, true),
+    ...(grouped && row.runCount === 0 ? [
+      el('span', { class: 'no-runs muted' }, '暂无运行'), ...Array(8).fill('—'),
+    ] : [
+      runIdentifier(row, { detailHref, grouped, rounds }),
+      [el('strong', {}, printed(row.model, '未提供模型')), el('small', {}, TYPE[row.type])],
+      [badge(row.status, JOB, JOB_TONE), row.rawStatus && el('small', {}, row.rawStatus),
+        row.status !== 'succeeded' && row.failureReason && el('small', {}, row.failureReason)],
+      badge(row.freshness, FRESH, FRESH_TONE),
+      [badge(row.outcome.status, RESULT, RESULT_TONE), row.outcome.reason && el('small', {}, row.outcome.reason)],
+      ...(rounds ? [reportedSpeedup(row)] : []),
+      phaseName(row.phase), progressValue(row.progress),
+      row.gpuIds.length ? row.gpuIds.join(', ') : '—',
+      time(row.startedAt, true),
+    ]),
+    time(row.updatedAt, true),
   ].map((cell) => Array.isArray(cell) ? cell.filter(Boolean) : cell)),
   `run-table ${grouped ? 'group-table' : rounds ? 'round-table' : ''}`,
   grouped ? '按任务分组的运行列表' : rounds ? '任务的全部轮次' : '运行列表', expand);

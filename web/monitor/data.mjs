@@ -144,6 +144,22 @@ function listData(raw, { groupBy, taskId }) {
   return { rows, next: raw.next_cursor };
 }
 
+function taskData(raw) {
+  check(Array.isArray(raw.items) && (raw.next_cursor === null || Boolean(str(raw.next_cursor))));
+  const rows = raw.items.map(item => {
+    const task = obj(item);
+    check(str(task.task_id) && task.data_kind === raw.data_kind && bool(task.has_tree) !== null
+      && uint(task.run_count) !== null, '任务的来源、标识、树状态或轮数无效。');
+    const latest = task.latest_run === null ? null : summary(task.latest_run);
+    check(task.run_count === 0 ? !latest : latest && (!latest.taskId || latest.taskId === task.task_id),
+      '最近匹配轮与任务不一致。');
+    return { ...latest, taskId: task.task_id, taskName: str(task.task_name) || null,
+      hasTree: task.has_tree, runCount: task.run_count, updatedAt: utc(task.updated_at) };
+  });
+  check(new Set(rows.map(groupKey)).size === rows.length, '任务列表包含重复标识。');
+  return { rows, next: raw.next_cursor, collection: true };
+}
+
 function detailData(raw, { runId, attemptId }) {
   const current = summary(raw.summary);
   check(current.runId === runId && Array.isArray(raw.attempts) && str(raw.selected_attempt_id));
@@ -248,6 +264,7 @@ export function nextTree(previous, incoming) {
 
 export function createClient(transport = sameOrigin, initialKind = null) {
   let kind = initialKind;
+  let groupedOnly = false;
   async function get(path, params, decode, target, signal) {
     const query = new URLSearchParams(params);
     let response;
@@ -259,10 +276,12 @@ export function createClient(transport = sameOrigin, initialKind = null) {
       throw new MonitorError('无法连接数据接口，请检查浏览器网络与同源服务。');
     }
     if (!response.ok) {
-      if (decode === treeData && response.status === 404) {
+      if ((decode === treeData || decode === taskData) && response.status === 404) {
         const error = obj(await response.json().catch(() => null));
         signal?.throwIfAborted();
-        if (error.schema_version === 'v0' && error.data_kind === kind && error.error?.code === 'route_not_found') {
+        if (error.schema_version === 'v0' && kinds.has(error.data_kind) && error.error?.code === 'route_not_found') {
+          check(kind === null || kind === error.data_kind, '接口返回的数据来源不一致。请重载页面重新确认来源。');
+          kind = error.data_kind;
           return { kind, tree: null, unsupported: true };
         }
       }
@@ -289,10 +308,18 @@ export function createClient(transport = sameOrigin, initialKind = null) {
   return {
     tree: (taskId, signal) =>
       get(`/tasks/${segment(taskId)}/optimization-tree`, null, treeData, { taskId }, signal),
-    list: ({ q = '', type = '', status = '', freshness = '', sort = '-updated_at', cursor = '', groupBy, taskId }, signal) => {
+    list: async ({ q = '', type = '', status = '', freshness = '', sort = '-updated_at', cursor = '',
+      groupBy, taskId, discover, taskCursor }, signal) => {
       check(!groupBy || !taskId, '任务分组游标与轮次游标必须分开使用。');
+      const params = { q, type, status, freshness, sort, cursor, limit: '50' };
+      if (discover && !groupedOnly) {
+        const packet = await get('/tasks', params, taskData, null, signal);
+        if (!packet.unsupported) return packet;
+        groupedOnly = true;
+      }
+      if (taskCursor && cursor) throw new MonitorError(errorMessages[410], { status: 410 });
       const grouping = groupBy ? { group_by: groupBy } : taskId ? { task_id: taskId } : {};
-      return get('/runs', { q, type, status, freshness, sort, cursor, limit: '50', ...grouping }, listData, { groupBy, taskId }, signal);
+      return get('/runs', { ...params, ...grouping }, listData, { groupBy, taskId }, signal);
     },
     detail: (runId, attemptId, signal) =>
       get(`/runs/${segment(runId)}`, attemptId === null ? {} : { attempt_id: attemptId }, detailData, { runId, attemptId }, signal),

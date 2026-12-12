@@ -314,6 +314,8 @@ summary { cursor: pointer; }
   .records .task-cell { width: auto; }
   .records tbody tr > :first-child { grid-column: 1 / -1; padding-block-end: var(--space-xs); border-block-end: 1px solid var(--color-rule); }
   .group-table > tbody > tr > .id-cell { grid-column: 1 / -1; }
+  .group-table > tbody > tr > .id-cell:has(.no-runs) { grid-column: 1 / span 3; }
+  .group-table > tbody > tr:has(.no-runs) > .id-cell ~ td:not(:last-child) { display: none; }
   .records tbody .expand-row { display: block; padding: 0; }
   .records tbody .expand-row > td { border: 0; }
   .task-toggle { min-height: 44px; }
@@ -362,7 +364,7 @@ summary { cursor: pointer; }
 .branch-row { display: grid; grid-template-columns: minmax(0, 4fr) minmax(14rem, 2.6fr) minmax(11rem, 2fr) minmax(0, 2fr);
   align-items: start; gap: var(--space-md); }
 .branch-label {
-  display: grid; grid-template-columns: 2rem minmax(0, 1fr); margin-inline-start: var(--indent, 0);
+  display: grid; grid-template-columns: 2.5rem minmax(0, 1fr); margin-inline-start: var(--indent, 0);
 }
 .branch-label > div { grid-column: 2; }
 .branch-item:not(.level-0) .branch-label:not(:has(.branch-toggle))::before {
@@ -372,10 +374,10 @@ summary { cursor: pointer; }
 .branch-label small, .branch-label p { margin-block-start: var(--space-2xs); }
 .branch-label small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .branch-tags { display: flex; gap: var(--space-xs); flex-wrap: wrap; margin-block-end: var(--space-2xs); }
-.branch-toggle { position: relative; display: grid; place-content: center; width: 24px; height: 24px;
+.branch-toggle { position: relative; display: grid; place-content: center; width: 32px; height: 32px;
   cursor: pointer; border-radius: var(--radius-control); border: 1px solid var(--color-control);
   background: var(--color-surface); color: var(--color-accent); }
-.branch-toggle::before { content: ""; position: absolute; inset: -10px; }
+.branch-toggle::before { content: ""; position: absolute; inset: -6px; }
 .branch-toggle:active { background: var(--color-paper-3); }
 .branch-states, .branch-gains { display: grid; gap: var(--space-xs); }
 .branch-states { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -383,7 +385,7 @@ summary { cursor: pointer; }
 .branch-row dt { color: var(--color-muted); margin-block-end: var(--space-2xs); }
 .branch-row dd { color: var(--color-ink); }
 .branch-gains dd { font-family: var(--font-data); font-variant-numeric: tabular-nums; }
-.branch-details { padding-inline-start: calc(var(--indent, 0px) + 2rem); }
+.branch-details { padding-inline-start: calc(var(--indent, 0px) + 2.5rem); }
 .branch-details > summary, .branch-detached > summary { color: var(--color-accent); min-height: 44px;
   width: fit-content; padding-block: var(--space-sm); }
 .branch-notes { display: grid; gap: var(--space-xs); margin-block-end: var(--space-sm);
