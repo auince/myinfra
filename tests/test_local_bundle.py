@@ -54,13 +54,15 @@ class LocalBundleTest(unittest.TestCase):
         first = cls.commit(cls.base, {cls.early: b"early"})
         cls.lock = json.loads(Path(bundle.__file__).with_name("versions.json").read_bytes())
         cls.lock["base"] = cls.base
-        cls.lock["numerics_base"] = cls.fork
+        cls.lock["independent_base"] = cls.fork
         cls.commits = {}
         for name, scope in bundle.SCOPES.items():
             files = {s + "__main__.py" if s.endswith("/") else s: name.encode() for s in scope}
             for required in bundle.REQUIRED.get(name, ()):
                 files[scope[0] + required] = name.encode()
-            parent = {"vllm": first, "numerics": cls.fork}.get(name, cls.base)
+            parent = cls.fork if name in bundle.INDEPENDENT else cls.base
+            if name == "vllm":
+                parent = first
             cls.commits[name] = cls.commit(parent, files)
             cls.lock["modules"][name] = cls.commits[name]
         cls.lock["pending"] = [k for k, v in cls.lock["modules"].items() if v is None]
@@ -91,7 +93,7 @@ class LocalBundleTest(unittest.TestCase):
         self.assertIn("local check failed: unittest, a0", failed.stderr)
         run = Path(failed.stdout.strip()).parent
         self.assertTrue(run.is_relative_to(self.tmp))
-        for name in ("manifest.json", "unittest.log", "a0.log"):
+        for name in ("manifest.json", "unittest.log", "a0.log", "skills.log"):
             self.assertTrue((run / name).is_file())
 
     def test_parallel_exports_match_and_ignore_workspace_and_old_state(self):
@@ -131,6 +133,21 @@ class LocalBundleTest(unittest.TestCase):
         with self.assertRaises(bundle.BundleError):
             bundle.require_commit(b, "parent", self.base)
 
+    def test_only_explicit_pending_items_are_excluded(self):
+        lock = deepcopy(self.lock)
+        lock["modules"]["agent_tools"] = None
+        path = "integration/local_bundle/versions.json"
+        sha = self.commit(self.entry, {path: bundle.encode(lock)})
+        with self.assertRaisesRegex(bundle.BundleError, "pending list"):
+            bundle.read_versions(self.repo, sha, {})
+        lock["pending"] = ["agent_tools"]
+        sha = self.commit(self.entry, {path: bundle.encode(lock)})
+        versions = bundle.read_versions(self.repo, sha, {})
+        _, owners = bundle.plan(self.repo, versions)
+        self.assertNotIn("agent_tools", owners.values())
+        with self.assertRaisesRegex(bundle.BundleError, "locked commit"):
+            bundle.read_versions(self.repo, sha, {"agent_tools": self.commits["agent_tools"]})
+
     def test_all_modules_required_and_pins_cannot_be_replaced(self):
         expected = {name: self.commits[name] for name in bundle.ADAPTERS}
         versions = bundle.read_versions(self.repo, self.entry, expected)
@@ -155,6 +172,10 @@ class LocalBundleTest(unittest.TestCase):
             ("numerics", {"tests/numerics_examples.py": None}, "missing required"),
             ("numerics", {"registry": b"other"}, "conflict at registry"),
             ("numerics", {"original": b"rewrite"}, "rewrite of base path"),
+            ("task_isolation", {"scripts/publish-l40": b"other"}, "outside approved"),
+            ("profile", {"skills/index.json": None}, "missing required"),
+            ("profile", {"skills/extra/SKILL.md": b""}, "outside approved"),
+            ("experience", {"tests/test_experience_replay.py": None}, "missing required"),
         ):
             with self.subTest(changes=changes):
                 versions = deepcopy(self.versions)

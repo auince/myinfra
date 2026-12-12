@@ -24,6 +24,22 @@ SCOPES = {
     "numerics": ("agent_framework/numerics/", "tests/numerics_examples.py",
                  "tests/test_numerics_cli.py", "tests/test_numerics_steps.py",
                  "tests/test_numerics_trajectory.py"),
+    "task_isolation": (
+        "agent_framework/harness/task_policy.py", "agent_framework/harness/task_sandbox.py",
+        "agent_framework/harness/task_workspace.md", "agent_framework/harness/workspace.py",
+        "agent_framework/sites/l40-frp-profile.json", "scripts/init_task.sh",
+        "scripts/sandbox.sh", "scripts/setup_home.sh", "tests/test_task_policy.py",
+        "tests/test_task_workspace.py"),
+    "profile": (
+        "agent_framework/skills_loader.py", "skills/README.md", "skills/index.json",
+        "skills/kernel-utilization-analysis/scripts/kernel_util.py",
+        *(f"skills/{name}/SKILL.md" for name in (
+            "action-ladder", "fusion-patterns", "kernel-utilization-analysis",
+            "l40-trl-grpo-fast-paths", "l40-vllm-fast-paths", "measurement-and-fingerprints",
+            "numerics-validation", "tiered-profiling")),
+        "tests/test_kernel_util.py", "tests/test_skills_loader.py"),
+    "experience": ("agent_framework/experience/", "tests/test_experience.py",
+                   "tests/test_experience_candidate.py", "tests/test_experience_replay.py"),
     "source_revisions": ("agent_framework/source_revisions/", "tests/test_source_revisions.py"),
     "source_runtime": ("agent_framework/source_runtime/", "tests/test_source_runtime.py",
                        "tests/test_source_runtime_adapters.py"),
@@ -38,8 +54,10 @@ SCOPES = {
                     "tests/test_integration_agent_tools.py"),
 }
 ADAPTERS = ("measurements", "agent_tools")
+INDEPENDENT = ("numerics", "task_isolation", "profile", "api_agent")
 REQUIRED = {
     "numerics": ("__init__.py", "__main__.py", "adapter.py"),
+    "experience": ("__init__.py", "candidate.py"),
     "source_revisions": ("__init__.py",),
     "source_runtime": ("__init__.py",),
     "optimizer_tools": ("__main__.py", "requirements.txt"),
@@ -86,6 +104,8 @@ def read_versions(repo, entry, expected):
     modules = versions["modules"]
     if set(modules) != set(SCOPES):
         raise BundleError("versions.json does not match the approved module scopes")
+    if sorted(versions["pending"]) != sorted(k for k, v in modules.items() if v is None):
+        raise BundleError("pending list must identify exactly the unpinned modules")
     for name, sha in expected.items():
         if sha is not None and (name not in ADAPTERS or modules[name] != sha):
             raise BundleError(f"{name}: cannot replace a locked commit")
@@ -146,11 +166,10 @@ def plan(repo, versions):
         if sha is None and name in versions["pending"]:
             continue
         baseline = original
-        if name == "numerics":
-            # The independent numeric delivery forked before the registry. Only
-            # accept its pinned common ancestor, never infer a new base at run time.
-            fork = versions["numerics_base"]
-            require_commit(repo, "numerics_base", fork)
+        if name in INDEPENDENT:
+            # Only accept the pinned common ancestor for independent deliveries.
+            fork = versions["independent_base"]
+            require_commit(repo, "independent_base", fork)
             require_commit(repo, name, sha, fork)
             if git(repo, "merge-base", "--all", base, sha).decode().splitlines() != [fork]:
                 raise BundleError(f"{name} {sha}: expected unique common ancestor {fork}")
@@ -275,7 +294,7 @@ def protected_source(root):
         yield
 
 
-def check(root):
+def check(root, versions):
     head = git(root, "rev-parse", "HEAD")
     state = str(root.parent / "state")
     env = {**OFFLINE, "HOME": state, "TMPDIR": state,
@@ -284,6 +303,11 @@ def check(root):
         "unittest": ["-m", "unittest", "discover", "-s", "tests", "-v"],
         "a0": ["-c", "from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))"],
     }
+    if versions["modules"]["profile"]:
+        checks["skills"] = [
+            "-S", "-c", "from agent_framework.skills_loader import audit_skills_no_leakage; "
+            "print(audit_skills_no_leakage('skills', strict=True))",
+        ]
     failed = []
     for name, args in checks.items():
         log = root.parent / f"{name}.log"
@@ -306,7 +330,7 @@ def check(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--entry", required=True, help="approved full commit of this exporter")
-    parser.add_argument("--check", action="store_true", help="run offline unit tests and verify A0")
+    parser.add_argument("--check", action="store_true", help="run Python tests, A0 and skills audit")
     for name in ADAPTERS:
         parser.add_argument("--" + name.replace("_", "-"), metavar="SHA",
                             help="assert that the pinned adapter has this exact SHA")
@@ -316,11 +340,13 @@ def main():
         if not (repo / ".git").exists():
             raise BundleError("run from the project Git root")
         versions = read_versions(repo, args.entry, {k: getattr(args, k) for k in ADAPTERS})
+        if versions["pending"]:
+            print("excluded pending modules:", ", ".join(versions["pending"]), file=sys.stderr)
         root = export(repo, versions)
         print(root, flush=True)
         if args.check:
             with protected_source(root):
-                check(root)
+                check(root, versions)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
 

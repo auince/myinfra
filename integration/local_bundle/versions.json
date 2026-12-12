@@ -1,6 +1,5 @@
 {
   "base": "335c3c950b5f92c923050accd22797047a03a585",
-  "numerics_base": "d9ab712725d5dc1f01f2356edf0af6b4baea1c4d",
   "modules": {
     "vllm": null,
     "grpo": null,
@@ -8,10 +7,13 @@
     "numerics": "025952379273e6c8fcadb5db0eec0a250cb3144f",
     "source_revisions": null,
     "source_runtime": null,
-    "optimizer_tools": null,
-    "api_agent": null,
+    "optimizer_tools": "a8329f1e6f4444b77bbeb04c77647a1218045c97",
+    "api_agent": "9b95026a486bf46cccbebb0ba13890420d0c9d21",
     "measurements": null,
-    "agent_tools": null
+    "agent_tools": null,
+    "task_isolation": "5b4dedc6fbcd97118b9a807a13b39594e48c25a5",
+    "profile": "416f97d1e8745f79a2af8ff74ae05c539a2bcdff",
+    "experience": "e7b95b9c99ad0ea6ec4438231800690b08dc2f10"
   },
   "instructions": "integration/local_bundle/README.md",
   "pending": [
@@ -20,9 +22,8 @@
     "bench",
     "source_revisions",
     "source_runtime",
-    "optimizer_tools",
-    "api_agent",
     "measurements",
     "agent_tools"
-  ]
+  ],
+  "independent_base": "d9ab712725d5dc1f01f2356edf0af6b4baea1c4d"
 }
