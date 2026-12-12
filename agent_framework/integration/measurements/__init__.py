@@ -2,6 +2,10 @@
 
 from pathlib import Path
 
+from .validation import validate_launch, validate_observation
+
+__all__ = ["create_backend", "validate_launch", "validate_observation"]
+
 
 class _Backend:
     """Keep the CPU demonstration out of the trusted tool path."""

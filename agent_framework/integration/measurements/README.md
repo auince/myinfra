@@ -2,9 +2,36 @@
 
 仅运行两个试点自带的模拟样例，使用 Python 3.11 标准库。关闭监控，不启动框架、GPU、网络或服务。**退出码 0 仅表示完成采集、计时送检、登记和回读。正式判断保持 blocked。**
 
-## 复跑
+## 受信宿主接入与当前停点
 
-在包含本次修复的 #40 检出根使用 Bash 或 zsh。登记基点 #32、计时 #35、推理 #36 和训练 #39 均固定到已发布的完整提交。单独检出 #40 时没有三项独立依赖，CLI 退出 2，接线测试跳过。若依赖的 Git 对象位于单独的本地仓库，可将 `MEASUREMENTS_DEPS` 指向该仓库。以下命令只读导出各模块的指定文件，在临时目录运行。
+`agent_framework.integration.measurements` 导出两个无副作用的函数，供宿主私下绑定。两者只核字段，不能读取站点、签发批准或提交结果。**目前没有已定义的实机批准和观测原件格式，两函数均拒绝。** `validation.launch_gaps` 和 `observation_gaps` 供宿主本地排查，仅返回缺项名称。未知结构继续阻断，不能靠把状态改为就绪解除。
+
+| #34 `evaluation.measure` 顺序 | 接线与门禁 |
+| --- | --- |
+| `inspector.authorize(expected)` | 宿主取得本次有效原件后调用 `validate_launch(expected, approval)`。time 对应 `bench_run`。原请求关联含 task_id、run_id、attempt_id、request_id、operation、workload_id、revision_id、按 repo_id 排序的 repos、build_id、proof_id、baseline_id、timing_id、final=false。time 无 mode、slot 或 workload_sha256。 |
+| `measurement.call("bench_run", args)` | 仅当宿主核实同次授权、隔离、预算、独立验收与可用引擎，字段核对严格为 True，服务确认未取消后，才可由原 `Adapters` 委派给同次绑定的可信执行入口。args 仅有 request_id、revision_id、build_id、workload_id。本模块缺省后端不执行，不缓存许可，不从参数取得批准、执行器或证据。 |
+| `inspector.inspect(evidence_id)` | 宿主按新编号独立重查、核验授权未变，再调用 `validate_observation(expected, approval, record)`。比较原请求头，宿主与 #34 负责编号、registered、process_verified 及同次归属。即使头部和标志齐全，仍需批准与实际进程和窗口的独立对应。不得把客户端回执、PID、构建自检或本地投影当实机证明。 |
+
+公开 `source-runtime-live/v1` 的 `checks_only` 只给出就绪状态和字段清单。`contract.required_before_launch` 列出 scope、revision_id、build_id、packages 各自的 commit、version、source_sha256、build_sha256，以及 lock、inventory、proof_id、binding_sha256、processes。`contract.runtime_evidence` 列出任务三元组、slot、pid、instance、binding_sha256、module_file_sha256、loaded_native_mapping_sha256、timer_start、timer_end。两份清单没有提供值或实机记录的嵌套位置。启动前还须由站点把 workload_id 绑定到内容摘要，并分别核实构建描述、源码、轮包字节、安装文件、实际导入模块和映射的原生库。各摘要不能互代。
+
+| 启动器 | 需生产者确认的独立关联 |
+| --- | --- |
+| `infer-live-trial/v1` | task、attempt 对应宿主任务与尝试，另需同 run。project_commit 与 framework_commit 分开，load_sha256、loaded 对应实载文件。按目标、部署、负载核对监听实例和全部 worker 覆盖同批请求。#36 保留请求的 arrival_ns、end_ns、status、completion_tokens，计划到达到流结束包含排队，失败和超时保留。缺时钟、单位、归属或任何实例均不能核实覆盖。不同 run 不拼窗。 |
+| `grpo-trial/v1` | task_id、run_id、attempt_id、project_commit 对应同一次尝试。#39 的完整计划绑定与 spec 摘要分开。启动前需冻结全部 trainer 及独立 rollout 槽位，执行后逐槽核对实际加载、步骤、评估、恢复及从任务开始到末次存盘完成的同钟覆盖。#44 的执行后投影无法倒填启动许可。内置生成缺独立 rollout 时仅作试跑。 |
+
+裸分支可运行拒绝测试。加入固定 #34 后，额外检查原 `measure` 和临时 `Journal` 的拒绝路径。测试以观察调用次数的对象替代尚未交付的读端和执行器，不构造成功记录。只在包含相应固定对象的仓库执行组合段。
+
+```sh
+python3.11 -B -S -W error -m unittest discover -s tests -p test_integration_measurements.py -k HostBoundaryTests -v
+d=$(mktemp -d)
+git archive HEAD agent_framework tests/test_integration_measurements.py | tar -xf - -C "$d"
+git archive e692e967067c8bac3e9e65853064983779482ecb agent_framework/optimizer_tools | tar -xf - -C "$d"
+(cd "$d" && python3.11 -B -S -W error -m unittest discover -s tests -p test_integration_measurements.py -k HostBoundaryTests -v)
+```
+
+## 离线试点复跑
+
+在包含本次修复的 #40 检出根使用 Bash 或 zsh。登记基点 #32、计时 #35、推理 #36 和训练 #39 均固定到已发布的完整提交。单独检出 #40 时没有三项独立依赖，CLI 退出 2，依赖试点的测试跳过。若依赖的 Git 对象位于单独的本地仓库，可将 `MEASUREMENTS_DEPS` 指向该仓库。以下命令只读导出各模块的指定文件，在临时目录运行。
 
 ```sh
 set -euo pipefail

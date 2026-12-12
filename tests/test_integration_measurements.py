@@ -10,22 +10,92 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent_framework.core import ArtifactRegistry
-from agent_framework.integration.measurements import create_backend
+from agent_framework.integration.measurements import create_backend, validate_launch, validate_observation
+from agent_framework.integration.measurements.validation import launch_gaps, observation_gaps
 from agent_framework.schemas import canonical_digest, validate_benchmark_result, validate_workload_spec
 
-if not Path(__file__).resolve().parents[1].joinpath("agent_framework/bench/timing.py").exists():
-    raise unittest.SkipTest("requires the archived pilot and timing deliveries")
+ROOT = Path(__file__).resolve().parents[1]
+HAS_TIMING = (ROOT / "agent_framework/bench/timing.py").is_file()
+if HAS_TIMING:
+    from agent_framework.bench import timing
+    from agent_framework.bench.telemetry import TelemetryAdapter
+    from agent_framework.integration.measurements import offline, pilots
+    from agent_framework.integration.measurements.screen import screen_timing
+    from agent_framework.pilots.grpo_baseline import provenance
+    from agent_framework.pilots.vllm_baseline import binding, freeze, service
+    from tests.test_bench_timing import example as synthetic_controls
+    from tests.test_vllm_baseline import deployment_fixture
 
-from agent_framework.bench import timing
-from agent_framework.bench.telemetry import TelemetryAdapter
-from agent_framework.integration.measurements import offline, pilots
-from agent_framework.integration.measurements.screen import screen_timing
-from agent_framework.pilots.grpo_baseline import provenance
-from agent_framework.pilots.vllm_baseline import binding, freeze, service
-from tests.test_bench_timing import example as synthetic_controls
-from tests.test_vllm_baseline import deployment_fixture
+
+# Only missing or ineligible inputs. No successful site approval or job is simulated.
+class HostBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.identity = dict(task_id="task", run_id="run", attempt_id="attempt")
+        self.args = dict(request_id="request", workload_id="workload",
+                         revision_id="revision", build_id="build")
+        self.snapshot = dict(revision_id=self.args["revision_id"], repos=[])
+        self.expected = {**self.identity, **self.args, **self.snapshot, "proof_id": "proof",
+                         "operation": "time", "baseline_id": None, "timing_id": None, "final": False}
+        self.unready = dict(version="source-runtime-live/v1", status="checks_only",
+                            source_ready=dict(train=False, infer=False), contract=dict(approved=False))
+
+    def test_no_permit_or_job_from_readiness_or_local_projection(self):
+        original = deepcopy((self.expected, self.unready))
+        gaps = launch_gaps(self.expected, self.unready)
+        for field in ("checks_only", "source_ready.infer", "source_ready.train",
+                      "contract.approved", "contract.site_attestation",
+                      "contract.workload_sha256", "contract.build_sha256"):
+            self.assertIn(field, gaps)
+        for missing in (None, {}, self.unready, {"kind": "local_exercise"}):
+            self.assertIs(validate_launch(self.expected, missing), False)
+            self.assertIs(validate_observation(self.expected, missing, None), False)
+        self.assertEqual((self.expected, self.unready), original)
+
+    def test_no_promotion_from_a_receipt_or_a_different_run(self):
+        header = dict(self.expected, evidence_id="id", registered=True, process_verified=True)
+        self.assertIs(validate_observation(self.expected, self.unready, header), False)
+        self.assertIn("unsupported_observation", observation_gaps(self.expected, self.unready, header))
+        for key in ("task_id", "run_id", "attempt_id", "revision_id", "build_id",
+                    "proof_id", "workload_id", "request_id"):
+            other = dict(header, **{key: "different"})
+            self.assertIn("record.expected", observation_gaps(self.expected, self.unready, other))
+        self.assertIs(validate_launch(dict(self.expected, operation="check"), self.unready), False)
+
+    def test_missing_executor_writes_nothing(self):
+        with TemporaryDirectory() as root:
+            backend = create_backend(dict(self.identity, state_dir=root))
+            for args in (self.args, dict(self.args, approval=self.unready, process_verified=True)):
+                result = backend.call("bench_run", args)
+                self.assertIs(result["ok"], False)
+                self.assertEqual(result["error"]["code"], "unavailable")
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    @unittest.skipUnless((ROOT / "agent_framework/optimizer_tools/evaluation.py").is_file(),
+                         "requires #34 evaluation")
+    def test_shared_time_stops_before_execution_and_inspection(self):
+        from agent_framework.optimizer_tools.evaluation import Adapters, measure
+        from agent_framework.optimizer_tools.journal import Journal
+
+        inspector = Mock(spec=["authorize", "inspect"])
+        inspector.authorize.side_effect = lambda expected: validate_launch(expected, self.unready)
+        measurement = Mock(spec=["call"])
+        with TemporaryDirectory() as root:
+            config = dict(self.identity, state_dir=root, repos={}, runtime={},
+                          workload_ids=[self.args["workload_id"]])
+            journal = Journal(config)
+            with journal.session() as db:
+                journal.bind(db, config)
+                reply = measure(db, Adapters(inspector=inspector, measurement=measurement),
+                                journal.identity, self.snapshot, {"proof": "proof", "generation": 1},
+                                "bench_run", self.args, config["repos"], lambda: False)
+                self.assertEqual(db.execute("SELECT count(*) FROM evidence").fetchone()[0], 0)
+        inspector.authorize.assert_called_once_with(self.expected)
+        self.assertEqual(reply["error"]["code"], "unavailable")
+        measurement.call.assert_not_called()
+        inspector.inspect.assert_not_called()
 
 
+@unittest.skipUnless(HAS_TIMING, "requires the archived pilot and timing deliveries")
 class LocalCase(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
