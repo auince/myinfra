@@ -104,6 +104,23 @@ curl -fsS --get 'http://127.0.0.1:8765/api/v1/runs' \
 
 每个 SQLite 文件固定一种 `data_kind`，模拟、回放和 live 使用不同文件。所有响应标明 `schema_version="v0"`、`data_kind` 和 `acceptance_eligible=false`。回放裁剪设备标识、来源私有引用、任意嵌套扩展和未授权自由文本，不推定引擎。停服后可删除本节创建的临时副本及 SQLite 文件。
 
+## 优化树的只读视图
+
+`GET /api/v1/tasks/{task_id}/optimization-tree` 接受运行分组返回的公共任务 ID，无查询参数。已知任务没有树时返回 HTTP 200、`has_tree=false` 和 `tree=null`，未知任务返回 HTTP 404。旧运行列表、详情和事件接口保持原契约。前端可轮询同一地址，按 `(data_kind, task_id, tree.version, tree.tree_id)` 隔离，再比较 `tree.snapshot_cursor` 更新树状态。监控验证的运行链接也可能随之后导入的尝试而更新。
+
+从受信宿主的 `tree_status(read)` 导出同一次响应的完整 `nodes`，不按节点筛选，不跨事件页拼接节点。浏览器只读监控服务。任务来源要与运行导入时的来源一致，`--tree-id` 由宿主绑定。例中使用已按任务来源登记的模拟任务。
+
+```sh
+python3.11 -B -m agent_framework.monitoring import-tree --db "$MONITOR_DB" \
+  --input "$MONITOR_TREE_STATUS" --data-kind simulated \
+  --task-id '<任务列表返回的 task_id>' --task-source '<绑定来源>' --tree-id '<宿主绑定树 ID>'
+python3.11 -B -m agent_framework.monitoring serve --db "$MONITOR_DB" --port 8765
+```
+
+对还没有运行的受信任务，可显式提供 `--register-task`，按同一来源命名规则登记树任务。登记不产生运行记录，可直接按登记的任务 ID 查询，旧的按运行发现列表仍只含已有运行。用于回放时使用独立回放库及 `--data-kind replay`。模型来源的假设、发现及下一步只有宿主核对为公开文本后才通过 `--reviewed-text` 导入。适配器只取公开字段，并裁剪可能含路径、凭据或补丁的文本。配置、领取上下文、分析证据和回退证据不进入响应。
+
+新版只按 `snapshot_cursor` 接纳整树版本；事件页的 `cursor` 和 `has_more` 不决定树版本。缺整树版本拒绝写入，乱序旧版忽略，相同版本的同内容重放幂等，冲突或换树拒绝。输出保留原版、最佳、父子与提案来源，执行、分析和采用分别列出。原分值没有固定物理单位，增益保留原始比例值。回退仅显示已提供证据、可验证的祖先及修订；节点的两项运行链接只在同源任务的精确绑定可查询时返回。
+
 ## 验证
 
 ```sh

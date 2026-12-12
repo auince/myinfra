@@ -4,7 +4,7 @@ import argparse
 import sqlite3
 import sys
 
-from . import importer, schema
+from . import importer, schema, tree
 from .server import MonitoringHTTPServer
 
 
@@ -21,6 +21,15 @@ def main(argv=None):
     replay.add_argument("--db", required=True)
     replay.add_argument("--input", required=True)
     replay.add_argument("--task-source", help="stable source namespace for this replay")
+    tree_import = subcommands.add_parser("import-tree", help="import sanitized tree_status(read) output")
+    tree_import.add_argument("--db", required=True)
+    tree_import.add_argument("--input", required=True)
+    tree_import.add_argument("--data-kind", choices=sorted(schema.DATA_KINDS), required=True)
+    tree_import.add_argument("--task-id", required=True, help="task ID returned by the monitoring list")
+    tree_import.add_argument("--task-source", required=True, help="registered source namespace for this task")
+    tree_import.add_argument("--tree-id", required=True, help="tree ID explicitly bound by the trusted exporter")
+    tree_import.add_argument("--reviewed-text", action="store_true", help="assert host review of model-derived text")
+    tree_import.add_argument("--register-task", action="store_true", help="explicitly bind a task before its runs exist")
     serve = subcommands.add_parser("serve", help="start the read-only server at 127.0.0.1")
     serve.add_argument("--db", required=True)
     serve.add_argument("--port", type=int, default=8765)
@@ -38,6 +47,11 @@ def main(argv=None):
                     pass
         elif args.command == "import-events":
             result = importer.import_jsonl(args.db, args.input, args.data_kind, args.stream, args.task_source)
+            print(schema.dumps(dict(result, data_kind=args.data_kind, acceptance_eligible=False)))
+        elif args.command == "import-tree":
+            result = tree.import_snapshot(args.db, args.input, args.data_kind, args.task_id,
+                                          args.task_source, args.tree_id, reviewed_text=args.reviewed_text,
+                                          register_task=args.register_task)
             print(schema.dumps(dict(result, data_kind=args.data_kind, acceptance_eligible=False)))
         elif args.command == "import-replay":
             result = importer.import_bundle(args.db, args.input, args.task_source)

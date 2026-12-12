@@ -56,6 +56,15 @@ CREATE TABLE IF NOT EXISTS run_tasks (
     task_id TEXT NOT NULL,
     task_name TEXT
 );
+CREATE INDEX IF NOT EXISTS by_monitor_task ON run_tasks(task_id);
+CREATE TABLE IF NOT EXISTS monitor_trees (
+    task_id TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    source_task_id TEXT NOT NULL,
+    tree_id TEXT NOT NULL,
+    snapshot_cursor INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS run_versions (
     revision INTEGER PRIMARY KEY,
     run_id TEXT NOT NULL,
@@ -112,10 +121,7 @@ def bind_task(db, run_id, raw, origin):
     if raw_task_id is None:
         schema.require(name is None, "task_name_without_id")
         return
-    db.execute("INSERT OR IGNORE INTO primary_task_source VALUES (1, ?)", (origin,))
-    primary = db.execute("SELECT origin FROM primary_task_source WHERE singleton=1").fetchone()[0]
-    namespace = hashlib.sha256(origin.encode("utf-8")).hexdigest()
-    task_id = raw_task_id if origin == primary else f"~source.{namespace}.{raw_task_id}"
+    task_id = qualified_task_id(db, raw_task_id, origin)
     prior = db.execute("SELECT * FROM run_tasks WHERE run_id=?", (run_id,)).fetchone()
     if prior is None:
         db.execute("INSERT INTO run_tasks VALUES (?,?,?,?,?)", (run_id, origin, raw_task_id, task_id, name))
@@ -134,6 +140,68 @@ def task_fields(db, run_id):
     if row["task_name"] is not None:
         fields["task_name"] = row["task_name"]
     return fields
+
+
+def qualified_task_id(db, raw_task_id, origin):
+    db.execute("INSERT OR IGNORE INTO primary_task_source VALUES (1, ?)", (origin,))
+    primary = db.execute("SELECT origin FROM primary_task_source WHERE singleton=1").fetchone()[0]
+    if origin == primary:
+        return raw_task_id
+    namespace = hashlib.sha256(origin.encode("utf-8")).hexdigest()
+    return f"~source.{namespace}.{raw_task_id}"
+
+
+def tree_row(db, task_id):
+    table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_trees'").fetchone()
+    return db.execute("SELECT * FROM monitor_trees WHERE task_id=?", (task_id,)).fetchone() if table else None
+
+
+def monitor_task(db, task_id):
+    row = db.execute(
+        "SELECT origin,source_task_id FROM run_tasks WHERE task_id=? LIMIT 1", (task_id,)
+    ).fetchone()
+    if row is None:
+        row = tree_row(db, task_id)
+    if row is not None:
+        return row
+    if task_id.startswith("~run."):
+        run_id = task_id[len("~run."):]
+        if current(db, run_id) is not None and task_fields(db, run_id)["task_id"] == task_id:
+            return None
+    raise schema.MonitorError("task_not_found", 404)
+
+
+def save_tree_snapshot(db, task_id, origin, source_task_id, body):
+    existing = db.execute("SELECT * FROM monitor_trees WHERE task_id=?", (task_id,)).fetchone()
+    payload = schema.dumps(body)
+    if existing is not None:
+        schema.require((existing["origin"], existing["source_task_id"]) == (origin, source_task_id),
+                       "tree_task_mismatch")
+        schema.require(existing["tree_id"] == body["tree_id"], "tree_identity_conflict")
+        if body["snapshot_cursor"] < existing["snapshot_cursor"]:
+            return False
+        if body["snapshot_cursor"] == existing["snapshot_cursor"]:
+            schema.require(existing["payload"] == payload, "tree_snapshot_conflict")
+            return False
+    db.execute(
+        """INSERT INTO monitor_trees VALUES (?,?,?,?,?,?)
+           ON CONFLICT(task_id) DO UPDATE SET snapshot_cursor=excluded.snapshot_cursor,payload=excluded.payload""",
+        (task_id, origin, source_task_id, body["tree_id"], body["snapshot_cursor"], payload),
+    )
+    return True
+
+
+def tree_snapshot(db, task_id):
+    row = tree_row(db, task_id)
+    return schema.loads(row["payload"]) if row is not None else None
+
+
+def task_attempt_links(db, task_id):
+    return {(row["run_id"], row["attempt_id"]) for row in db.execute(
+        """SELECT a.run_id,a.attempt_id FROM run_tasks t JOIN attempts a ON a.run_id=t.run_id
+           WHERE t.task_id=?""",
+        (task_id,),
+    )}
 
 
 def attempt(db, run_id, attempt_id):

@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from . import query as read_model, schema, store
+from . import query as read_model, schema, store, tree
 
 
 PUBLIC_SUFFIXES = {
@@ -70,6 +70,9 @@ def response_body(db, meta, route, query, now, as_of):
         after = query_integer(args, "after_seq", 0, 0, schema.MAX_INTEGER)
         limit = query_integer(args, "limit", 200, 1, 1000)
         return read_model.event_page(db, schema.identifier(route[1]), schema.identifier(route[3]), after, limit)
+    if len(route) == 3 and route[0] == "tasks" and route[2] == "optimization-tree":
+        parameters(query, set())
+        return tree.public_tree(db, schema.task_handle(route[1]))
     raise schema.MonitorError("route_not_found", 404)
 
 
