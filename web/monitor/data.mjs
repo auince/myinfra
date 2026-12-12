@@ -1,0 +1,290 @@
+const kinds = new Set(['simulated', 'replay', 'live']);
+const jobStates = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled', 'blocked', 'invalid', 'unknown']);
+const sampleStates = new Set(['fresh', 'stale', 'disconnected', 'no_telemetry', 'unknown', 'ended']);
+const outcomes = new Set(['unevaluated', 'passed', 'failed', 'inconclusive']);
+const eventKinds = new Set(['status', 'heartbeat', 'progress', 'metric', 'gap', 'resume']);
+const types = new Set(['inference', 'training']);
+const modalities = new Set(['text', 'vision']);
+const modes = new Set(['trial_batch', 'formal_serving', 'training', 'final_judge']);
+
+export class MonitorError extends Error {
+  constructor(message, { status, firstAvailable, lastSeq, protocol = false } = {}) {
+    super(message);
+    this.status = status;
+    this.firstAvailable = firstAvailable;
+    this.lastSeq = lastSeq;
+    this.protocol = protocol;
+  }
+}
+
+const obj = (item) => item && typeof item === 'object' && !Array.isArray(item) ? item : {};
+const str = (item) => typeof item === 'string' ? item : null;
+const code = (item) => str(item) || (Number.isSafeInteger(item) ? String(item) : null);
+const num = (item) => Number.isFinite(item) ? item : null;
+const uint = (item) => Number.isSafeInteger(item) && item >= 0 ? item : null;
+const seq = (item) => uint(item) || null;
+const bool = (item) => typeof item === 'boolean' ? item : null;
+const utc = (item) => typeof item === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(item)
+  && Number.isFinite(Date.parse(item)) ? item : null;
+const allowed = (set, item, fallback = 'unknown') => set.has(item) ? item : fallback;
+
+function check(condition, message = '接口返回的数据格式不符合 v0 约定。') {
+  if (!condition) throw new MonitorError(message, { protocol: true });
+}
+
+function outcome(value, row) {
+  const detail = obj(value);
+  const original = str(value) || str(detail.status) || str(detail.result) || str(detail.verdict);
+  return {
+    status: allowed(outcomes, original, original ? 'unknown' : 'unevaluated'),
+    code: code(detail.raw_code) || code(detail.code) || code(row.optimization_result_code)
+      || str(obj(row.upstream_meta).raw_verdict) || (original && !outcomes.has(original) ? original : null),
+    reason: str(detail.reason) || str(row.optimization_reason),
+  };
+}
+
+function summary(raw) {
+  const row = obj(raw);
+  const failure = obj(row.failure_reason);
+  const progress = obj(row.progress);
+  const resumed = obj(row.resumed_from);
+  const upstream = obj(row.upstream_meta);
+  const status = str(row.status);
+  const judgment = outcome(row.optimization_result, row);
+  let failureReason = str(row.failure_reason) || str(failure.reason) || str(failure.message);
+  if (status === 'succeeded' && judgment.status === 'failed') {
+    judgment.reason ??= failureReason;
+    failureReason = null;
+  }
+  check(str(row.run_id) && str(row.attempt_id), '运行或尝试缺少标识。');
+  const gpuIds = Array.isArray(row.gpu_ids)
+    ? row.gpu_ids.filter((id) => typeof id === 'string' || Number.isSafeInteger(id)) : [];
+  return {
+    runId: row.run_id, attemptId: row.attempt_id,
+    taskId: str(row.task_id) || null, taskName: str(row.task_name) || null, runCount: seq(row.run_count),
+    type: allowed(types, row.type), model: str(row.model),
+    modality: allowed(modalities, row.modality),
+    mode: allowed(modes, row.mode),
+    status: allowed(jobStates, status), rawStatus: code(row.raw_status) || code(failure.raw_status)
+      || code(failure.status) || code(failure.code) || (status && !jobStates.has(status) ? status : null),
+    phase: str(row.phase), gpuIds,
+    startedAt: utc(row.started_at), updatedAt: utc(row.updated_at), finishedAt: utc(row.finished_at),
+    progress: { current: num(progress.current), total: num(progress.total), unit: str(progress.unit),
+      reason: str(progress.missing_reason) || str(progress.reason) },
+    freshness: allowed(sampleStates, row.freshness), lastSampleAt: utc(row.last_sample_at),
+    outcome: judgment, failureReason,
+    retryable: bool(row.retryable) ?? bool(failure.retryable),
+    lastSeq: uint(row.last_seq), engine: str(row.engine) || str(obj(row.identity).engine),
+    speedup: num(row.speedup ?? upstream.speedup),
+    speedupScope: str(row.timing_scope) || str(upstream.timing_scope),
+    resumedFrom: str(resumed.attempt_id) ? { attemptId: resumed.attempt_id, step: uint(resumed.global_step) } : null,
+  };
+}
+
+function attempt(raw, runId, defaults = {}) {
+  const record = obj(raw);
+  const fields = { ...obj(record.summary), ...record };
+  check(!fields.run_id || fields.run_id === runId, '尝试的运行标识与请求不一致。');
+  return summary({ ...defaults, ...fields, run_id: runId });
+}
+
+function finalResult(raw, runId, attemptId) {
+  if (raw == null) return null;
+  if (typeof raw === 'string') return { reference: raw, code: null, reason: null, status: null, verdictConflict: null };
+  const detail = obj(raw);
+  check((detail.attempt_id == null || detail.attempt_id === attemptId)
+    && (detail.run_id == null || detail.run_id === runId), '判定引用属于另一运行或尝试。');
+  const primary = str(detail.raw_verdict)?.trim() ? detail.raw_verdict : null;
+  const legacy = str(detail.verdict)?.trim() ? detail.verdict : null;
+  const verdictConflict = primary && legacy && primary !== legacy ? { primary, legacy } : null;
+  return {
+    reference: str(detail.reference) || str(detail.ref) || str(detail.result_id) || str(detail.judgment_id)
+      || str(detail.judgement_id) || str(detail.decision_id),
+    code: verdictConflict ? null : primary ?? legacy ?? code(detail.raw_code) ?? code(detail.code),
+    verdictConflict,
+    reason: str(detail.reason) || str(detail.note),
+    status: allowed(outcomes, detail.optimization_result ?? detail.status ?? detail.result, null),
+  };
+}
+
+function event(raw, runId, attemptId) {
+  const row = obj(raw);
+  check(row.run_id === runId && row.attempt_id === attemptId, '事件属于另一运行或尝试。');
+  check(seq(row.seq) && utc(row.timestamp_utc) && str(row.source) && eventKinds.has(row.kind),
+    '事件缺少有效的序号、UTC 时间、来源或类型。');
+  const window = obj(row.window);
+  const resumed = obj(row.resumed_from);
+  return {
+    runId, attemptId, seq: row.seq, timestamp: row.timestamp_utc, source: row.source, kind: row.kind,
+    metric: str(row.metric), value: num(row.value), unit: str(row.unit), phase: str(row.phase),
+    step: uint(row.global_step), scope: str(row.timing_scope), stat: str(row.stat),
+    windowStart: utc(window.start), windowEnd: utc(window.end), sampleCount: uint(row.sample_count),
+    reason: str(row.missing_reason) || str(row.reason), status: str(row.status),
+    resumedFrom: str(resumed.attempt_id) || str(row.from_attempt_id),
+  };
+}
+
+export function groupKey(row) {
+  return JSON.stringify(row.taskId ? ['task', row.taskId] : ['run', row.runId]);
+}
+
+function listData(raw, { groupBy, taskId }) {
+  check(Array.isArray(raw.items) && (raw.next_cursor === null || Boolean(str(raw.next_cursor))));
+  const rows = raw.items.map(summary);
+  check(new Set(rows.map((row) => row.runId)).size === rows.length, '任务表包含重复的运行标识。');
+  if (groupBy === 'task') {
+    check(new Set(rows.map(groupKey)).size === rows.length
+      && rows.every((row) => row.taskId ? row.runCount !== null : row.runCount === null || row.runCount === 1),
+    '任务分组缺少有效的轮数，或包含重复任务。');
+  }
+  if (taskId) check(rows.every((row) => row.taskId === null || row.taskId === taskId), '响应包含另一任务的运行。');
+  return { rows, next: raw.next_cursor };
+}
+
+function detailData(raw, { runId, attemptId }) {
+  const current = summary(raw.summary);
+  check(current.runId === runId && Array.isArray(raw.attempts) && str(raw.selected_attempt_id));
+  const defaults = (id) => id === current.attemptId ? raw.summary
+    : { type: raw.summary.type, modality: raw.summary.modality };
+  const attempts = raw.attempts.map((item) => attempt(item, runId, defaults(obj(item).attempt_id)));
+  const ids = new Set(attempts.map((item) => item.attemptId));
+  const id = raw.selected_attempt_id;
+  const record = raw.attempts.find((item) => obj(item).attempt_id === id);
+  const selected = attempt(raw.selected, runId, { ...obj(obj(record).summary), ...obj(record), ...defaults(id) });
+  check(ids.size === attempts.length && ids.has(current.attemptId) && ids.has(id)
+    && selected.attemptId === id && id === (attemptId ?? current.attemptId),
+    '所选尝试与请求或尝试列表不一致。');
+  return { current, selected, attempts, final: finalResult(raw.final_result, runId, selected.attemptId) };
+}
+
+function eventsData(raw, { runId, attemptId }) {
+  const first = seq(raw.first_available_seq);
+  const last = uint(raw.last_seq);
+  const next = uint(raw.next_after_seq);
+  check((first !== null || raw.first_available_seq === null || raw.first_available_seq === 0)
+    && last !== null && (next !== null || raw.next_after_seq === null)
+    && bool(raw.has_more) !== null && bool(raw.sealed) !== null && Array.isArray(raw.events)
+    && (first === null || first <= last));
+  const events = raw.events.map((row) => event(row, runId, attemptId));
+  check(events.every((row) => row.seq <= last && (first === null || row.seq >= first)),
+    '事件序号超出接口声明的保留范围。');
+  return { events, first, last, next, more: raw.has_more, sealed: raw.sealed };
+}
+
+const errorMessages = {
+  400: '接口拒绝了请求参数，请检查筛选条件或回到运行列表。',
+  404: '接口没有找到匹配的资源，请核对服务或运行标识。',
+  410: '游标已过期。',
+};
+
+export function sameOrigin(path, signal) {
+  return fetch(path, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)].filter(Boolean)),
+    method: 'GET', credentials: 'same-origin', cache: 'no-store',
+    redirect: 'error', headers: { Accept: 'application/json' },
+  });
+}
+
+function segment(id) {
+  check(id !== '.' && id !== '..', '运行或尝试标识无法用作接口路径。');
+  return encodeURIComponent(id);
+}
+
+export function createClient(transport = sameOrigin, initialKind = null) {
+  let kind = initialKind;
+  async function get(path, params, decode, target, signal) {
+    const query = new URLSearchParams(params);
+    let response;
+    try {
+      response = await transport(`/api/v1${path}?${query}`, signal);
+      signal?.throwIfAborted();
+    } catch (error) {
+      if (signal?.aborted || error.name === 'AbortError') throw error;
+      throw new MonitorError('无法连接数据接口，请检查浏览器网络与同源服务。');
+    }
+    if (!response.ok) {
+      let firstAvailable;
+      let lastSeq;
+      if (response.status === 410) {
+        const expired = obj(await response.json().catch(() => null));
+        signal?.throwIfAborted();
+        firstAvailable = seq(expired.first_available_seq);
+        lastSeq = uint(expired.last_seq);
+      }
+      throw new MonitorError(errorMessages[response.status] || `数据接口暂时不可用（HTTP ${response.status}）。`,
+        { status: response.status, firstAvailable, lastSeq });
+    }
+    const raw = obj(await response.json().catch(() => null));
+    signal?.throwIfAborted();
+    check(raw.schema_version === 'v0' && kinds.has(raw.data_kind), '接口版本或数据来源无效。');
+    check(kind === null || kind === raw.data_kind, '接口返回的数据来源不一致。请重载页面重新确认来源。');
+    const value = decode(raw, target);
+    kind = raw.data_kind;
+    return { kind, acceptanceEligible: kind === 'live' && raw.acceptance_eligible !== false, ...value };
+  }
+
+  return {
+    list: ({ q = '', type = '', status = '', freshness = '', sort = '-updated_at', cursor = '', groupBy, taskId }, signal) => {
+      check(!groupBy || !taskId, '任务分组游标与轮次游标必须分开使用。');
+      const grouping = groupBy ? { group_by: groupBy } : taskId ? { task_id: taskId } : {};
+      return get('/runs', { q, type, status, freshness, sort, cursor, limit: '50', ...grouping }, listData, { groupBy, taskId }, signal);
+    },
+    detail: (runId, attemptId, signal) =>
+      get(`/runs/${segment(runId)}`, attemptId === null ? {} : { attempt_id: attemptId }, detailData, { runId, attemptId }, signal),
+    events: (runId, attemptId, after, signal) =>
+      get(`/runs/${segment(runId)}/attempts/${segment(attemptId)}/events`, { after_seq: after, limit: '200' },
+        eventsData, { runId, attemptId }, signal),
+  };
+}
+
+// A ledger belongs to one source and one attempt. Only the contiguous prefix is readable.
+export function createLedger({ retainedFrom = null, lastSeq = 0 } = {}) {
+  const rows = new Map();
+  let after = 0;
+  let prefixGap = 0;
+  let furthest = lastSeq;
+  let pending = false;
+
+  function retainFrom(first) {
+    if (after === 0 && first > 1) {
+      prefixGap = first - 1;
+      after = prefixGap;
+    }
+  }
+  retainFrom(retainedFrom);
+
+  return {
+    get after() { return after; },
+    get gap() { return prefixGap; },
+    get pending() { return pending; },
+    get events() {
+      return [...rows.values()].filter((row) => row.seq <= after).sort((left, right) => left.seq - right.seq);
+    },
+    append(page) {
+      const previous = after;
+      const incoming = new Map();
+      for (const row of page.events) {
+        const existing = incoming.get(row.seq) ?? rows.get(row.seq);
+        if (existing && JSON.stringify(existing) !== JSON.stringify(row)) {
+          throw new MonitorError(`事件序号 ${row.seq} 存在同键冲突，已保留最后可信记录。`, { protocol: true });
+        }
+        if (!existing) incoming.set(row.seq, row);
+      }
+      retainFrom(page.first);
+      for (const [key, row] of incoming) rows.set(key, row);
+      furthest = Math.max(furthest, page.last);
+      while (rows.has(after + 1)) after += 1;
+      pending = after < furthest && (!page.more || after === previous);
+      return { advanced: after > previous, done: page.sealed && !page.more && after >= furthest };
+    },
+  };
+}
+
+export function simulatedFreshness(lastSample, now) {
+  const timestamp = Date.parse(lastSample);
+  if (!Number.isFinite(timestamp) || !Number.isFinite(now) || timestamp > now) return 'unknown';
+  const age = now - timestamp;
+  if (age > 60_000) return 'disconnected';
+  if (age > 30_000) return 'stale';
+  return 'fresh';
+}

@@ -1,0 +1,67 @@
+# myInfra 任务监控
+
+中文只读工作台。首页按任务浏览，展开任务查看各轮运行，再进入该轮详情选择执行尝试。面向支持 ES 模块、`Map.groupBy` 和 `AbortSignal.any` 的现代浏览器。
+
+## 本地启动
+
+在仓库根目录使用 Node.js 22 或更新版本运行。页面无第三方运行依赖，测试服务仅监听 `127.0.0.1`。
+
+```sh
+node web/monitor/serve.mjs 8765
+```
+
+| 页面 | 地址 |
+| --- | --- |
+| 默认同源接口 | http://127.0.0.1:8765/ |
+| 显式模拟 | http://127.0.0.1:8765/?source=demo |
+| 模拟训练 R7 | http://127.0.0.1:8765/?source=demo&run=R7 |
+| 模拟在线推理 | http://127.0.0.1:8765/?source=demo&run=R5 |
+| 显式样例回放 | http://127.0.0.1:8765/?source=replay |
+| 模拟空站 | http://127.0.0.1:8765/?source=demo&case=empty |
+| 原按运行视图 | http://127.0.0.1:8765/?source=demo&view=runs |
+
+静态模式下默认入口会显示同源接口读取失败，可重试或手动切换数据入口。若要用同一个浏览器入口联调本机模拟响应，单独启动另一个监听端口。
+
+```sh
+node web/monitor/serve.mjs 8766 --fixture-api
+```
+
+打开 `http://127.0.0.1:8766/`。这时通过 HTTP 接口获取 `simulated`，来源条显示“同源接口 / 模拟数据（非实测）”。显式回放样例使用封存事件并标记 `replay`。两种数据都不能用于正式验收。
+
+## 同源集成
+
+用任意静态服务提供 `index.html`、`monitor.css`、`mark.svg` 和 `{monitor,data,view,charts,fixtures}.mjs`。资源相对于 `index.html`，可放到同源子路径，例如 `/web/monitor/`。用 HTTP(S) 打开页面，以便浏览器加载 ES 模块。
+
+| 用途 | 同源 GET |
+| --- | --- |
+| 首页任务及最近匹配轮 | `/api/v1/runs?group_by=task` |
+| 指定任务的全部轮次 | `/api/v1/runs?task_id=…` |
+| 原按运行视图 | `/api/v1/runs` |
+| 运行与尝试详情 | `/api/v1/runs/{run_id}?attempt_id=…` |
+| 尝试增量事件 | `/api/v1/runs/{run_id}/attempts/{attempt_id}/events?after_seq=…&limit=200` |
+
+列表请求使用 v0 筛选、排序、游标和 `limit=50`。服务端先筛选、再取各任务最近匹配的轮次并分页。展开请求不带任务表筛选，独立翻页。缺少任务标识的运行显示为独立的一轮。
+
+同源客户端确认首个有效响应的 `data_kind`。后续响应若来源不同会显示错误，重新载入页面才会确认新来源。模拟和回放使用独立客户端、游标和尝试记录。回放、模拟或标记 `acceptance_eligible: false` 的响应均不会作为正式验收。
+
+事件只推进到最后连续序号。若 HTTP 410 的错误体顶层包含有效的 `first_available_seq`、`last_seq`，以新保留范围重建并留下缺口提示。同键冲突保留此前可信值。终止条件是读完封存尾页。
+
+## 复跑检查
+
+```sh
+node --test web/monitor/data.test.mjs
+CHROME_PATH=/path/to/chromium MONITOR_EVIDENCE=/absolute/evidence \
+  node web/monitor/browser.test.mjs
+```
+
+浏览器测试使用已有 Playwright，必要时以 `PLAYWRIGHT_MODULE` 指定本机模块路径。测试会启动临时回环服务，包含筛选、分页、URL 恢复、键盘操作、原始值、延迟响应和重连检查。设置 `MONITOR_EVIDENCE` 后会保存实际渲染 PNG。
+
+Hallmark 渲染检查在测试服务运行后执行。若需保留截图，请在仓库外证据目录执行并使用前端目录的绝对路径。
+
+```sh
+node /path/to/hallmark/scripts/sloplint.mjs /path/to/repo/web/monitor \
+  --scope app --render \
+  --url 'http://127.0.0.1:8765/?source=demo' \
+  --url 'http://127.0.0.1:8765/?source=demo&run=R5' \
+  --url 'http://127.0.0.1:8765/?source=demo&run=R7'
+```

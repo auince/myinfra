@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createClient, createLedger, groupKey, simulatedFreshness } from './data.mjs';
+import { chartSegments, chartSeries } from './charts.mjs';
+import { fixtureReply } from './fixtures.mjs';
+
+const response = (body, status = 200) => new Response(JSON.stringify(body), { status });
+const mock = (options) => async (path) => {
+  const result = fixtureReply(path, options);
+  return response(result.body, result.status);
+};
+
+test('the v0 client isolates source by client and projects only known public fields', async () => {
+  let kind = 'simulated';
+  const client = createClient((path) => mock({ kind, privateFields: true })(path));
+  const list = await client.list({});
+  assert.equal(list.rows.length, 8);
+  assert.equal(list.kind, 'simulated');
+  assert.equal(list.acceptanceEligible, false);
+  assert.doesNotMatch(JSON.stringify(list), /PRIVATE_FIELD_SENTINEL/);
+  kind = 'replay';
+  await assert.rejects(client.detail('R7', null), /来源不一致/);
+  const replay = await createClient(mock({ kind })).detail('R7', 'A1');
+  assert.equal(replay.selected.status, 'failed');
+  assert.equal(replay.current.attemptId, 'A2');
+});
+
+test('final judgment preserves its own code and reason and rejects a foreign reference', async () => {
+  const reply = structuredClone(fixtureReply('/api/v1/runs/R6').body);
+  reply.summary.failure_reason = '判定不满足';
+  reply.summary.optimization_result = 'failed';
+  reply.selected = { attempt_id: 'B1', last_seq: 3 };
+  const read = (body) => createClient(async () => response(body)).detail('R6', null);
+  const result = await read(reply);
+  assert.equal(result.selected.status, 'succeeded');
+  assert.equal(result.selected.outcome.reason, '判定不满足');
+  assert.equal(result.selected.failureReason, null);
+  reply.final_result.attempt_id = 'foreign';
+  await assert.rejects(read(reply), /另一运行或尝试/);
+});
+
+test('raw verdict reads both formats and reports a disagreement without changing the authoritative status', async () => {
+  const body = structuredClone(fixtureReply('/api/v1/runs/R6').body);
+  const get = () => createClient(async () => response(body)).detail('R6', null);
+  body.final_result = { optimization_result: 'failed', verdict: 'REJECT' };
+  assert.equal((await get()).final.code, 'REJECT');
+  body.final_result.raw_verdict = 'REJECT';
+  assert.equal((await get()).final.code, 'REJECT');
+  assert.equal((await get()).final.verdictConflict, null);
+  body.final_result.raw_verdict = 'PASS';
+  const { final } = await get();
+  assert.equal(final.code, null);
+  assert.equal(final.status, 'failed');
+  assert.deepEqual(final.verdictConflict, { primary: 'PASS', legacy: 'REJECT' });
+});
+
+test('sort and cursor send the request unchanged, with no silent source fallback', async () => {
+  const paths = [];
+  const client = createClient(async (path) => {
+    paths.push(path);
+    return mock()(path);
+  });
+  const first = await client.list({ sort: 'updated_at' });
+  assert.equal(first.rows[0].runId, 'R10');
+  const second = await client.list({ sort: 'updated_at', cursor: first.next });
+  assert.equal(second.rows.length, 2);
+  assert.equal(second.next, null);
+  assert.match(paths[1], /sort=updated_at&cursor=fixture-runs-8&limit=50/);
+  await assert.rejects(createClient(async () => { throw new TypeError('network'); }).list({}), /无法连接/);
+});
+
+test('sealed tail uses contiguous seq, preserves distinct samples at one step and never fills null with zero', async () => {
+  const client = createClient(mock({ kind: 'replay' }));
+  const ledger = createLedger();
+  const seen = [];
+  let done = false;
+  while (!done) {
+    seen.push(ledger.after);
+    const page = await client.events('R7', 'A2', ledger.after);
+    ({ done } = ledger.append(page));
+    assert.ok(seen.length <= 6);
+    if (seen.length === 1) assert.deepEqual(ledger.events.map((event) => event.seq), [1]);
+  }
+  assert.deepEqual(seen, [0, 1, 9, 17]);
+  assert.equal(ledger.events.length, 20);
+  assert.equal(ledger.events[1].value, 0.62);
+  assert.equal(ledger.events[2].value, 0.71);
+  assert.equal(ledger.events[3].value, null);
+  assert.equal(ledger.events[10].value, 0);
+  const sets = chartSeries(ledger.events);
+  assert.deepEqual(chartSegments(sets[0].rows).map((group) => group.map((row) => row.step)),
+    [[42], [44, 46, 46], [52, 55, 58]]);
+  assert.deepEqual(chartSegments(sets[1].rows).map((group) => group.map((row) => row.step)), [[42, 48], [58]]);
+  assert.ok(!sets.flatMap((set) => set.rows).some((event) => event.seq === 20));
+});
+
+test('event conflicts are atomic, and a 410 can restart at the retained lower bound', async () => {
+  const client = createClient(mock());
+  const ledger = createLedger();
+  ledger.append(await client.events('R8', 'X1', 0));
+  const next = await client.events('R8', 'X1', 1);
+  assert.throws(() => ledger.append(next), /同键冲突/);
+  assert.deepEqual(ledger.events.map((event) => event.seq), [1]);
+  let bounds;
+  await assert.rejects(client.events('R9', 'G1', 0), (error) => {
+    bounds = { retainedFrom: error.firstAvailable, lastSeq: error.lastSeq };
+    return error.status === 410 && bounds.retainedFrom === 4 && bounds.lastSeq === 5;
+  });
+  const replay = createLedger(bounds);
+  assert.equal(replay.append(await client.events('R9', 'G1', replay.after)).done, false);
+  assert.equal(replay.after, 4);
+  assert.equal(replay.append(await client.events('R9', 'G1', replay.after)).done, true);
+  assert.equal(replay.gap, 3);
+  assert.deepEqual(replay.events.map((event) => event.seq), [4, 5]);
+});
+
+test('group queries choose the most recent matching round and retain all rounds under a separate cursor', async () => {
+  const client = createClient(mock());
+  const found = await client.list({ groupBy: 'task', q: 'R1', sort: 'updated_at' });
+  const vision = found.rows.find((row) => row.taskId === 'vision-fixture');
+  assert.equal(vision.runId, 'R1');
+  assert.equal(vision.runCount, 2);
+  const first = await client.list({ taskId: 'vision-fixture' });
+  assert.equal(first.rows[0].runId, 'R4');
+  const second = await client.list({ taskId: 'vision-fixture', cursor: first.next });
+  assert.equal(second.rows[0].runId, 'R1');
+  assert.equal(second.next, null);
+  await assert.rejects(client.list({ groupBy: 'task', cursor: first.next }), { status: 410 });
+  const train = await client.list({ groupBy: 'task', type: 'training' });
+  assert.equal(new Set(train.rows.map(groupKey)).size, 3);
+  assert.equal(train.rows.filter((row) => row.taskName === 'GRPO 训练').length, 2);
+  assert.notEqual(groupKey({ runId: 'same' }), groupKey({ runId: 'same', taskId: 'same' }));
+});
+
+test('a sealed page with an internal gap stays open until the hole is resolved', () => {
+  const ledger = createLedger();
+  assert.equal(ledger.append({ first: 1, last: 3, sealed: true, more: false, events: [{ seq: 1 }, { seq: 3 }] }).done, false);
+  assert.equal(ledger.pending, true);
+  assert.equal(ledger.after, 1);
+  assert.equal(ledger.append({ first: 1, last: 3, sealed: true, more: false, events: [{ seq: 2 }] }).done, true);
+  assert.equal(ledger.after, 3);
+});
+
+test('an aborted transport result cannot pin a client to an obsolete source', async () => {
+  const controller = new AbortController();
+  let kind = 'simulated';
+  const client = createClient(async (path) => {
+    if (kind === 'simulated') controller.abort();
+    return mock({ kind })(path);
+  });
+  await assert.rejects(client.list({}, controller.signal), { name: 'AbortError' });
+  kind = 'replay';
+  assert.equal((await client.list({})).kind, 'replay');
+});
+
+test('simulated heartbeat thresholds preserve boundaries and unknowns', () => {
+  const sample = '2026-06-18T09:41:00Z';
+  const time = Date.parse(sample);
+  assert.equal(simulatedFreshness(sample, time + 30_000), 'fresh');
+  assert.equal(simulatedFreshness(sample, time + 30_001), 'stale');
+  assert.equal(simulatedFreshness(sample, time + 60_000), 'stale');
+  assert.equal(simulatedFreshness(sample, time + 60_001), 'disconnected');
+  assert.equal(simulatedFreshness(null, time), 'unknown');
+});
