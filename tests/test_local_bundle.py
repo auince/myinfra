@@ -238,13 +238,16 @@ class LocalBundleTest(unittest.TestCase):
 
     def test_source_protection_restores_permissions_even_on_failure(self):
         root = self.tmp / "protection"
-        (root / "pkg").mkdir(parents=True)
+        (root / "agent_framework").mkdir(parents=True)
+        (root / "skills").mkdir()
+        (root / "tests").mkdir()
         (root / ".git").mkdir()
-        before = {p: p.stat().st_mode for p in (root, root / "pkg", root / ".git")}
+        before = {p: p.stat().st_mode for p in (root, *root.iterdir())}
         with self.assertRaisesRegex(RuntimeError, "interrupted"):
             with bundle.protected_source(root):
-                for path in (root, root / "pkg"):
+                for path in (root, root / "agent_framework", root / "tests"):
                     self.assertEqual(path.stat().st_mode & 0o222, 0)
-                self.assertEqual((root / ".git").stat().st_mode, before[root / ".git"])
+                for path in (root / ".git", root / "skills"):
+                    self.assertEqual(path.stat().st_mode, before[path])
                 raise RuntimeError("interrupted")
         self.assertEqual(before, {p: p.stat().st_mode for p in before})

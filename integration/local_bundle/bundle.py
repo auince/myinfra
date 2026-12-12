@@ -284,8 +284,10 @@ def protected_source(root):
     # bytecode writes without deleting files or excluding them from git status.
     with ExitStack() as restore:
         for directory, children, _ in os.walk(root):
-            if ".git" in children:
-                children.remove(".git")
+            if Path(directory) == root:
+                # Restrict only the two import roots used by MCP subprocesses.
+                # Other trees are copied with their modes into writable test fixtures.
+                children[:] = [d for d in children if d in ("agent_framework", "tests")]
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             restore.callback(os.close, fd)
             mode = os.fstat(fd).st_mode & 0o777
