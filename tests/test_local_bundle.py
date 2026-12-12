@@ -47,7 +47,7 @@ class LocalBundleTest(unittest.TestCase):
         cls.tmp = Path(sandbox.name).resolve()
         cls.repo = cls.tmp / "source"
         cls.repo.mkdir()
-        cls.fixture_git("init", "--quiet", "--template=", "--object-format=sha1", ".")
+        cls.fixture_git("init", "--quiet", "--template=", ".")
         cls.fork = cls.commit(None, {"original": ("100755", b"base\x00")})
         cls.base = cls.commit(cls.fork, {"registry": b"registry"})
         cls.early = "agent_framework/pilots/vllm_baseline/early"

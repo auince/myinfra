@@ -188,7 +188,8 @@ def plan(repo, versions):
 def snapshot(root, files):
     # The vLLM collector reads real Git metadata. Only the freshly initialized
     # repository here receives an index and a parentless commit.
-    git(root, "init", "-q", "--template=", "--object-format=sha1", "-b", "snapshot", ".")
+    git(root, "init", "-q", "--template=", ".")
+    git(root, "symbolic-ref", "HEAD", "refs/heads/snapshot")
     git(root, "add", "--force", "--all", "--", ".")
     identity = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
                 for key, value in (("NAME", "Local bundle"), ("EMAIL", "bundle@local.invalid"),
