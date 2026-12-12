@@ -26,7 +26,7 @@ def _collector():
 
 def _sample(task_id, **payload):
     # Local integrity check across the handoff, never an engine attestation.
-    return {"task_id": task_id, "payload": payload, "digest": canonical_digest(payload)}
+    return {"payload": payload, "digest": canonical_digest({"task_id": task_id, "payload": payload})}
 
 
 async def inference(task_id, *, clock=None):
@@ -87,7 +87,8 @@ def _requests(sample, spec):
     return {
         "raw_windows": [timing_input], "windows": [section[spec["primary_metric"]]],
         "requests": records, "request_counts": counts, "pair": sample["pair"],
-        "status": draft["status"], "source_binding": raw["source_binding"],
+        # The pilot's pending/invalid describes the pair, not a process exit.
+        "source_binding": raw["source_binding"],
     }
 
 
@@ -114,13 +115,16 @@ def _updates(sample, spec):
 def inputs(envelope, task_id):
     """Translate pilot fields. Planned configuration is not an observed process probe."""
     sample = envelope["payload"]
-    if not task_id or task_id != envelope["task_id"] or canonical_digest(sample) != envelope["digest"]:
+    if not task_id or canonical_digest({"task_id": task_id, "payload": sample}) != envelope["digest"]:
         raise ValueError("wrong task or changed pilot output")
     draft, frozen = sample["draft"], sample["frozen"]
     spec = frozen.get("workload") or frozen["spec"]
     kind = spec["kind"]
     profile = spec["task_profile"]
     provenance = draft["provenance"]
+    if (draft["judge"]["final_mode"] or draft["judge"]["verdict"] != "pending"
+            or draft["judge"].get("real_path_passed") or draft["judge"]["tier_measured"] is not None):
+        raise ValueError("unexpected acceptance claim in pilot data")
     if (provenance["workload_sha256"] != canonical_digest(spec)
             or draft["engine_refs"] != spec["engine_refs"] or draft["site_ref"] != spec["site_ref"]
             or draft["workload"]["timing_boundary"] != spec["timing_boundary"]):
@@ -150,6 +154,6 @@ def inputs(envelope, task_id):
                   "memory": "MiB", "latency": "ms"},
         "declared": {k: provenance[k] for k in ("git_commits", "build_ids", "gpu_uuids",
                                                 "compile_cache_state", "dataset_hash")},
-        "memory_by_gpu_mib": draft["memory_by_gpu_mib"],
+        "memory_by_gpu_mib": draft["memory_by_gpu_mib"], "pilot_status": draft["status"],
     })
     return frozen["site"], spec, plan, run

@@ -9,14 +9,16 @@ def screen_timing(plan, *, original, best, candidate):
     """Keep both comparisons and the distinct inputs. Only for controlled diagnostics."""
     roles = {"original": original, "best": best, "candidate": candidate}
     for row in roles.values():
-        for field in ("task_id", "run_id", "revision_id", "build_id", "timing_boundary"):
+        for field in ("task_id", "run_id", "attempt_id", "revision_id", "build_id",
+                      "timing_boundary", "replay_ref"):
             if not isinstance(row.get(field), str) or not row[field].strip():
                 raise ValueError(f"missing diagnostic {field}")
-        if row["task_id"] != plan["task_id"] or row["timing_boundary"] != plan["timing_boundary"]:
-            raise ValueError("different task or timing boundary")
-        for field in ("revision_id", "build_id", "run_id"):
             if row["run"].get(field) != row[field]:
                 raise ValueError(f"observation {field} mismatch")
+        if any(row[k] != plan[k] for k in ("task_id", "timing_boundary", "replay_ref")):
+            raise ValueError("different task, timing boundary or input")
+    if original["run_id"] == best["run_id"] and original != best:
+        raise ValueError("conflicting control observations")
     if candidate["run_id"] in (original["run_id"], best["run_id"]):
         raise ValueError("candidate reused a control run")
     comparisons = {}

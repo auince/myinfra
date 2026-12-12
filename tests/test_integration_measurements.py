@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from agent_framework.core import ArtifactRegistry
 from agent_framework.integration.measurements import create_backend
-from agent_framework.schemas import canonical_digest, validate_benchmark_result
+from agent_framework.schemas import canonical_digest, validate_benchmark_result, validate_workload_spec
 
 if not Path(__file__).resolve().parents[1].joinpath("agent_framework/bench/timing.py").exists():
     raise unittest.SkipTest("requires the archived pilot and timing deliveries")
@@ -155,6 +155,10 @@ class IntegrationTests(LocalCase):
                 offline.register(db, self.task, wrong)
         with patch.object(pilots, "VLLM_PY_DIGEST", "0" * 64), self.assertRaises(ValueError):
             self.infer()
+        forged = deepcopy(train["payload"])
+        forged["draft"]["judge"].update(final_mode=True, verdict="PASS")
+        with self.assertRaisesRegex(ValueError, "acceptance claim"):
+            offline.register(db, self.task, pilots._sample(self.task, **forged))
         self.assertFalse(db.list_benchmark_results())
 
     def test_injected_clocks_and_sampler_keep_timing_independent(self):
@@ -201,6 +205,31 @@ class IntegrationTests(LocalCase):
         self.assertIsNone(observed["request_counts"])
         self.assertEqual(observed["pilot_status"], "failed_retryable")
         self.assertIsNone(observed["timing"]["speedup"])
+
+    def test_confirmed_zero_and_pilot_count_disagreement(self):
+        original = service.Demo.stream
+
+        async def one_zero(instance, payload):
+            if payload["max_tokens"] == 1:
+                yield {"choices": [{"index": 0, "finish_reason": "stop", "token_ids": []}]}
+                yield {"choices": [], "usage": {"completion_tokens": 0, "prompt_tokens": 4}}
+            else:
+                async for event in original(instance, payload):
+                    yield event
+
+        with patch.object(service.Demo, "stream", one_zero):
+            sample = self.infer()[0]
+        _, _, _, run = pilots.inputs(sample, self.task)
+        counts = run["request_counts"]
+        self.assertEqual(counts["zero_token_requests"], 1)
+        self.assertEqual(counts["failed_requests"], 1)
+        self.assertEqual(counts["successful_requests"], 2)
+        summarize = pilots.metrics.summarize
+        with patch.object(pilots.metrics, "summarize",
+                          lambda raw: dict(summarize(raw), zero_token_requests=1)):
+            drift = self.infer()[0]
+        with self.assertRaisesRegex(ValueError, "count drift"):
+            pilots.inputs(drift, self.task)
 
     def test_synthetic_loss_mask_drift_reaches_pilot_and_cannot_score(self):
         original = pilots.example.example_rows
@@ -275,6 +304,14 @@ class SyntheticBoundaryTests(LocalCase):
             wrong["rollout:0"][field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):
                 provenance.bind_processes(plan, "test", "attempt", wrong)
+        # The pilot only sees unique slot IDs. A different unique PID requires a trusted verifier.
+        receipts["trainer:0"]["process_id"] = "different-process"
+        self.assertEqual(provenance.bind_processes(plan, "test", "attempt", receipts),
+                         canonical_digest(receipts))
+        backend = create_backend(dict(task_id=self.task, run_id="test", attempt_id="attempt",
+                                      state_dir=str(self.root)))
+        self.assertEqual(backend.call("bench_run", {"receipts": receipts})["error"]["code"],
+                         "unavailable")
 
     def test_no_live_path_or_fast_check_can_authorize_final(self):
         context = dict(task_id=self.task, run_id="r", attempt_id="a", state_dir=str(self.root))
@@ -297,15 +334,19 @@ class SyntheticScreenTests(LocalCase):
     def setUp(self):
         super().setUp()
         spec, self.plan, self.observation = synthetic_controls("inference")
-        self.plan.update(task_id=self.task, higher_is_better=False, timing_boundary="fixture_time_s")
-        self.observation["inference"] = dict(self.observation["inference"], window_s=1)
-        self.input_ref = spec["replay_ref"]
+        spec.update(timing_boundary="fixture_time_s",
+                    primary_metric={"name": "time_s", "higher_is_better": False})
+        self.observation["workload_sha256"] = canonical_digest(validate_workload_spec(spec))
+        self.plan.update(task_id=self.task, higher_is_better=False, timing_boundary=spec["timing_boundary"],
+                         workload_sha256=self.observation["workload_sha256"], replay_ref=spec["replay_ref"])
 
     def row(self, label, elapsed):
-        identity = dict(task_id=self.task, run_id=label, revision_id="rev-" + label,
-                        build_id="build-" + label, timing_boundary=self.plan["timing_boundary"])
+        identity = dict(task_id=self.task, run_id=label, attempt_id="A1", revision_id="rev-" + label,
+                        build_id="build-" + label, timing_boundary=self.plan["timing_boundary"],
+                        replay_ref=self.plan["replay_ref"])
         run = dict(deepcopy(self.observation), **identity, windows=[elapsed] * 3)
-        return dict(identity, run=run, replay_ref=self.input_ref, resource_usage=None)
+        run["inference"]["window_s"] = elapsed
+        return dict(identity, run=run, resource_usage=None)
 
     def screen(self, candidate):
         return screen_timing(self.plan, original=self.row("initial", 100),
@@ -322,22 +363,31 @@ class SyntheticScreenTests(LocalCase):
 
     def test_faster_but_wrong_and_correct_without_benefit(self):
         # The two recorded outputs supply an actual pilot equality check, not a numerical tier.
-        a, b = asyncio.run(pilots.inference(self.task))
-        self.assertEqual(b["payload"]["pair"]["greedy_exact_match_rate"], 1)
-        correct = self.screen(self.row("same", 100))
+        exact = asyncio.run(pilots.inference(self.task))[0]["payload"]
+        self.assertEqual(exact["pair"]["greedy_exact_match_rate"], 1)
+        correct = self.screen(dict(self.row("same", 100), pilot=exact["pair"]))
         self.assertEqual(correct["relative_to"]["original"]["comparison"]["verdict"], "no_benefit")
-        first, second = a["payload"]["raw"], b["payload"]["raw"]
-        second["requests"][0]["output_sha256"] = "0" * 64
-        frozen = a["payload"]["frozen"]
-        trace = frozen["workload"]["task_profile"]["inputs"]["trace"]
-        pair = pilots.metrics.compare_outputs([first, second], trace)
+        original = service.Demo.stream
+        altered = False
+
+        async def wrong_token(instance, payload):
+            nonlocal altered
+            async for event in original(instance, payload):
+                if not altered and payload["max_tokens"] == 3 and event["choices"]:
+                    event["choices"][0]["token_ids"] = [999]
+                    altered = True
+                yield event
+
+        with patch.object(service.Demo, "stream", wrong_token):
+            wrong = asyncio.run(pilots.inference(self.task))[0]
+        pair = wrong["payload"]["pair"]
         self.assertTrue(pair["complete"])
         self.assertEqual(pair["different_ordinals"], [0])
-        draft = pilots.vllm._result(frozen, b["payload"]["draft"]["experiment_id"], 1, second,
-                                   pilots.metrics.summarize(second), pair, [], pilots._collector())
-        self.assertEqual(draft["status"], "invalid")
-        self.assertEqual(draft["judge"]["verdict"], "pending")
-        faster = self.screen(self.row("wrong", 70))
+        db = ArtifactRegistry(self.root / "ledger")
+        recorded = offline.verify(db, self.task, offline.register(db, self.task, wrong))
+        self.assertEqual(recorded["pilot_status"], "invalid")
+        self.assertFalse(recorded["judge"]["final_mode"])
+        faster = self.screen(dict(self.row("wrong", 70), pilot=pair))
         decision = faster["relative_to"]["original"]["comparison"]
         self.assertEqual(faster["roles"]["candidate"]["run"]["status"], "succeeded")
         self.assertEqual(decision["verdict"], "benefit")
