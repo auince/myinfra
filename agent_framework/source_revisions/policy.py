@@ -19,7 +19,8 @@ PROTECTED = {
     "measurement", "metrics", "numerics", "oracle", "reference", "registry",
     "reward", "secrets", "task", "tasks", "test", "testing", "tests", "tools",
     "verifier", "verify", "validation", "conftest", "setup", "sitecustomize",
-    "usercustomize", "credentials", "password", "privatekey",
+    "usercustomize", "credential", "credentials", "password", "privatekey", "secret",
+    "token", "tokens", "key", "apikey", "keys", "scorer", "scoring", "grader", "golden",
 }
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -61,10 +62,16 @@ def text_blob(data: bytes) -> str:
     raise SourceError("path_denied", "Source must be UTF-8 text")
 
 
-def patch_bytes(patch: str, roots: tuple[str, ...]) -> bytes:
+def patch_bytes(patch: str) -> bytes:
     require(isinstance(patch, str) and 0 < len(patch) <= MAX_PATCH and "\0" not in patch)
     raw = patch.encode("utf-8")
     require(len(raw) <= MAX_PATCH, "limit_exceeded", "Patch exceeds size limit")
+    return raw
+
+
+def patch_paths(patch: str, roots: tuple[str, ...]) -> set[str]:
+    """Permit literal Git prefixes only, including when diff --git is omitted."""
+    headers = set()
     for line in patch.split("\n"):
         require(not line.startswith(("GIT binary patch", "Binary files ", "rename from ",
                                      "rename to ", "copy from ", "copy to ", "old mode ",
@@ -74,4 +81,16 @@ def patch_bytes(patch: str, roots: tuple[str, ...]) -> bytes:
             require(len(fields) == 4 and fields[2].startswith("a/")
                     and fields[3] == "b/" + fields[2][2:] and allowed(fields[2][2:], roots),
                     "path_denied", "Patch header is outside source scope")
-    return raw
+            headers.add(fields[2][2:])
+    paths = set()
+    for match in re.finditer(r"^--- ([^\n]*)\n\+\+\+ ([^\n]*)\n@@ ", patch, re.MULTILINE):
+        old, new = (field.split("\t", 1)[0] for field in match.groups())
+        names = {value[2:] for value in (old, new) if value != "/dev/null"}
+        require((old == "/dev/null" or old.startswith("a/"))
+                and (new == "/dev/null" or new.startswith("b/"))
+                and len(names) == 1 and allowed(next(iter(names)), roots),
+                "path_denied", "Invalid source patch paths")
+        paths.update(names)
+    require(0 < len(paths) <= MAX_FILES and (not headers or paths == headers),
+            "invalid_patch", "Expected consistent Git text patch headers")
+    return paths

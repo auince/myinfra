@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import subprocess
 
-from .policy import MAX_FILE, MAX_FILES, SourceError, allowed, require, text_blob
+from .policy import MAX_FILE, SourceError, patch_paths, require, text_blob
 
 
 ENV = {
@@ -109,6 +109,7 @@ def read_blob(repo: Path, entry: Entry) -> str:
 
 def apply(repo: Path, parent: dict, index: Path, patch: bytes, roots: tuple[str, ...]) -> str:
     """Only an isolated index sees the raw patch. Check actual tree deltas before export."""
+    paths = patch_paths(patch.decode(), roots)
     env = {"GIT_INDEX_FILE": str(index)}
     git(repo, "read-tree", parent["tree"], **env)
     try:
@@ -118,10 +119,9 @@ def apply(repo: Path, parent: dict, index: Path, patch: bytes, roots: tuple[str,
         raise SourceError("invalid_patch", "Patch does not apply to the pinned tree") from None
     tree = git(repo, "write-tree", **env).decode().strip()
     before, after = entries(repo, parent["tree"]), entries(repo, tree)
-    changed = [path for path in before.keys() | after.keys() if before.get(path) != after.get(path)]
-    require(0 < len(changed) <= MAX_FILES, "invalid_patch", "Expected 1 to 32 changed files")
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    require(changed == paths, "invalid_patch", "Changed paths do not match patch")
     for path in changed:
-        require(allowed(path, roots), "path_denied", "Change outside source scope")
         old, new = before.get(path), after.get(path)
         require(not (old and new and old.mode != new.mode)
                 and not (new and not old and new.mode != "100644"),
@@ -132,7 +132,7 @@ def apply(repo: Path, parent: dict, index: Path, patch: bytes, roots: tuple[str,
     return tree
 
 
-def commit_tree(repo: Path, tree: str, parent: str, message: str, timestamp: int) -> str:
+def commit_tree(repo: Path, tree: str, parent: str, message: bytes, timestamp: int) -> str:
     date = f"{timestamp} +0000"
-    return git(repo, "commit-tree", tree, "-p", parent, data=message.encode(),
+    return git(repo, "commit-tree", tree, "-p", parent, data=message,
                GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date).decode().strip()

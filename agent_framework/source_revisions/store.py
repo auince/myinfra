@@ -25,7 +25,7 @@ def save(path, state):
     tmp = path.with_suffix(".tmp")
     tmp.unlink(missing_ok=True)
     with tmp.open("xb") as output:
-        output.write(encode(state))
+        output.write(encode({**state, "manifest_sha256": digest(state)}))
         output.flush()
         os.fsync(output.fileno())
     os.replace(tmp, path)
@@ -52,6 +52,7 @@ def snapshot(state, repos, operation, request_id=None, target=None, repo_id=None
 
 class Store:
     def __init__(self, context: dict):
+        configured(isinstance(context, dict))
         self.identity = {key: context.get(key) for key in ("task_id", "run_id", "attempt_id")}
         configured(all(isinstance(v, str) and v.strip() for v in self.identity.values()))
         state = context.get("state_dir")
@@ -81,7 +82,10 @@ class Store:
 
     def repo(self, name):
         require(isinstance(name, str) and name in self.repos, "unknown_repo", "Unknown repository")
-        return self.db / "git" / name
+        repo = self.db / "git" / name
+        configured(repo.resolve() == repo and (repo / "objects").is_dir()
+                   and not (repo / "objects").is_symlink())
+        return repo
 
     def tree(self, info):
         return self.db / "trees" / info["repo_id"] / info["commit"] / "src"
@@ -109,7 +113,10 @@ class Store:
         tmp.rename(self.db)
 
     def _validate(self, state):
-        configured(state["schema"] == 1 and state["identity"] == self.identity
+        configured(isinstance(state, dict))
+        checksum = state.pop("manifest_sha256")
+        configured(checksum == digest(state) and state["schema"] == 1
+                   and state["identity"] == self.identity
                    and state["binding"] == self.binding and state["history"])
         previous = None
         for record in state["history"] + ([state["pending"]] if state["pending"] else []):
@@ -130,6 +137,9 @@ class Store:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not self.db.exists():
                 self._initialize()
+            configured(self.manifest.resolve() == self.manifest
+                       and not self.stage.is_symlink()
+                       and (self.db / "git").resolve() == self.db / "git")
             state = json.loads(self.manifest.read_bytes())
             self._validate(state)
             if state["pending"]:
@@ -173,7 +183,7 @@ class Store:
         require(isinstance(expected_revision_id, str) and REVISION.fullmatch(expected_revision_id))
         if operation == "source_apply":
             self.repo(repo_id)
-            raw = patch_bytes(patch, self.roots[repo_id])
+            raw = patch_bytes(patch)
             value = hashlib.sha256(raw).hexdigest()
         else:
             require(isinstance(target_revision_id, str) and REVISION.fullmatch(target_revision_id))
@@ -203,7 +213,7 @@ class Store:
         self.stage.mkdir()
         message = encode({"identity": self.identity, "operation": operation,
                           "request_id": request_id, "parent_revision_id": expected_revision_id,
-                          "target_revision_id": target_revision_id, "intent_sha256": intent})
+                          "target_revision_id": target_revision_id, "intent_sha256": intent}) + b"\n"
         infos = []
         for old in parent["repos"]:
             name = old["repo_id"]
@@ -220,8 +230,8 @@ class Store:
             # No active reader or previous build points here.
             (self.stage / name).mkdir()
             checkout.materialize(repo, info, self.stage / name / "src")
-            info["commit"] = git.commit_tree(repo, tree, old["commit"],
-                                             message.decode() + "\n", requests[request_id]["timestamp"])
+            info["commit"] = git.commit_tree(repo, tree, old["commit"], message,
+                                             requests[request_id]["timestamp"])
             checkout.verify(repo, info, self.stage / name / "src")
             infos.append(info)
         result = snapshot(state, infos, operation, request_id, target_revision_id, repo_id)

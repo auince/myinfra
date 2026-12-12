@@ -1,7 +1,6 @@
 """Exercise real local Git stores, without any real framework or site."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
@@ -15,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_framework.source_revisions import SourceError, create_backend
-from agent_framework.source_revisions import checkout, git as plumbing, store
+from agent_framework.source_revisions import checkout, store
 
 
 ENV = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -266,3 +265,250 @@ class Sources(unittest.TestCase):
         self.fail("source_apply", "invalid_arguments", **apply_args(base), command="touch")
         self.fail("run", "unavailable")
         self.fail("source_list", "unknown_repo", repo_id="../other", revision_id=base["revision_id"])
+
+    def test_source_scope_links_modes_and_paths(self):
+        (self.origin / "pkg/link.py").symlink_to("main.py")
+        (self.origin / "outside.py").write_text("print(0)\n")
+        self.context["repos"]["vllm"] = {**pin(self.origin), "source_roots": ["pkg"]}
+        base = self.start()
+        args = dict(repo_id="vllm", revision_id=base["revision_id"])
+        self.assertEqual(self.resolve(base).joinpath("pkg/link.py").readlink(), Path("main.py"))
+        paths = ["pkg/link.py", "../pkg/main.py", "pkg/../main.py", "/pkg/main.py", "pkg//main.py",
+                 ".git/config", "pkg/.git/hooks/update.py", "pkg/a0.py", "pkg/bench/probe.py",
+                 "pkg/datasets/labels.py", "pkg/numerics/check.py", "pkg/judge.py",
+                 "pkg/setup.py", "pkg/harness/validate.py", "pkg/x.so", "pkg/x.json", "outside.py",
+                 "pkg/.env", "pkg\\escape.py", "judge/check.py"]
+        for i, path in enumerate(paths):
+            with self.subTest(path=path):
+                self.fail("source_read", **args, path=path)
+                self.fail("source_apply", **apply_args(base, f"denied{i}", diff=change(path)))
+        for i, diff in enumerate([
+            "--- ../pkg/main.py\n+++ ../pkg/main.py\n@@ -1 +1 @@\n-print(0)\n+evil\n",
+            "--- a/pkg/main.py\n+++ b/pkg/other.py\n@@ -1 +1 @@\n-print(0)\n+evil\n",
+            change().replace("diff --git a/pkg/main.py b/pkg/main.py", "diff --git a/pkg/x.py b/pkg/x.py"),
+            "diff --git a/pkg/main.py b/pkg/main.py\nold mode 100644\nnew mode 100755\n",
+            "diff --git a/pkg/new.py b/pkg/new.py\nnew file mode 120000\n"
+            "--- /dev/null\n+++ b/pkg/new.py\n@@ -0,0 +1 @@\n+../../escape\n",
+            change() + change("judge/check.py", "SECRET", "replaced"),
+            change() + change("pkg/x.py", "mismatch", "partial"),
+            change(new="print(0)"), "GIT binary patch\n", "x" * 262145,
+        ]):
+            with self.subTest(number=i):
+                self.fail("source_apply", **apply_args(base, f"invalid{i}", diff=diff))
+        self.assertEqual(self.call("source_status"), base)
+        self.assertEqual((self.resolve(base) / "pkg/main.py").read_text(), "print(0)\n")
+        self.assertEqual((self.resolve(base) / "judge/check.py").read_text(), "SECRET\n")
+
+    def test_escaping_symlink_chain_rejected_at_import(self):
+        (self.origin / "up").symlink_to(".")
+        (self.origin / "pkg/link.py").symlink_to("../up/../../outside.py")
+        self.context["repos"]["vllm"] = pin(self.origin)
+        self.backend = create_backend(self.context)
+        self.fail("source_status", "dirty_workspace")
+        self.assertFalse(self.backend.store.db.exists())
+
+    def test_limits_and_binary(self):
+        (self.origin / "pkg/oversize.py").write_bytes(b"a\n" + b"b" * (2 * 1024 * 1024))
+        (self.origin / "pkg/binary.py").write_bytes(b"a\nb\0c\n")
+        (self.origin / "pkg/long.py").write_bytes(b"a" * 65537 + b"\n")
+        self.context["repos"]["vllm"] = pin(self.origin)
+        base = self.start()
+        args = dict(repo_id="vllm", revision_id=base["revision_id"])
+        for name in ("oversize", "binary", "long"):
+            self.fail("source_read", **args, path=f"pkg/{name}.py")
+        for name in ("oversize", "binary"):
+            self.fail("source_apply", **apply_args(base, name, diff=change(f"pkg/{name}.py", "a", "c")))
+        self.assertEqual(self.call("source_status"), base)
+
+    def test_git_hooks_filters_and_inherited_environment_are_inert(self):
+        marker = self.root / "executed"
+        (self.origin / ".gitattributes").write_text("*.py filter=unsafe\n")
+        self.context["repos"]["vllm"] = pin(self.origin)
+        hooks = self.origin / ".git/hooks"
+        hooks.mkdir(exist_ok=True)
+        for name in ("post-checkout", "pre-commit", "post-commit", "reference-transaction"):
+            hook = hooks / name
+            hook.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
+            hook.chmod(0o700)
+        git(self.origin, "config", "core.hooksPath", str(hooks))
+        git(self.origin, "config", "core.fsmonitor", f'touch "{marker}"')
+        git(self.origin, "config", "filter.unsafe.smudge", f'touch "{marker}"')
+        self.assertFalse(marker.exists())
+        before = fingerprint(self.origin)
+        with patch.dict(os.environ, {"GIT_DIR": str(self.origin / ".git"),
+                                     "GIT_INDEX_FILE": str(self.origin / ".git/index"),
+                                     "GIT_CONFIG_GLOBAL": str(self.origin / ".git/config"),
+                                     "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath",
+                                     "GIT_CONFIG_VALUE_0": str(hooks)}):
+            current = self.start()
+            self.call("source_apply", **apply_args(current))
+        self.assertFalse(marker.exists())
+        self.assertEqual(fingerprint(self.origin), before)
+
+    def test_dirty_checkout_blocks_mutation_and_runtime(self):
+        current = self.multiple()
+        path = self.resolve(current, "torch") / "pkg/main.py"
+        path.chmod(0o600)
+        path.write_text("print(9)\n")
+        path.chmod(0o444)
+        self.fail("source_apply", "dirty_workspace", **apply_args(current))
+        with self.assertRaises(SourceError):
+            self.backend.resolve_revision(current["revision_id"])
+        self.assertEqual(self.call("source_read", repo_id="torch", revision_id=current["revision_id"],
+                                   path="pkg/main.py")["content"], "print(0)\n")
+        path.chmod(0o600)
+        path.write_text("print(0)\n")
+        path.chmod(0o444)
+        path.parent.chmod(0o755)
+        (path.parent / "ignored.pyc").write_bytes(b"stale")
+        path.parent.chmod(0o555)
+        self.fail("source_apply", "dirty_workspace", **apply_args(current))
+        self.assertEqual(current, self.call("source_status"))
+
+    def test_partial_materialization_stays_private_and_retry_is_safe(self):
+        base = self.start()
+        apply = apply_args(base, diff=change() + change("pkg/x.py", "x=5", "x=6"))
+
+        def interrupted(_repo, _info, path):
+            path.mkdir()
+            (path / "partial.py").write_text("incomplete")
+            raise OSError("disk full")
+
+        with patch.object(checkout, "materialize", side_effect=interrupted):
+            self.fail("source_apply", "unavailable", **apply)
+        self.assertEqual(self.start(), base)
+        self.assertFalse(self.backend.store.stage.exists())
+        self.assertEqual((self.resolve(base) / "pkg/main.py").read_text(), "print(0)\n")
+        self.fail("source_apply", "request_conflict", **apply_args(base))
+        result = self.call("source_apply", **apply)
+        self.assertEqual((self.resolve(result) / "pkg/x.py").read_text(), "x=6\n")
+
+    def test_real_process_exit_after_commit_before_registration(self):
+        base = self.start()
+        args = apply_args(base)
+        # No exception handlers or normal interpreter shutdown run in the writer.
+        script = """
+import json, os, sys
+from agent_framework.source_revisions import create_backend, git
+context, args, witness = json.load(sys.stdin)
+original = git.commit_tree
+def interrupt(*a, **kw):
+    commit = original(*a, **kw)
+    with open(witness, "w") as output:
+        output.write(commit)
+    os._exit(77)
+git.commit_tree = interrupt
+create_backend(context).call("source_apply", args)
+"""
+        witness = self.root / "commit"
+        proc = subprocess.run([sys.executable, "-B", "-c", script], text=True, env=ENV,
+                              input=json.dumps([self.context, args, str(witness)]), timeout=30)
+        self.assertEqual(proc.returncode, 77)
+        self.assertEqual(self.start(), base)
+        self.assertEqual((self.resolve(base) / "pkg/main.py").read_text(), "print(0)\n")
+        applied = self.call("source_apply", **args)
+        self.assertEqual(repos(applied)["vllm"]["commit"], witness.read_text())
+        self.assertEqual(self.call("source_apply", **args), applied)
+
+    def test_partial_cross_repo_publication_resumes_and_blocks_when_unavailable(self):
+        base = self.multiple()
+        first = self.call("source_apply", **apply_args(base))
+        second = self.call("source_apply", **apply_args(first, "two", "torch"))
+        args = rollback_args(second, base)
+        db = self.backend.store
+        before = self.resolve(second)
+        original = Path.rename
+
+        def interrupt(path, target):
+            if path == db.stage / "vllm":
+                raise OSError("interrupted during second move")
+            return original(path, target)
+
+        with patch.object(Path, "rename", interrupt):
+            self.fail("source_rollback", "unavailable", **args)
+            pending = json.loads(db.manifest.read_bytes())
+            self.assertEqual(len(pending["history"]), 3)
+            self.assertIsNotNone(pending["pending"])
+            self.assertFalse((db.stage / "torch").exists())
+            self.assertTrue((db.stage / "vllm").exists())
+            self.fail("source_status", "unavailable")
+            with self.assertRaises(SourceError):
+                self.backend.resolve_revision(pending["pending"]["revision_id"])
+        self.assertEqual((before / "pkg/main.py").read_text(), "print(1)\n")
+        restored = self.start()
+        self.assertEqual(restored["revision_id"], pending["pending"]["revision_id"])
+        self.assertEqual(self.call("source_rollback", **args), restored)
+        self.assertEqual(len(json.loads(db.manifest.read_bytes())["history"]), 4)
+        for repo in ("torch", "vllm"):
+            self.assertEqual(repos(base)[repo]["tree"], repos(restored)[repo]["tree"])
+            self.assertNotEqual(repos(base)[repo]["commit"], repos(restored)[repo]["commit"])
+            self.assertEqual((self.resolve(restored, repo) / "pkg/main.py").read_text(), "print(0)\n")
+
+    def test_manifest_write_failure_after_publication_is_idempotent(self):
+        base = self.start()
+        original = store.save
+
+        def interrupt(path, state):
+            if len(state["history"]) > 1:
+                raise OSError("interrupted final registration")
+            original(path, state)
+
+        with patch.object(store, "save", interrupt):
+            self.fail("source_apply", "unavailable", **apply_args(base))
+        current = self.start()
+        self.assertEqual(self.call("source_apply", **apply_args(base)), current)
+        self.assertEqual(current["parent_revision_id"], base["revision_id"])
+        self.assertEqual((self.resolve(current) / "pkg/main.py").read_text(), "print(1)\n")
+
+    def test_sha256_repo_and_overlapping_build_reader(self):
+        self.context["repos"] = {"vllm": fixture(
+            self.root / "sha256", {"pkg/main.py": "print(0)\n"}, "sha256")}
+        base = self.start()
+        self.assertEqual(len(repos(base)["vllm"]["commit"]), 64)
+        old = self.resolve(base)
+        script = """
+from pathlib import Path
+source = Path("pkg/main.py")
+print(source.read_text().strip(), flush=True)
+input()
+print(source.read_text().strip())
+"""
+        with subprocess.Popen([sys.executable, "-IB", "-c", script], cwd=old, env=ENV,
+                              text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as reader:
+            self.assertEqual(reader.stdout.readline(), "print(0)\n")
+            new = self.call("source_apply", **apply_args(base))
+            self.assertEqual(reader.communicate("\n", timeout=10)[0], "print(0)\n")
+            self.assertEqual(reader.returncode, 0)
+        self.assertEqual(len(repos(new)["vllm"]["tree"]), 64)
+        self.assertEqual((self.resolve(new) / "pkg/main.py").read_text(), "print(1)\n")
+        self.assertEqual(self.resolve(base), old)
+
+    def test_parseable_manifest_corruption_cannot_rebind_or_load(self):
+        first = self.start()
+        current = self.call("source_apply", **apply_args(first))
+        manifest = self.backend.store.manifest
+        original = manifest.read_bytes()
+        state = json.loads(original)
+        state["history"].pop()
+        manifest.write_text(json.dumps(state))
+        self.fail("source_status", "unavailable")
+        with self.assertRaises(SourceError):
+            self.backend.resolve_revision(first["revision_id"])
+        manifest.write_bytes(original)
+        self.assertEqual(self.start(), current)
+
+    def test_hardlink_and_symlink_checkout_substitutions_blocked(self):
+        base = self.start()
+        path = self.resolve(base) / "pkg/main.py"
+        path.parent.chmod(0o755)
+        path.unlink()
+        original = self.origin / "pkg/main.py"
+        path.hardlink_to(original)
+        path.parent.chmod(0o555)
+        self.fail("source_apply", "dirty_workspace", **apply_args(base))
+        path.parent.chmod(0o755)
+        path.unlink()
+        path.symlink_to(original)
+        path.parent.chmod(0o555)
+        self.fail("source_apply", "dirty_workspace", **apply_args(base))
+        self.assertEqual(original.read_text(), "print(0)\n")

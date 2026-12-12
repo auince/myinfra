@@ -46,7 +46,7 @@ def read_file(repo, files, roots, path, start_line, max_lines):
             "next_line": end + 1 if end < len(lines) else None, "total_lines": len(lines)}
 
 
-_STORAGE_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+_STORAGE_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError)
 
 
 class SourceBackend:
