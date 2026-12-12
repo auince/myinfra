@@ -95,6 +95,24 @@ python3.11 -B -m tests.test_integration_agent_tools_search
 
 未接测量器、拒绝授权或缺少内核分析均为 unavailable。缺记录和空摘要为 invalid_evidence，读取异常为 backend_error。轨迹被改或记录过期后，重放分析、内核分析及查询两份回执均需拒绝，不重新执行。另有两种旧样例的停点需分开记录。旧方法演示把 commit 填作 tree，授权未通过，初始 task_status 即停。服务自带 LocalInspector 演练只保存计时和检查，读分析文件失败，保留 profile_run 的 backend_error。
 
+### 受信宿主读取活进程
+
+在上述固定组合中运行 `python3.11 -B -m tests.test_integration_agent_tools_host`。它复用三步已核准的本地包，检查两端协议，宿主在独立的真实子进程执行固定入口。宿主在服务分发之外、`job.run()` 成功后且仍处于 `runtime.process(...)` 上下文时调用下列入口。不要在持有分发锁的回调里递归查询服务。
+
+```python
+from agent_framework.integration.agent_tools.local import read_local_process
+
+observation = read_local_process(
+    service, job, verify_request_id=verify_request_id,
+    slot=slot, target=target, binding_sha256=binding_sha256,
+)
+```
+
+- 只传同一受信宿主持有的 Service 与活句柄。验证请求号来自本次 env_verify。角色、目标与绑定摘要由宿主按冻结的执行计划给定，专测绑定微型包的函数、步骤和预定输出。调用前后通过 #34 的 request_status 核对当前授权、快照、构建和最新验证回执。#44 的 inspect 与后端自有的 _evidence 复查构建、proof 和 #43 的 resolve_revision，后者只在宿主内解析提交、树和路径。运行层重新挑战原进程，检查已执行状态、已载入包和映射文件。依赖固定 #44 的内部句柄接口，接口缺失或记录失效均返回 unavailable。
+- 成功仅表示本次本地观察。仅传 revision_id、build_id、proof_id、身份三元组摘要、公开快照摘要、绑定摘要和整份活进程记录摘要，范围为 local_execution_only。PID、实例随机值、路径、目标、环境、原始输出和证据正文留在受信端。摘要不能重新导入作证。撤权阻断后续读取，已启动作业的终止由原宿主管理。
+- #34 的独立测量路径仍经 evaluation.measure。服务用 authorize(expected) 预审三元组、请求、负载、操作、快照、构建、proof、baseline_id、timing_id、适用的 mode 和 final=false。测量后以返回的 evidence_id 从独立 inspector.inspect 取回同一组字段及 registered=true、process_verified=true。检查器必须自行核实进程树和加载证据。协议没有约定 evidence_id 等于本地进程摘要，也没有提供把本地观察导入独立账本的接口。环境自检、历史回执、单个 PID 或客户端自报无法填补这一缺口。
+- 本地宿主专测没有接独立检查器、站点隔离与实际作业登记，bench_run 不可用。#44 仅覆盖其本地子进程，不能证明外部推理服务、训练和生成各角色的真实部署、执行和生命周期。需站点受信读端从实际任务与负载独立解析对应作业记录，并在 #34 原接口提供核验结果。试点消费映射由 #40 负责。此入口不授予执行权或生成通过结论。
+
 ## 原固定版本和责任边界
 
 | 组件 | 固定提交或缺口 | 对接要求 |

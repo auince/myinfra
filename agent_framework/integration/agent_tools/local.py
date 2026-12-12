@@ -60,3 +60,56 @@ def bind_runtime(context, expected):
             raise ValueError("Missing independent commit/tree approval")
         _check_export(Path(item["path"]), root)
     return source_runtime.create_backend({**context, "resolve_revision": source.resolve_revision})
+
+
+def read_local_process(service, job, *, verify_request_id, slot, binding_sha256, target=None):
+    """Host-only observation outside dispatch, after run() and before the handle closes.
+
+    The operator supplies the frozen slot, target and binding. No caller-supplied
+    process data, re-execution, evidence registration or measurement authority.
+    """
+    from . import preflight, profile_name, unavailable
+
+    try:
+        pins = preflight()["modules"]
+        if profile_name() == "legacy" or any(pins[k]["files"] != "match" for k in (
+                "mcp_service", "source_runtime", "source_revisions")):
+            raise ValueError
+        from agent_framework.optimizer_tools.service import Service
+        from agent_framework.schemas import canonical_digest
+        from agent_framework.source_runtime.backend import Job
+
+        if (type(service) is not Service or type(job) is not Job
+                or type(slot) is not str or type(binding_sha256) is not str
+                or (target is not None and type(target) is not str)):
+            raise ValueError
+
+        def current():
+            # #34 rechecks the current grant, snapshot, build inventory and latest proof.
+            reply = service.call("request_status", {"request_id": verify_request_id})
+            saved = reply["data"]
+            if (reply["ok"] is not True or saved["tool"] != "env_verify"
+                    or saved["receipt"]["ok"] is not True):
+                raise ValueError
+            data = saved["receipt"]["data"]
+            if data["verified"] is not True:
+                raise ValueError
+            return data
+
+        proof = current()
+        ids = {k: proof[k] for k in ("revision_id", "build_id", "proof_id")}
+        # The owning backend looks up this exact live handle, re-resolves #43,
+        # verifies the build and proof, and challenges the child again.
+        live = service.backends["runtime"]._evidence(job)
+        expected = dict(service.journal.identity, **ids, slot=slot, target=target,
+                        binding_sha256=binding_sha256)
+        if any(live[k] != v for k, v in expected.items()) or current() != proof:
+            raise ValueError
+        return {"ok": True, "data": {
+            "scope": "local_execution_only", **ids,
+            "identity_sha256": canonical_digest(service.journal.identity),
+            "snapshot_sha256": canonical_digest(proof["snapshot"]),
+            "binding_sha256": binding_sha256, "process_sha256": canonical_digest(live),
+        }}
+    except Exception:
+        return unavailable("Current verified local process unavailable")

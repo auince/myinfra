@@ -8,6 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+from agent_framework.integration.agent_tools.local import read_local_process
 from agent_framework.schemas import canonical_digest
 from tests.test_integration_agent_tools_knowledge import native_probe
 from tests.test_integration_agent_tools_mcp import (
@@ -43,7 +44,7 @@ class HostTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tests"))
         try:
             import test_optimizer_tools_host as host
-            from test_source_runtime import fixture, process
+            from test_source_runtime import fixture
         finally:
             sys.path.pop(0)
         tmp = TemporaryDirectory()
@@ -141,22 +142,43 @@ class HostTests(unittest.TestCase):
             approval = host.grant(root, host.tiny_policy(pins))
             service = Service(path, runtime_grant=approval)
             # The live handle belongs to the trusted host, never to the MCP caller.
-            with process(service.backends["runtime"], proof) as job:
+            binding = canonical_digest({"entry": "tiny:exercise", "step": step, "expected": value})
+            plan = dict(slot="inference:0", target="local", binding_sha256=binding)
+            query = dict(verify_request_id=verify["request_id"], **plan)
+            with service.backends["runtime"].process(
+                    revision, proof["build_id"], proof["proof_id"], **plan) as job:
+                self.assertEqual(read_local_process(service, job, **query)["error"]["code"], "unavailable")
                 self.assertEqual(job.run(), value)
                 record = job.evidence()
+                summary = read_local_process(service, job, **query)["data"]
+                self.assertEqual(summary, dict(
+                    scope="local_execution_only", revision_id=revision, build_id=proof["build_id"],
+                    proof_id=proof["proof_id"], process_sha256=canonical_digest(record),
+                    binding_sha256=binding, identity_sha256=canonical_digest(service.journal.identity),
+                    snapshot_sha256=canonical_digest(proof["snapshot"])))
+                self.assertFalse(read_local_process(service, record, **query)["ok"])
+                self.assertFalse(read_local_process(service, job, **dict(query, slot="trainer:0"))["ok"])
+                if step:
+                    stale = dict(query, verify_request_id=f"verify-{step-1}")
+                    self.assertFalse(read_local_process(service, job, **stale)["ok"])
                 self.assertNotIn(record["pid"], pids)
                 pids.add(record["pid"])
                 for key in ("task_id", "run_id", "attempt_id"):
                     self.assertEqual(record[key], cfg[key])
                 for key in ("revision_id", "build_id", "proof_id"):
                     self.assertEqual(record[key], proof[key])
+                self.assertIsNone(service.adapters.inspector)
+                self.assertFalse(service.call("task_status", {})["data"]["capabilities"]["bench_run"]["available"])
+                if step == 2:
+                    approval.revoke()
+                    self.assertFalse(read_local_process(service, job, **query)["ok"])
+                    self.assertEqual(job.evidence(), record)  # The child was not terminated.
+            self.assertFalse(read_local_process(service, job, **query)["ok"])
+            approval.revoke()
             with self.assertRaises(ValueError):
                 job.evidence()
             commit, = pins
-            self.report["steps"].append(dict(revision_id=revision, commit=commit, tree=pins[commit],
-                                             build_id=built["build_id"], proof_id=proof["proof_id"],
-                                             process_sha256=canonical_digest(record), output=value))
-            approval.revoke()
+            self.report["steps"].append(dict(summary, commit=commit, tree=pins[commit], output=value))
             cap = service.call("task_status", {})["data"]["capabilities"]["env_build"]
             self.assertEqual(cap["state"], "denied")
             replay = [("env_build", build, "unavailable"), ("env_verify", verify, "unavailable"),
