@@ -1,5 +1,6 @@
 """Offline invariants only. No binary, model, service or package installation in discovery."""
 
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import tempfile
 import tomllib
 import unittest
 
-from integration.native_codex import isolation, launch, run as runner
+from integration.native_codex import diagnosis, isolation, launch, run as runner
 
 MODULE = Path(__file__).resolve().parents[1] / "integration/native_codex"
 
@@ -74,6 +75,42 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("--ignore-rules", args)
         self.assertNotIn("--trust", args)
         self.assertNotIn("resume", args)
+
+    def test_explicit_controller_settings_are_the_same(self):
+        with tempfile.TemporaryDirectory() as temp:
+            scope = Path(temp)
+            py = scope / "python3.11"
+            args = diagnosis.explicit_command(["client"], scope, py, 50001)
+            self.assertEqual(args[:8], ["client", "-a", "never", "-s", "read-only",
+                                        "-C", str(scope / "work"), "exec"])
+            self.assertIn("--ignore-user-config", args)
+            self.assertIn("--strict-config", args)
+            self.assertIn("--ignore-rules", args)
+            self.assertNotIn("--trust", args)
+            overrides = "\n".join(args[i + 1] for i, a in enumerate(args) if a == "-c")
+            self.assertEqual(tomllib.loads(overrides), tomllib.loads(launch.configuration(scope, py, 50001)))
+            self.assertEqual(list(scope.iterdir()), [])
+
+    def test_denial_query_requires_own_process(self):
+        query = diagnosis.predicate(123)
+        self.assertIn('process == "kernel"', query)
+        self.assertIn('BEGINSWITH "Sandbox: codex(123) deny"', query)
+        self.assertEqual(query.count("ENDSWITH"), 3)
+        for invalid in (0, -1, True, "123"):
+            with self.assertRaises(ValueError):
+                diagnosis.predicate(invalid)
+
+    def test_diagnostic_keeps_only_fixed_counts(self):
+        def event(pid, text):
+            return json.dumps(dict(eventMessage=f"Sandbox: codex({pid}) deny(1) {text}"))
+
+        lines = [event(123, value) for value in diagnosis.DENIALS.values()]
+        lines += [event(1234, diagnosis.DENIALS["directory_lookup"]),
+                  event(123, "other"), json.dumps(dict(finished=True))]
+        self.assertEqual(diagnosis.summary(lines, 123),
+                         dict(directory_lookup=1, account_read=1, account_stat=1))
+        self.assertIsNone(diagnosis.summary(lines, 1))
+        self.assertIsNone(diagnosis.summary([], 123))
 
     def test_stop_requires_matching_exit_and_diagnostic(self):
         message = b"Failed to synchronize managed preferences"

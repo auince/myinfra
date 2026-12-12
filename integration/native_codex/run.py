@@ -10,11 +10,12 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
+import time
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from integration.native_codex import isolation, launch
+from integration.native_codex import diagnosis, isolation, launch
 
 
 class Stop(StreamRequestHandler):
@@ -56,8 +57,9 @@ def counters(scope, server):
                 tool_calls=events.count("tool"))
 
 
-def invoke(prefix, scope, report):
-    with subprocess.Popen(command(prefix), env=isolation.environment(scope), cwd=scope / "work",
+def invoke(argv, scope, report, *, diagnose=False):
+    start = time.time()
+    with subprocess.Popen(argv, env=isolation.environment(scope), cwd=scope / "work",
                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                           start_new_session=True) as proc:
         try:
@@ -70,9 +72,12 @@ def invoke(prefix, scope, report):
             proc.wait()
             report["cli_exit"] = proc.returncode
     report["stop"] = classify(proc.returncode, error)
+    if diagnose and report["stop"] == "managed_preferences":
+        report["in_process_init"] = b"failed to initialize in-process app-server client" in error
+        report["kernel_denials"] = diagnosis.denials(proc.pid, start, time.time(), scope)
 
 
-def reproduce(cli, wheels, root, report):
+def reproduce(cli, wheels, root, report, *, diagnose=False):
     report["stop"] = "source"
     isolation.source(cli)
     for name in ("tmp", "home", "codex"):
@@ -89,12 +94,17 @@ def reproduce(cli, wheels, root, report):
     with Listener(("127.0.0.1", 0), Stop) as server:
         prefix = isolation.preflight(cli, py, scope, server.socket)
         report.update(sandbox=True, version=isolation.VERSION, binary_sha256=isolation.BINARY)
-        launch.configure(scope, py, server.server_address[1])
+        port = server.server_address[1]
+        if diagnose:
+            argv = diagnosis.explicit_command(prefix, scope, py, port)
+        else:
+            launch.configure(scope, py, port)
+            argv = command(prefix)
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         report["stop"] = "exec"
         try:
-            invoke(prefix, scope, report)
+            invoke(argv, scope, report, diagnose=diagnose)
         finally:
             server.shutdown()
             worker.join()
@@ -106,14 +116,17 @@ def main():
     parser.add_argument("--native", action="store_true", required=True)
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--wheels", type=Path, required=True)
+    parser.add_argument("--diagnose", action="store_true",
+                        help="Use explicit controller flags and count this launch's kernel denials")
     args = parser.parse_args()
-    report = dict(mode="native_startup", formal=False, real_model=False, status="unverified",
+    mode = "native_diagnosis" if args.diagnose else "native_startup"
+    report = dict(mode=mode, formal=False, real_model=False, status="unverified",
                   stop="interpreter")
     try:
         isolation.require(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,
                           "use -IBS")
         with TemporaryDirectory(dir="/tmp") as tmp:
-            reproduce(args.cli, args.wheels, Path(tmp).resolve(), report)
+            reproduce(args.cli, args.wheels, Path(tmp).resolve(), report, diagnose=args.diagnose)
     except Exception as error:
         report["failure"] = type(error).__name__
     print(json.dumps(report, sort_keys=True))

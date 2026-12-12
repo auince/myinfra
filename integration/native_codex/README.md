@@ -47,3 +47,32 @@ python3.11 -B -S -m unittest discover -s tests -p test_native_codex.py -v
 - 原版进程使用独立空 HOME、临时 CODEX_HOME 和空工作目录。只传 HOME、CFFIXED_USER_HOME、CODEX_HOME、TMPDIR、PATH、LANG。配置只指向 IPv4 回环的动态端口和任务 stdio 服务。关闭 shell、搜索、插件、更新、分析、反馈和多代理等能力。CLI 参数为 `exec --sandbox read-only --strict-config --ignore-rules --skip-git-repo-check --json`，提示词固定。
 - 外层系统沙箱默认拒绝，只准指定回环端口的 TCP 出站。无个人目录或 Mach 偏好、钥匙串服务授权。仅允许指定二进制和临时解释器执行，读系统运行库、程序和本次副本，仅写临时状态区与空设备。实际先验证独立测试文件不可读、工作目录不可写、其他程序不能执行、第二个回环端口不可连接、指定端口可达。预检连接在计数前关闭，不向外部地址发包。任一条件不满足就不启动 CLI。
 - 预置 #34 的 `Service` 与 `make_server` 和 #29 的 `SkillGrant` 入口。合成任务 cold/run/first，授权仅限 tiered-profiling，工具仅限 skills_list 与 skills_read。观察器只在子进程、服务入口和调用边界记数，不保存参数和正文。本次未到达服务入口。运行结束关闭本次监听器和进程组，临时目录随之释放。回退时停用该入口，按项目流程单独 revert 本模块提交。
+
+## 受管偏好同步诊断
+
+保留 [af58cb4 的原始复现与零调用记录](https://github.com/auince/myinfra/blob/af58cb438452fe9fc3d2b340ffa40c1e51d9f750/integration/native_codex/README.md)。本次在 macOS 26.5.2 arm64 复核同一签名来源和二进制摘要。上面的默认命令仍走临时 TOML。使用相同的 PY、CLI、WHEELS，仅在本机显式选择下列诊断命令。
+
+```sh
+(
+  set -eu
+  scratch=$(mktemp -d /tmp/native-start.XXXXXXXX)
+  trap 'rmdir "$scratch"' EXIT
+  env -i PATH=/usr/bin:/bin HOME="$scratch" TMPDIR="$scratch" \
+    "$PY" -IBS integration/native_codex/run.py --native --diagnose --cli "$CLI" --wheels "$WHEELS"
+)
+```
+
+诊断沿用 [项目驱动](../../agent_framework/drivers/codex.py) 的 `-a never -s read-only`、`--ignore-user-config`、`--ignore-rules` 和逐项 `-c` 参数，把 `-C` 指向本次空白工作目录。临时配置内容与原入口相同，诊断不写用户 TOML。没有调用 A0、使用试点的个人目录或连接站点。外层沙箱、工具授权、环境白名单、回环限制和拒绝监听器不变。
+
+**直接原因**。只读核对已固定 Mach-O 的本地符号、导入表和错误路径。原版的 `codex_config::loader::macos::synchronize_managed_preferences` 调用 CoreFoundation 的 `CFPreferencesAppSynchronize` 同步 `com.openai.codex`。该调用返回 false 时生成上面的错误。可用 `nm -nm "$CLI" | grep synchronize_managed_preferences` 和 `otool -Iv "$CLI" | grep CFPreferencesAppSynchronize` 核对符号与导入。没有读取偏好值或修改策略。
+
+| 本机启动方式 | CLI / 入口退出码 | 脚本请求 | stdio 服务启动 / MCP 会话 | 业务工具调用 |
+| --- | --- | ---: | ---: | ---: |
+| 原临时 TOML | 1 / 2 | 0 | 0 / 0 | 0 |
+| 忽略用户配置并显式传参 | 1 / 2 | 0 | 0 / 0 | 0 |
+
+两者都停在进程内应用服务器客户端初始化，未到协议协商。诊断返回 `in_process_init=true`、`stop=managed_preferences`、`status=unverified`。服务入口计数与实际调用分开，无法提供业务回执。调整启动参数未解决该平台的同步失败。
+
+**证据边界**。仅在上述错误出现后，父进程按本次 CLI 的 PID、启动至退出的秒级窗口、内核来源和三个固定拒绝事件筛选。此次目录服务查询、账户文件读取、账户文件元数据访问分别被拒 7、7、7 次。只返回分类计数，日志不可用或未匹配时返回 `kernel_denials=null`。拒绝记录不等于成功读取，也不足以证明其中某一项是同步失败的唯一底层原因。未开放账户、偏好、钥匙串或外网权限。
+
+**Linux 停点**。[现有 A0 部署](../../agent_framework/README.md) 将 CLI 留在控制器，站点只执行冻结探针。固定组合的 [#27 任务隔离入口](https://github.com/auince/myinfra/blob/5b4dedc6fbcd97118b9a807a13b39594e48c25a5/agent_framework/harness/task_sandbox.py#L34-L63) 仅支持 `dry_run`，输出 `executable=false`、`lease=null`，拒绝实际启动。未核实可执行的 Linux 客户端授权、合规二进制或 CPU 仅回环环境。因此未在站点探测或安装客户端、创建运行环境或启动演练。L40 只承担常规分支发布检查。

@@ -31,7 +31,7 @@ def prepare(scope, tree):
     shutil.copyfile(tree / card, scope / card)
 
 
-def configure(scope, py, port):
+def configuration(scope, py, port):
     disable = """api_key_model_discovery apps auth_elicitation browser_use code_mode
     code_mode_host computer_use daemon_auto_start daemon_updates enable_request_compression
     goals hooks image_generation in_app_browser in_app_updates mcp_connection_sharing
@@ -71,4 +71,8 @@ required = true
 startup_timeout_sec = 10
 tool_timeout_sec = 10
 """
-    (scope / "codex/config.toml").write_text(config)
+    return config
+
+
+def configure(scope, py, port):
+    (scope / "codex/config.toml").write_text(configuration(scope, py, port))
