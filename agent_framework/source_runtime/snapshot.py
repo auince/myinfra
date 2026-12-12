@@ -138,13 +138,23 @@ def _contents(root, dest, tree, bindings, git_policy=None):
     }})
 
 
-def verify_copy(root, record):
-    """Re-read the actual staged files before running any package code."""
+def verify_copy(root, record, *, submodules_only=False):
+    """Re-read a staged copy. Build tools may change top-level files, never gitlinks."""
+    require(root.is_dir() and not root.is_symlink(), "invalid build root")
     bindings = {name: (commit, record["submodule_trees"][name])
                 for name, commit in record["submodules"].items()}
-    require(root.is_dir() and not root.is_symlink()
-            and _contents(root, None, record["tree"], bindings) == record["source_sha256"],
-            "unverified build copy")
+    if not submodules_only:
+        require(_contents(root, None, record["tree"], bindings) == record["source_sha256"],
+                "unverified build copy")
+        return
+    # Each outer tree recursively checks and consumes all its nested gitlinks.
+    for name in sorted(bindings):
+        if name in bindings:
+            _, tree = bindings.pop(name)
+            path = root / name
+            require(path.resolve(strict=True) == path and path.is_dir()
+                    and _copy_tree(path, None, len(tree), {}, bindings, None, name + "/") == tree,
+                    "changed build submodule")
 
 
 def snapshot(resolve, revision, policy, runtime, destination=None):

@@ -66,6 +66,7 @@ def _install(project, record, source, stage, root, pip, env):
         subprocess.run([str(root / "venv/bin/python"), "-I", "-B", "tools/use_existing_torch.py"],
                        cwd=build, env=env, check=True, timeout=120,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        verify_copy(build, record, submodules_only=True)
     inputs = inventory(build)
     # The exported trees deliberately have no .git. Supply reviewed packaging labels
     # independently of source/build identities and of actual ABI observations.
@@ -76,6 +77,7 @@ def _install(project, record, source, stage, root, pip, env):
         labels.update(VLLM_VERSION_OVERRIDE=project.version)
     pip("wheel", "--no-index", "--wheel-dir", str(dest), "--no-build-isolation",
         "--no-deps", str(build), labels=labels)
+    verify_copy(build, record, submodules_only=True)
     wheel, = dest.glob("*.whl")
     files = _wheel(wheel, project.name, project.version)
     require(files and project.name + "/__init__.py" in files, "package absent from wheel")

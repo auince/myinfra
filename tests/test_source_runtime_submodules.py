@@ -7,11 +7,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from agent_framework.source_runtime import Project, create_backend
+from agent_framework.source_runtime.build import _install
 from agent_framework.source_runtime.snapshot import snapshot
 from test_source_runtime import PEP517, build_verify, context, fixture, git, process
 
@@ -38,7 +40,6 @@ def _source_backend(tmp):
             [*command, "show", source], env=env))
     spec = importlib.util.spec_from_file_location("_pinned_revisions", package / "__init__.py")
     module = importlib.util.module_from_spec(spec)
-    import sys
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module.create_backend
@@ -69,6 +70,7 @@ class SubmoduleTest(unittest.TestCase):
             repo.mkdir()
             git(repo, "init")
             (repo / "number").write_text(value)
+        (parent / "fixed.py").write_text("LOCKED = 1\n")
         _save(leaf)
         _add(parent, leaf)
         _save(parent)
@@ -78,6 +80,8 @@ class SubmoduleTest(unittest.TestCase):
             "submodule", "update", "--init", "--recursive", "--no-fetch")
         # Require both locked inputs in the actual wheel build. The names deliberately repeat.
         (self.repo / "vendor/calc.txt").write_text("ordinary sibling")
+        (self.repo / "ordinary").mkdir()
+        (self.repo / "ordinary/number").write_text("13")  # Same tree as the leaf, but 040000.
         (self.repo / "init.py").write_text("def exercise(): return [1, OUTER, INNER]\n")
         (self.repo / "backend.py").write_text(PEP517.replace(
             'Path("init.py").read_bytes()',
@@ -99,9 +103,100 @@ class SubmoduleTest(unittest.TestCase):
     def test_expanded_tree_matches_gitlinks(self):
         self.assertEqual(self._snapshot()["tiny"]["submodules"],
                          {item["path"]: item["commit"] for item in self.links})
+        self.info["path"] = str(self.repo)
+        self.assertEqual(self._snapshot()["tiny"]["submodule_trees"],
+                         {item["path"]: item["tree"] for item in self.links})
+        del self.info["submodules"]
+        with self.assertRaises(ValueError):
+            self._snapshot()  # A nested .git file alone is not authority.
+
+    def test_no_missing_extra_or_forged_binding(self):
+        outer, inner = self.links
+        invalid = [
+            [], [outer], [inner], [outer, inner, inner], [outer, inner, dict(inner, path="absent")],
+            [outer, dict(inner, commit=outer["commit"])],
+            [outer, dict(inner, commit="e" * 40)], [outer, dict(inner, tree=outer["tree"])],
+            [outer, dict(inner, commit="abc")], [outer, dict(inner, tree="0" * 40)],
+            [outer, inner, dict(inner, path="ordinary")],
+        ]
+        for name in ("./calc", "foo/../calc", "/absolute", "vendor//calc", "v\\.git", ".git/a"):
+            invalid.append([outer, inner, dict(inner, path=name)])
+        for index, bindings in enumerate(invalid):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                self.info["submodules"] = bindings
+                self._snapshot()
+        del self.info["submodules"]
+        with self.assertRaises(ValueError):
+            self._snapshot()  # Tracked .gitmodules cannot establish a binding.
+        reply = create_backend(self.ctx).call("env_build", {
+            "request_id": "client", "revision_id": "test", "submodules": self.links})
+        self.assertEqual(reply["error"]["code"], "invalid_arguments")
+
+    def test_expanded_tree_substitution(self):
+        leaf = self.export / INNER
+        for extra in ("untracked", "stale.so", ".git"):
+            path = leaf / extra
+            path.write_text("extra")
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self._snapshot()
+            path.unlink()
+        number = leaf / "number"
+        number.unlink()
+        with self.assertRaises(ValueError):
+            self._snapshot()
+        number.write_text("7")  # Copied from same-named parent.
+        with self.assertRaises(ValueError):
+            self._snapshot()
+        number.unlink()
+        number.hardlink_to(self.export / "ordinary/number")
+        with self.assertRaises(ValueError):
+            self._snapshot()
+        number.unlink()
+        leaf.rmdir()
+        leaf.symlink_to(self.export / "ordinary")
+        with self.assertRaises(ValueError):
+            self._snapshot()
+
+    def test_even_committed_link_must_stay_in_its_own_tree(self):
+        leaf = self.repo / INNER
+        (leaf / "alias").symlink_to("../../number")
+        for repo in (leaf, self.repo / OUTER, self.repo):
+            _save(repo)
+        self.info.update(_binding(self.repo, str(self.repo)),
+                         submodules=[_binding(self.repo / p, p) for p in (OUTER, INNER)])
+        self.policy = replace(self.policy, reviewed=({"tiny": self.info["commit"]},))
+        with self.assertRaisesRegex(ValueError, "escaping link"):
+            self._snapshot()
+
+    def test_recheck_staging_before_build(self):
+        original = shutil.copytree
+        altered = []
+
+        def corrupt(src, dest, *args, **kwargs):
+            result = original(src, dest, *args, **kwargs)
+            if Path(dest).name == "tiny":
+                (Path(dest) / INNER / "number").write_text("14")
+                altered.append(True)
+            return result
+
+        backend = create_backend(self.ctx)
+        with (patch("shutil.copytree", side_effect=corrupt),
+              patch("agent_framework.source_runtime.build.pip_archive") as pip):
+            result = backend.call("env_build", {"request_id": "copy", "revision_id": "test"})
+            pip.assert_not_called()
+        self.assertEqual(altered, [True])
+        self.assertEqual(result["error"]["code"], "unavailable")
+
+    def test_reject_wheel_if_build_changed_nested_input(self):
+        def change_after_build(operation, *args, **kwargs):
+            self.assertEqual(operation, "wheel")
+            (Path(args[-1]) / INNER / "number").write_text("14")
+
+        with self.assertRaisesRegex(ValueError, "expanded submodule"):
+            _install(self.policy.projects["tiny"], self._snapshot()["tiny"], self.export,
+                     self.tmp / "stage", self.tmp / "build", change_after_build, {})
 
     def test_pinned_resolver_build_edit_rollback(self):
-        import sys
         with patch.dict(sys.modules):
             factory = _source_backend(self.tmp)
             source = factory({**self.ctx, "repos": {
@@ -112,6 +207,12 @@ class SubmoduleTest(unittest.TestCase):
             self.assertEqual(resolved["submodules"], self.links)
             self.assertFalse(any(Path(resolved["path"]).rglob(".git")))
             self.assertEqual(Path(resolved["path"]).stat().st_mode & 0o777, 0o555)
+            blocked = source.call("source_apply", {
+                "request_id": "forbidden", "repo_id": "tiny", "expected_revision_id": first,
+                "patch": f"--- a/{OUTER}/fixed.py\n+++ b/{OUTER}/fixed.py\n"
+                         "@@ -1 +1 @@\n-LOCKED = 1\n+LOCKED = 2\n"})
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(source.call("source_status", {})["data"]["revision_id"], first)
             change = {"request_id": "edit", "repo_id": "tiny", "expected_revision_id": first,
                       "patch": "--- a/init.py\n+++ b/init.py\n@@ -1 +1 @@\n"
                                "-def exercise(): return [1, OUTER, INNER]\n"
@@ -139,3 +240,27 @@ class SubmoduleTest(unittest.TestCase):
                     seen.add(job.evidence()["pid"])
             self.assertEqual(results, [[1, 7, 13], [5, 7, 13], [1, 7, 13]])
             self.assertEqual((len(seen), len(builds)), (3, 3))
+
+            def wrong_commit(revision):
+                doc = source.resolve_revision(revision)
+                doc["repos"][0]["submodules"][1]["commit"] = "e" * 40
+                return doc
+
+            # Even intact bytes must not validate against a different parent gitlink.
+            malformed = create_backend({**self.ctx, "resolve_revision": wrong_commit,
+                                        "runtime": {"policy": policy}})
+            result = malformed.call("env_build", {"request_id": "wrong-link", "revision_id": first})
+            self.assertEqual(result["error"]["code"], "unavailable")
+            self.assertNotIn("vendor", json.dumps(result))
+
+            # Mutate only the disposable resolver's private fixture, then restore it.
+            number = Path(resolved["path"]) / INNER / "number"
+            number.chmod(0o644)
+            number.write_text("14")
+            number.chmod(0o444)
+            result = backend.call("env_build", {"request_id": "dirty", "revision_id": first})
+            self.assertEqual(result["error"]["code"], "unavailable")
+            number.chmod(0o644)
+            number.write_text("13")
+            number.chmod(0o444)
+            self.assertIn(build_verify(backend, first)["build_id"], builds)
