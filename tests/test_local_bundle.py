@@ -214,3 +214,16 @@ class LocalBundleTest(unittest.TestCase):
         with patch.object(tempfile, "tempdir", str(self.repo)):
             with self.assertRaisesRegex(bundle.BundleError, "outside the source"):
                 bundle.export(self.repo, self.versions)
+
+    def test_source_protection_restores_permissions_even_on_failure(self):
+        root = self.tmp / "protection"
+        (root / "pkg").mkdir(parents=True)
+        (root / ".git").mkdir()
+        before = {p: p.stat().st_mode for p in (root, root / "pkg", root / ".git")}
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            with bundle.protected_source(root):
+                for path in (root, root / "pkg"):
+                    self.assertEqual(path.stat().st_mode & 0o222, 0)
+                self.assertEqual((root / ".git").stat().st_mode, before[root / ".git"])
+                raise RuntimeError("interrupted")
+        self.assertEqual(before, {p: p.stat().st_mode for p in before})

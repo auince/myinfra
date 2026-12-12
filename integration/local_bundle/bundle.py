@@ -2,6 +2,7 @@
 """Compose trusted local Git objects in a new private directory. No model interface."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -257,6 +258,22 @@ def export(repo, versions):
     return root
 
 
+@contextmanager
+def protected_source(root):
+    # MCP tests launch Python with a fresh environment and no -B. Prevent
+    # bytecode writes without deleting files or excluding them from git status.
+    with ExitStack() as restore:
+        for directory, children, _ in os.walk(root):
+            if ".git" in children:
+                children.remove(".git")
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            restore.callback(os.close, fd)
+            mode = os.fstat(fd).st_mode & 0o777
+            restore.callback(os.fchmod, fd, mode)
+            os.fchmod(fd, mode & ~0o222)
+        yield
+
+
 def check(root):
     head = git(root, "rev-parse", "HEAD")
     state = str(root.parent / "state")
@@ -301,7 +318,8 @@ def main():
         root = export(repo, versions)
         print(root, flush=True)
         if args.check:
-            check(root)
+            with protected_source(root):
+                check(root)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
 
