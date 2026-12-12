@@ -109,7 +109,7 @@ curl -fsS --get 'http://127.0.0.1:8765/api/v1/runs' \
 ```sh
 python3 -B -m unittest discover -s tests/monitoring -p 'test_importer.py' -v
 python3 -B -m unittest discover -s tests/monitoring -p 'test_http.py' -v
-python3 -B -m unittest discover -s tests/monitoring -v
+python3 -B -m unittest discover -s tests -v
 ```
 
 `schema.py` 统一规范化两种输入的事件，`importer.py` 负责输入适配和更新摘要，`store.py` 持久化运行、尝试和事件，`query.py` 统一组装筛选、分组、游标和分页，`server.py` 负责 HTTP 和可选静态资源。测试使用合成数据、临时 SQLite 和真实回环端口，也直接比较两种导入的存储和查询结果。受控 410 测试只在测试库里移除一个历史前缀。此版本保留全部已提交历史，提供 v0 导入边界供后续接线。正式账本、直接接入生产采集和页面联调属于后续验证。
