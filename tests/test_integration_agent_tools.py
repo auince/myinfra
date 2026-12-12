@@ -33,14 +33,18 @@ def call(name, result, **args):
 
 class PreflightTests(unittest.TestCase):
     def test_only_explicit_complete_profile_changes_the_pins(self):
-        legacy, count, select, search, rollback = [preflight(profile=p)["modules"] for p in agent_tools.PROFILES]
+        legacy, count, select, search, rollback, confirmed = [
+            preflight(profile=p)["modules"] for p in agent_tools.PROFILES]
         self.assertEqual(rollback, search)
         self.assertEqual(preflight(profile="edit-rollback")["profile"], "edit-rollback")
         self.assertEqual({k for k in legacy if legacy[k]["pin"] != count[k]["pin"]},
                          {"mcp_service", "api_agent"})
         self.assertEqual({k for k in count if count[k]["pin"] != select[k]["pin"]}, {"experience"})
         self.assertEqual({k for k in count if count[k]["pin"] != search[k]["pin"]}, {"mcp_service"})
-        for left, right in ((legacy, count), (count, select), (count, search)):
+        self.assertEqual({k for k in rollback if rollback[k] != confirmed[k]}, {"api_agent"})
+        self.assertEqual(rollback["api_agent"]["pin"], "91a2ed33dc001dce8931d1dfabd1b3b21aa072b4")
+        self.assertEqual(confirmed["api_agent"]["pin"], "accf9e4a057ecc1725f3ed81b52e9dccb37b0358")
+        for left, right in ((legacy, count), (count, select), (count, search), (rollback, confirmed)):
             for name in left:
                 if left[name]["pin"] != right[name]["pin"]:
                     self.assertNotEqual((left[name]["files"], right[name]["files"]), ("match", "match"))

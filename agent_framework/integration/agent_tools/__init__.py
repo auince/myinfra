@@ -71,7 +71,8 @@ _PINS = {
 
 # Choose a whole reviewed set. Never select a version from observed file contents.
 PROFILE_ENV = "MYINFRA_AGENT_TOOLS_PROFILE"
-SEARCH_PROFILES = ("profile-search", "edit-rollback")
+ROLLBACK_PROFILES = ("edit-rollback", "edit-rollback-confirmed")
+SEARCH_PROFILES = ("profile-search", *ROLLBACK_PROFILES)
 PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES)
 _GRANT = {
     "mcp_service": (
@@ -83,6 +84,10 @@ _GRANT = {
         "94b323113731a778513005e65842490dffb6f1dac79b0ed3e74cd97265ed5ccb",
     ),
 }
+_CONFIRMED_API = (
+    "accf9e4a057ecc1725f3ed81b52e9dccb37b0358", _PINS["api_agent"][1],
+    "ef8c9313c6c465a83e6668fdc701f6089395c0c1697a18f49b5b56a18026a5c2",
+)
 _SEARCH_SERVICE = (
     "e692e967067c8bac3e9e65853064983779482ecb", _PINS["mcp_service"][1],
     "0f42d12818e364e31a9672a5a74298ebb712675c2c928b2d76544c40d4f8df47",
@@ -108,6 +113,8 @@ def _pins(profile):
         pins["experience"] = _SELECT
     if profile in SEARCH_PROFILES:
         pins["mcp_service"] = _SEARCH_SERVICE
+    if profile == "edit-rollback-confirmed":
+        pins["api_agent"] = _CONFIRMED_API
     return pins
 
 

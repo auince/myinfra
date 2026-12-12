@@ -19,8 +19,9 @@ CLI 只检查组合目录，未启用传输或执行。顶层 `ok=false` 和 `er
 | `grant-select` | 同上 | 同上 | `36f44e828ee669437bc906fd5aa09020d5522583` |
 | `profile-search` | `91a2ed33dc001dce8931d1dfabd1b3b21aa072b4` | `e692e967067c8bac3e9e65853064983779482ecb` | `549e298d224aee63f23b0eb4c0b7d97a24c0fe70` |
 | `edit-rollback` | 同 profile-search | 同 profile-search | 同 profile-search |
+| `edit-rollback-confirmed` | `accf9e4a057ecc1725f3ed81b52e9dccb37b0358` | 同 profile-search | 同 profile-search |
 
-在选定的组合根执行。第二组将环境值替换为 `grant-select`，并放入对应的 `tests/test_experience_selection.py`。分析到搜索选择 `profile-search`，从计数组只变更服务及其专测。四组还需下文列出的原作者测试样例。使用同一进程环境选择预检和测试，单次预检也可指定 `--profile`。禁用真实执行的退出码仍为 2，须另外确认每项 files 都是 match。缺少模块导致的跳过不能计为联调通过。
+在选定的组合根执行。第二组将环境值替换为 `grant-select`，并放入对应的 `tests/test_experience_selection.py`。分析到搜索选择 `profile-search`，从计数组只变更服务及其专测。各组还需下文列出的原作者测试样例。使用同一进程环境选择预检和测试，单次预检也可指定 `--profile`。禁用真实执行的退出码仍为 2，须另外确认每项 files 都是 match。缺少模块导致的跳过不能计为联调通过。
 
 ```sh
 export MYINFRA_AGENT_TOOLS_PROFILE=grant-count
@@ -35,7 +36,7 @@ python3.11 -B -m tests.test_integration_agent_tools_host
 
 ### 新版受信宿主和方法索引
 
-四组另需 #34 的 `tests/test_optimizer_tools_host.py` 与 #44 的 `tests/test_source_runtime.py`，须从固定对象核对测试文件来源。宿主专测只用这两份文件中的微型包、预审启动器和进程入口。API 的 Tools 和读取 Codex 配置的协议探针分别启动同一定义的 stdio 服务。先发端交替，另一端重放同一请求号。逐项比较工具清单、状态、回执和错误。每批关闭两个服务，避免把一个进程内的撤权当成跨进程操作。重连须由宿主重新授予权限。
+非 legacy 组合另需 #34 的 `tests/test_optimizer_tools_host.py` 与 #44 的 `tests/test_source_runtime.py`，须从固定对象核对测试文件来源。宿主专测只用这两份文件中的微型包、预审启动器和进程入口。API 的 Tools 和读取 Codex 配置的协议探针分别启动同一定义的 stdio 服务。先发端交替，另一端重放同一请求号。逐项比较工具清单、状态、回执和错误。每批关闭两个服务，避免把一个进程内的撤权当成跨进程操作。重连须由宿主重新授予权限。
 
 - `Service` 与 `serve(..., runtime_grant=...)` 只接受宿主持有的 `RuntimeGrant`。普通配置和自报 JSON 均为 missing_policy。错尝试为 denied。改动或恢复产生新提交，原授权为 unreviewed，即使恢复后文件树与初版相同。宿主核对原始 Git 对象、父提交和预先确定的树后才换发许可。
 - 三步真实构建输出为 1 → 7 → 1。每步核对独立活进程、任务身份、版本、构建和 proof_id，关闭后不能再次取证。报告只留进程记录的摘要。每个授权单独撤回，撤权或无授权重连均不得借用旧构建、验证或 request_status 回执。撤权不负责终止已启动的作业。
@@ -77,6 +78,25 @@ python3.11 -B -m tests.test_integration_agent_tools_rollback
 2. 宿主先检查旧许可已失效，撤销许可，再通过无构建权限的服务读取 #43 历史。逐项核对保留对象的原始提交字节、父链、预审树、只读导出和代码。只为当前已复核的提交重新创建 RuntimeGrant。独立期望始终为 [2,3]。候选实际运行得到 [5,3]，测试快检返回 passed=false。#31 记录 incorrect 并发起 source_rollback。新提交恢复原树，重新审批、构建、验证并得到 [2,3]。控制器本轮决定 revert，最佳仍为初版。会话因一次无收益预算用尽停在 no_gain。#31 的请求账本另把候选快检标为 invalid_receipt，协议返回成功且 passed=false。需分列请求、轮次和会话状态，不能据此推断速度。
 3. 第二次尝试分别丢弃修改和回退落盘后的回复，在新进程以 resume 接续。另一次负例只在传输中把回退回执的快照替换为旧候选，预期 reconcile，不改账本。真实回执可继续。核对每次只有一个修改和一个回退，八次真实 CPU 子进程，终态再恢复没有新请求。完成后才从控制端复核旧版本、构建、证明和分析回执，不调用写源码工具清理。临时目录自动释放。
 4. 读证与登记沿用内存夹具，独立期望只针对固定微型包。过期和篡改另由分析专测覆盖。没有调用正式比较或终审，未运行原生客户端、真实模型、生产作业或设备负载。
+
+### 单独核对新版否定回执
+
+保留 #41 `4bf196dedc0cb76df0cb4a918fdde6b8b1192728` 的 edit-rollback 原始组合，含接线 `38926cc996e579e3240b943cffa709a56894d132` 和 API `91a2ed33dc001dce8931d1dfabd1b3b21aa072b4`。原始快照和账本不变。在上述导出步骤另建空副本，将 ENTRY 改为本段的 #41，使用 `--variant edit-rollback --require-rollback-test`，原快照应为 `d3534e2d3c6573f73c139fa81fa48b862033fdc1`。按上述方式叠加本版 WIRE，并在切换到运行目录前执行以下两行。
+
+```sh
+git archive accf9e4a057ecc1725f3ed81b52e9dccb37b0358 agents/api-optimizer > "$work/api.tar"
+tar xf "$work/api.tar" -C "$work/run"
+```
+
+依赖锁相同，仍使用新目录离线安装。改用以下环境选择，其余预检和回退专测命令不变。
+
+```sh
+export MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback-confirmed
+python3.11 -B -m agent_framework.integration.agent_tools || test $? = 2
+python3.11 -B -m tests.test_integration_agent_tools_rollback
+```
+
+两组均从 #31 的 status 重读持久化记录，与返回值和实际进程逐项核对。两套 API 指纹各自唯一，错选时阻断。新版正常与两次丢失写回执的场景均应看到候选快检 confirmed、mode=quick、passed=false、timing_id=null，错误候选没有计时或比较。控制器选择 revert，原因 incorrect，恢复后 rounds_limit 停止，no_gain 计数为 0。旧版仍断言 invalid_receipt、no_gain 停止及计数 1。终态再恢复无新增请求。脚本应答、合成分析和内存登记边界沿用上节，均不能证明实机运行。
 
 ### 分析到搜索的可移植专测
 

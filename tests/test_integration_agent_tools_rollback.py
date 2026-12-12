@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
+from agent_framework.integration.agent_tools import ROLLBACK_PROFILES
 from agent_framework.integration.agent_tools.local import _check_export
 from agent_framework.schemas import canonical_digest
 from tests.test_integration_agent_tools_mcp import (
@@ -19,7 +20,8 @@ from tests.test_integration_agent_tools_search import CARD, READY, TREE, rehears
 from tests.test_integration_agent_tools_source import check_public, files, git, patch
 
 
-ENABLED = PROFILE == "edit-rollback" and READY
+ENABLED = PROFILE in ROLLBACK_PROFILES and READY
+CONFIRMED = PROFILE == "edit-rollback-confirmed"
 ORIGIN = "2267dd93e4c0f21fcf9eebd7a2bb51595ec1281a"
 CANDIDATE_TREE = "14580470388fcc94a181b39245cb06fd1f55313c"
 NAME = "micro/__init__.py"
@@ -124,6 +126,7 @@ async def serve(root, scratch):
 CONTROLLER = CLIENT_COMMON + r"""
 import {createServer, get} from "node:http";
 import {once} from "node:events";
+import {status as checkpoint} from "./src/index.js";
 const actions = [
   ["skills_read",{skill_id:probe.card}],
   ["source_read",{repo_id:"micro",path:probe.path}],
@@ -158,8 +161,11 @@ const tools=new Tools(), call=tools.call.bind(tools);
 tools.call=async(name,args,options)=>{
   const r=await call(name,args,options);
   calls.push([name,args.request_id??null,args.mode??null,r.error?.code??"ok"]);
-  if (name==="check_run" && r.ok)
+  if (name==="check_run" && r.ok) {
+    if (r.data.mode!==args.mode || (args.mode==="quick" && r.data.timing_id!==null))
+      throw Error("Unexpected check binding");
     checks.push([args.request_id,r.data.evidence_id,r.data.summary.passed]);
+  }
   if (probe.substitute && name==="request_status" && r.ok) {
     // Only this negative control substitutes the old snapshot in transit. Never alter the journal.
     r.data.receipt.data=probe.substitute;
@@ -169,11 +175,19 @@ tools.call=async(name,args,options)=>{
   return r;
 };
 try {
-  const run=await optimize({task,target,tools,stateDir,send,mode:probe.mode,env:{[target.env]:marker}});
+  const result=await optimize({task,target,tools,stateDir,send,mode:probe.mode,env:{[target.env]:marker}});
+  const run=checkpoint(stateDir);
+  if (JSON.stringify(result)!==JSON.stringify(run)
+      || ["task_id","run_id","attempt_id","workload_id"].some(k=>run[k]!==task[k]))
+    throw Error("Checkpoint mismatch");
   const {status,reason,phase,used,accepted,final_review,rounds,best,current,pending}=run;
   const round=rounds.at(-1)??{};
+  const c=round.candidate, q=c?.quick;
+  const candidate=q && {revision_id:c.revision_id,build_id:c.build_id,proof_id:c.proof_id,
+    evidence_id:q.evidence_id,mode:q.mode,passed:q.passed,timing_id:q.timing_id,
+    timed:c.bench!=null,compared:round.comparison!=null};
   const order=run.requests.map(({name,request_id,outcome})=>[name,request_id,outcome]);
-  console.log(JSON.stringify({calls,scripts,checks,order,status,reason,phase,accepted,final_review,
+  console.log(JSON.stringify({calls,scripts,checks,order,status,reason,phase,accepted,final_review,candidate,no_gain:run.no_gain,
     used:used.model_calls,pending:pending?.request_id,best:best?.revision_id,current:current?.revision_id,
     decision:round.decision,rejection:round.reason,rolled_back:round.rolled_back,reverified:round.reverified}));
 } finally { server.close(); }
@@ -251,7 +265,8 @@ class RollbackTests(unittest.TestCase):
             self.assertEqual(len({rid for _, rid, _ in order}), len(order))
             self.assertTrue(all(not r["accepted"] and r["final_review"] == "pending" for r in runs))
             self.assertEqual((done["status"], done["phase"], done["reason"], done["used"]),
-                             ("stopped", "round", "no_gain", 3))
+                             ("stopped", "round", "rounds_limit" if CONFIRMED else "no_gain", 3))
+            self.assertEqual(done["no_gain"], 0 if CONFIRMED else 1)
             self.assertEqual((done["decision"], done["rejection"]), ("revert", "incorrect"))
             self.assertTrue(done["rolled_back"] and done["reverified"])
             self.assertEqual((done["best"], done["current"]), (original["revision_id"], restored["revision_id"]))
@@ -277,6 +292,18 @@ class RollbackTests(unittest.TestCase):
                 self.assertEqual(group[0]["module_sha256"], sha256(files(step % 2)[NAME].encode()).hexdigest())
             for key in ("build_id", "proof_id"):
                 self.assertEqual(len({h[key] for h in history}), 3)
+            # Join the persisted failure to the actual child, service response and write request.
+            wrong = jobs[4]
+            self.assertIsNone(wrong["timing_id"])
+            self.assertEqual([(op, result) for op, rid, result in order if rid == wrong["request_id"]],
+                             [("check_run", "confirmed" if CONFIRMED else "invalid_receipt")])
+            saved = dict(revision_id=candidate["revision_id"], build_id=candidate["build_id"],
+                         proof_id=candidate["proof_id"], evidence_id=wrong["process_sha256"],
+                         timed=False, compared=False)
+            if CONFIRMED:
+                saved.update(mode="quick", passed=False, timing_id=None)
+                self.assertIs(done["candidate"]["passed"], False)
+            self.assertEqual(done["candidate"], saved)
             for run in runs:
                 del run["order"]
             self.report = dict(task_id="cold", run_id="run", attempt_id="first", workload_id="local",

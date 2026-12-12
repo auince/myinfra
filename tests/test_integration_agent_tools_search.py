@@ -12,7 +12,7 @@ from time import monotonic, perf_counter_ns
 import unittest
 from unittest.mock import Mock
 
-from agent_framework.integration.agent_tools import SEARCH_PROFILES
+from agent_framework.integration.agent_tools import ROLLBACK_PROFILES, SEARCH_PROFILES
 from agent_framework.schemas import canonical_digest
 from tests.test_integration_agent_tools_knowledge import native_probe
 from tests.test_integration_agent_tools_mcp import (
@@ -41,7 +41,7 @@ def rehearsal(root, variant, *, review=None, observe=None):
             raise ValueError("Unreviewed exercise")
         commit, tree, step = config["repos"]["micro"]["commit"], TREE, 0
     else:
-        if PROFILE != "edit-rollback":
+        if PROFILE not in ROLLBACK_PROFILES:
             raise ValueError("Unexpected review")
         path, config, commit, tree, step = review
     fixture = Fixture()
