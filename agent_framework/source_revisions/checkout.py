@@ -147,6 +147,7 @@ def verify(repo: Path, info: dict, root: Path):
 
 def discard_stage(stage: Path):
     """Only used for unpublished scratch space under the attempt lock."""
+    clean(not stage.is_symlink())
     if stage.exists():
         for root, _, _ in os.walk(stage):
             Path(root).chmod(0o700)
