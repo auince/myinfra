@@ -120,6 +120,7 @@ function event(raw, runId, attemptId) {
     runId, attemptId, seq: row.seq, timestamp: row.timestamp_utc, source: row.source, kind: row.kind,
     metric: str(row.metric), value: num(row.value), unit: str(row.unit), phase: str(row.phase),
     step: uint(row.global_step), scope: str(row.timing_scope), stat: str(row.stat),
+    statObject: str(row.stat_object), denominator: str(row.denominator),
     windowStart: utc(window.start), windowEnd: utc(window.end), sampleCount: uint(row.sample_count),
     reason: str(row.missing_reason) || str(row.reason), status: str(row.status),
     resumedFrom: str(resumed.attempt_id) || str(row.from_attempt_id),

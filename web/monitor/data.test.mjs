@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createClient, createLedger, groupKey, simulatedFreshness } from './data.mjs';
-import { chartSegments, chartSeries } from './charts.mjs';
+import { axisLabels, chartSegments, chartSeries } from './charts.mjs';
+import { phaseName, statDetails, statScope } from './view.mjs';
 import { fixtureReply } from './fixtures.mjs';
 
 const response = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -92,6 +93,31 @@ test('sealed tail uses contiguous seq, preserves distinct samples at one step an
     [[42], [44, 46, 46], [52, 55, 58]]);
   assert.deepEqual(chartSegments(sets[1].rows).map((group) => group.map((row) => row.step)), [[42, 48], [58]]);
   assert.ok(!sets.flatMap((set) => set.rows).some((event) => event.seq === 20));
+});
+
+test('training throughput keeps the reported basis and separates incompatible series', async () => {
+  const body = structuredClone(fixtureReply('/api/v1/runs/R7/attempts/A2/events?after_seq=0').body);
+  const sample = { ...body.events[0], kind: 'metric', global_step: 7, phase: 'train', value: 12,
+    metric: 'training_throughput', unit: 'token/s', stat: 'step', timing_scope: 'end_to_end',
+    stat_object: 'loss_completion_tokens', denominator: 'second' };
+  body.events = [{}, { metric: 'throughput' }, { stat_object: 'tokens' }, { denominator: 'minute' },
+    { stat_object: null, denominator: null, timing_scope: null, stat: null }]
+    .map((fields, i) => ({ ...sample, ...fields, seq: i + 1 }));
+  const { events } = await createClient(async () => response(body)).events('R7', 'A2', 0);
+  const groups = chartSeries(events).filter((chart) => chart.rows.length);
+  assert.deepEqual(groups.map((chart) => chart.rows.map((row) => row.seq)), [[1], [2], [3], [4], [5]]);
+  assert.equal(statScope(groups[0]), '按步 / 端到端');
+  assert.equal(statDetails(events[0]), '计入损失的有效 completion token / 秒');
+  assert.equal(statScope(groups.at(-1)), '');
+  assert.equal(statDetails(events.at(-1)), '');
+});
+
+test('chart ticks distinguish nearby readings and phase labels preserve unrecognized codes', () => {
+  const ticks = [0, 3.32e-6, 3.33e-6, 3.34e-6];
+  assert.deepEqual(axisLabels(ticks).map(Number), ticks);
+  assert.equal(phaseName('warmup_8'), '预热 / 输入档 8');
+  assert.equal(phaseName('measured_16'), '计时 / 输入档 16');
+  assert.equal(phaseName('measured_custom'), 'measured_custom');
 });
 
 test('event conflicts are atomic, and a 410 can restart at the retained lower bound', async () => {

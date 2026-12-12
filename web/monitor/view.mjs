@@ -14,18 +14,20 @@ export const TYPE = { inference: '推理', training: '训练', unknown: '未知�
 const MODALITY = { text: '文本', vision: '视觉', unknown: '未知模态' };
 const MODE = { trial_batch: '批处理试跑', formal_serving: '在线请求', training: '训练', final_judge: '最终判定', unknown: '未知模式' };
 const PHASE = {
+  precompiled_trial: '预编译试跑',
   queued: '排队', inference: '推理', train: '训练', eval: '评估', serving: '服务', completed: '完成', cancelled: '取消',
   plan: '计划', holdout_verified: '留出集已核对', holdout_candidate: '留出集候选',
   verdict_pass: '判定通过', bcb_completed: 'B-C-B 已完成', bcb_rejected: 'B-C-B 未通过',
   bcb_b1_baseline: 'B1 基线', bcb_b2_baseline: 'B2 基线', bcb_c_graph: 'C 计算图', bcb_c_channels_last: 'C channels-last',
 };
 const SCOPE = { offline_batch: '离线批处理', online_request: '在线请求', gpu_forward: 'GPU 前向', end_to_end: '端到端' };
-const STAT = { mean: '均值', median: '中位数', count: '计数', max: '最大值', min: '最小值', sum: '合计',
+const STAT = { step: '按步', mean: '均值', median: '中位数', count: '计数', max: '最大值', min: '最小值', sum: '合计',
   p50: 'P50', p95: 'P95', p99: 'P99', derived_from_median: '由中位数导出' };
 export const METRIC = {
   batch_latency_ms: '批耗时', output_tok_s: '输出吞吐', request_latency_ms: '请求延迟', ttft_ms: '首 token 延迟',
   failed_requests: '失败请求数', timed_out_requests: '超时请求数', image_count: '图像数', batch_size: '批大小',
   images_s: '图像吞吐', loss: '损失', learning_rate: '学习率', throughput: '训练吞吐',
+  training_throughput: '训练吞吐', gpu_memory_used: '显存占用',
 };
 const EVENT = { status: '状态', metric: '指标', progress: '进度', heartbeat: '心跳', gap: '缺口', resume: '续训' };
 const UNITS = { steps: '步', step: '步', batches: '批', requests: '请求', images: '图像', samples: '样本',
@@ -36,7 +38,16 @@ const RESULT_TONE = { failed: 'warning', passed: 'strong' };
 
 export const printed = (value, fallback = '—') => value ?? fallback;
 const named = (dictionary, value, fallback = '未提供') => Object.hasOwn(dictionary, value) ? dictionary[value] : printed(value, fallback);
-export const phaseName = (value) => named(PHASE, value);
+export function phaseName(value) {
+  const input = /^(warmup|measured)_(\d+)$/.exec(value);
+  return input ? `${input[1] === 'warmup' ? '预热' : '计时'} / 输入档 ${input[2]}` : named(PHASE, value);
+}
+export const statScope = (row) => [row.stat && statName(row.stat), row.scope && named(SCOPE, row.scope)]
+  .filter(Boolean).join(' / ');
+export function statDetails({ statObject, denominator }) {
+  const subject = statObject === 'loss_completion_tokens' ? '计入损失的有效 completion token' : statObject;
+  return [subject, denominator === 'second' ? '秒' : denominator].filter(Boolean).join(' / ');
+}
 export const metricName = (value) => named(METRIC, value, '未知指标');
 export const unitName = (value) => named(UNITS, value);
 export const statName = (value) => named(STAT, value);
@@ -257,6 +268,13 @@ export function inference(run, events, ended) {
     missing.length ? el('dl', { class: 'unreported' }, missing.map((key) => field(METRIC[key], '未采集'))) : null);
 }
 
+function eventNote(event) {
+  if (event.reason) return event.reason;
+  if (event.kind === 'resume' && event.resumedFrom) return `续训自 ${event.resumedFrom}`;
+  if (event.statObject) return [statScope(event), statDetails(event)].filter(Boolean).join(' / ');
+  return '—';
+}
+
 export function eventTable(events) {
   return table([
     { title: '序号', className: 'number-cell' }, '尝试', { title: '全局步', className: 'number-cell' },
@@ -266,6 +284,6 @@ export function eventTable(events) {
     phaseName(event.phase),
     event.kind === 'metric' ? metricName(event.metric) : event.kind === 'status' ? named(JOB, event.status) : '—',
     event.kind === 'metric' ? rawValue(event.value) : '—', printed(event.unit),
-    event.reason ?? (event.kind === 'resume' && event.resumedFrom ? `续训自 ${event.resumedFrom}` : '—'),
+    eventNote(event),
   ]), 'event-table', '本次尝试的原始事件');
 }

@@ -1,10 +1,10 @@
-import { el, panelMessage, phaseName, statName, time } from './view.mjs';
+import { el, panelMessage, phaseName, statDetails, statScope, time } from './view.mjs';
 
 const definitions = [
   { key: 'loss-train', title: '训练损失', metric: 'loss', phase: 'train', unit: '1' },
   { key: 'loss-eval', title: '评估损失', metric: 'loss', phase: 'eval', unit: '1' },
   { key: 'rate', title: '学习率', metric: 'learning_rate', unit: '1' },
-  { key: 'throughput', title: '训练吞吐', metric: 'throughput' },
+  { key: 'throughput', title: '训练吞吐', metric: 'training_throughput', legacyMetric: 'throughput' },
 ];
 
 export function chartSeries(rows) {
@@ -15,14 +15,15 @@ export function chartSeries(rows) {
     if (row.kind === 'metric' && row.step !== null) chronology.push({ ...row, epoch });
   }
   return definitions.flatMap((definition) => {
-    const matching = chronology.filter((row) => row.metric === definition.metric
+    const matching = chronology.filter((row) => (row.metric === definition.metric
+      || (definition.legacyMetric && row.metric === definition.legacyMetric))
       && (!definition.phase || row.phase === definition.phase));
     const groups = Map.groupBy(matching, (row) => JSON.stringify(
-      [row.unit ?? definition.unit, definition.phase ?? row.phase, row.stat, row.scope]));
+      [row.metric, row.unit ?? definition.unit, row.phase, row.stat, row.scope, row.statObject, row.denominator]));
     if (!groups.size) return [{ ...definition, rows: [] }];
     return [...groups].map(([key, points], index) => ({
       ...definition, key: `${definition.key}-${index}`, unit: points[0].unit ?? definition.unit,
-      scope: points[0].scope, stat: points[0].stat, phase: points[0].phase,
+      metric: points[0].metric, scope: points[0].scope, stat: points[0].stat, phase: points[0].phase,
       rows: points.sort((a, b) => a.epoch - b.epoch || a.step - b.step || a.seq - b.seq),
     }));
   });
@@ -82,15 +83,22 @@ function svg(tag, attrs = {}, value) {
   return node;
 }
 
-const axisValue = (value) => {
-  if (value === 0) return '0';
-  if (Math.abs(value) < 0.001 || Math.abs(value) >= 1e6) return value.toExponential(1);
-  return Number(value.toPrecision(4)).toString();
-};
+export function axisLabels(ticks) {
+  for (let digits = 2; digits <= 17; digits++) {
+    const labels = ticks.map((value) => {
+      if (value === 0) return '0';
+      if (Math.abs(value) < 0.001 || Math.abs(value) >= 1e6) return value.toExponential(digits - 1);
+      return Number(value.toPrecision(Math.max(4, digits))).toString();
+    });
+    if (new Set(labels).size === ticks.length) return labels;
+  }
+  return ticks.map(String);
+}
 
 function plot(series, extent, boundaries, selected, choose) {
   const node = svg('svg', { 'aria-hidden': 'true', class: 'trace' });
   const range = readingsExtent(series.rows);
+  const labels = axisLabels(range ?? []);
   const segments = chartSegments(series.rows);
   const height = 172;
   let width;
@@ -98,7 +106,7 @@ function plot(series, extent, boundaries, selected, choose) {
 
   const draw = () => {
     node.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    const left = width < 360 ? 49 : 63;
+    const left = Math.max(width < 360 ? 49 : 63, ...labels.map((label) => label.length * 7 + 9));
     const right = width - 24;
     const top = 17;
     const bottom = 129;
@@ -111,14 +119,15 @@ function plot(series, extent, boundaries, selected, choose) {
       const tickY = range ? y(tick) : index === 0 ? bottom : top;
       node.append(svg('line', { x1: left, x2: right, y1: tickY, y2: tickY, class: 'grid-line' }));
       if (range) node.append(svg('text', { x: left - 7, y: tickY + 4, 'text-anchor': 'end' },
-        axisValue(tick)));
+        labels[index]));
     });
 
-    const steps = new Set(Array.from({ length: xTicks }, (_, index) =>
-      Math.round(extent[0] + (extent[1] - extent[0]) * index / (xTicks - 1))));
-    for (const step of steps) {
-      node.append(svg('text', { x: x(step), y: 149, 'text-anchor': 'middle' }, axisValue(step)));
-    }
+    const steps = [...new Set(Array.from({ length: xTicks }, (_, index) =>
+      Math.round(extent[0] + (extent[1] - extent[0]) * index / (xTicks - 1))))];
+    const stepLabels = axisLabels(steps);
+    steps.forEach((step, index) => {
+      node.append(svg('text', { x: x(step), y: 149, 'text-anchor': 'middle' }, stepLabels[index]));
+    });
     node.append(svg('text', { x: (left + right) / 2, y: 168, 'text-anchor': 'middle' }, '全局步'));
     for (const boundary of boundaries) {
       node.append(svg('line', { x1: x(boundary.step), x2: x(boundary.step), y1: top, y2: bottom,
@@ -191,7 +200,7 @@ export function training(run, events, ended, selections, disposers) {
       const axisUnit = chart.unit === '1' ? '无量纲' : chart.unit;
       const title = `${chart.title}${axisUnit ? `（${axisUnit}）` : ''}`;
       const caption = el('div', { class: 'chart-heading' }, el('h3', {}, title),
-        el('span', { class: 'muted' }, [chart.stat ? statName(chart.stat) : null, chart.scope].filter(Boolean).join(' / ')));
+        el('span', { class: 'muted' }, statScope(chart)));
       if (!chart.rows.length) return el('section', { class: 'chart' }, caption,
         el('p', { class: 'chart-empty muted' }, ended ? '本次尝试未记录该指标。' : '等待该指标采样。'));
 
@@ -207,6 +216,7 @@ export function training(run, events, ended, selections, disposers) {
         const unit = selected.unit === '1' ? '' : ` ${selected.unit ?? '（单位未提供）'}`;
         reading.replaceChildren(
           el('strong', { class: 'reading-value' }, selected.value === null ? '未采集' : `${selected.value}${unit}`),
+          ...(selected.statObject ? [el('span', {}, statDetails(selected))] : []),
           el('span', { class: 'muted' }, [phaseName(selected.phase), `尝试 ${run.attemptId}`].join(' / ')),
           time(selected.timestamp), ...(selected.reason ? [el('span', {}, selected.reason)] : []),
         );
