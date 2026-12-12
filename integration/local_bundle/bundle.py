@@ -40,6 +40,8 @@ SCOPES = {
         "tests/test_kernel_util.py", "tests/test_skills_loader.py"),
     "experience": ("agent_framework/experience/", "tests/test_experience.py",
                    "tests/test_experience_candidate.py", "tests/test_experience_replay.py"),
+    "external": ("agent_framework/harness/external/", "tests/external_case.py",
+                 "tests/test_external_review.py"),
     "source_revisions": ("agent_framework/source_revisions/", "tests/test_source_revisions.py"),
     "source_runtime": ("agent_framework/source_runtime/", "tests/test_source_runtime.py",
                        "tests/test_source_runtime_adapters.py"),
@@ -55,9 +57,14 @@ SCOPES = {
 }
 ADAPTERS = ("measurements", "agent_tools")
 INDEPENDENT = ("numerics", "task_isolation", "profile", "api_agent")
+DEPENDENCIES = {
+    "measurements": ("vllm", "grpo", "bench"),
+    "external": ("bench", "numerics", "optimizer_tools"),
+}
 REQUIRED = {
     "numerics": ("__init__.py", "__main__.py", "adapter.py"),
     "experience": ("__init__.py", "candidate.py"),
+    "external": ("__init__.py", "__main__.py", "review.py"),
     "source_revisions": ("__init__.py",),
     "source_runtime": ("__init__.py",),
     "optimizer_tools": ("__main__.py", "requirements.txt"),
@@ -106,10 +113,10 @@ def read_versions(repo, entry, expected):
         raise BundleError("versions.json does not match the approved module scopes")
     if sorted(versions["pending"]) != sorted(k for k, v in modules.items() if v is None):
         raise BundleError("pending list must identify exactly the unpinned modules")
-    if modules["measurements"] is not None:
-        missing = [k for k in ("vllm", "grpo", "bench") if modules[k] is None]
-        if missing:
-            raise BundleError(f"measurements requires pinned modules: {', '.join(missing)}")
+    for name, dependencies in DEPENDENCIES.items():
+        missing = [k for k in dependencies if modules[k] is None]
+        if modules[name] is not None and missing:
+            raise BundleError(f"{name} requires pinned modules: {', '.join(missing)}")
     for name, sha in expected.items():
         if sha is not None and (name not in ADAPTERS or modules[name] != sha):
             raise BundleError(f"{name}: cannot replace a locked commit")

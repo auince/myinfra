@@ -152,6 +152,12 @@ class LocalBundleTest(unittest.TestCase):
         sha = self.commit(self.entry, {path: bundle.encode(lock)})
         with self.assertRaisesRegex(bundle.BundleError, "measurements requires.*bench"):
             bundle.read_versions(self.repo, sha, {})
+        lock["modules"]["bench"] = self.commits["bench"]
+        lock["modules"]["optimizer_tools"] = None
+        lock["pending"] = ["agent_tools", "optimizer_tools"]
+        sha = self.commit(self.entry, {path: bundle.encode(lock)})
+        with self.assertRaisesRegex(bundle.BundleError, "external requires.*optimizer_tools"):
+            bundle.read_versions(self.repo, sha, {})
 
     def test_all_modules_required_and_pins_cannot_be_replaced(self):
         expected = {name: self.commits[name] for name in bundle.ADAPTERS}
@@ -181,6 +187,8 @@ class LocalBundleTest(unittest.TestCase):
             ("profile", {"skills/index.json": None}, "missing required"),
             ("profile", {"skills/extra/SKILL.md": b""}, "outside approved"),
             ("experience", {"tests/test_experience_replay.py": None}, "missing required"),
+            ("external", {"tests/external_case.py": None}, "missing required"),
+            ("external", {"agent_framework/harness/integrity.py": b"rewrite"}, "outside approved"),
         ):
             with self.subTest(changes=changes):
                 versions = deepcopy(self.versions)
