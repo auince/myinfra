@@ -208,6 +208,8 @@ export function detailHeader({ selected: run, current, attempts, final }) {
           '；verdict：', verdict.legacy, '）')
           : (final?.code ?? run.outcome.code) && el('small', {}, final?.code ?? run.outcome.code),
         optimizationReason && el('small', { class: 'outcome-reason' }, optimizationReason),
+        final?.speedup != null && el('small', {}, '已报倍率 ', el('span', { class: 'measured' }, `${final.speedup}×`)),
+        final?.requiredSpeedup != null && el('small', {}, '判定门槛 ', el('span', { class: 'measured' }, `${final.requiredSpeedup}×`)),
         final?.reference && el('small', {}, '判定引用 ', final.reference)].filter(Boolean)),
       field('进度', el('span', { class: 'number' }, progressValue(run.progress)))),
     el('details', { class: 'run-meta' },

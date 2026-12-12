@@ -104,6 +104,8 @@ function finalResult(raw, runId, attemptId) {
     verdictConflict,
     reason: str(detail.reason) || str(detail.note),
     status: allowed(outcomes, detail.optimization_result ?? detail.status ?? detail.result, null),
+    speedup: num(detail.speedup),
+    requiredSpeedup: num(detail.required_speedup),
   };
 }
 
