@@ -6,7 +6,7 @@ import { Fault, record, requireThat, relative, safeText, planSchema } from "./po
 const required = new Set(["task_status", "source_status", "source_list", "source_read",
   "source_apply", "source_rollback", "env_build", "env_verify", "profile_run",
   "check_run", "bench_run", "compare_runs"]);
-const optional = new Set(["recipe_match", "skills_read", "recipe_register", "recipe_feedback"]);
+const optional = new Set(["request_status", "recipe_match", "skills_read", "recipe_register", "recipe_feedback"]);
 
 // These are controller permissions. The actual input schemas come from tools/list.
 const exposed = {

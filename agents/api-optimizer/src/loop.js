@@ -41,6 +41,7 @@ function improvesBest(candidate, best) {
 
 export class Optimizer extends Runtime {
   get round() { return this.state.rounds.at(-1); }
+  get checkModes() { return Boolean(this.tools.registry.get("check_run").schema.properties.mode); }
 
   startRound() {
     const s = this.state;
@@ -143,8 +144,9 @@ export class Optimizer extends Runtime {
     const expected_revision_id = s.current.revision_id;
     const target = this.round.start;
     if (!rollback && !this.recovered) {
-      // Apply + build/verify/check/time/compare + rollback/build/verify/check.
-      requireThat(s.budget.tool_calls - s.used.tool_calls >= 10, "tool_calls_limit");
+      // Two full evaluations (candidate + possible restore), two source
+      // operations and one independent comparison.
+      requireThat(s.budget.tool_calls - s.used.tool_calls >= (this.checkModes ? 13 : 11), "tool_calls_limit");
     }
     const data = rollback
       ? await this.write("source_rollback", { expected_revision_id, target_revision_id: target.revision_id })
@@ -188,12 +190,17 @@ export class Optimizer extends Runtime {
       assertBinding(data, args);
       requireThat(data.verified === true && data.pending !== true, "verify_failed");
       v.proof_id = id(data.proof_id);
-      s.phase = kind + "_check";
+      s.phase = kind + (this.checkModes ? "_quick" : "_bench");
     } else {
       requireThat(v.proof_id && v.build_id, "unverified_build");
       const input = { ...args, workload_id: s.workload_id };
-      const data = await this.write(stage + "_run", input);
-      assertBinding(data, input);
+      const checking = stage === "quick" || stage === "check";
+      if (stage === "check") requireThat(v.bench?.evidence_id, "unverified_timing");
+      if (checking && this.checkModes) input.mode = stage === "quick" ? "quick" : "normal";
+      const data = await this.write(checking ? "check_run" : stage + "_run", input);
+      assertBinding(data, { ...input, proof_id: v.proof_id,
+        operation: checking ? "check" : stage === "bench" ? "time" : "profile" });
+      if (data.snapshot) requireThat(digest(snapshot(data.snapshot)) === digest(snapshot(v)), "receipt_mismatch");
       requireThat(![data, data.summary].some(part => part?.pending === true
         || ["pending", "unavailable"].includes(part?.status)), "unavailable");
       if (stage === "profile") {
@@ -203,25 +210,36 @@ export class Optimizer extends Runtime {
         return;
       }
       v[stage] = evidence(data);
-      if (stage === "check") {
+      if (stage === "quick") {
+        requireThat(data.mode === "quick" && data.timing_id == null, "receipt_mismatch");
         checkPassed(data);
-        v.check.passed = true;
+        v.quick.passed = true;
         s.phase = kind + "_bench";
+      } else if (stage === "bench") {
+        requireThat(!s.original || (v.bench.evidence_id !== s.original.bench.evidence_id
+          && !s.rounds.some(r => r.candidate?.bench?.evidence_id === v.bench.evidence_id
+            || r.restored?.bench?.evidence_id === v.bench.evidence_id)), "receipt_mismatch");
+        s.phase = kind + "_check";
+      } else {
+        requireThat((!this.checkModes || data.mode === "normal")
+          && (data.mode === undefined || data.mode === "normal")
+          && data.timing_id === v.bench.evidence_id
+          && ![v.quick?.evidence_id, v.bench.evidence_id].includes(v.check.evidence_id),
+        "receipt_mismatch");
+        checkPassed(data);
+        Object.assign(v.check, { passed: true, mode: "normal", timing_id: data.timing_id });
         if (kind === "restore") {
           this.round.restored = structuredClone(v);
           this.round.reverified = true;
           s.no_gain++;
           s.phase = "learn";
+        } else if (kind === "baseline") {
+          s.original = structuredClone(v);
+          s.best = structuredClone(v);
+          s.phase = "round";
+        } else {
+          s.phase = "compare";
         }
-      } else if (kind === "baseline") {
-        s.original = structuredClone(v);
-        s.best = structuredClone(v);
-        s.phase = "round";
-      } else {
-        requireThat(v.bench.evidence_id !== s.original.bench.evidence_id
-          && !s.rounds.slice(0, -1).some(r => r.candidate?.bench?.evidence_id === v.bench.evidence_id),
-        "receipt_mismatch");
-        s.phase = "compare";
       }
     }
     if (kind === "candidate") this.round.candidate = structuredClone(v);
@@ -229,20 +247,25 @@ export class Optimizer extends Runtime {
 
   async compare() {
     const s = this.state;
+    requireThat(s.current.check?.mode === "normal" && s.current.check.passed === true
+      && s.current.check.timing_id === s.current.bench?.evidence_id, "unverified_timing");
     const args = { baseline_id: s.original.bench.evidence_id, candidate_id: s.current.bench.evidence_id };
     const data = await this.write("compare_runs", args);
-    assertBinding(data, args);
+    const expected = { ...args, check_id: s.current.check.evidence_id,
+      previous_best_id: s.best.revision_id === s.original.revision_id ? null : s.best.bench.evidence_id };
+    assertBinding(data, expected);
+    if (this.checkModes) requireThat(Object.keys(expected).every(k => data[k] === expected[k]), "receipt_mismatch");
     const { decision } = data;
     requireThat(data.pending !== true && data.status !== "pending", "unavailable");
     requireThat(["keep", "revert", "pending"].includes(decision)
       && typeof data.reason === "string" && data.reason.trim(), "invalid_receipt");
-    this.round.comparison = { ...args, decision, summary: metrics(data) };
+    this.round.comparison = { ...expected, decision, summary: metrics(data) };
     if (decision === "pending") {
       this.reject("comparison_pending", "pending");
     } else if (decision === "revert") {
       this.reject("no_benefit");
     } else {
-      if (s.best.revision_id !== s.original.revision_id) {
+      if (data.previous_best_id === undefined && s.best.revision_id !== s.original.revision_id) {
         const better = improvesBest(s.current, s.best);
         if (better === null) return this.reject("ranking_pending", "pending");
         if (!better) return this.reject("no_benefit");
@@ -271,7 +294,7 @@ export class Optimizer extends Runtime {
       else {
         const [kind, stage] = s.phase.split("_");
         requireThat(["baseline", "candidate", "restore"].includes(kind)
-          && ["build", "verify", "check", "bench"].includes(stage), "invalid_phase");
+          && ["build", "verify", "quick", "check", "bench"].includes(stage), "invalid_phase");
         await this.evaluate(kind, stage);
       }
       this.commitReceipt();

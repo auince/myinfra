@@ -78,12 +78,17 @@ test("CLI → real Pi session → loopback TLS Responses → stdio MCP, revert t
   assert.equal(f.tools().leak, false);
   assert.equal(calls.length, result.used.tool_calls);
   assert.deepEqual(calls.map(c => c.name), [
-    "task_status", "source_status", "env_build", "env_verify", "check_run", "bench_run",
+    "task_status", "source_status", "env_build", "env_verify", "check_run", "bench_run", "check_run",
     "profile_run", "source_list", "source_read", "source_apply", "env_build", "env_verify",
-    "check_run", "bench_run", "compare_runs", "source_rollback", "env_build", "env_verify", "check_run",
+    "check_run", "bench_run", "check_run", "compare_runs",
+    "source_rollback", "env_build", "env_verify", "check_run", "bench_run", "check_run",
     "profile_run", "source_read", "source_apply", "env_build", "env_verify", "check_run",
-    "bench_run", "compare_runs",
+    "bench_run", "check_run", "compare_runs",
   ]);
+  for (const revision of ["r0", "r1", "r2", "r3"]) {
+    const steps = calls.filter(c => c.args.revision_id === revision && ["check_run", "bench_run"].includes(c.name));
+    assert.deepEqual(steps.map(c => c.args.mode ?? c.name), ["quick", "bench_run", "normal"]);
+  }
   assert.deepEqual(calls.filter(c => c.name === "compare_runs").map(c => c.args.baseline_id),
     ["bench-r0", "bench-r0"]);
   assert.equal(calls.every(c => !c.name.endsWith("_run") || c.args.workload_id === "work-1"), true);

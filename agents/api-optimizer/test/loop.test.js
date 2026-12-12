@@ -55,6 +55,11 @@ for (const [name, config, reason, last] of [
   ["build rejected", { fail: "env_build", at: "r1", code: "build_failed" }, "build_failed", "env_build"],
   ["proof failed", { unverified: "r1" }, "verify_failed", "env_verify"],
   ["incorrect", { incorrect: "r1" }, "incorrect", "check_run"],
+  ["normal check rejected", { normalFailure: "r1" }, "incorrect", "check_run"],
+  ["quick substituted for normal", { quickOnly: "r1" }, "receipt_mismatch", "check_run"],
+  ["normal references stale timing", { staleTiming: "r1" }, "receipt_mismatch", "check_run"],
+  ["judge references wrong check", { wrongCheck: "r1" }, "receipt_mismatch", "compare_runs"],
+  ["judge references wrong best", { wrongBest: "r1" }, "receipt_mismatch", "compare_runs"],
   ["no explicit correctness", { missingCheck: "r1" }, "unverified_check", "check_run"],
   ["judge unavailable", { fail: "compare_runs" }, "unavailable", "compare_runs"],
   ["fatal judge rejection", { fail: "compare_runs", code: "judge_rejected" }, "judge_rejected", "compare_runs"],
@@ -69,8 +74,9 @@ for (const [name, config, reason, last] of [
     assert.equal(result.rounds[0].reverified, true);
     if (reason === "comparison_pending") assert.equal(result.status, "pending");
     if (reason === "judge_rejected") assert.equal(result.status, "failed_fatal");
-    assert.deepEqual(f.tools().calls.slice(-5).map(c => c.name),
-      [last, "source_rollback", "env_build", "env_verify", "check_run"]);
+    assert.deepEqual(f.tools().calls.slice(-7).map(c => c.name),
+      [last, "source_rollback", "env_build", "env_verify", "check_run", "bench_run", "check_run"]);
+    assert.equal(result.current.check.timing_id, result.current.bench.evidence_id);
     assert.doesNotMatch(JSON.stringify([result, f.events]), /private|secret|hot\.py|Reduce allocation/);
   });
 }
@@ -88,6 +94,8 @@ test("no gain cap after rollback, never trust a mismatched rollback tree", async
 for (const [name, config, reason] of [
   ["wrong task", { identity: { task_id: "other" } }, "identity_mismatch"],
   ["missing tool", { omit: "bench_run" }, "unavailable"],
+  ["disabled comparison", { capabilities: { compare_runs: { available: false } } }, "unavailable"],
+  ["unresolved earlier write", { unresolved: 1 }, "reconcile"],
   ["unavailable profile", { fail: "profile_run" }, "unavailable"],
   ["unverified baseline", { unverified: "r0" }, "verify_failed"],
 ]) {
@@ -174,6 +182,8 @@ test("unknown write needs a matching receipt and source snapshot, never blind re
   f.configure({ receipts: true });
   const recovered = await optimize(options);
   assert.equal(recovered.best.revision_id, "r1");
+  assert.deepEqual(f.tools().calls.filter(c => c.name === "request_status").map(c => c.args.request_id),
+    [lost.pending.request_id, lost.pending.request_id]);
   assert.equal(f.requests.length, 2);
   assert.equal(f.tools().calls.filter(c => c.name === "source_apply").length, 1);
 });

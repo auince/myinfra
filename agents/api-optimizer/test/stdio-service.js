@@ -20,13 +20,13 @@ const server = new Server({ name: "isolated-fixture", version: "1.0" }, { capabi
 const write = ["request_id", "revision_id"];
 const workload = [...write, "build_id", "workload_id"];
 const signatures = {
-  task_status: [], source_status: [],
+  task_status: [], source_status: [], request_status: ["request_id"],
   source_list: ["repo_id", "revision_id", "path?"],
   source_read: ["repo_id", "revision_id", "path", "start_line?", "max_lines?"],
   source_apply: ["request_id", "repo_id", "expected_revision_id", "patch"],
   source_rollback: ["request_id", "expected_revision_id", "target_revision_id"],
   env_build: write, env_verify: [...write, "build_id"],
-  profile_run: workload, check_run: workload, bench_run: workload,
+  profile_run: workload, check_run: [...workload, "mode?"], bench_run: workload,
   compare_runs: ["request_id", "baseline_id", "candidate_id"], bash: ["command"],
 };
 if (config.store) Object.assign(signatures, {
@@ -70,9 +70,12 @@ function simulate(name, args) {
       return { candidate_id: "draft" };
     case "recipe_feedback": return { recorded: true };
     case "task_status":
-      return { ...identity, ...config.identity, revision_id, progress: {
-        receipts: config.receipts ? state.receipts : undefined,
-      } };
+      return { ...identity, ...config.identity, revision_id, capabilities: config.capabilities,
+        progress: { requests: Object.keys(state.receipts).length, unresolved: config.unresolved ?? 0 } };
+    case "request_status": {
+      const saved = state.receipts[args.request_id];
+      return config.receipts && saved ? { tool: saved.tool, receipt: saved.result } : {};
+    }
     case "source_status": return src();
     case "source_list": return { entries: ["hot.py", "/private/fixture/secret", ".env", "train.jsonl"] };
     case "source_read": return { revision_id, content: config.source ?? state.contents.at(-1) };
@@ -85,16 +88,35 @@ function simulate(name, args) {
       state.contents.push(config.badRollback ? "wrong" : state.contents[Number(args.target_revision_id.slice(1))]);
       return src();
     case "env_build": return { revision_id, build_id: "build-" + rev() };
-    case "env_verify": return { verified: rev() !== config.unverified, proof_id: "proof-" + rev() };
+    case "env_verify":
+      state.latest = null;
+      state.normal = null;
+      return { verified: rev() !== config.unverified, proof_id: "proof-" + rev() };
     case "profile_run": return { evidence_id: "profile-" + rev(),
       summary: { hotspots: [{ name: "hot", percent: 80 }], private: "private-canary" } };
-    case "check_run": return { evidence_id: "check-" + rev(),
-      summary: { passed: rev() === config.missingCheck ? undefined : rev() !== config.incorrect } };
-    case "bench_run": return { evidence_id: "bench-" + rev(),
-      summary: { latency_ms: config.latencies?.[state.revision] ?? (100 - state.revision) } };
+    case "check_run": {
+      const quick = args.mode === "quick";
+      if (!quick && state.latest !== "bench-" + rev()) throw new Error("normal requires latest timing");
+      if (!quick) state.normal = "check-" + rev();
+      return { evidence_id: quick ? "quick-" + rev() : state.normal,
+        mode: !quick && rev() === config.quickOnly ? "quick" : args.mode,
+        timing_id: quick ? null : rev() === config.staleTiming ? "stale" : state.latest,
+        summary: { passed: rev() === config.missingCheck ? undefined
+          : rev() !== config.incorrect && (quick || rev() !== config.normalFailure) } };
+    }
+    case "bench_run":
+      state.latest = "bench-" + rev();
+      state.normal = null;
+      return { evidence_id: state.latest,
+        summary: { latency_ms: config.latencies?.[state.revision] ?? (100 - state.revision) } };
     case "compare_runs": {
+      if (!state.normal || state.latest !== args.candidate_id) throw new Error("missing normal");
       const decision = config.decisions?.[state.comparisons++] ?? "keep";
+      const previous_best_id = state.best ?? null;
+      if (decision === "keep") state.best = args.candidate_id;
       return { decision, reason: "/private/fixture/reason", goal_met: config.goalMet,
+        check_id: rev() === config.wrongCheck ? "quick-" + rev() : state.normal,
+        previous_best_id: rev() === config.wrongBest ? "stale" : previous_best_id,
         baseline_id: config.wrongBaseline && state.comparisons === 2 ? "bench-r1" : args.baseline_id,
         candidate_id: args.candidate_id, accepted: true };
     }
@@ -113,7 +135,9 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
   } else {
     result = { ok: true, data: simulate(name, args) };
   }
-  if (args.request_id) state.receipts[args.request_id] = { request_id: args.request_id, tool: name, result };
+  if (args.request_id && name !== "request_status") {
+    state.receipts[args.request_id] = { request_id: args.request_id, tool: name, result };
+  }
   save();
   if (config.drop === name) process.exit(0);
   const content = [{ type: "text", text: JSON.stringify(result) }];

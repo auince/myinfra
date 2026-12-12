@@ -58,7 +58,7 @@ node cli.js resume --state .state --task task.local.json --api-config provider.l
 
 - `steer` 接收 JSON，例如 `{"goal":"优先降低延迟","plan":["保留精度","调查访存"],"note":"不要改采样顺序"}`。新指令在下次模型请求或提交前生效，旧提案失效。已经发出的写操作先对账或校验。需要改变负载、权限或预算时另开尝试。
 - `--events` 将阶段事件写入标准错误。标准输出、`status`、`FINAL.json` 和 `WORK_LOG.md` 只给出筛选后的记录。程序接口见 `src/index.js`，可注入 `emit`、`signal`、`session`、`send` 和 `tools`。进程退出码 0 仅表示可以读取结果，须检查状态与原因。
-- 控制器在状态目录的 `api-optimizer` 子目录加 SQLite 写锁并原子更新检查点。并发启动返回 `busy`，重复 `run` 只重读。显式 `resume` 支持取消、进程中断和退避后的可重试失败。未知模型提交停在 `reconciliation_required`。未知写操作只在任务状态中找到同请求号、同工具的成功回执，且现场快照吻合时继续。可选映射为 `progress.receipts[request_id] = {request_id, tool, result}`，缺失时停止。不保证外部请求恰好一次。
+- 控制器在状态目录的 `api-optimizer` 子目录加 SQLite 写锁并原子更新检查点。并发启动返回 `busy`，重复 `run` 只重读。显式 `resume` 支持取消、进程中断和退避后的可重试失败。未知模型提交停在 `reconciliation_required`。未知写操作按 `request_status(request_id)` 对账，校验工具、成功回执和现场快照。旧服务可用 `progress.receipts[request_id]`，无法确认时停止。不保证外部请求恰好一次。
 - 私有检查点和纠正队列可能含受限源码片段、相对文件名、待提交补丁、选择的经验正文和纠正文本。严禁发布。无需持久化完整提示或原始会话。控制端过滤常见敏感内容，服务端仍须限定可读源码、阻断训练数据和秘密，并隔离构建及真实执行。
 - 每轮最多 30 分钟。可选顶层 `allocation` 形如 `{"cards":2,"card_seconds":3600}`，按整段占用折算为更短的墙钟上限。令牌按输入字节与输出上限预留，收到用量后校正。外部作业的实际卡时、终止与计费依赖站点。取消、超时或失联可能留下待核实版本，检查 `current`、`best`、`pending` 和每轮起点后再处置。
 
@@ -66,7 +66,7 @@ node cli.js resume --state .state --task task.local.json --api-config provider.l
 
 1. `task_status` 校验身份，`source_status` 固定跨仓库快照。原始版本先构建、核验、检查和计时。此后每轮剖析当前最佳或它的已验证恢复版本，始终用原始计时证据作比较基准。
 2. 模型按剖析和源码选择下一步。一个假设对应一份已读文件的 Git diff。控制器补入预期版本和请求号，再通过 `source_apply` 修改。版本必须更新且只有目标仓库发生变化。
-3. 每次修改重新 `env_build`、`env_verify`、`check_run`、`bench_run`、`compare_runs`。检查必须有证据号和明确通过信号，例如 `summary.passed=true`。指标摘要支持 `latency_ms`、`throughput`、`speedup` 等，剖析可带 `summary.hotspots=[{name,percent}]`。后续保留还需可比较的最佳成绩。拒绝或结论待定时回到本轮起点，核对树、重建并重验。失败和无收益均入记录。
+3. 基线、每次修改和恢复版本都依次执行 `env_build`、`env_verify`、`check_run(mode=quick)`、`bench_run`、`check_run(mode=normal)`。若服务未声明 mode 则跳过快速筛查，仍要求普通检查绑定最新计时。检查必须有证据号和明确通过信号，例如 `summary.passed=true`。候选再调用 `compare_runs`，核对原始计时、候选计时、普通检查和先前最佳四个标识。快速检查不能替代普通检查。指标摘要支持 `latency_ms`、`throughput`、`speedup` 等。拒绝或结论待定时回到本轮起点，核对树、重建并重验。失败和无收益均入记录。
 4. `keep` 只保留候选。共用 v1 未提供外部终审和真实流程验收回执，所以 `accepted=false`，`final_review` 与 `real_path` 均为 `pending`。不得据此发布实测增益。
 
 更多接入约束、经验工具和实现依据见[能力对照](CAPABILITIES.md)。

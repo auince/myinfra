@@ -2,7 +2,7 @@ import { Fault, digest, requireThat, safeText, validId } from "./policy.js";
 import { resultFor } from "./context.js";
 
 function optional(loop, name, reserve = 0) {
-  return loop.tools.registry.has(name)
+  return loop.tools.registry.has(name) && !loop.disabled?.has(name)
     && loop.state.used.tool_calls + reserve < loop.state.budget.tool_calls;
 }
 
@@ -102,7 +102,7 @@ function lesson(round) {
   const method = round.change.method;
   const focus = focusOf(round) ?? "profiled hotspot";
   return "For " + focus + ", investigate " + method + ". " + outcome
-    + ". Rebuild and verify import provenance, check correctness and time against the original workload.";
+    + ". Rebuild and verify imports, check correctness, time and confirm against the original workload.";
 }
 
 // No agent-authored code, arbitrary prose, paths or pass/fail claims enter

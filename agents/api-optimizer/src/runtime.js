@@ -111,19 +111,27 @@ export class Runtime {
     const s = this.state;
     const task = await this.read("task_status");
     requireThat(["task_id", "run_id", "attempt_id"].every(k => task[k] === s[k]), "identity_mismatch");
-    if (record(task.capabilities) && !s.pending && !s.current) {
-      for (const name of ["source_apply", "source_rollback", "env_build", "env_verify",
+    if (record(task.capabilities)) {
+      this.disabled = new Set(Object.entries(task.capabilities).filter(([, value]) =>
+        value === false || value?.available === false).map(([name]) => name));
+      for (const name of ["source_status", "source_list", "source_read", "source_apply", "source_rollback", "env_build", "env_verify",
         "profile_run", "check_run", "bench_run", "compare_runs"]) {
-        requireThat(task.capabilities[name] !== false, "unavailable");
+        requireThat(!this.disabled.has(name), "unavailable");
       }
     }
+    requireThat(!task.progress?.unresolved, "reconcile");
     const live = snapshot(await this.read("source_status"));
     if (task.revision_id) requireThat(live.revision_id === task.revision_id, "revision_conflict");
     if (s.pending) {
       // v1 doesn't require durable receipts in task_status. A changed HEAD alone
       // proves neither authorship nor the result of a particular write.
       const { request_id, name } = s.pending;
-      const receipt = task.progress?.receipts?.[request_id];
+      let receipt = task.progress?.receipts?.[request_id];
+      if (this.tools.registry.has("request_status")) {
+        requireThat(!this.disabled?.has("request_status"), "reconcile");
+        const result = await this.read("request_status", { request_id });
+        receipt = { request_id, tool: result.tool, result: result.receipt };
+      }
       requireThat(name !== "responses" && receipt?.request_id === request_id
         && receipt.tool === name && receipt.result?.ok === true && record(receipt.result.data), "reconcile");
       this.recovered = receipt;
@@ -136,7 +144,7 @@ export class Runtime {
       requireThat(digest(snapshot(s.current)) === digest(live), "revision_conflict");
     } else {
       requireThat(!["running", "completed", "succeeded"].includes(task.progress?.status)
-        && !task.progress?.requests?.length, "reconcile");
+        && !task.progress?.requests?.length && !(task.progress?.requests > 0), "reconcile");
       s.current = live;
       s.phase = "baseline_build";
       this.save();
