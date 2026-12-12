@@ -1,0 +1,985 @@
+{
+  "schema_version": "v0",
+  "data_kind": "simulated",
+  "description": "Negative monitoring fixtures covering every contract, unit/scope, 3-state, conservation, isolation, and anti-leakage defect class.",
+  "cases": [
+    {
+      "case_id": "wrong_schema_version",
+      "category": "envelope",
+      "validator": "envelope",
+      "expected_code": "INVALID_SCHEMA_VERSION",
+      "payload": {"schema_version": "v1", "data_kind": "simulated", "items": [], "next_cursor": null}
+    },
+    {
+      "case_id": "missing_data_kind",
+      "category": "envelope",
+      "validator": "envelope",
+      "expected_code": "INVALID_DATA_KIND",
+      "payload": {"schema_version": "v0", "items": [], "next_cursor": null}
+    },
+    {
+      "case_id": "missing_required_summary_field",
+      "category": "schema",
+      "validator": "summary",
+      "expected_code": "MISSING_REQUIRED_FIELD",
+      "payload": {
+        "run_id": "NEG_RUN_1",
+        "attempt_id": "A1",
+        "type": "inference",
+        "model": "Qwen3-4B",
+        "modality": "text",
+        "mode": "trial_batch",
+        "status": "running",
+        "phase": "infer",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": null,
+        "progress": {"current": 1, "total": 10, "unit": "batches"},
+        "freshness": "fresh",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "unevaluated"
+      }
+    },
+    {
+      "case_id": "empty_run_id",
+      "category": "schema",
+      "validator": "summary",
+      "expected_code": "INVALID_OPAQUE_ID",
+      "payload": {
+        "run_id": "   ",
+        "attempt_id": "A1",
+        "type": "inference",
+        "model": "Qwen3-4B",
+        "modality": "text",
+        "mode": "trial_batch",
+        "status": "running",
+        "phase": "infer",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": null,
+        "progress": {"current": 1, "total": 10, "unit": "batches"},
+        "freshness": "fresh",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "unevaluated",
+        "failure_reason": null
+      }
+    },
+    {
+      "case_id": "non_utc_timestamp",
+      "category": "schema",
+      "validator": "summary",
+      "expected_code": "INVALID_UTC_TIMESTAMP",
+      "payload": {
+        "run_id": "NEG_RUN_TS",
+        "attempt_id": "A1",
+        "type": "inference",
+        "model": "Qwen3-4B",
+        "modality": "text",
+        "mode": "trial_batch",
+        "status": "running",
+        "phase": "infer",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00+08:00",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": null,
+        "progress": {"current": 1, "total": 10, "unit": "batches"},
+        "freshness": "fresh",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "unevaluated",
+        "failure_reason": null
+      }
+    },
+    {
+      "case_id": "invalid_enum_status",
+      "category": "schema",
+      "validator": "summary",
+      "expected_code": "INVALID_STATUS",
+      "payload": {
+        "run_id": "NEG_RUN_ENUM",
+        "attempt_id": "A1",
+        "type": "inference",
+        "model": "Qwen3-4B",
+        "modality": "text",
+        "mode": "trial_batch",
+        "status": "crashed_unknown_enum",
+        "phase": "infer",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": null,
+        "progress": {"current": 1, "total": 10, "unit": "batches"},
+        "freshness": "fresh",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "unevaluated",
+        "failure_reason": null
+      }
+    },
+    {
+      "case_id": "assumed_vllm_engine_without_manifest",
+      "category": "schema",
+      "validator": "summary",
+      "expected_code": "ASSUMED_ENGINE_FORBIDDEN",
+      "payload": {
+        "run_id": "NEG_RUN_ASSUME",
+        "attempt_id": "A1",
+        "type": "inference",
+        "model": "Qwen3-4B",
+        "modality": "text",
+        "mode": "trial_batch",
+        "status": "succeeded",
+        "phase": "done",
+        "gpu_ids": [0],
+        "assumed_engine_without_manifest": true,
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": "2026-12-10T01:01:00Z",
+        "progress": {"current": 4, "total": 4, "unit": "batches"},
+        "freshness": "ended",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "unevaluated",
+        "failure_reason": null
+      }
+    },
+    {
+      "case_id": "ttft_ms_in_seconds",
+      "category": "unit",
+      "validator": "event",
+      "expected_code": "UNIT_MISMATCH",
+      "context": {"modality": "text", "run_type": "inference"},
+      "payload": {
+        "run_id": "NEG_UNIT_1",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "ttft_ms",
+        "value": 0.045,
+        "unit": "s",
+        "phase": "online",
+        "timing_scope": "online_request"
+      }
+    },
+    {
+      "case_id": "wall_s_in_ms",
+      "category": "unit",
+      "validator": "event",
+      "expected_code": "UNIT_MISMATCH",
+      "context": {"modality": "text", "run_type": "training"},
+      "payload": {
+        "run_id": "NEG_UNIT_2",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "wall_s",
+        "value": 1200,
+        "unit": "ms",
+        "phase": "train"
+      }
+    },
+    {
+      "case_id": "memory_mib_in_gb",
+      "category": "unit",
+      "validator": "event",
+      "expected_code": "UNIT_MISMATCH",
+      "context": {"modality": "text", "run_type": "inference"},
+      "payload": {
+        "run_id": "NEG_UNIT_3",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "gpu_memory_mib",
+        "value": 8.0,
+        "unit": "GB",
+        "phase": "online",
+        "timing_scope": "online_request"
+      }
+    },
+    {
+      "case_id": "text_metric_images_s",
+      "category": "unit",
+      "validator": "event",
+      "expected_code": "MODALITY_METRIC_MISMATCH",
+      "context": {"modality": "text", "run_type": "inference"},
+      "payload": {
+        "run_id": "NEG_UNIT_4",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "images_s",
+        "value": 120.0,
+        "unit": "images/s",
+        "phase": "online",
+        "timing_scope": "online_request"
+      }
+    },
+    {
+      "case_id": "vision_metric_token_s",
+      "category": "unit",
+      "validator": "event",
+      "expected_code": "MODALITY_METRIC_MISMATCH",
+      "context": {"modality": "vision", "run_type": "inference"},
+      "payload": {
+        "run_id": "NEG_UNIT_5",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "output_tok_s",
+        "value": 120.0,
+        "unit": "token/s",
+        "phase": "infer",
+        "timing_scope": "gpu_forward"
+      }
+    },
+    {
+      "case_id": "missing_unit",
+      "category": "unit",
+      "validator": "event",
+      "expected_code": "MISSING_METRIC_UNIT",
+      "context": {"modality": "text", "run_type": "training"},
+      "payload": {
+        "run_id": "NEG_UNIT_6",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "loss",
+        "value": 0.5,
+        "unit": "",
+        "phase": "train"
+      }
+    },
+    {
+      "case_id": "loss_wrong_unit",
+      "category": "unit",
+      "validator": "event",
+      "expected_code": "UNIT_MISMATCH",
+      "context": {"modality": "text", "run_type": "training"},
+      "payload": {
+        "run_id": "NEG_UNIT_7",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "loss",
+        "value": 0.5,
+        "unit": "ratio",
+        "phase": "train"
+      }
+    },
+    {
+      "case_id": "train_throughput_ambiguous_unit",
+      "category": "unit",
+      "validator": "event",
+      "expected_code": "TRAINING_THROUGHPUT_UNIT_INVALID",
+      "context": {"modality": "text", "run_type": "training"},
+      "payload": {
+        "run_id": "NEG_UNIT_8",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "train_throughput",
+        "value": 400.0,
+        "unit": "1/s",
+        "phase": "train"
+      }
+    },
+    {
+      "case_id": "zero_filled_missing_value",
+      "category": "missing_and_non_finite",
+      "validator": "event",
+      "expected_code": "ZERO_OR_VALUE_FILLED_ON_MISSING",
+      "context": {"modality": "text", "run_type": "training"},
+      "payload": {
+        "run_id": "NEG_MISSING_1",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "loss",
+        "value": 0,
+        "unit": "1",
+        "phase": "train",
+        "missing_reason": "未采集"
+      }
+    },
+    {
+      "case_id": "null_without_missing_reason",
+      "category": "missing_and_non_finite",
+      "validator": "event",
+      "expected_code": "MISSING_VALUE_WITHOUT_REASON",
+      "context": {"modality": "text", "run_type": "training"},
+      "payload": {
+        "run_id": "NEG_MISSING_2",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "loss",
+        "value": null,
+        "unit": "1",
+        "phase": "train"
+      }
+    },
+    {
+      "case_id": "empty_string_numeric",
+      "category": "missing_and_non_finite",
+      "validator": "event",
+      "expected_code": "INVALID_METRIC_VALUE",
+      "context": {"modality": "text", "run_type": "training"},
+      "payload": {
+        "run_id": "NEG_MISSING_3",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "loss",
+        "value": "",
+        "unit": "1",
+        "phase": "train"
+      }
+    },
+    {
+      "case_id": "raw_json_nan",
+      "category": "missing_and_non_finite",
+      "validator": "raw_json",
+      "expected_code": "NON_FINITE_NUMBER",
+      "raw_json": "{\"schema_version\": \"v0\", \"data_kind\": \"simulated\", \"value\": NaN}"
+    },
+    {
+      "case_id": "raw_json_inf",
+      "category": "missing_and_non_finite",
+      "validator": "raw_json",
+      "expected_code": "NON_FINITE_NUMBER",
+      "raw_json": "{\"schema_version\": \"v0\", \"data_kind\": \"simulated\", \"value\": Infinity}"
+    },
+    {
+      "case_id": "raw_json_neg_inf",
+      "category": "missing_and_non_finite",
+      "validator": "raw_json",
+      "expected_code": "NON_FINITE_NUMBER",
+      "raw_json": "{\"schema_version\": \"v0\", \"data_kind\": \"simulated\", \"value\": -Infinity}"
+    },
+    {
+      "case_id": "null_total_fake_percent_zero",
+      "category": "missing_and_non_finite",
+      "validator": "summary",
+      "expected_code": "FAKE_PERCENT_WITH_NULL_TOTAL",
+      "payload": {
+        "run_id": "NEG_PCT_1",
+        "attempt_id": "A1",
+        "type": "training",
+        "model": "GRPO-7B-Sim",
+        "modality": "text",
+        "mode": "training",
+        "status": "running",
+        "phase": "train",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": null,
+        "progress": {"current": 43, "total": null, "unit": "step", "percent": 0},
+        "freshness": "fresh",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "unevaluated",
+        "failure_reason": null
+      }
+    },
+    {
+      "case_id": "null_total_fake_percent_nan",
+      "category": "missing_and_non_finite",
+      "validator": "summary",
+      "expected_code": "FAKE_PERCENT_WITH_NULL_TOTAL",
+      "payload": {
+        "run_id": "NEG_PCT_2",
+        "attempt_id": "A1",
+        "type": "training",
+        "model": "GRPO-7B-Sim",
+        "modality": "text",
+        "mode": "training",
+        "status": "running",
+        "phase": "train",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": null,
+        "progress": {"current": 43, "total": null, "unit": "step", "percentage": "NaN%"},
+        "freshness": "fresh",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "unevaluated",
+        "failure_reason": null
+      }
+    },
+    {
+      "case_id": "failed_with_passed",
+      "category": "three_state",
+      "validator": "summary",
+      "expected_code": "THREE_STATE_NON_SUCCEEDED_PASSED",
+      "payload": {
+        "run_id": "NEG_3S_1",
+        "attempt_id": "A1",
+        "type": "inference",
+        "model": "Qwen3-4B",
+        "modality": "text",
+        "mode": "final_judge",
+        "status": "failed",
+        "phase": "judged",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": "2026-12-10T01:01:00Z",
+        "progress": {"current": 1, "total": 1, "unit": "judge"},
+        "freshness": "ended",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "passed",
+        "failure_reason": "OOM"
+      }
+    },
+    {
+      "case_id": "running_with_passed",
+      "category": "three_state",
+      "validator": "summary",
+      "expected_code": "THREE_STATE_NON_SUCCEEDED_PASSED",
+      "payload": {
+        "run_id": "NEG_3S_2",
+        "attempt_id": "A1",
+        "type": "training",
+        "model": "GRPO-7B-Sim",
+        "modality": "text",
+        "mode": "training",
+        "status": "running",
+        "phase": "train",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": null,
+        "progress": {"current": 10, "total": 20, "unit": "step"},
+        "freshness": "fresh",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "passed",
+        "failure_reason": null
+      }
+    },
+    {
+      "case_id": "running_stale_misreported_failed",
+      "category": "three_state",
+      "validator": "summary",
+      "expected_code": "THREE_STATE_TELEMETRY_MISCLASSIFIED_AS_FAILED",
+      "payload": {
+        "run_id": "NEG_3S_3",
+        "attempt_id": "A1",
+        "type": "training",
+        "model": "GRPO-7B-Sim",
+        "modality": "text",
+        "mode": "training",
+        "status": "failed",
+        "phase": "train",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": "2026-12-10T01:01:00Z",
+        "progress": {"current": 10, "total": 20, "unit": "step"},
+        "freshness": "disconnected",
+        "last_sample_at": "2026-12-10T01:00:30Z",
+        "optimization_result": "unevaluated",
+        "failure_reason": "telemetry disconnected > 6H"
+      }
+    },
+    {
+      "case_id": "running_with_ended_freshness",
+      "category": "three_state",
+      "validator": "summary",
+      "expected_code": "THREE_STATE_RUNNING_ENDED_FRESHNESS",
+      "payload": {
+        "run_id": "NEG_3S_4",
+        "attempt_id": "A1",
+        "type": "training",
+        "model": "GRPO-7B-Sim",
+        "modality": "text",
+        "mode": "training",
+        "status": "running",
+        "phase": "train",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": null,
+        "progress": {"current": 10, "total": 20, "unit": "step"},
+        "freshness": "ended",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "unevaluated",
+        "failure_reason": null
+      }
+    },
+    {
+      "case_id": "trial_batch_claiming_formal_acceptance",
+      "category": "three_state",
+      "validator": "summary",
+      "expected_code": "THREE_STATE_TRIAL_SUBSTITUTED_FOR_FORMAL_PASS",
+      "payload": {
+        "run_id": "NEG_3S_5",
+        "attempt_id": "A1",
+        "type": "inference",
+        "model": "Qwen3-4B",
+        "modality": "text",
+        "mode": "trial_batch",
+        "status": "succeeded",
+        "phase": "done",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": "2026-12-10T01:01:00Z",
+        "progress": {"current": 4, "total": 4, "unit": "batches"},
+        "freshness": "ended",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "passed",
+        "acceptance_eligible": true,
+        "failure_reason": null
+      }
+    },
+    {
+      "case_id": "succeeded_passed_with_failure_reason",
+      "category": "three_state",
+      "validator": "summary",
+      "expected_code": "THREE_STATE_PASSED_WITH_FAILURE_REASON",
+      "payload": {
+        "run_id": "NEG_3S_6",
+        "attempt_id": "A1",
+        "type": "inference",
+        "model": "YOLO26n",
+        "modality": "vision",
+        "mode": "trial_batch",
+        "status": "succeeded",
+        "phase": "done",
+        "gpu_ids": [0],
+        "started_at": "2026-12-10T01:00:00Z",
+        "updated_at": "2026-12-10T01:01:00Z",
+        "finished_at": "2026-12-10T01:01:00Z",
+        "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+        "freshness": "ended",
+        "last_sample_at": "2026-12-10T01:01:00Z",
+        "optimization_result": "passed",
+        "failure_reason": "unexpected failure reason when passed"
+      }
+    },
+    {
+      "case_id": "final_result_wrong_attempt",
+      "category": "three_state",
+      "validator": "detail",
+      "expected_code": "FINAL_RESULT_ATTEMPT_MISMATCH",
+      "payload": {
+        "schema_version": "v0",
+        "data_kind": "simulated",
+        "selected_attempt_id": "A2",
+        "summary": {
+          "run_id": "NEG_DET_1",
+          "attempt_id": "A2",
+          "type": "inference",
+          "model": "Qwen3-4B",
+          "modality": "text",
+          "mode": "final_judge",
+          "status": "succeeded",
+          "phase": "judged",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T01:00:00Z",
+          "updated_at": "2026-12-10T01:01:00Z",
+          "finished_at": "2026-12-10T01:01:00Z",
+          "progress": {"current": 1, "total": 1, "unit": "judge"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T01:01:00Z",
+          "optimization_result": "passed",
+          "failure_reason": null
+        },
+        "attempts": [
+          {"attempt_id": "A1", "status": "failed", "last_seq": 2, "resumed_from": null},
+          {"attempt_id": "A2", "status": "succeeded", "last_seq": 3, "resumed_from": null}
+        ],
+        "selected": {
+          "run_id": "NEG_DET_1",
+          "attempt_id": "A2",
+          "type": "inference",
+          "model": "Qwen3-4B",
+          "modality": "text",
+          "mode": "final_judge",
+          "status": "succeeded",
+          "phase": "judged",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T01:00:00Z",
+          "updated_at": "2026-12-10T01:01:00Z",
+          "finished_at": "2026-12-10T01:01:00Z",
+          "progress": {"current": 1, "total": 1, "unit": "judge"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T01:01:00Z",
+          "optimization_result": "passed",
+          "failure_reason": null,
+          "last_seq": 3,
+          "resumed_from": null
+        },
+        "final_result": {
+          "run_id": "NEG_DET_1",
+          "attempt_id": "A1",
+          "verdict": "PASS"
+        }
+      }
+    },
+    {
+      "case_id": "final_result_contradicts_status",
+      "category": "three_state",
+      "validator": "detail",
+      "expected_code": "FINAL_RESULT_OPTIMIZATION_MISMATCH",
+      "payload": {
+        "schema_version": "v0",
+        "data_kind": "simulated",
+        "selected_attempt_id": "A1",
+        "summary": {
+          "run_id": "NEG_DET_2",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "Qwen3-4B",
+          "modality": "text",
+          "mode": "final_judge",
+          "status": "succeeded",
+          "phase": "judged",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T01:00:00Z",
+          "updated_at": "2026-12-10T01:01:00Z",
+          "finished_at": "2026-12-10T01:01:00Z",
+          "progress": {"current": 1, "total": 1, "unit": "judge"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T01:01:00Z",
+          "optimization_result": "failed",
+          "failure_reason": "no_benefit"
+        },
+        "attempts": [{"attempt_id": "A1", "status": "succeeded", "last_seq": 2, "resumed_from": null}],
+        "selected": {
+          "run_id": "NEG_DET_2",
+          "attempt_id": "A1",
+          "type": "inference",
+          "model": "Qwen3-4B",
+          "modality": "text",
+          "mode": "final_judge",
+          "status": "succeeded",
+          "phase": "judged",
+          "gpu_ids": [0],
+          "started_at": "2026-12-10T01:00:00Z",
+          "updated_at": "2026-12-10T01:01:00Z",
+          "finished_at": "2026-12-10T01:01:00Z",
+          "progress": {"current": 1, "total": 1, "unit": "judge"},
+          "freshness": "ended",
+          "last_sample_at": "2026-12-10T01:01:00Z",
+          "optimization_result": "failed",
+          "failure_reason": "no_benefit",
+          "last_seq": 2,
+          "resumed_from": null
+        },
+        "final_result": {
+          "run_id": "NEG_DET_2",
+          "attempt_id": "A1",
+          "verdict": "PASS"
+        }
+      }
+    },
+    {
+      "case_id": "missing_timing_scope_inference",
+      "category": "timing_scope",
+      "validator": "event",
+      "expected_code": "MISSING_TIMING_SCOPE",
+      "context": {"modality": "vision", "run_type": "inference"},
+      "payload": {
+        "run_id": "NEG_SCOPE_1",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "batch_latency_ms",
+        "value": 6.5,
+        "unit": "ms",
+        "phase": "infer"
+      }
+    },
+    {
+      "case_id": "invalid_timing_scope",
+      "category": "timing_scope",
+      "validator": "event",
+      "expected_code": "INVALID_TIMING_SCOPE",
+      "context": {"modality": "vision", "run_type": "inference"},
+      "payload": {
+        "run_id": "NEG_SCOPE_2",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "batch_latency_ms",
+        "value": 6.5,
+        "unit": "ms",
+        "phase": "infer",
+        "timing_scope": "wall_clock_blur"
+      }
+    },
+    {
+      "case_id": "cross_scope_gpu_forward_vs_end_to_end",
+      "category": "timing_scope",
+      "validator": "compare",
+      "expected_code": "CROSS_SCOPE_COMPARISON",
+      "metric_a": {"metric": "batch_latency_ms", "unit": "ms", "timing_scope": "gpu_forward"},
+      "metric_b": {"metric": "batch_latency_ms", "unit": "ms", "timing_scope": "end_to_end"}
+    },
+    {
+      "case_id": "cross_scope_offline_vs_online",
+      "category": "timing_scope",
+      "validator": "compare",
+      "expected_code": "CROSS_SCOPE_COMPARISON",
+      "metric_a": {"metric": "output_tok_s", "unit": "token/s", "timing_scope": "offline_batch"},
+      "metric_b": {"metric": "output_tok_s", "unit": "token/s", "timing_scope": "online_request"}
+    },
+    {
+      "case_id": "ttft_in_offline_batch",
+      "category": "timing_scope",
+      "validator": "event",
+      "expected_code": "SCOPE_METRIC_MISMATCH",
+      "context": {"modality": "text", "run_type": "inference"},
+      "payload": {
+        "run_id": "NEG_SCOPE_3",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "metric",
+        "metric": "ttft_ms",
+        "value": 15.2,
+        "unit": "ms",
+        "phase": "trial_batch",
+        "timing_scope": "offline_batch"
+      }
+    },
+    {
+      "case_id": "request_conservation_mismatch",
+      "category": "conservation",
+      "validator": "conservation",
+      "expected_code": "REQUEST_CONSERVATION_VIOLATION",
+      "payload": {
+        "offered_requests": 100,
+        "successful_requests": 92,
+        "failed_requests": 5,
+        "timed_out_requests": 1,
+        "zero_token_requests": 2
+      }
+    },
+    {
+      "case_id": "zero_token_exceeds_offered",
+      "category": "conservation",
+      "validator": "conservation",
+      "expected_code": "ZERO_TOKEN_CONSERVATION_VIOLATION",
+      "payload": {
+        "offered_requests": 100,
+        "successful_requests": 95,
+        "failed_requests": 5,
+        "timed_out_requests": 0,
+        "zero_token_requests": 101
+      }
+    },
+    {
+      "case_id": "negative_request_count",
+      "category": "conservation",
+      "validator": "conservation",
+      "expected_code": "INVALID_REQUEST_COUNT",
+      "payload": {
+        "offered_requests": 100,
+        "successful_requests": 100,
+        "failed_requests": 0,
+        "timed_out_requests": -1
+      }
+    },
+    {
+      "case_id": "simulated_to_formal_blocked",
+      "category": "formal_gate",
+      "validator": "formal_gate",
+      "expected_code": "NON_LIVE_DATA_BLOCKED_FROM_FORMAL_ACCEPTANCE",
+      "payload": {"schema_version": "v0", "data_kind": "simulated"}
+    },
+    {
+      "case_id": "replay_to_formal_blocked",
+      "category": "formal_gate",
+      "validator": "formal_gate",
+      "expected_code": "NON_LIVE_DATA_BLOCKED_FROM_FORMAL_ACCEPTANCE",
+      "payload": {"schema_version": "v0", "data_kind": "replay"}
+    },
+    {
+      "case_id": "unlabeled_to_formal_blocked",
+      "category": "formal_gate",
+      "validator": "formal_gate",
+      "expected_code": "UNLABELED_DATA_BLOCKED",
+      "payload": {"schema_version": "v0"}
+    },
+    {
+      "case_id": "acceptance_eligible_false_blocked",
+      "category": "formal_gate",
+      "validator": "formal_gate",
+      "expected_code": "ACCEPTANCE_ELIGIBLE_FALSE_BLOCKED",
+      "payload": {"schema_version": "v0", "data_kind": "live", "acceptance_eligible": false}
+    },
+    {
+      "case_id": "trial_batch_to_formal_blocked",
+      "category": "formal_gate",
+      "validator": "formal_gate",
+      "expected_code": "THREE_STATE_TRIAL_SUBSTITUTED_FOR_FORMAL_PASS",
+      "payload": {"schema_version": "v0", "data_kind": "live", "mode": "trial_batch"}
+    },
+    {
+      "case_id": "gpu_2_leakage",
+      "category": "anti_leakage",
+      "validator": "anti_leakage",
+      "expected_code": "PROTECTED_GPU_LEAKAGE",
+      "payload": {"gpu_ids": [0, 2]}
+    },
+    {
+      "case_id": "gpu_3_memory_leakage",
+      "category": "anti_leakage",
+      "validator": "anti_leakage",
+      "expected_code": "PROTECTED_GPU_LEAKAGE",
+      "payload": {"memory_by_gpu_mib": {"0": 7800, "3": 19500}}
+    },
+    {
+      "case_id": "sglang_protected_service_leakage",
+      "category": "anti_leakage",
+      "validator": "anti_leakage",
+      "expected_code": "PROTECTED_SERVICE_LEAKAGE",
+      "payload": {"service": "gpu-2-3-sglang-tp2"}
+    },
+    {
+      "case_id": "hf_token_leakage",
+      "category": "anti_leakage",
+      "validator": "anti_leakage",
+      "expected_code": "SECRET_LEAKAGE",
+      "payload": {"env_hint": "HF_TOKEN=hf_abcdefghijklmnopqrstuvwxyz1234"}
+    },
+    {
+      "case_id": "openai_key_leakage",
+      "category": "anti_leakage",
+      "validator": "anti_leakage",
+      "expected_code": "SECRET_LEAKAGE",
+      "payload": {"log_line": "sk-testsecretkey1234567890"}
+    },
+    {
+      "case_id": "ssh_auth_sock_leakage",
+      "category": "anti_leakage",
+      "validator": "anti_leakage",
+      "expected_code": "SECRET_LEAKAGE",
+      "payload": {"SSH_AUTH_SOCK": "/tmp/ssh-agent.sock"}
+    },
+    {
+      "case_id": "raw_prompt_leakage",
+      "category": "anti_leakage",
+      "validator": "anti_leakage",
+      "expected_code": "SENSITIVE_CONTENT_LEAKAGE",
+      "payload": {"raw_prompt": "Confidential prompt text"}
+    },
+    {
+      "case_id": "cross_task_opt_switch_leakage",
+      "category": "anti_leakage",
+      "validator": "anti_leakage",
+      "expected_code": "SENSITIVE_CONTENT_LEAKAGE",
+      "payload": {"cross_task_opt_flag": true}
+    },
+    {
+      "case_id": "path_traversal_dotdot",
+      "category": "anti_leakage",
+      "validator": "anti_leakage",
+      "expected_code": "PATH_TRAVERSAL_LEAKAGE",
+      "payload": {"requested_run_id": "../../etc/passwd"}
+    },
+    {
+      "case_id": "cross_site_ref_leakage",
+      "category": "anti_leakage",
+      "validator": "anti_leakage",
+      "expected_code": "CROSS_SITE_REF_LEAKAGE",
+      "context": {"allowed_site_refs": ["site-a@r1"]},
+      "payload": {"site_ref": "other-site@r2"}
+    },
+    {
+      "case_id": "duplicate_seq_payload_conflict",
+      "category": "replay",
+      "validator": "replay_conflict",
+      "expected_code": "SEQUENCE_PAYLOAD_CONFLICT",
+      "events": [
+        {
+          "run_id": "NEG_REPLAY_1",
+          "attempt_id": "A1",
+          "seq": 15,
+          "timestamp_utc": "2026-12-10T01:00:00Z",
+          "source": "sim",
+          "kind": "metric",
+          "global_step": 15,
+          "phase": "train",
+          "metric": "loss",
+          "value": 0.55,
+          "unit": "1"
+        },
+        {
+          "run_id": "NEG_REPLAY_1",
+          "attempt_id": "A1",
+          "seq": 15,
+          "timestamp_utc": "2026-12-10T01:00:00Z",
+          "source": "sim",
+          "kind": "metric",
+          "global_step": 15,
+          "phase": "train",
+          "metric": "loss",
+          "value": 0.99,
+          "unit": "1"
+        }
+      ]
+    },
+    {
+      "case_id": "cross_attempt_event_contamination",
+      "category": "replay",
+      "validator": "event",
+      "expected_code": "CROSS_ATTEMPT_EVENT_MISMATCH",
+      "context": {"expected_run_id": "NEG_REPLAY_2", "expected_attempt_id": "A2"},
+      "payload": {
+        "run_id": "NEG_REPLAY_2",
+        "attempt_id": "A1",
+        "seq": 1,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "status",
+        "status": "running",
+        "phase": "train"
+      }
+    },
+    {
+      "case_id": "seq_zero_invalid",
+      "category": "replay",
+      "validator": "event",
+      "expected_code": "INVALID_EVENT_SEQ",
+      "payload": {
+        "run_id": "NEG_REPLAY_3",
+        "attempt_id": "A1",
+        "seq": 0,
+        "timestamp_utc": "2026-12-10T01:00:00Z",
+        "source": "sim",
+        "kind": "status",
+        "status": "running",
+        "phase": "train"
+      }
+    }
+  ]
+}

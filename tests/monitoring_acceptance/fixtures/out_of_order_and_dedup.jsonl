@@ -1,0 +1,5 @@
+{"run_id": "R_OOO_REPLAY", "attempt_id": "A1", "seq": 10, "timestamp_utc": "2026-12-10T10:00:10Z", "source": "replay_trainer", "kind": "metric", "global_step": 10, "phase": "train", "metric": "loss", "value": 0.90, "unit": "1"}
+{"run_id": "R_OOO_REPLAY", "attempt_id": "A1", "seq": 12, "timestamp_utc": "2026-12-10T10:00:12Z", "source": "replay_trainer", "kind": "metric", "global_step": 12, "phase": "train", "metric": "loss", "value": 0.85, "unit": "1"}
+{"run_id": "R_OOO_REPLAY", "attempt_id": "A1", "seq": 11, "timestamp_utc": "2026-12-10T10:00:13Z", "source": "replay_trainer", "kind": "metric", "global_step": 11, "phase": "train", "metric": "loss", "value": 0.88, "unit": "1"}
+{"run_id": "R_OOO_REPLAY", "attempt_id": "A1", "seq": 12, "timestamp_utc": "2026-12-10T10:00:12Z", "source": "replay_trainer", "kind": "metric", "global_step": 12, "phase": "train", "metric": "loss", "value": 0.85, "unit": "1"}
+{"run_id": "R_OOO_REPLAY", "attempt_id": "A1", "seq": 15, "timestamp_utc": "2026-12-10T10:00:15Z", "source": "replay_trainer", "kind": "metric", "global_step": 15, "phase": "train", "metric": "loss", "value": 0.78, "unit": "1"}

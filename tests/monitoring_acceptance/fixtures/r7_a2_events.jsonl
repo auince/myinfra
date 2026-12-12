@@ -1,0 +1,4 @@
+{"run_id": "R7", "attempt_id": "A2", "seq": 1, "timestamp_utc": "2026-12-10T01:12:00Z", "source": "sim_trainer", "kind": "resume", "global_step": 40, "resumed_from": {"attempt_id": "A1", "global_step": 40}}
+{"run_id": "R7", "attempt_id": "A2", "seq": 2, "timestamp_utc": "2026-12-10T01:14:00Z", "source": "sim_trainer", "kind": "metric", "global_step": 42, "phase": "train", "metric": "loss", "value": 0.62, "unit": "1"}
+{"run_id": "R7", "attempt_id": "A2", "seq": 3, "timestamp_utc": "2026-12-10T01:14:10Z", "source": "sim_trainer", "kind": "metric", "global_step": 42, "phase": "eval", "metric": "loss", "value": 0.71, "unit": "1"}
+{"run_id": "R7", "attempt_id": "A2", "seq": 4, "timestamp_utc": "2026-12-10T01:15:55Z", "source": "sim_trainer", "kind": "metric", "global_step": 43, "phase": "train", "metric": "loss", "value": null, "unit": "1", "missing_reason": "未采集"}

@@ -1,0 +1,7 @@
+{"run_id": "R_TELEM_FAULT_REPLAY", "attempt_id": "A1", "seq": 6, "timestamp_utc": "2026-12-10T08:01:00Z", "source": "replay_telem", "kind": "metric", "global_step": 10, "phase": "train", "metric": "loss", "value": 0.92, "unit": "1"}
+{"run_id": "R_TELEM_FAULT_REPLAY", "attempt_id": "A1", "seq": 7, "timestamp_utc": "2026-12-10T08:01:10Z", "source": "replay_telem", "kind": "heartbeat"}
+{"run_id": "R_TELEM_FAULT_REPLAY", "attempt_id": "A1", "seq": 8, "timestamp_utc": "2026-12-10T08:01:20Z", "source": "replay_telem", "kind": "metric", "global_step": 11, "phase": "train", "metric": "loss", "value": 0.88, "unit": "1"}
+{"run_id": "R_TELEM_FAULT_REPLAY", "attempt_id": "A1", "seq": 9, "timestamp_utc": "2026-12-10T08:01:30Z", "source": "replay_telem", "kind": "heartbeat"}
+{"run_id": "R_TELEM_FAULT_REPLAY", "attempt_id": "A1", "seq": 10, "timestamp_utc": "2026-12-10T08:02:40Z", "source": "replay_telem", "kind": "gap", "global_step": 11, "reason": "telemetry_disconnected_gt_6H"}
+{"run_id": "R_TELEM_FAULT_REPLAY", "attempt_id": "A1", "seq": 11, "timestamp_utc": "2026-12-10T08:02:50Z", "source": "replay_telem", "kind": "progress", "progress": {"current": 12, "total": 50, "unit": "step"}}
+{"run_id": "R_TELEM_FAULT_REPLAY", "attempt_id": "A1", "seq": 12, "timestamp_utc": "2026-12-10T08:03:00Z", "source": "replay_telem", "kind": "metric", "global_step": 12, "phase": "train", "metric": "loss", "value": 0.84, "unit": "1"}
