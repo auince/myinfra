@@ -48,6 +48,17 @@
       "type": "string",
       "minLength": 1
     },
+    "task_profile": {
+      "description": "Model artifact, task and frozen input signature for a site-specific optimization.",
+      "type": "object",
+      "required": ["task", "model_source", "weights_sha256", "inputs"],
+      "properties": {
+        "task": {"type": "string", "minLength": 1},
+        "model_source": {"type": "string", "minLength": 1},
+        "weights_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+        "inputs": {"type": "object", "minProperties": 1}
+      }
+    },
     "replay_ref": {
       "type": "string",
       "minLength": 1
@@ -80,7 +91,11 @@
         },
         {
           "type": "object",
-          "minProperties": 1
+          "required": ["name", "higher_is_better"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "higher_is_better": {"type": "boolean"}
+          }
         }
       ]
     },

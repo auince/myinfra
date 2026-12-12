@@ -3,6 +3,7 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from agent_framework.core import ArtifactRegistry
@@ -80,7 +81,7 @@ def _make_train_workload() -> dict:
             "rollout": "vllm@5df63a7203",
         },
         "model_ref": "qwen3-4b@bf16",
-        "replay_ref": "/data/lch/Projects/GRPO/train_mixed.jsonl",
+        "replay_ref": "replay-train-v1@sha256:" + ("c" * 64),
         "precision_policy": "pure_bf16_no_quant",
         "target_world_size": 2,
         "global_batch_size": 16,
@@ -595,6 +596,183 @@ class BenchmarkContractTest(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 registry.compare_runs("missing-run", "run-infer-c1")
+
+    def test_scalar_metrics_share_schema_bounds(self):
+        rules = load_schema("benchmark_result_v2")["properties"]
+        for kind, factory in (("training", _make_train_result), ("inference", _make_infer_result),
+                              ("weight_sync", _make_train_result), ("stability", _make_train_result)):
+            for key, field in rules[kind]["properties"].items():
+                if "minimum" not in field:
+                    continue
+                for bad in (False, "123", field["minimum"] - 1):
+                    with self.subTest(kind=kind, metric=key, value=bad):
+                        result = factory("bad")
+                        result[kind][key] = bad
+                        with self.assertRaises(ContractError):
+                            validate_benchmark_result(result)
+
+    def test_registered_run_must_match_frozen_workload(self):
+        with TemporaryDirectory() as tmp:
+            registry = ArtifactRegistry(tmp)
+            site = _make_site_profile()
+            registry.register_site_profile(site)
+            registry.register_site_profile(dict(site, site_id="other", site_ref="other@r1"))
+            registry.register_workload_spec(_make_infer_workload())
+            registry.register_workload_spec(_make_train_workload())
+            for section, field, value in (
+                (None, "site_ref", "other@r1"),
+                (None, "workload_ref", "pilot-trl-grpo@r1"),
+                (None, "engine_refs", {"rollout": "unrelated"}),
+                (None, "inference", None),
+                (None, "status", "invalid"),
+                ("inference", "output_tok_s", None),
+                ("provenance", "gpu_uuids", []),
+                ("provenance", "gpu_uuids", ["GPU-elsewhere"]),
+                ("provenance", "gpu_uuids", [d["uuid"] for d in site["devices"]]),
+                ("workload", "timing_boundary", "exclude_prefill"),
+                ("judge", "invalid_run_signatures_hit", ["recompile"]),
+                ("judge", "verdict", "INVALID"),
+            ):
+                with self.subTest(field=field, value=value):
+                    result = _make_infer_result("rejected")
+                    (result[section] if section else result)[field] = value
+                    with self.assertRaises(ContractError):
+                        registry.record_benchmark_result(result, require_refs=True)
+            with self.assertRaises(ContractError):
+                registry.record_benchmark_result(_make_infer_result("rejected"), kind="training")
+            self.assertEqual(registry.list_benchmark_results(), [])
+            blocked = _make_train_result("not-started", status="blocked", verdict="pending")
+            blocked["training"] = None
+            blocked["provenance"]["gpu_uuids"] = []
+            registry.record_benchmark_result(blocked, require_refs=True)
+
+    def test_non_comparable_runs_keep_raw_values_without_credit(self):
+        with TemporaryDirectory() as tmp:
+            registry = ArtifactRegistry(tmp)
+            registry.record_benchmark_result(_make_infer_result("base", output_tok_s=100))
+            for section, field, value in (
+                (None, "workload_ref", "other@r1"),
+                (None, "site_ref", "other@r1"),
+                ("judge", "verdict", "no_benefit"),
+                ("judge", "final_mode", False),
+                ("judge", "window_spread_pct", 10.01),
+                ("provenance", "gpu_uuids", ["GPU-second"]),
+                ("provenance", "compile_cache_state", "cold"),
+                ("inference", "slo_passed", False),
+                ("workload", "timing_boundary", "decode_only"),
+                (None, "status", "invalid"),
+            ):
+                with self.subTest(field=field):
+                    run = _make_infer_result(field, output_tok_s=200)
+                    (run[section] if section else run)[field] = value
+                    if field == "status":
+                        run["judge"]["verdict"] = "INVALID"
+                    registry.record_benchmark_result(run)
+                    comparison = registry.compare_runs("base", field)
+                    self.assertFalse(comparison["comparable"])
+                    self.assertTrue(comparison["reasons"])
+                    metric = comparison["inference"]["output_tok_s"]
+                    self.assertEqual(metric["candidate"], 200)
+                    self.assertEqual(metric["baseline"], 100)
+                    self.assertIsNone(metric["delta"])
+                    self.assertIsNone(metric["speedup"])
+
+    def test_specialized_detection_is_scoped_to_model_task_and_shape(self):
+        with TemporaryDirectory() as tmp:
+            registry = ArtifactRegistry(tmp)
+            registry.register_site_profile(_make_site_profile())
+            spec = dict(_make_infer_workload(), workload_id="yolo", workload_ref="yolo@r1",
+                        model_ref="detector@s", engine_refs={"execution": "torch@local"},
+                        replay_ref="validation@fixed", timing_boundary="input_to_boxes",
+                        primary_metric={"name": "images_s", "higher_is_better": True},
+                        task_profile={"task": "detection", "model_source": "local@v1",
+                                      "weights_sha256": "d" * 64, "inputs": {"size": [640, 640]}})
+            digest = registry.register_workload_spec(spec, require_site=True)["digest"]
+            base = _make_infer_result("small")
+            base.update(workload_ref=spec["workload_ref"], engine_refs=spec["engine_refs"],
+                        inference={"images_s": 100})
+            base["workload"]["timing_boundary"] = spec["timing_boundary"]
+            with self.assertRaises(ContractError):
+                registry.record_benchmark_result(base, require_refs=True)
+            base["provenance"]["workload_sha256"] = digest
+            registry.record_benchmark_result(base, require_refs=True)
+            candidate = dict(base, run_id="same-shape", inference={"images_s": 125})
+            registry.record_benchmark_result(candidate, require_refs=True)
+            match = registry.compare_runs("small", "same-shape")
+            self.assertTrue(match["comparable"])
+            self.assertEqual(match["inference"]["images_s"]["speedup"], 1.25)
+
+            for key, value in (("model_source", "other@v2"), ("task", "segmentation"),
+                               ("weights_sha256", "e" * 64), ("inputs", {"size": [1280, 1280]})):
+                changed = copy.deepcopy(spec)
+                changed["task_profile"][key] = value
+                self.assertNotEqual(canonical_digest(changed), digest)
+                with self.assertRaises(ContractError):
+                    registry.register_workload_spec(changed)
+            changed.update(workload_ref="yolo@r2", revision="r2")
+            other_hash = registry.register_workload_spec(changed)["digest"]
+            large = copy.deepcopy(candidate)
+            large.update(workload_ref="yolo@r2", run_id="large")
+            with self.assertRaises(ContractError):
+                registry.record_benchmark_result(large, require_refs=True)
+            large["provenance"]["workload_sha256"] = other_hash
+            registry.record_benchmark_result(large, require_refs=True)
+            comparison = registry.compare_runs("small", "large")
+            self.assertFalse(comparison["comparable"])
+            self.assertIsNone(comparison["inference"]["images_s"]["speedup"])
+
+    def test_interactive_segmentation_and_generation_use_task_specific_latency(self):
+        with TemporaryDirectory() as tmp:
+            registry = ArtifactRegistry(tmp)
+            registry.register_site_profile(_make_site_profile())
+            for name, task, inputs in (
+                ("sam", "mask_decode", {"points": 2, "embedding_cache": "warm"}),
+                ("flux", "text_to_image", {"pixels": [1024, 1024], "steps": 20}),
+                ("sdxl", "image_to_image", {"pixels": [768, 1024], "steps": 15}),
+                ("krea", "text_to_image", {"pixels": [768, 768], "steps": 24}),
+            ):
+                with self.subTest(model=name):
+                    # Synthetic inputs and hashes test contracts only, never published model scores.
+                    spec = dict(_make_infer_workload(), workload_id=name, workload_ref=name + "@r1",
+                                model_ref=name + "@fixture", engine_refs={"execution": "torch@local"},
+                                replay_ref="fixtures@fixed", timing_boundary="request_to_result",
+                                primary_metric={"name": "latency_ms", "higher_is_better": False},
+                                task_profile={"task": task, "model_source": name + "@local",
+                                              "weights_sha256": "a" * 64, "inputs": inputs})
+                    digest = registry.register_workload_spec(spec, require_site=True)["digest"]
+                    for suffix, latency in (("-base", 20), ("-opt", 16)):
+                        run = _make_infer_result(name + suffix)
+                        run.update(workload_ref=spec["workload_ref"], engine_refs=spec["engine_refs"],
+                                   inference={"latency_ms": latency})
+                        run["provenance"]["workload_sha256"] = digest
+                        run["workload"]["timing_boundary"] = spec["timing_boundary"]
+                        registry.record_benchmark_result(run, require_refs=True)
+                    result = registry.compare_runs(name + "-base", name + "-opt")
+                    self.assertEqual(result["inference"]["latency_ms"]["speedup"], 1.25)
+            result = registry.compare_runs("flux-base", "krea-opt")
+            self.assertIsNone(result["inference"]["latency_ms"]["speedup"])
+
+    def test_registered_artifacts_stream_and_are_rechecked(self):
+        with TemporaryDirectory() as tmp:
+            registry = ArtifactRegistry(tmp)
+            registry.register_site_profile(_make_site_profile())
+            registry.register_workload_spec(_make_infer_workload())
+            record = _make_infer_result("trace")
+            path = Path(tmp) / "trace.bin"
+            path.write_bytes(b"x" * (2**20 + 5))
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("whole-file read")):
+                art = registry.put_artifact(path, "trace", run_id="trace")
+            for ref in ({"artifact_id": "missing"}, dict(art, sha256="0" * 64),
+                        dict(art, path="wrong")):
+                record["evidence_refs"] = [ref]
+                with self.assertRaises(ContractError):
+                    registry.record_benchmark_result(record, require_refs=True)
+            record["evidence_refs"] = [art]
+            registry.record_benchmark_result(record, require_refs=True)
+            registry.record_benchmark_result(_make_infer_result("baseline"), require_refs=True)
+            self.assertTrue(registry.compare_runs("baseline", "trace")["comparable"])
+            Path(art["path"]).write_bytes(b"changed")
+            self.assertFalse(registry.compare_runs("baseline", "trace")["comparable"])
 
     def test_get_a0_status_delegates_to_a0_store(self):
         with TemporaryDirectory() as tmpdir:
