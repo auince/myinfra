@@ -30,7 +30,7 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 | --- | --- |
 | `manifest.json` | `versions` 锁定入口、基点、模块和缺项。`files` 逐路径列出归属、Git 模式、blob 和 SHA-256。`inventory_sha256` 对排序后的文件清单取摘要。`local_snapshot` 记录独立快照提交及 tree |
 | `state/` | 本次回归专用的 HOME 和 TMPDIR，子进程使用最小环境，不继承用户凭证或外部 Python 搜索路径 |
-| `unittest.log`、`a0.log` | 除 time-inspector 外，`--check` 分别执行 Python 3.11 的 `-B -m unittest discover -s tests -v` 和 `agent_framework.site.verify(PACKAGE)`。任一失败、快照提交变化或工作树变脏均返回非零。另查日志中的跳过项，退出 0 不能证明所有依赖都已实测 |
+| `unittest.log`、`a0.log` | 除 time-inspector 和 optimization-tree 外，`--check` 分别执行 Python 3.11 的 `-B -m unittest discover -s tests -v` 和 `agent_framework.site.verify(PACKAGE)`。任一失败、快照提交变化或工作树变脏均返回非零。另查日志中的跳过项，退出 0 不能证明所有依赖都已实测 |
 | `preflight.json`、`time-inspector.log` | time-inspector 专项的来源预检和缺批准时的拒绝记录 |
 
 在入口所在项目根可单独验证导出器，再对比两次导出的完整清单。自检只用临时 Git 数据，不依赖试点提交已在 CI 内。
@@ -70,7 +70,7 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 
 本组共 202 个文件。清单中的 `null` 必须与 `pending` 逐项一致。缺项会输出到标准错误，不能从其他版本补齐。更新时先核准完整提交和累计差异，在新入口提交中同步更新锁和缺项，再从空目录复跑。两个适配参数只核对已锁定的版本，不能代替审批。测量适配要求推理、训练和公共计时同时有固定版本。构建联测要求源码版本、推理和训练同时锁定。
 
-#25、#27、#29、#31 的 `independent_base` 必须是各自与登记提交的唯一共同祖先。其他模块须从登记提交分出。逐模块对照固定起点和完整树，拒绝改写、删除、越界、链接与路径争用。新建的临时 Git 仓库逐项核对模式和 blob，生成无父提交的本地快照。来源以清单为准，入口和自检留在控制端。仅在两个试点均获批准时，为消费者保留这两个提交及其树，不带父历史。
+#25、#27、#29、#31 和新增的 #46 的 `independent_base` 必须是各自与登记提交的唯一共同祖先。其他模块须从登记提交分出。逐模块对照固定起点和完整树，拒绝改写、删除、越界、链接与路径争用。新建的临时 Git 仓库逐项核对模式和 blob，生成无父提交的本地快照。来源以清单为准，入口和自检留在控制端。仅在两个试点均获批准时，为消费者保留这两个提交及其树，不带父历史。
 
 ## 独立版本对照
 
@@ -90,12 +90,13 @@ python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --varian
 | `edit-rollback` | 在 profile-search 基础上仅用 `comparisons.rollback` 替换 #42，包含错误候选与丢回执回退专测 | 208 |
 | `edit-rollback-confirmed` | 仅在 edit-rollback 上应用 `comparisons.confirmed` 锁定的 #31 和 #42，核对有效否定回执和轮数上限 | 208 |
 | `time-inspector` | 仅在 edit-rollback-confirmed 上应用 `comparisons.inspector` 锁定的 #40 和 #42，增加 validation.py 和 inspector.py | 210 |
+| `optimization-tree` | 沿用 time-inspector，只升级 #31、#34、#42、#43 并加入独立的 #46 调度核心 | 237 |
 | `host` | 使用 `comparisons.host` 的 #31 方法选读和 #34 宿主授权版本，经验仍为主版本 | 205 |
 | `host-selection` | 在 host 基础上应用 `comparisons.selection` 的 #37 选读增量，单列且不计入主结果 | 206 |
 
 `host` 和 `host-selection` 保留旧接线负例。预检应报告 API 和共用工具来源不符，后者另有经验来源不符。主组合不用对照版本的 Git 对象。不得跳过来源校验、替换期望摘要或将单独的宿主测试当成接线通过。
 
-`--check` 只为两个 grant 组合、profile-search、两个回退组合和 time-inspector 的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
+`--check` 只为两个 grant 组合、profile-search、两个回退组合、time-inspector 和 optimization-tree 的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
 
 ```sh
 MYINFRA_AGENT_TOOLS_PROFILE=profile-search python3.11 -B -m agent_framework.integration.agent_tools
@@ -147,9 +148,23 @@ MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback-confirmed "$PY" -B -m tests.test_integ
 
 专项仅构建并验证已审查的微型 CPU 包。审批读取一次，原件缺失使授权在两项核对函数之前返回 false。计时调用、按号读证和登记行数均为零。重放、查询原回执及重开服务仍拒绝。另将缺失原件直接交两项核对函数，均应返回 false。正向授权、实际测量、成功证据复查与正式终审均未验证。
 
+### optimization-tree 单次 CPU 演练
+
+从交付记录指定 `ENTRY`。先核对五个累计变更集与 13 项运行时指纹。#31 与 #46 各从独立基点 main 导出，其余三项从 #32 导出。五份 `tree_files_sha256` 按仓库根相对路径的 Python `sorted(Path)` 顺序向同一 SHA-256 累加路径 UTF-8、NUL 和文件 SHA-256 原始 32 字节。覆盖 #31、#34、#42、#43、#46 各 32、27、17、7、10 份文件。运行时仅取各自声明的范围，#31 计入 fixture.js、tree-fixture.js 和 tree-loopback.js，#46 保留模块内的契约及示例。
+
+```sh
+python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant optimization-tree --check
+```
+
+该命令只做导出、预检与 A0。预检须有 13 个匹配项且正式授权仍为 unavailable。**要启动一次**，按下文设置离线依赖及 `VARIANT=optimization-tree`，运行“带离线客户端依赖的复验”代码块。它会重新导出，在独立副本中运行四项专测与一次宿主。使用已核验的 Node 24、MCP 2.3.0、jsonschema 4.26.0 和 npm 11，锁文件 SHA-256 为 `4f302b5405e2b50b7080a336dea10ccc0f7be0dd44fe152d5231fb2a22ae06e0`。缺包、指纹不符、测试跳过或缺证均应停止。
+
+`trial.json` 包含同一次运行的真实 Pi 控制器、MCP stdio、调度、临时 Git、构建加载与四个 CPU 进程的记录。模型用本地脚本响应，工作负载是小型合成包。按首次 snapshot_cursor 截取节点和事件。用 B 子进程 start、finish 夹住 A 的退出、释放、封存、领取、脚本起止、提交及 A1 自动入队。跨进程用 Unix 时间并计入夹取与毫秒舍入误差。保留脚本纳秒原值。分别报告核心 started、资源 acquired 与工作子进程 start 相对 B 退出的位置。
+
+复核每次调用的工具、实参、回执和核心事件。依据 request_id 关联上下文，按领取的尝试、结果摘要和父版本核对每个后续提案。投影与脚本响应可重算，完整请求只有同次摘要。resume.wire_sha256 对 controller、actor、scopes、status、calls、timeline、evidence、baseline、errors、outstanding、held 组成的对象取排序紧凑 JSON 摘要。调用次数随运行而变。核对重开无新工具和脚本请求，完整报告不变。仅本机演练，不能证明实机授权、任意崩溃恢复、真实收益或终审通过。
+
 ## 验证与缺口
 
-普通用户核验期间临时移除组合根、Python 包与测试目录的写权限，退出时恢复，防止子进程缓存污染源码。仍检查忽略文件。除 time-inspector 专项外，`--check` 还会调用方法库自身的严格完整性检查，见 `skills.log`。在组合根复跑专项检查可用以下命令。
+普通用户核验期间临时移除组合根、Python 包与测试目录的写权限，退出时恢复，防止子进程缓存污染源码。仍检查忽略文件。除 time-inspector 和 optimization-tree 专项外，`--check` 还会调用方法库自身的严格完整性检查，见 `skills.log`。在组合根复跑专项检查可用以下命令。
 
 ```sh
 python3.11 -B -m agent_framework.integration.measurements
@@ -182,7 +197,7 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
 
 - 运行环境自测仅用本地微型包。正式构建仍需受信宿主注入获批策略，不能从客户端 JSON 或组合清单获得执行权限。
 - 外部核验要求同时锁定数值、计时和共用工具。合成正例仅能得到 `offline_verified`，生产状态仍为 `blocked`。
-- 接线预检分别检查 12 项来源。逐项比对 `modules` 中的 `pin` 与清单并检查 `files`。全部匹配时，预检仍会因缺少受信宿主策略等条件返回 `unavailable`，退出 2。检查 `blocked` 与各项 `missing`，不能把来源匹配当成授权。
+- 接线预检检查 12 项来源，树组增加调度核心，合计 13 项。逐项比对 `modules` 中的 `pin` 与清单并检查 `files`。全部匹配时，预检仍会因缺少受信宿主策略等条件返回 `unavailable`，退出 2。检查 `blocked` 与各项 `missing`，不能把来源匹配当成授权。
 - 离线测量只使用合成输入及临时账本。退出 0 表示完成采集、登记和回读，须另外检查每项状态与 `formal`。
 - 九组数值命令见数值包说明。退出 3 时按 JSON 区分缺证、未定与错误，均不能算通过。
 - 用已核实 `mcp==2.3.0` 和 `ClientSession` 的隔离环境解释器启动入口，避免协议测试因依赖缺失而跳过。可用核对过的离线 wheel 和哈希清单在专用环境中执行 `pip install --no-index --require-hashes`。入口不向调用方提供任意命令。
@@ -205,10 +220,13 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
   case "$variant" in
     edit-rollback|edit-rollback-confirmed) set -- --require-rollback-test ;;
   esac
+  if [ "$variant" = optimization-tree ]; then
+    set -- --check
+  fi
   root=$("$PY" -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant "$variant" "$@")
   set --
   case "$variant" in
-    grant-count|grant-select|profile-search|edit-rollback|edit-rollback-confirmed) set -- "MYINFRA_AGENT_TOOLS_PROFILE=$variant" ;;
+    grant-count|grant-select|profile-search|edit-rollback|edit-rollback-confirmed|optimization-tree) set -- "MYINFRA_AGENT_TOOLS_PROFILE=$variant" ;;
   esac
   work=$(mktemp -d /tmp/myinfra-clients.XXXXXXXX)
   cp -R "$root" "$work/src"
@@ -222,6 +240,27 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
     "$NODE" "$NPM_CLI" ci --offline --cache="$work/cache" --ignore-scripts \
     --no-audit --no-fund --no-update-notifier --logs-max=0
   cd "$work/src"
+  if [ "$variant" = optimization-tree ]; then
+    run_tree_python() {
+      env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL='' \
+        MYINFRA_AGENT_TOOLS_PROFILE=optimization-tree "$PY" -EsB "$@"
+    }
+    run_tree_python -c '
+import unittest
+suite = unittest.defaultTestLoader.loadTestsFromNames([
+    "tests.test_integration_agent_tools_tree",
+    "tests.test_integration_agent_tools.PreflightTests.test_only_explicit_complete_profile_changes_the_pins",
+])
+r = unittest.TextTestRunner(verbosity=2).run(suite)
+if not r.wasSuccessful() or r.testsRun != 4 or r.skipped:
+    raise SystemExit("Incomplete tree checks")
+'
+    run_tree_python -m agent_framework.integration.agent_tools.tree > "$work/trial.json"
+    git diff --exit-code HEAD
+    echo "本次轨迹在 $work/trial.json，版本和预检在 $root/.."
+    exit 0
+  fi
   if [ "$variant" = edit-rollback-confirmed ]; then
     env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
       GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL='' \

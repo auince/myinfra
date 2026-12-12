@@ -70,6 +70,7 @@ VARIANTS = {
     "edit-rollback": ("host", "wiring", "search", "rollback"),
     "edit-rollback-confirmed": ("host", "wiring", "search", "rollback", "confirmed"),
     "time-inspector": ("host", "wiring", "search", "rollback", "confirmed", "inspector"),
+    "optimization-tree": ("host", "wiring", "search", "rollback", "confirmed", "inspector", "tree"),
 }
 # Exact files required only by the independently approved comparison commits.
 EXTRA_FILES = {
@@ -100,6 +101,24 @@ EXTRA_FILES = {
                         "agent_framework/integration/agent_tools/inspector.py",
                         "tests/test_integration_agent_tools_host.py"),
     },
+    "tree": {
+        "api_agent": ("agents/api-optimizer/TREE.md", "agents/api-optimizer/src/tree.js",
+                      "agents/api-optimizer/test/tree-loopback.js", "agents/api-optimizer/test/tree-fixture.js"),
+        "optimizer_tools": ("agent_framework/optimizer_tools/tree.py",
+                            "agent_framework/optimizer_tools/tree_schema.py",
+                            "agent_framework/optimizer_tools/examples/tree-session.json",
+                            "tests/test_optimizer_tools_tree.py"),
+        "source_revisions": ("agent_framework/source_revisions/store.py", "tests/test_source_revisions.py"),
+        "optimization_tree": tuple("agent_framework/optimization_tree/" + file for file in (
+            "README.md", "__init__.py", "contract.py", "demo.py", "ledger.py", "runtime.py",
+            "tree-contract.md", "tree-examples.json", "tree.py",
+        )) + ("tests/test_optimization_tree.py",),
+        "agent_tools": ("agent_framework/integration/agent_tools/__init__.py",
+                        "agent_framework/integration/agent_tools/tree.py",
+                        "agent_framework/integration/agent_tools/_tree_cpu.py",
+                        "agent_framework/integration/agent_tools/_tree_review.py",
+                        "tests/test_integration_agent_tools_tree.py"),
+    },
 }
 SEARCH_SOURCES = {
     "registry": "base", "inference": "vllm", "training": "grpo", "timing": "bench",
@@ -107,7 +126,7 @@ SEARCH_SOURCES = {
     "source_revisions": "source_revisions", "source_runtime": "source_runtime",
     "api_agent": "api_agent", "experience": "experience", "methods": "profile", "kernel": "profile",
 }
-INDEPENDENT = ("numerics", "task_isolation", "profile", "api_agent")
+INDEPENDENT = ("numerics", "task_isolation", "profile", "api_agent", "optimization_tree")
 DEPENDENCIES = {
     "measurements": ("vllm", "grpo", "bench"),
     "external": ("bench", "numerics", "optimizer_tools"),
@@ -168,6 +187,11 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
     if require_rollback_test and "rollback" not in VARIANTS[variant]:
         raise BundleError("--require-rollback-test requires --variant edit-rollback or edit-rollback-confirmed")
     comparisons = versions.pop("comparisons")
+    digests = versions.pop("tree_files_sha256", None)
+    if variant == "optimization-tree":
+        if not isinstance(digests, dict) or digests.keys() != EXTRA_FILES["tree"].keys():
+            raise BundleError("optimization-tree requires all five cumulative file digests")
+        versions["tree_files_sha256"] = digests
     for group in VARIANTS[variant]:
         if group not in comparisons or group not in EXTRA_FILES:
             raise BundleError(f"{variant} unavailable: missing approved {group} commit or required files")
@@ -183,10 +207,10 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
                 if require_rollback_test:
                     raise BundleError(f"edit-rollback unavailable: missing required test {ROLLBACK_TEST}")
                 versions["pending_tests"] = [ROLLBACK_TEST]
-        if group in ("confirmed", "inspector"):
-            # Each side of a paired upgrade must include the reviewed source and test changes.
+        if group in ("confirmed", "inspector", "tree"):
+            # Check changed files against the preceding composition, or main for the new core.
             for name, sha in pins.items():
-                previous = modules[name]
+                previous = modules.get(name, versions["independent_base"])
                 require_commit(repo, name, previous)
                 require_commit(repo, name, sha, previous)
                 # Compare immutable trees directly. diff-tree may consult the working index.
@@ -262,7 +286,11 @@ def plan(repo, versions):
     original = tree(repo, base)
     files = original.copy()
     owners = dict.fromkeys(original, "base")
-    for name, scope in SCOPES.items():
+    scopes = SCOPES
+    if versions["variant"] == "optimization-tree":
+        # Only this selection includes the core, with exactly the reviewed paths.
+        scopes = {**SCOPES, "optimization_tree": ()}
+    for name, scope in scopes.items():
         rules = scope + tuple(path for group in VARIANTS[versions["variant"]]
                               for path in EXTRA_FILES[group].get(name, ()))
         sha = versions["modules"][name]
@@ -353,6 +381,18 @@ def encode(value):
     return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
 
 
+def verify_tree_files(inventory, digests):
+    """Verify all cumulative module files, including tests outside the runtime preflight."""
+    for module in EXTRA_FILES["tree"]:
+        digest = hashlib.sha256()
+        paths = [Path(path) for path, row in inventory.items() if row["owner"] == module]
+        for path in sorted(paths):
+            name = path.as_posix()
+            digest.update(name.encode() + b"\0" + bytes.fromhex(inventory[name]["sha256"]))
+        if not paths or digest.hexdigest() != digests.get(module):
+            raise BundleError(f"optimization-tree cumulative file mismatch: {module}")
+
+
 def export(repo, versions):
     files, owners = plan(repo, versions)
     parent = Path(tempfile.gettempdir()).resolve()
@@ -372,6 +412,8 @@ def export(repo, versions):
             os.fchmod(handle.fileno(), int(mode, 8) & 0o777)
         inventory[path] = {"owner": owners[path], "mode": mode, "blob": oid,
                            "sha256": hashlib.sha256(data).hexdigest()}
+    if versions["variant"] == "optimization-tree":
+        verify_tree_files(inventory, versions["tree_files_sha256"])
     manifest = {"versions": versions, "files": inventory, "local_snapshot": snapshot(root, files),
                 "inventory_sha256": hashlib.sha256(encode(inventory)).hexdigest()}
     if versions["modules"]["vllm"] and versions["modules"]["grpo"]:
@@ -416,10 +458,13 @@ def check_search_sources(report, versions):
             or report["error"].get("code") != "unavailable"):
         raise BundleError(f"expected a blocked {variant} preflight")
     observed = report.get("modules")
-    if not isinstance(observed, dict) or set(observed) != set(SEARCH_SOURCES):
+    sources = SEARCH_SOURCES
+    if variant == "optimization-tree":
+        sources = {**sources, "optimization_tree": "optimization_tree"}
+    if not isinstance(observed, dict) or set(observed) != set(sources):
         raise BundleError(f"unexpected {variant} sources")
     pins = {**versions["modules"], "base": versions["base"]}
-    for name, module in SEARCH_SOURCES.items():
+    for name, module in sources.items():
         item = observed[name]
         if not isinstance(item, dict) or item.get("pin") != pins[module] or item.get("files") != "match":
             raise BundleError(f"{variant} source mismatch: {name}")
@@ -447,6 +492,9 @@ def check(root, versions):
     if inspector:
         # The pinned entry runs only the refusal case and exits nonzero on a skip.
         checks = {"time-inspector": ["-m", "tests.test_integration_agent_tools_host"]}
+    elif versions["variant"] == "optimization-tree":
+        # Installation and the single host launch run separately in a disposable copy.
+        checks = {"a0": checks["a0"]}
     elif versions["modules"]["profile"]:
         checks["skills"] = [
             "-S", "-c", "from agent_framework.skills_loader import audit_skills_no_leakage; "
@@ -477,7 +525,7 @@ def main():
     parser.add_argument("--variant", choices=VARIANTS, default="primary",
                         help="select one locked composition (default: primary)")
     parser.add_argument("--check", action="store_true",
-                        help="run the host refusal check only for time-inspector, otherwise tests and audits")
+                        help="tree: preflight and A0, time-inspector: refusal, otherwise tests and audits")
     parser.add_argument("--require-rollback-test", action="store_true",
                         help="require the dedicated rollback test file in rollback-derived exports")
     for name in ADAPTERS:

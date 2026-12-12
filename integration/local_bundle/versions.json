@@ -42,8 +42,22 @@
     "inspector": {
       "measurements": "f56672ac867d4df4e4ee522e6bd68e77d9bd7867",
       "agent_tools": "3ddd9f5d4aa125ada7a5b32204aaa9c4dc575eec"
+    },
+    "tree": {
+      "api_agent": "f231fc3f679fe2c7a8d56796ef4b229fbf7fae2e",
+      "optimizer_tools": "359f3aa213a66575e13607c75d14c01331970511",
+      "source_revisions": "6dc5a9a68be09756e57ed53132d6c2cc3bedf500",
+      "optimization_tree": "40d24df6ba99890a3faa06c261a3c8b8374ab7dc",
+      "agent_tools": "58fb5db29850a787888af6f5d1b9aa681201bc9f"
     }
   },
   "pending": [],
-  "independent_base": "d9ab712725d5dc1f01f2356edf0af6b4baea1c4d"
+  "independent_base": "d9ab712725d5dc1f01f2356edf0af6b4baea1c4d",
+  "tree_files_sha256": {
+    "api_agent": "a31f95c4138d4da3f8f73f1fdcf0f6c9c6a4b003122f794f0ebd382c0a9e68ba",
+    "optimizer_tools": "e47a99918d1babb0fbe6a2c97b973d120384294f91f2ccccd6194d3d39c84717",
+    "source_revisions": "dc7c251a5004826cf7c980400ffb69d6b8db448d2a9600b70260ad91b31a2c8b",
+    "optimization_tree": "49cd02d6bd764da87e98c1b6a8949787b6ee90a54262726792e06fba72360bbc",
+    "agent_tools": "2e22a2f8d9228cc75bba01a8ce40e2f570ac151f54f25b323bb8eadbab33a684"
+  }
 }

@@ -186,7 +186,12 @@ class LocalBundleTest(unittest.TestCase):
         lock = deepcopy(self.lock)
         for group, modules in bundle.EXTRA_FILES.items():
             for name, paths in modules.items():
-                parent = self.commits[name]
+                parent = self.commits.get(name, self.fork)
+                if group == "tree":
+                    source = {"api_agent": "confirmed", "agent_tools": "inspector",
+                              "optimizer_tools": "search"}.get(name)
+                    if source:
+                        parent = lock["comparisons"][source][name]
                 if group == "search":
                     source = "wiring" if name == "agent_tools" else "host"
                     parent = lock["comparisons"][source][name]
@@ -363,13 +368,78 @@ class LocalBundleTest(unittest.TestCase):
                 with self.assertRaisesRegex(bundle.BundleError, "requires updated " + name):
                     bundle.read_versions(self.repo, mixed, {}, "time-inspector")
 
+    def test_tree_has_private_scope_and_requires_all_five_updates(self):
+        lock = self.comparison_fixture()
+        path = "integration/local_bundle/versions.json"
+        pins = lock["comparisons"]["tree"]
+        entry = self.commit(self.entry, {path: bundle.encode(lock)})
+        previous = bundle.read_versions(self.repo, entry, {}, "time-inspector")
+        selected = bundle.read_versions(self.repo, entry, {}, "optimization-tree")
+        self.assertEqual(selected["modules"], {**previous["modules"], **pins})
+        self.assertNotIn("tree_files_sha256", previous)
+        self.assertNotIn("optimization_tree", previous["modules"])
+        owners = bundle.plan(self.repo, selected)[1]
+        self.assertEqual(owners["agent_framework/optimization_tree/tree-examples.json"], "optimization_tree")
+        self.assertEqual(owners["tests/test_integration_agent_tools_tree.py"], "agent_tools")
+        self.assertEqual(owners["agents/api-optimizer/test/tree-loopback.js"], "api_agent")
+        self.assertEqual(owners["tests/test_optimizer_tools_tree.py"], "optimizer_tools")
+        for module in pins:
+            with self.subTest(module=module), patch.dict(pins, {module: previous["modules"].get(module, self.fork)}):
+                mixed = self.commit(entry, {path: bundle.encode(lock)})
+                with self.assertRaisesRegex(bundle.BundleError, "requires updated " + module):
+                    bundle.read_versions(self.repo, mixed, {}, "optimization-tree")
+        with patch.dict(pins, {"optimization_tree": self.commit(self.base, {
+                file: b"test" for file in bundle.EXTRA_FILES["tree"]["optimization_tree"]})}):
+            wrong = self.commit(entry, {path: bundle.encode(lock)})
+            with self.assertRaisesRegex(bundle.BundleError, "unique common ancestor"):
+                bundle.plan(self.repo, bundle.read_versions(self.repo, wrong, {}, "optimization-tree"))
+        lock["tree_files_sha256"].pop("optimizer_tools")
+        incomplete = self.commit(entry, {path: bundle.encode(lock)})
+        with self.assertRaisesRegex(bundle.BundleError, "all five"):
+            bundle.read_versions(self.repo, incomplete, {}, "optimization-tree")
+
+    def test_tree_checks_cumulative_files_and_preflight_separately(self):
+        lock = self.comparison_fixture()
+        path = "integration/local_bundle/versions.json"
+        entry = self.commit(self.entry, {path: bundle.encode(lock)})
+        selected = bundle.read_versions(self.repo, entry, {}, "optimization-tree")
+        files, owners = bundle.plan(self.repo, selected)
+        for key in lock["tree_files_sha256"]:
+            digest = hashlib.sha256()
+            for item in sorted(Path(p) for p in owners if owners[p] == key):
+                raw = bundle.git(self.repo, "cat-file", "blob", files[str(item)][1])
+                digest.update(str(item).encode() + b"\0" + hashlib.sha256(raw).digest())
+            lock["tree_files_sha256"][key] = digest.hexdigest()
+        entry = self.commit(entry, {path: bundle.encode(lock)})
+        selected = bundle.read_versions(self.repo, entry, {}, "optimization-tree")
+        root = bundle.export(self.repo, selected)
+        self.assertTrue((root / "tests/test_optimization_tree.py").is_file())
+        current = selected["modules"]["optimizer_tools"]
+        selected["modules"]["optimizer_tools"] = self.commit(
+            current, {"tests/test_optimizer_tools_tree.py": b"altered"})
+        with self.assertRaisesRegex(bundle.BundleError, "cumulative file mismatch: optimizer_tools"):
+            bundle.export(self.repo, selected)
+        selected["modules"]["optimizer_tools"] = current
+        pins = {**selected["modules"], "base": selected["base"]}
+        sources = {**bundle.SEARCH_SOURCES, "optimization_tree": "optimization_tree"}
+        report = {"profile": "optimization-tree", "ok": False, "error": {"code": "unavailable"},
+                  "modules": {k: {"pin": pins[v], "files": "match"} for k, v in sources.items()}}
+        self.assertEqual(len(report["modules"]), 13)
+        bundle.check_search_sources(report, selected)
+        report["modules"]["optimization_tree"]["files"] = "mismatch"
+        with self.assertRaisesRegex(bundle.BundleError, "mismatch: optimization_tree"):
+            bundle.check_search_sources(report, selected)
+        del report["modules"]["optimization_tree"]
+        with self.assertRaisesRegex(bundle.BundleError, "unexpected optimization-tree"):
+            bundle.check_search_sources(report, selected)
+
     def test_profile_is_confined_to_the_requested_check(self):
         key = "MYINFRA_AGENT_TOOLS_PROFILE"
         with patch.dict(os.environ, {key: "untrusted"}):
             for name in bundle.VARIANTS:
                 env = bundle.check_environment(self.repo, name)
                 enabled = name in ("grant-count", "grant-select", "profile-search", "edit-rollback",
-                                   "edit-rollback-confirmed", "time-inspector")
+                                   "edit-rollback-confirmed", "time-inspector", "optimization-tree")
                 self.assertEqual(env.get(key), name if enabled else None)
                 self.assertEqual(os.environ[key], "untrusted")
                 self.assertNotIn(key, bundle.OFFLINE)
