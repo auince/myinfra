@@ -16,6 +16,7 @@ from .storage import authorize, transaction
 class _Grant:
     version: str
     epoch: int
+    source: str
     deadline: float
     viewed_at: float = 0.0
     candidate_id: str | None = None
@@ -96,7 +97,8 @@ class _Backend:
         require(grant and time.monotonic() < grant.deadline, "rematch")
         row = library.head(db, self._binding, skill)
         require(library.available(row, self._binding) and row["epoch"] == grant.epoch
-                and str(row["version"]) == grant.version, "rematch")
+                and row["source"] == grant.source and str(row["version"]) == grant.version,
+                "rematch")
         return row, grant
 
     def _dispatch(self, db, tool, args):
@@ -104,19 +106,20 @@ class _Backend:
         if tool == "recipe_match":
             matches = library.index(db, binding, args.get("query", "").strip(), args.get("limit", 10))
             deadline = time.monotonic() + binding.ttl
-            self._grants = {i["skill_id"]: _Grant(i["version"], epoch, deadline)
-                            for i, epoch in matches}
-            return {"items": [item for item, _ in matches]}
+            self._grants = {i["skill_id"]: _Grant(i["version"], epoch, source, deadline)
+                            for i, epoch, source in matches}
+            return {"items": [item for item, _, _ in matches]}
         if tool == "skills_read":
             skill = args["skill_id"]
             row, grant = self._authorized_row(db, skill)
-            content = library.render(row)
+            profile = self._context["experience"]["profile"]
+            content = library.render(row, candidate.public_environment(profile))
             if not grant.viewed_at:
                 grant.viewed_at = time.time()
             library.event(db, binding, skill, row["version"], "viewed", source=row["source"])
             self._authorized_row(db, skill)
             data = {"skill_id": skill, "version": grant.version, "content": content}
-            edit = candidate.offer(db, row, binding, self._context["experience"]["profile"])
+            edit = candidate.offer(db, row, binding, profile)
             if edit:
                 grant.candidate_id = edit["candidate_id"]
                 data["candidate"] = edit

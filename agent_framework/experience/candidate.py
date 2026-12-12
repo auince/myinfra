@@ -22,10 +22,16 @@ _ENVIRONMENT = {
 }
 
 
-def target(cfg):
-    if cfg.get("allow_code") is not True or cfg.get("purpose") != "development":
+def public_environment(profile):
+    if any(profile.get(k) != v for k, v in _ENVIRONMENT.items()):
         return None
-    if any(cfg["profile"].get(k) != v for k, v in _ENVIRONMENT.items()):
+    return {**_ENVIRONMENT, "engine_refs": dict(_ENVIRONMENT["engine_refs"]),
+            "shape": profile["shape"].copy()}
+
+
+def target(cfg):
+    if (cfg.get("allow_code") is not True or cfg.get("purpose") != "development"
+            or not public_environment(cfg["profile"])):
         return None
     current = cfg.get("current")
     require(isinstance(current, dict)
@@ -51,8 +57,7 @@ def offer(db, row, binding, profile):
                 "edit_sha256": EDIT_DIGEST, "target_sha256": binding.target}
     candidate_id = canonical_digest({**identity, "actor": binding.actor, "epoch": row["epoch"]})
     return {**identity, "candidate_id": candidate_id, **_EDIT,
-            "environment": {**_ENVIRONMENT, "engine_refs": dict(_ENVIRONMENT["engine_refs"]),
-                            "shape": profile["shape"].copy()},
+            "environment": public_environment(profile),
             "adoption_allowed": False, "retest_required": True}
 
 

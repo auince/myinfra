@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
+import stat
 import tempfile
 import time
 
@@ -37,6 +38,7 @@ def authorize(context, tool=None):
     cfg = context["experience"]
     require(cfg["mode"] == "rehearsal" and cfg["history"] is True and cfg["learning"] is True)
     require(cfg["blind"] is False and cfg["cold_start"] is False)
+    require(cfg.get("purpose", "development") in ("development", "evaluation"))
     for key in ("blind", "cold_start"):
         require(context.get(key, False) is False)
     for key in ("history", "learning"):
@@ -49,7 +51,8 @@ def authorize(context, tool=None):
                              and all(isinstance(t, str) for t in p) for p in policies))
     allowed = set.intersection(*(set(p) for p in policies))
     if tool is None:
-        require(cfg.get("curate") is True)
+        require(cfg.get("curate") is True
+                and {"recipe_match", "skills_read", "recipe_register"} <= allowed)
     elif tool:
         require(tool in allowed)
         if tool in ("recipe_match", "skills_read", "recipe_feedback"):
@@ -102,10 +105,10 @@ _SCHEMA = (
 def _safe_file(path):
     require(not path.is_symlink())
     try:
-        stat = path.stat()
+        info = path.stat()
     except FileNotFoundError:
         return
-    require(stat.st_nlink == 1)
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
 
 
 @contextmanager

@@ -101,6 +101,31 @@ class CandidateTest(unittest.TestCase):
         self.cfg["profile"]["engine_refs"]["execution"] = "toy@2"
         self.assertEqual(ok(create_backend(self.ctx), "recipe_match", query=self.skill)["items"], [])
 
+    def test_origin_must_release_that_specific_verified_change(self):
+        for altered in ({"share_code": False}, {"edit_sha256": "0" * 64}):
+            with self.subTest(altered=altered), TemporaryDirectory() as directory:
+                producer, records = context(directory, "origin")
+                ids, _ = _trial(producer, records, "group", self.values, edit=EDIT)
+                records[ids[0]].update(altered)
+                records[ids[1]]["trial_sha256"] = canonical_digest(records[ids[0]])
+                ok(create_backend(producer), "recipe_register", **register(ids))
+                self.ctx, self.records = context(directory, "consumer")
+                self.ctx["experience"].update(allow_code=True, purpose="development",
+                                              current=self.cfg["current"])
+                self.assertNotIn("candidate", self.read())
+
+    def test_cost_regression_and_cached_permission_cannot_adopt(self):
+        self.read()
+        ids, _ = _trial(self.ctx, self.records, "group", self.values, self.reuse, edit=EDIT)
+        self.records[ids[0]]["candidate_ns"] = self.records[ids[0]]["baseline_ns"] + 1
+        self.records[ids[1]].update(decision="revert", trial_sha256=canonical_digest(self.records[ids[0]]))
+        result = self.feedback(ids)["data"]
+        self.assertFalse(result["adoption_allowed"])
+        self.assertEqual(result["label"], "no_gain")
+        self.assertTrue(result["frozen"])
+        self.cfg["allow_code"] = False
+        self.assertFalse(self.feedback(ids)["ok"])
+
     def test_wrong_change_attempt_software_or_input_cannot_adopt(self):
         for field, value in (("candidate_id", "other"), ("version", "2"),
                              ("skill_id", "builtin"), ("edit_sha256", "0" * 64),

@@ -156,6 +156,8 @@ def resolve(context, ids, profile_hash, reuse=None, after=0.0):
     facts = {k: canonical_digest({k: trial[k]}) for k in (
         "revision_id", "build_id", "baseline_run_id", "candidate_run_id", "workload_sha256",
     )}
+    facts["conditions"] = {key: canonical_digest({key: value}) for key, value in
+                           context["experience"]["profile"].items()}
     facts.update(baseline_ns=trial["baseline_ns"], candidate_ns=trial["candidate_ns"],
                  trial_digest=canonical_digest(trial), simulated=trial["simulated"])
     if "edit_sha256" in trial:

@@ -56,15 +56,19 @@ def index(db, binding, query, limit):
                 "source": "experience", "method": method, "label": row["label"],
                 "reason": "任务、目标、环境、框架、设备、负载、计时与瓶颈一致。"
                           + LABELS[row["label"]]}
-        matches.append((item, row["epoch"]))
+        matches.append((item, row["epoch"], row["source"]))
     return matches[:limit]
 
 
-def render(row):
+def render(row, environment):
     """Render a virtual SKILL.md from fixed text and safe identifiers only."""
     method = row["method"]
     require(re.fullmatch("[0-9a-f]{64}", row["source"]))
     require(type(row["version"]) is int)
+    details = ""
+    if environment:
+        details = (f"计数任务，目标为降低计算耗时。单 CPU，toy@1、stdlib-v1、整数输入，"
+                   f"形状 {environment['shape']}，热缓存。先确认相同数据被反复扫描。")
     return f"""---
 name: {row['skill']}
 description: {OPERATIONS[method]}
@@ -76,6 +80,7 @@ source: experience
 仅限本地演练。{LABELS[row['label']]}。本记录不授予操作权限。
 
 ## 触发条件
+{details}
 只用于命中时的任务与目标，核对站点、框架修订、依赖、硬件拓扑、精度、
 输入形状、缓存状态、计时边界与瓶颈。任一变化时停止并重新检索。
 条件指纹 {row['profile']}。
@@ -132,6 +137,7 @@ def record(db, binding, obs, *, feedback=False, revision=False, draft=None):
     skill = skill_id(binding, obs.method)
     current = head(db, binding, skill)
     prior = db.execute("SELECT * FROM observations WHERE trial=?", (obs.trial,)).fetchall()
+    require(all(old["skill"] == skill for old in prior), "conflict")
     require(time.time() < obs.expires)
     if revision:
         require(current and not current["archived"] and not prior and obs.label not in UNVERIFIED)

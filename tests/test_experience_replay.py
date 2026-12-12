@@ -1,6 +1,8 @@
 """Offline subprocess experiment. Run with PYTHONPATH=. and --demo for JSON."""
 
+import ast
 from collections import Counter
+import inspect
 import itertools
 import json
 from pathlib import Path
@@ -87,22 +89,42 @@ def _measure(function, values):
     return result, sorted(samples)[1]
 
 
+def _baseline(xs):
+    return {k: xs.count(k) for k in set(xs)}
+
+
+def _group(xs):
+    return dict(Counter(xs))
+
+
+def _body(function):
+    source = inspect.getsource(function)
+    statement, = ast.parse(source).body[0].body
+    if not isinstance(statement, ast.Return):
+        raise AssertionError("unexpected synthetic implementation")
+    return ast.get_source_segment(source, statement.value)
+
+
 def _trial(ctx, records, method, values, reuse=None, inject=False, edit=None):
     # The independent oracle sorts and groups. Neither implementation is used
     # as its own correctness check. Only the candidate computation is timed.
     oracle = {k: len(list(group)) for k, group in itertools.groupby(sorted(values))}
-    original, base_ns = _measure(lambda xs: {k: xs.count(k) for k in set(xs)}, values)
+    original, base_ns = _measure(_baseline, values)
     if original != oracle:
         raise AssertionError("bad baseline")
     if method == "group":
-        def candidate(xs):
-            return dict(Counter(xs))
+        candidate = _group
     elif method == "deduplicate":
         def candidate(xs):
             return dict.fromkeys(xs, 1)
     else:
         raise AssertionError(method)
     output, elapsed = _measure(candidate, values)
+    if edit:
+        measured = canonical_digest({"before": _body(_baseline), "after": _body(candidate)})
+        if measured != edit:
+            raise AssertionError("unexpected synthetic edit")
+        edit = measured
     if inject:
         output[values[0]] -= 1
     correct = output == oracle
@@ -122,6 +144,8 @@ def _run_arm(ctx, records, arm, values):
             method = item["method"]
             items[method] = item
             cards[method] = ok(backend, "skills_read", skill_id=item["skill_id"])["content"]
+            if item["description"] not in cards[method]:
+                raise AssertionError("index and card disagree")
     if arm == "disabled":
         for tool in TOOLS:
             if backend.call(tool, {})["ok"]:
@@ -135,6 +159,7 @@ def _run_arm(ctx, records, arm, values):
             continue
         reuse = {k: item[k] for k in ("skill_id", "version")} if item else None
         ids, result = _trial(ctx, records, method, values, reuse, inject=arm == "counter")
+        result["reason"] = item["reason"] if item else "fixed search order"
         attempts.append(result)
         if arm == "A":
             result["receipt"] = ok(backend, "recipe_register", **register(ids, method))
