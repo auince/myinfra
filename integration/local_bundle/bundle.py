@@ -20,6 +20,9 @@ SCOPES = {
     "bench": ("agent_framework/bench/gate0.py", "agent_framework/bench/timing.py",
               "agent_framework/bench/telemetry.py", "agent_framework/bench/README.md",
               "tests/test_bench_timing.py", "tests/test_bench_telemetry.py"),
+    "numerics": ("agent_framework/numerics/", "tests/numerics_examples.py",
+                 "tests/test_numerics_cli.py", "tests/test_numerics_steps.py",
+                 "tests/test_numerics_trajectory.py"),
     "source_revisions": ("agent_framework/source_revisions/", "tests/test_source_revisions.py"),
     "source_runtime": ("agent_framework/source_runtime/", "tests/test_source_runtime.py",
                        "tests/test_source_runtime_adapters.py"),
@@ -35,6 +38,7 @@ SCOPES = {
 }
 ADAPTERS = ("measurements", "agent_tools")
 REQUIRED = {
+    "numerics": ("__init__.py", "__main__.py", "adapter.py"),
     "source_revisions": ("__init__.py",),
     "source_runtime": ("__init__.py",),
     "optimizer_tools": ("__main__.py", "requirements.txt"),
@@ -140,15 +144,26 @@ def plan(repo, versions):
         sha = versions["modules"][name]
         if sha is None and name in versions["pending"]:
             continue
-        require_commit(repo, name, sha, base)
+        baseline = original
+        if name == "numerics":
+            # The independent numeric delivery forked before the registry. Only
+            # accept its pinned common ancestor, never infer a new base at run time.
+            fork = versions["numerics_base"]
+            require_commit(repo, "numerics_base", fork)
+            require_commit(repo, name, sha, fork)
+            if git(repo, "merge-base", "--all", base, sha).decode().splitlines() != [fork]:
+                raise BundleError(f"{name} {sha}: expected unique common ancestor {fork}")
+            baseline = tree(repo, fork)
+        else:
+            require_commit(repo, name, sha, base)
         # Compare final trees, including modes, never just the last commit's patch.
         current = tree(repo, sha)
-        for path, blob in original.items():
+        for path, blob in baseline.items():
             if current.get(path) != blob:
                 raise BundleError(f"{name} {sha}: deletion or rewrite of base path {path}")
         missing = set(scope)
         for path, blob in current.items():
-            if path in original:
+            if path in baseline:
                 continue
             if path in files:
                 raise BundleError(f"path conflict at {path}: {owners[path]} vs {name} {sha}")

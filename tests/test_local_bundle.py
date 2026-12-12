@@ -48,17 +48,20 @@ class LocalBundleTest(unittest.TestCase):
         cls.repo = cls.tmp / "source"
         cls.repo.mkdir()
         cls.fixture_git("init", "--quiet", "--template=", "--object-format=sha1", ".")
-        cls.base = cls.commit(None, {"original": ("100755", b"base\x00")})
+        cls.fork = cls.commit(None, {"original": ("100755", b"base\x00")})
+        cls.base = cls.commit(cls.fork, {"registry": b"registry"})
         cls.early = "agent_framework/pilots/vllm_baseline/early"
         first = cls.commit(cls.base, {cls.early: b"early"})
         cls.lock = json.loads(Path(bundle.__file__).with_name("versions.json").read_bytes())
         cls.lock["base"] = cls.base
+        cls.lock["numerics_base"] = cls.fork
         cls.commits = {}
         for name, scope in bundle.SCOPES.items():
             files = {s + "__main__.py" if s.endswith("/") else s: name.encode() for s in scope}
             for required in bundle.REQUIRED.get(name, ()):
                 files[scope[0] + required] = name.encode()
-            cls.commits[name] = cls.commit(first if name == "vllm" else cls.base, files)
+            parent = {"vllm": first, "numerics": cls.fork}.get(name, cls.base)
+            cls.commits[name] = cls.commit(parent, files)
             cls.lock["modules"][name] = cls.commits[name]
         cls.lock["pending"] = [k for k, v in cls.lock["modules"].items() if v is None]
         cls.entry = cls.commit(cls.base, {
@@ -149,11 +152,26 @@ class LocalBundleTest(unittest.TestCase):
             ("optimizer_tools", {"agent_framework/optimizer_tools/requirements.txt": None},
              "missing module file"),
             ("agent_tools", {"agent_framework/integration/__init__.py": b""}, "outside approved"),
+            ("numerics", {"tests/numerics_examples.py": None}, "missing required"),
+            ("numerics", {"registry": b"other"}, "conflict at registry"),
+            ("numerics", {"original": b"rewrite"}, "rewrite of base path"),
         ):
             with self.subTest(changes=changes):
                 versions = deepcopy(self.versions)
                 versions["modules"][name] = self.commit(self.commits[name], changes)
                 with self.assertRaisesRegex(bundle.BundleError, error):
+                    bundle.plan(self.repo, versions)
+
+    def test_numeric_fork_does_not_replace_registry_or_relax_other_pins(self):
+        _, owners = bundle.plan(self.repo, self.versions)
+        self.assertEqual(owners["registry"], "base")
+        self.assertEqual(owners["agent_framework/numerics/adapter.py"], "numerics")
+        for module, sha, message in (("numerics", self.base, "unique common ancestor"),
+                                     ("source_runtime", self.commits["numerics"], "ancestry")):
+            with self.subTest(module=module):
+                versions = deepcopy(self.versions)
+                versions["modules"][module] = sha
+                with self.assertRaisesRegex(bundle.BundleError, message):
                     bundle.plan(self.repo, versions)
 
     def test_reject_missing_symbolic_short_wrong_type_and_unrelated_versions(self):

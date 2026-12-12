@@ -1,9 +1,11 @@
 {
   "base": "335c3c950b5f92c923050accd22797047a03a585",
+  "numerics_base": "d9ab712725d5dc1f01f2356edf0af6b4baea1c4d",
   "modules": {
     "vllm": null,
     "grpo": null,
     "bench": null,
+    "numerics": "025952379273e6c8fcadb5db0eec0a250cb3144f",
     "source_revisions": null,
     "source_runtime": null,
     "optimizer_tools": null,
