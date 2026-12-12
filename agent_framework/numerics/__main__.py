@@ -26,6 +26,8 @@ def _arguments(argv):
     capture = command("record")
     capture.add_argument("--input", required=True)
     capture.add_argument("--sketch-dim", type=int)
+    capture.add_argument("--dtype-trace", help="expected dtype trace JSON file")
+    capture.add_argument("--math-mode", help="expected math mode from the capture plan")
 
     for name in ("calibrate", "loo"):
         sub = command(name)
@@ -72,7 +74,8 @@ def _run(args):
         return mapping(read(path), path) if path is not None else None
 
     if args.command == "record":
-        return record(read(args.input), sketch_dim=args.sketch_dim)
+        return record(read(args.input), sketch_dim=args.sketch_dim,
+                      dtype_trace=optional(args.dtype_trace), math_mode=args.math_mode)
     if args.command in ("calibrate", "loo"):
         evaluate = calibrate if args.command == "calibrate" else loo
         return evaluate(read(args.reference), read(args.repeat), [read(p) for p in args.variant],

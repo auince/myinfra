@@ -95,6 +95,8 @@ def metadata(meta):
 
 def precision(meta, kind, golden=False):
     trace = metadata(meta)["dtype_trace"]
+    require(meta["math_mode"].lower() not in {"tf32", "fp16", "float16", "fp8", "int8"},
+            "Disallowed math mode")
     counters = {"per_rank_batch", "tokens"} if kind == "training" else {"requests", "tokens"}
     require(counters <= meta["workload"].keys(), "Missing workload counters")
     require(meta.get("quantized") is False, "Missing no-quantization evidence")

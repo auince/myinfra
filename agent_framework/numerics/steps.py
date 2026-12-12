@@ -234,6 +234,22 @@ def _fp64_distances(ref, candidate, golden, plan, used):
     return {"run_id": gold["run_id"], "max_abs_to_fp64": distances}
 
 
+def _observed_impact(ref, data, evidence):
+    """Report only directly evidenced SOP violations, never infer approval from a match."""
+    if "metadata.workload" in evidence["exact_errors"]:
+        return {"grade": "N5", "reason": "workload_changed"}
+    if ref["kind"] == data["kind"] == "training":
+        if "metadata.order" in evidence["exact_errors"]:
+            return {"grade": "N4", "reason": "sample_order_changed"}
+        for base, row in zip(ref["samples"], data["samples"], strict=True):
+            left = base["metadata"]["config"]
+            right = row["metadata"]["config"]
+            for field in ("lr", "score_centering", "loss_type"):
+                if field in left and field in right and canonical(left[field]) != canonical(right[field]):
+                    return {"grade": "N4", "reason": f"{field}_changed"}
+    return {"grade": None, "reason": "independent_kernel_and_semantic_evidence_required"}
+
+
 def compare(calibration, candidate, *, stand_in=None, fp64=None):
     """Report exact checks, envelope and optional independent FP64 distances."""
     ref, plan, bounds, used = _unpack(calibration)
@@ -247,6 +263,7 @@ def compare(calibration, candidate, *, stand_in=None, fp64=None):
 
     data, evidence = observe(candidate)
     report = {"schema": "numerics-compare@1", "calibration_sha256": calibration["sha256"],
+              "observed_impact": _observed_impact(ref, data, evidence),
               "candidate": evidence, "verdict": "inconclusive", "match": None}
     if stand_in is not None:
         require(plan["stand_in"], "Unexpected stand-in")

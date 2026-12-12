@@ -86,3 +86,10 @@ class CommandTest(unittest.TestCase):
         failed = self.cli(2, "traj-loo", *opts, "--variant-dir", "v1", "--control-dir", "control")
         self.assertFalse(failed["passed"])
         self.assertEqual(failed["reason"], "reference_replay_mismatch")
+
+    def test_precision_expectations_cannot_replace_observations(self):
+        args = ["record", "--input", "ref.json", "--dtype-trace", "trace.json", "--math-mode"]
+        result = self.cli(0, *args, "strict")
+        self.assertEqual(result["data"]["samples"][0]["metadata"]["math_mode"], "strict")
+        self.cli(3, *args, "tf32")
+        self.cli(3, "record", "--input", "ref.json", "--dtype-trace", "plan.json")

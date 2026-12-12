@@ -61,7 +61,7 @@ class StepTest(unittest.TestCase):
 
     def test_exact_metadata_and_negative_injections(self):
         frozen = calibrate(**self.args)
-        for field, value in [("rng", "other"), ("order", ["y", "x"]), ("math_mode", "tf32"),
+        for field, value in [("rng", "other"), ("order", ["y", "x"]), ("math_mode", "deterministic"),
                              ("cache", "warm"), ("workload", {"tokens": 3, "per_rank_batch": 2}),
                              ("config", {"lr": 0.5}), ("input_id", "other")]:
             candidate = sample("candidate")
@@ -223,3 +223,24 @@ class StepTest(unittest.TestCase):
             frozen["sha256"] = digest(frozen)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 compare(frozen, sample("probe", 5))
+
+    def test_observed_impact_never_accepts_a_self_report(self):
+        frozen = calibrate(**self.args)
+        self.assertIsNone(compare(frozen, sample("probe"))["observed_impact"]["grade"])
+        arm = sample("probe", lr=0.5)
+        arm["samples"][0]["metadata"]["grade"] = "N0"
+        self.assertEqual(compare(frozen, arm)["observed_impact"]["grade"], "N4")
+        arm["samples"][0]["metadata"]["workload"]["tokens"] = 3
+        self.assertEqual(compare(frozen, arm)["observed_impact"]["grade"], "N5")
+
+    def test_observed_precision_is_mandatory(self):
+        raw = sample("ref")
+        trace = raw["samples"][0]["metadata"]["dtype_trace"]
+        for mode in ("tf32", "FP16", "fp8", "INT8"):
+            raw["samples"][1]["metadata"]["math_mode"] = mode
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                record(raw, dtype_trace=trace)
+        raw["samples"][1]["metadata"]["math_mode"] = "strict"
+        del raw["samples"][1]["metadata"]["dtype_trace"]
+        with self.assertRaises(ValueError):
+            record(raw, dtype_trace=trace, math_mode="strict")

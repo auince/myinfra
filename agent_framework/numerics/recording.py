@@ -87,9 +87,18 @@ def _capture(data, sketch_dim=None, *, golden=False):
     return {**evidence, "sha256": digest(evidence)}
 
 
-def record(data, *, sketch_dim=None):
-    """Validate, fingerprint and retain raw observations for independent rechecking."""
-    return _capture(data, sketch_dim)
+def record(data, *, sketch_dim=None, dtype_trace=None, math_mode=None):
+    """Cross-check external capture expectations without replacing observed precision."""
+    result = _capture(data, sketch_dim)
+    for row in result["data"]["samples"]:
+        observed = row["metadata"]
+        if dtype_trace is not None:
+            expected = mapping(dtype_trace, "expected dtype trace")
+            require(canonical(expected) == canonical(observed["dtype_trace"]), "Dtype trace mismatch")
+        if math_mode is not None:
+            require(identifier(math_mode, "expected math mode") == observed["math_mode"],
+                    "Math mode mismatch")
+    return result
 
 
 def checked(data):

@@ -48,6 +48,7 @@ def write(path, value):
 
 def generate(root):
     write(root / "plan.json", plan())
+    write(root / "trace.json", metadata(1)["dtype_trace"])
     write(root / "spec.json", spec())
     write(root / "zero.json", [0, 0, 0])
     write(root / "bias.json", [2.5, 2.5, 2.5])

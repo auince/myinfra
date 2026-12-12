@@ -24,8 +24,9 @@ Python 3.11 标准库。API 与原生 Codex 可由集成层共用 `agent_framewo
     printf '%s expected=%s actual=%s\n' "$label" "$expected" "$actual"
     test "$expected" -eq "$actual"
   }
-  numerics_example 0 record record --input ref.json --sketch-dim 8 --out record.json
+  numerics_example 0 record record --input ref.json --sketch-dim 8 --dtype-trace trace.json --math-mode strict --out record.json
   numerics_example 3 no-grad record --input broken.json
+  numerics_example 3 wrong-mode record --input ref.json --math-mode tf32
   steps=(--reference record.json --repeat repeat.json --plan plan.json --variant v1.json --variant v2.json --control)
   numerics_example 0 calibrate calibrate "${steps[@]}" control.json --out cal.json
   numerics_example 2 weak-control calibrate "${steps[@]}" weak.json
@@ -57,7 +58,7 @@ Python 3.11 标准库。API 与原生 Codex 可由集成层共用 `agent_framewo
 
 ## 接口和状态
 
-每次命令在 stdout 输出一个严格 JSON 对象，`--out FILE` 另存同一结果。拒绝重复 JSON 键、非有限数、损坏记录和未知参数。输入和输出应使用独立路径，失败时不得复用旧文件。本机材料只列出退出码集合，以下映射待集成方核对。
+每次命令在 stdout 输出一个严格 JSON 对象，`--out FILE` 另存同一结果。拒绝重复 JSON 键、非有限数、损坏记录和未知参数。输入和输出应使用独立路径，失败时不得复用旧文件。按 #15 的 0=PASS、2=INCORRECT、3=ERROR 映射。议题未单列未判定码，暂将无法给出二值结论归入 3，并保留细分状态。
 
 | 退出码 | 本模块含义 |
 | --- | --- |
@@ -69,7 +70,7 @@ Python 3.11 标准库。API 与原生 Codex 可由集成层共用 `agent_framewo
 
 ### 单步
 
-- `record(data, sketch_dim=None)` 的关键字参数 `sketch_dim` 启用稀疏 CountSketch。对已采集的 CPU 数值按小端字节计算 SHA-256，明确拒绝隐式舍入。保留原始值供重算，摘要和草图均不替代误差核对。未提供 GPU pinned 异步采集。
+- `record(data, sketch_dim=None, dtype_trace=None, math_mode=None)` 的关键字参数 `sketch_dim` 启用稀疏 CountSketch。可通过 `--dtype-trace FILE` 指定独立的预期精度表、`--math-mode MODE` 指定预期数学模式，逐条核对，观测仍必须由采集端提供。对已采集的 CPU 数值按小端字节计算 SHA-256，明确拒绝隐式舍入。保留原始值供重算，摘要和草图均不替代误差核对。未提供 GPU pinned 异步采集。
 - 输入包含 `run_id, kind, samples`。每行有 `case_id, seed, step, metadata, tensors`。张量按 `dtype, shape, values` 给出展平数组。训练 `training` 必须有 `loss, grad, delta, optim`，推理 `inference` 必须有 `greedy, logprob`。可额外携带精确核对的张量。训练的浮点观测按 BF16 或 FP32，优化器状态按 FP32，greedy token ID 为 int64。
 - 元信息逐项精确核对 `input_id, rng, order, config, cache, math_mode, workload, dtype_trace, quantized` 及扩展字段。工作量至少列出 `tokens` 及训练的 `per_rank_batch` 或推理的 `requests`。本试点要求禁量化、权重和激活 BF16、归约 FP32、训练优化器 FP32 或推理 KV 为 BF16。服务应提供固定前缀、历史、采样和输入身份以及真实精度轨迹。
 - `calibrate(reference, repeat, variants, controls, plan)` 与 `loo(...)` 接受原始或已录制的对象。要求不同运行 ID、独立基线逐比特复录、非空两类臂和计划规定的有序用例 × 种子 × 步号。单步留一需要至少两个合法变体，每次移除一个，以其余变体形成包络，再测被移除的变体和全部控制。单步与轨迹校准均可通过 `control_lr_factor` 指定控制臂学习率倍数，只允许控制臂按此倍数精确改变 `config.lr`。校准仅测量目标门对有效扰动的敏感性。
@@ -83,4 +84,4 @@ Python 3.11 标准库。API 与原生 Codex 可由集成层共用 `agent_framewo
 - `traj_loo(ref_dir, variant_dirs, control_dirs, spec_path_or_dict, repeat_dir=...)` 每次去掉同一个种子的所有用例，用剩余子集重新计算 3σ。合法变体每折所有配对均需满足边界，每个有效控制臂每折需使指定目标出现越界。多个端点时显式指定 `target`，多用例以 `case_id:名称` 标识。坏样本直接报错。未指定 `rule` 时只提供原有配对 TOST 诊断，数值门保持未判定。
 - `tost(diffs, delta, alpha=0.05, higher_is_better=None)` 对至少两项有限的候选减参考差值执行双单侧检验，区间为开区间。轨迹中该诊断沿用 `max(k × σ, 1e-12)`，默认 k=2，单列 `tost_verdict`，不替代 3σ 或 δ。配对 t 检验在零方差时给出 `t=null` 和原因。单侧 95% 非劣界继续使用 `paired_noninferiority_ci95`，由上层提供各任务预登记幅度。
 
-以上结果只描述提交的数值证据。真实双录、代码及目标核命中核查、隐式降精度审查、真实 FP64 仲裁和独立验收仍由相应工作流负责。没有自动认定 N0–N5、签发认证或计算性能收益。
+以上结果只描述提交的数值证据。真实双录、代码及目标核命中核查、隐式降精度审查、真实 FP64 仲裁和独立验收仍由相应工作流负责。`compare.observed_impact` 仅在工作量改变或训练采样顺序、指定超参改变时给出 N5 或 N4 的局部证据，其余场景保留空等级和缺证原因。没有自动认定 N0–N3、签发认证或计算性能收益。
