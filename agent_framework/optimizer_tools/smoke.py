@@ -153,12 +153,14 @@ async def exercise(path, build, require_source=False):
         if read["data"]["content"].strip() != "VALUE = 2":
             raise AssertionError("Snapshot content mismatch")
         if build:
-            result = await sdk("env_build", request_id="build", revision_id=current)
-            verified = await raw.call("env_verify", request_id="verify", revision_id=current,
-                                      build_id=result["data"]["build_id"])
-            if verified["data"]["verified"] is not True:
-                raise AssertionError("Missing verified build")
-            print("Local runtime build and verification passed.")
+            for call in (sdk, raw.call):
+                for name, extra in (("env_build", {}), ("env_verify", {"build_id": "foreign"})):
+                    if status["data"]["capabilities"][name]["available"]:
+                        raise AssertionError("JSON must not authorize builds")
+                    result = await call(name, request_id=name, revision_id=current, **extra)
+                    if result.get("error", {}).get("code") != "unavailable":
+                        raise AssertionError("Expected host policy refusal")
+            print("JSON alone cannot authorize a build or verification.")
     async with wire(path) as restarted:
         if left != await restarted.call("source_apply", **request):
             raise AssertionError("Restart did not replay original receipt")
@@ -174,7 +176,7 @@ async def exercise(path, build, require_source=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--require-source", action="store_true")
-    parser.add_argument("--runtime", type=Path, help="Trusted local CPU fixture runtime JSON for demo/model.py")
+    parser.add_argument("--runtime", type=Path, help="Check that local JSON alone cannot grant runtime authority")
     args = parser.parse_args()
     with TemporaryDirectory() as directory:
         asyncio.run(exercise(fixture(Path(directory), args.runtime), bool(args.runtime), args.require_source))

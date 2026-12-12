@@ -17,7 +17,7 @@ py="$scratch/venv/bin/python"
 "$py" -c 'from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))'
 ```
 
-- [smoke.py](smoke.py) 用临时 Git 仓库、真实命令行服务、官方 Python `ClientSession` 和独立 JSON-RPC 进程客户端完成握手、清单与权限对照。源码模块缺席时会明确报告跳过编辑。合入后加 `--require-source` 强制实测编辑、重启重放与回滚。另可加 `--runtime /private/cpu-demo.json`，文件只含经批准、适用于 `demo/model.py` 的 CPU 构建配置。该样例把 `VALUE = 1` 改为 `VALUE = 2` 再还原，不能代替实际框架加载证明。
+- [smoke.py](smoke.py) 用临时 Git 仓库、真实命令行服务、官方 Python `ClientSession` 和独立 JSON-RPC 进程客户端完成握手、清单与权限对照。源码模块缺席时会明确报告跳过编辑。合入后加 `--require-source` 强制实测编辑、重启重放与回滚。可加 `--runtime /private/runtime.json` 验证两端均拒绝通过 JSON 获得构建权限。受信构建的正例见下文。
 - [双客户端测试](../../tests/test_optimizer_tools_stdio.py) 另起仅测试用的进程，向同一传输层注入替身，验证并发写一次、重复恢复、负向用例、取消、脱敏、分析、评判和经验流转。测试数据没有正式效力。生产 CLI 没有替身选项。未安装指定 SDK 时协议测试会跳过，验收需检查实际运行数。
 - [单元测试](../../tests/test_optimizer_tools.py) 直接验证注册、隔离、交错读写、构建与进程证据、崩溃重启等。上述客户端均未启动 Codex、Pi 或真实模型。
 
@@ -30,6 +30,42 @@ python -m agent_framework.optimizer_tools --config /srv/myinfra/private/attempt.
 由可信控制器准备 [attempt.json 样例](examples/attempt.json)，替换部署路径、仓库路径和完整 Git 提交。配置须为当前用户独有的普通文件（建议 0600），不可用链接。私有目录的父目录须已存在且受信。每次尝试独占一个绝对 `state_dir`（0700），与源码原仓库互不包含。服务仅维护 `tools/`，源码与构建分别使用 `revisions/`、`runtime/`。禁止把控制器、虚拟环境、服务配置、原仓库或状态目录放在优化方可改位置。不可在模型可写工作目录运行 Python 模块。
 
 可信配置绑定 `task_id`、`run_id`、`attempt_id`、`repos`、`runtime` 和 `workload_ids`，复用同一目录时必须一致。可选 `caller` 只写审计。除已绑定任务的 `task_status` 外，一切操作须列入 `allow_tools`。权限按启动时快照生效，收回授权应结束旧进程再重连。路径不可信、配置错误或归属冲突时仍能发现清单，所有调用拒绝并返回固定原因。模型不能传模块名、命令、设备、站点、构建证明、权限、身份或结论。
+
+### 受信 Python 宿主的本地构建授权
+
+默认 CLI 不持有执行权限。即使安装了源码和构建模块，JSON 的 `runtime` 也只参与配置一致性检查，不能指定审批、命令、工厂或模块。两端共用同一份 stdio 清单。部署方如已有独立审批，可让两端的会话配置指向同一个受信宿主启动器，使用原有 `serve`。启动器、审批依据与解释器都应在 Agent 权限之外。
+
+```python
+from agent_framework.optimizer_tools.__main__ import serve
+from agent_framework.optimizer_tools.host import RuntimeGrant
+from agent_framework.source_runtime import TrustedLocal
+
+
+async def serve_attempt(config_path, *, task_id, run_id, attempt_id, state_dir,
+                        reviewed_policy: TrustedLocal):
+    # 所有参数由受信宿主绑定，审批来自独立审查。
+    grant = RuntimeGrant(task_id=task_id, run_id=run_id, attempt_id=attempt_id,
+                         state_dir=state_dir, policy=reviewed_policy)
+    await serve(config_path, runtime_grant=grant)
+```
+
+使用已有 `make_server` 接线时传入 `Service(config_path, adapters=adapters, runtime_grant=grant)` 即可。服务仍从配置核对任务、运行、尝试、私有目录和工具白名单，使用真实 `resolve_revision`。仅接受运行模块导出的精确 `TrustedLocal` 类型。不要把匹配结果、Agent 提供的版本号或模型改动直接转成审批。控制器须独立审查完整源码、构建脚本与依赖，固定 `reviewed` 的跨仓提交组合及 `exported_trees` 的完整提交和树。虚拟环境不提供执行隔离。
+
+`task_status.data.capabilities.env_build` 与 `env_verify` 保留 `available` 和 `reason`，另有 `state`。以下仅 `authorized` 的 available 为 true。其余状态调用返回 `unavailable`。
+
+| state | 当前含义 |
+| --- | --- |
+| disabled | 本次尝试未允许该工具。 |
+| not_installed | 未安装运行模块或其依赖。 |
+| missing_policy | 模块和解析器就绪，宿主未传授权。 |
+| unsupported | 缺少受信解析器、source_status 权限或兼容的运行接口，或授权类型错误。 |
+| denied | 授权与本次尝试或私有目录不符，或已撤回。 |
+| unreviewed | 当前快照、提交组合、树或依赖策略未通过核对。 |
+| authorized | 宿主允许当前快照尝试构建和验证。env_verify 还需当前实际构建，构建结果以调用回执为准。 |
+
+`source_apply` 和 `source_rollback` 都会生成新提交。每次查询和调用重新检查当前版本。新提交须另行审查，恢复相同内容不会继承旧提交的权限。宿主可对持有的授权调用 `grant.revoke()` 停止后续使用，已启动的构建不能由此强杀。每个进程拥有独立授权，跨进程收回时须撤回各自授权或关闭所有旧服务，按新策略重连同一尝试。原配置的白名单不能由宿主授权放宽。重新构建和复验后再用新回执。旧构建的重放、状态恢复及测量入口均复核当前构建，检查失败不会自动重建。
+
+在同时包含 #43、#44 及 `tests/test_source_runtime.py` 的隔离副本执行 `python -B -m unittest discover -s tests -p 'test_optimizer_tools_host.py' -v`，确认 [双协议构建用例](../../tests/test_optimizer_tools_host.py) 实际通过。两种客户端只使用 MCP。宿主私下用已核验的 proof_id 和固定角色启动独立微型包进程，依次检查 1、7、1。进程接口不注册为工具。该用例不启动真实 Agent、框架、GPU 或外部裁判。
 
 ### 单次会话
 
@@ -51,7 +87,7 @@ python -m agent_framework.optimizer_tools --config /srv/myinfra/private/attempt.
 | 评判 | `compare_runs` 只接受本尝试原始基线和同负载、当前构建的最新计时证据。普通校验必须绑定该次计时。失败重测使旧结果失效。来自独立评判的 keep 更新最佳候选，revert 和 pending 不改最佳。均不代表终审。 |
 | 技能与内核 | `skills_list()` 返回内建卡片摘要，`skills_read(skill_id)` 返回 `data.content`。`kernel_util_analyze(request_id,evidence_id)` 限当前已验证构建的 profile 证据，不接收 trace 路径。 |
 
-同一写意图在本尝试内重用 `request_id`。服务先写申请再调用后端，重放返回原回执，换内容或工具返回 `conflict`。新意图用新 ID。同一尝试共享进程间读写锁，只读可并发，写操作独占。锁等待最多 30 秒。取消通知触发协作式 `cancelled()`，后端需主动检查。已发生的写入以最终记录为准，断线后查回执。硬退出遗留未决申请时 `interrupted` 阻止后续写，需控制器核对副作用，保留原记录并在新尝试恢复。服务不负责强杀作业组。
+同一写意图在本尝试内重用 `request_id`。服务先写申请再调用后端，重放返回仍有权读取的原回执，换内容或工具返回 `conflict`。新意图用新 ID。同一尝试共享进程间读写锁，只读可并发，写操作独占。锁等待最多 30 秒。取消通知触发协作式 `cancelled()`，后端需主动检查。已发生的写入以最终记录为准，断线后查回执。硬退出遗留未决申请时 `interrupted` 阻止后续写，需控制器核对副作用，保留原记录并在新尝试恢复。服务不负责强杀作业组。
 
 审计保留请求摘要、工具、时间、状态、错误码和可信调用方标签，不保存补丁或读取正文。可选监控进程调用 `journal.read_events(state_dir, after=0, limit=100)`，按 seq 续读。未启用时无需任何操作，服务不调用监控。
 
@@ -60,7 +96,7 @@ python -m agent_framework.optimizer_tools --config /srv/myinfra/private/attempt.
 仅由部署代码提供 `create_backend(context: dict)`，返回对象实现 `call(tool_name: str, arguments: dict) -> dict`，沿用上述信封。共用 context 含 task_id、run_id、attempt_id、state_dir 与同步 `cancelled()`。模块名在服务内部固定，缺依赖只影响相关能力。
 
 - `agent_framework.source_revisions` 额外接收 `repos`，例如 `{"torch":{"path":"/trusted/repo","commit":"完整提交"}}`。私有 `resolve_revision(revision_id)` 的本地检出路径只供构建后端使用。
-- `agent_framework.source_runtime` 接收 `resolve_revision` 和可信 `runtime` 字典。构建返回 build_id、revision_id，验证返回 verified=true 和 proof_id。引擎作业必须另外验证所有实际加载的源码与编译产物。
+- `agent_framework.source_runtime` 接收 `resolve_revision` 和宿主授权生成的 `runtime={"policy": reviewed_policy}`。构建返回 build_id、revision_id，验证返回 verified=true 和 proof_id。引擎作业必须另外验证所有实际加载的源码与编译产物。
 - `agent_framework.experience` 需要可信 `experience` 配置对象和授权，额外接收 `context["experience"]`、`context["allow_tools"]` 与 `context["resolve_evidence"](evidence_id)`。最后一项只在当前同步调用中返回获准读取的独立试验或复核记录副本，其他场合返回 None。控制器在可信配置内绑定环境与经验库。未配置时基础工具独立工作。
 
 ### 历史经验与候选

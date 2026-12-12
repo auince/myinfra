@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_framework.optimizer_tools.evaluation import Adapters
+from agent_framework.optimizer_tools.host import RuntimeGrant
 from agent_framework.optimizer_tools.journal import read_events
 from agent_framework.optimizer_tools.registry import TOOLS
 from agent_framework.optimizer_tools.service import Service
@@ -67,9 +68,23 @@ class Source:
         return ok(**self.snapshot())
 
 
+class FixturePolicy:
+    exported_trees = {letter * 40: "d" * 40 for letter in "abcdef"}
+
+    def check(self, commits):
+        if commits.get("demo") not in self.exported_trees:
+            raise ValueError
+
+
 class Runtime:
     def __init__(self, context):
         self.context = context
+        self.policy = context["runtime"]["policy"]
+
+    def inspect(self, revision, build):
+        if build != "b" + revision:
+            raise ValueError
+        return {"private": SECRET}
 
     def call(self, name, args):
         if name == "env_build":
@@ -137,10 +152,13 @@ def fixture_service(path, fixture, *, source_factory=Source, runtime_factory=Run
                  "agent_framework.source_runtime": runtime_factory, "agent_framework.experience": experience_factory}
 
     def module(name):
-        return SimpleNamespace(create_backend=factories[name])
+        return SimpleNamespace(create_backend=factories[name], TrustedLocal=FixturePolicy)
 
     with patch("agent_framework.optimizer_tools.service.import_module", module):
-        return Service(path, adapters=adapters or Adapters(fixture, fixture, fixture, fixture, fixture))
+        config = json.loads(Path(path).read_text())
+        binding = {key: config[key] for key in ("task_id", "run_id", "attempt_id", "state_dir")}
+        return Service(path, runtime_grant=RuntimeGrant(**binding, policy=FixturePolicy()),
+                       adapters=adapters or Adapters(fixture, fixture, fixture, fixture, fixture))
 
 
 class OptimizerToolsTest(unittest.TestCase):

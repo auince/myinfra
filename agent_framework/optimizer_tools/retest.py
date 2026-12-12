@@ -7,11 +7,10 @@ from agent_framework.schemas import canonical_digest
 
 
 def verified(service, db):
-    build = db.execute("SELECT * FROM build").fetchone()
-    if (not build or not build["proof"] or service.reason("source_status")
-            or build["snapshot"] != canonical_digest(service._snapshot())):
+    if service.reason("source_status"):
         return None
-    return build
+    build = service._current_build(db, service._snapshot())
+    return build if build and build["proof"] else None
 
 
 def inspect(service, db, evidence_id):

@@ -13,6 +13,7 @@ from agent_framework.schemas.contracts import canonical_digest
 
 from .config import load
 from .evaluation import Adapters, compare, measure
+from .host import REASONS, RuntimeAccess
 from .journal import AdmissionCancelled, Journal
 from .knowledge import PREFIX, Experience
 from .receipts import failure, project, success
@@ -28,9 +29,10 @@ def cancelled():
 
 
 class Service:
-    def __init__(self, path, *, adapters=None):
+    def __init__(self, path, *, adapters=None, runtime_grant=None):
         self.problem = "Untrusted or invalid local configuration."
         self.adapters = adapters or Adapters()
+        self.runtime = RuntimeAccess(runtime_grant)
         self.backends = {}
         self.missing = {}
         try:
@@ -54,13 +56,18 @@ class Service:
                           {**context, "repos": deepcopy(self.config["repos"])})
         else:
             self.missing["source"] = "Source access or trusted repositories not configured."
-        resolve = getattr(self.backends.get("source"), "resolve_revision", None)
-        if "runtime" in enabled and callable(resolve) and "source_status" in self.config["allow_tools"]:
-            self._install("runtime", "agent_framework.source_runtime",
-                          {**context, "runtime": deepcopy(self.config["runtime"]),
-                           "resolve_revision": resolve})
-        else:
-            self.missing["runtime"] = "Current source snapshot resolver not configured."
+        if "runtime" in enabled:
+            resolve = (getattr(self.backends.get("source"), "resolve_revision", None)
+                       if "source_status" in self.config["allow_tools"] else None)
+            try:
+                module = import_module("agent_framework.source_runtime")
+                backend = self.runtime.bind(module, context, resolve)
+                if backend:
+                    self.backends["runtime"] = backend
+            except ModuleNotFoundError:
+                self.runtime.state = "not_installed"
+            except Exception:
+                self.runtime.state = "unsupported"
         options = self.config.get("experience")
         if "experience" in enabled and isinstance(options, dict):
             self.experience = Experience(self)
@@ -94,6 +101,14 @@ class Service:
         if name != "task_status" and name not in self.config["allow_tools"]:
             return "Operation disabled by task policy."
         kind = TOOLS[name].backend
+        if kind == "runtime":
+            snapshot = {}
+            if self.runtime.state == "authorized":
+                try:
+                    snapshot = self._snapshot()
+                except Exception:
+                    pass
+            return self.runtime.capability(snapshot)["reason"]
         if name == "skills_read" and not self.reason("recipe_match"):
             return None
         if name in ("source_search", "source_diff") and self.reason("source_read"):
@@ -167,6 +182,8 @@ class Service:
                 if not row["result"]:
                     return record(failure("interrupted"))
                 receipt = json.loads(row["result"])
+                if not self._recoverable(db, row["tool"], receipt):
+                    return record(failure("unavailable"), key=key)
                 if receipt.get("data", {}).get("adoption_allowed") is True:
                     # An audit record cannot authorize use. Recheck the original intent.
                     return record(failure("unavailable"), key=key)
@@ -181,6 +198,8 @@ class Service:
                 if not row["result"]:
                     return record(failure("interrupted"), key=key)
                 receipt = json.loads(row["result"])
+                if not self._recoverable(db, name, receipt):
+                    return record(failure("unavailable"), key=key)
                 if name == "recipe_feedback" and receipt.get("data", {}).get("adoption_allowed") is True:
                     # The library revalidates grants and evidence on an idempotent replay.
                     try:
@@ -214,20 +233,53 @@ class Service:
         snapshot["repos"].sort(key=lambda r: r["repo_id"])
         return snapshot
 
+    def _current_build(self, db, snapshot):
+        build = db.execute("SELECT * FROM build").fetchone()
+        if (not build or build["snapshot"] != canonical_digest(snapshot)
+                or not self.runtime.capability(snapshot)["available"]):
+            return None
+        try:
+            # Verify the private registry, current policy lock, sources and installed files.
+            # Replaying a receipt must never re-run a missing build.
+            manifest = self.backends["runtime"].inspect(build["revision"], build["artifact"])
+            if not isinstance(manifest, dict) or self.runtime.revoked:
+                return None
+        except Exception:
+            return None
+        return build
+
+    def _recoverable(self, db, name, receipt):
+        if name not in ("env_build", "env_verify") or not receipt["ok"]:
+            return True
+        if self.reason(name):
+            return False
+        build = self._current_build(db, self._snapshot())
+        data = receipt["data"]
+        return bool(build and data["revision_id"] == build["revision"]
+                    and data["build_id"] == build["artifact"]
+                    and (name == "env_build" or data["proof_id"] == build["proof"]))
+
     def _status(self, db):
         capabilities = {}
-        for name in TOOLS:
-            reason = self.reason(name)
-            capabilities[name] = {"available": reason is None, "reason": reason}
         snapshot = {}
-        if capabilities["source_status"]["available"]:
+        if not self.reason("source_status"):
             try:
                 snapshot = self._snapshot()
             except Exception:
-                capabilities["source_status"] = {"available": False, "reason": "Snapshot unavailable."}
+                pass
+        runtime = self.runtime.capability(snapshot)
+        for name, spec in TOOLS.items():
+            if spec.backend == "runtime":
+                capabilities[name] = (runtime if name in self.config["allow_tools"] else
+                                      dict(state="disabled", available=False, reason=REASONS["disabled"]))
+            else:
+                reason = self.reason(name)
+                if name == "source_status" and not reason and not snapshot:
+                    reason = "Snapshot unavailable."
+                capabilities[name] = {"available": reason is None, "reason": reason}
         progress = self.journal.progress(db)
-        build = db.execute("SELECT * FROM build").fetchone()
-        if build and build["snapshot"] == canonical_digest(snapshot):
+        build = self._current_build(db, snapshot)
+        if build:
             progress.update(build_id=build["artifact"], verified=bool(build["proof"]))
         return success(**self.journal.identity, revision_id=snapshot.get("revision_id"),
                        repos=snapshot.get("repos", []), capabilities=capabilities, progress=progress)
@@ -277,6 +329,8 @@ class Service:
             return failure("stale_revision")
         if cancelled():
             return failure("cancelled")
+        if spec.backend == "runtime" and not self.runtime.capability(snapshot)["available"]:
+            return failure("unavailable")
         if name in ("source_apply", "source_rollback", "env_build"):
             with db:
                 # Bind the edit to the actual verified target, before retiring it.
@@ -296,9 +350,8 @@ class Service:
                     with db:
                         db.execute("UPDATE changed SET snapshot=?", (canonical_digest(result["data"]),))
             return result
-        build = db.execute("SELECT * FROM build").fetchone()
-        if name != "env_build" and (not build or build["snapshot"] != canonical_digest(snapshot)
-                                    or args.get("build_id", build["artifact"]) != build["artifact"]
+        build = self._current_build(db, snapshot)
+        if name != "env_build" and (not build or args.get("build_id", build["artifact"]) != build["artifact"]
                                     or (name != "env_verify" and not build["proof"])):
             return failure("unverified_build")
         if name == "env_verify":
@@ -321,6 +374,8 @@ class Service:
                     return failure("invalid_evidence")
             result = self._invoke(name, args)
         if result["ok"]:
+            if not self.runtime.capability(snapshot)["available"]:
+                return failure("unavailable")
             if self._snapshot() != snapshot:
                 return failure("stale_revision")
             result["data"]["snapshot"] = snapshot

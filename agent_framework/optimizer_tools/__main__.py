@@ -47,10 +47,10 @@ def make_server(service):
     return Server("myinfra", version="1", on_list_tools=list_tools, on_call_tool=call_tool)
 
 
-async def serve(config):
+async def serve(config, *, runtime_grant=None, adapters=None):
     # Protect protocol stdout even during optional backend imports.
     async with stdio_server() as streams:
-        server = make_server(Service(config))
+        server = make_server(Service(config, runtime_grant=runtime_grant, adapters=adapters))
         await server.run(*streams, server.create_initialization_options())
 
 
