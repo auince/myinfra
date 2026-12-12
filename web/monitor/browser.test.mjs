@@ -80,6 +80,53 @@ async function noOverflow(label) {
   await page.setViewportSize({ width: 1440, height: 900 });
 }
 
+async function checkTimeCellSpacing(table, label) {
+  for (const width of [375, 320, 414, 480, 640, 641, 768, 960, 961, 1024]) {
+    await page.setViewportSize({ width, height: 900 });
+    const measurements = await table.locator(':scope > tbody > tr:not(.expand-row)').evaluateAll((rows) => {
+      function textRects(element) {
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        const range = document.createRange();
+        const rectangles = [];
+        while (walker.nextNode()) {
+          const text = walker.currentNode;
+          if (!text.data.trim() || !text.parentElement.checkVisibility()) continue;
+          range.selectNodeContents(text);
+          rectangles.push(...Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0));
+        }
+        return rectangles;
+      }
+
+      return rows.flatMap((row, index) => [...row.querySelectorAll(':scope > .time-cell time')].map((time) => {
+        const cell = time.closest('.time-cell');
+        const bounds = cell.getBoundingClientRect();
+        const parts = textRects(time);
+        const neighbors = [...row.cells].filter((other) => other !== cell).flatMap(textRects);
+        const gaps = parts.flatMap((part) => neighbors
+          .filter((neighbor) => part.top < neighbor.bottom && neighbor.top < part.bottom)
+          .map((neighbor) => Math.max(neighbor.left - part.right, part.left - neighbor.right)));
+        return {
+          row: index + 1,
+          field: cell.querySelector('.cell-label').textContent,
+          shown: time.innerText.replace(/\s+/g, ' '),
+          expected: time.dateTime.slice(5, 19).replace('T', ' '),
+          visible: parts.length > 0 && parts.every((part) =>
+            part.left >= Math.max(0, bounds.left) - 0.5 && part.right <= Math.min(innerWidth, bounds.right) + 0.5),
+          gap: gaps.length ? Math.min(...gaps) : null,
+        };
+      }));
+    });
+    assert.ok(measurements.length >= 2, `${label} ${width}px has timestamps to measure`);
+    for (const { row, field, shown, expected, visible: withinCell, gap } of measurements) {
+      const at = `${label} ${width}px row ${row} ${field}`;
+      assert.equal(shown, expected, `${at} keeps both the date and seconds`);
+      assert.ok(withinCell, `${at} text exceeds its cell`);
+      assert.ok(gap === null || gap >= 8, `${at} leaves only ${gap}px from adjacent text`);
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+}
+
 try {
   await goto();
   await visible(task('视觉吞吐试验'));
@@ -89,6 +136,7 @@ try {
   assert.doesNotMatch(await page.locator('body').innerText(), /PRIVATE_FIELD_SENTINEL/);
   await shot('01-dashboard-same-origin-simulated.png');
   await noOverflow('group home');
+  await checkTimeCellSpacing(page.locator('.group-table'), 'group home');
   const tasks = await page.locator('table.group-table').ariaSnapshot();
   assert.match(tasks, /columnheader "任务与轮数"/);
   assert.match(tasks, /button "视觉吞吐试验"/);
@@ -105,6 +153,7 @@ try {
   await page.keyboard.press('Enter');
   const rounds = page.locator('#task-rounds');
   await visible(run('R4', rounds));
+  await checkTimeCellSpacing(rounds.locator('.round-table'), 'expanded rounds');
   assert.equal(await task('视觉吞吐试验').getAttribute('aria-expanded'), 'true');
   assert.match(await rounds.innerText(), /含未匹配轮次/);
   assert.match(requests.find((url) => url.endsWith('task_id=vision-fixture')), /q=&type=&status=&freshness=/);
@@ -139,6 +188,8 @@ try {
   await page.locator('th[aria-sort="ascending"]').waitFor();
   await goto('?view=runs');
   await visible(run('R7'));
+  await checkTimeCellSpacing(page.locator('.run-table'), 'ungrouped runs');
+  check('date and seconds are complete, contained, and at least 8px from same-line neighboring text in all three tables at 10 widths');
   assert.equal(await page.locator('.task-toggle').count(), 0);
   assert.ok(requests.some((url) => url === '/api/v1/runs?q=&type=&status=&freshness=&sort=-updated_at&cursor=&limit=50'));
   check('grouped, filtered representative, all rounds, keyboard, sort, both cursors, deep links, return focus, legacy GET');
@@ -177,11 +228,19 @@ try {
   await visible(page.locator('#point-loss-train-0'));
   await page.locator('#point-loss-train-0').focus();
   await page.keyboard.press('Home');
-  await text(page.locator('.chart').first().locator('.point-reading'), '0.62 1');
+  for (const [title, value] of [['训练损失（无量纲）', '0.62'], ['评估损失（无量纲）', '0.71'], ['学习率（无量纲）', '0.000012']]) {
+    const chart = page.locator('.chart').filter({ has: page.getByRole('heading', { name: title, exact: true }) });
+    assert.equal(await chart.locator('.reading-value').innerText(), value);
+  }
   await page.keyboard.press('ArrowRight');
   await text(page.locator('.chart').first().locator('.point-reading'), '未采集');
   await page.locator('#point-throughput-0').selectOption('11');
-  await text(page.locator('.chart').last().locator('.point-reading'), '0 samples/s');
+  assert.equal(await page.locator('.chart').last().locator('.reading-value').innerText(), '0 samples/s');
+  const rawEvents = page.locator('#raw-events');
+  await rawEvents.locator('summary').click();
+  const rawLoss = rawEvents.getByRole('row').filter({ has: page.getByRole('rowheader', { name: '2', exact: true }) });
+  assert.equal(await rawLoss.getByRole('cell').nth(7).innerText(), '1');
+  await rawEvents.locator('summary').click();
   await page.locator('#point-loss-train-0').selectOption('2');
   await shot('03-training-demo.png', true);
   await noOverflow('training detail');
@@ -196,7 +255,7 @@ try {
   assert.equal(await page.locator('#raw-events summary').innerText(), '原始事件（4）');
   await page.locator('#attempt-select').selectOption('A2');
   await text(page.locator('#event-status'), '正在订阅增量事件');
-  check('training raw samples by keyboard, null, zero, no-step raw event, resumed curve, historical failure and attempt selection');
+  check('dimensionless chart titles and values, original unit in raw events, dimensional throughput, keyboard selection, missing and resumed samples');
 
   oldEvents = true;
   await goto('?run=R7');
@@ -312,7 +371,7 @@ try {
   await text(mobile.locator('#event-status'), '正在订阅增量事件');
   const mobileChart = mobile.locator('.chart').first();
   await mobileChart.locator('.trace-point').last().tap();
-  await text(mobileChart.locator('.point-reading'), '0.43 1');
+  assert.equal(await mobileChart.locator('.reading-value').innerText(), '0.43');
   const touchHeight = await mobile.locator('#attempt-select').evaluate((node) => node.getBoundingClientRect().height);
   assert.ok(touchHeight >= 48);
   if (output) await mobile.screenshot({ path: join(output, '04-narrow-training-demo.png'), fullPage: true });

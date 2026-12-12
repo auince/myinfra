@@ -73,7 +73,8 @@ function badge(value, dictionary, tones) {
 
 export function time(value, compact = false) {
   return value === null ? '—' : el('time', { datetime: value, title: value },
-    compact ? value.slice(5, 19).replace('T', ' ') : value);
+    compact ? [el('span', { class: 'time-part' }, value.slice(5, 10)), ' ',
+      el('span', { class: 'time-part' }, value.slice(11, 19))] : value);
 }
 
 function progressValue(progress) {

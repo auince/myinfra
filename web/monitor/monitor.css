@@ -155,6 +155,7 @@ summary { cursor: pointer; }
 .records .number-cell, .records .gpu-cell { text-align: end; font-variant-numeric: tabular-nums; }
 .records .time-cell { white-space: nowrap; }
 .records .time-cell time { font-size: var(--text-sm); }
+.time-part { display: inline-block; white-space: nowrap; }
 .records .id-cell { width: 13%; }
 .records .model-cell { width: 15%; }
 .records .task-cell { width: 14%; }
@@ -280,6 +281,10 @@ summary { cursor: pointer; }
   .narrow-sort { display: inline-flex; align-items: center; min-height: 44px; white-space: nowrap; }
   .records tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: var(--space-sm); padding: var(--space-sm); border-block-start: 1px solid var(--color-rule); }
+  .records.run-table > tbody > tr { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .run-table > tbody > tr > :is(th, td) { grid-column: span 2; }
+  .run-table > tbody > tr > .time-cell { grid-column: 1 / span 3; white-space: normal; }
+  .run-table > tbody > tr > .time-cell + .time-cell { grid-column: 4 / -1; }
   .records tbody th, .records tbody td, .records .number-cell, .records .gpu-cell {
     display: block; padding: 0; border: 0; text-align: start; white-space: normal;
   }
@@ -305,9 +310,7 @@ summary { cursor: pointer; }
   .page-heading { gap: var(--space-sm); }
   .detail-header .page-heading { flex-direction: column; align-items: flex-start; }
   .records tbody tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .records.run-table tbody tr { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .run-table .model-cell { grid-column: 1 / -1; }
-  .run-table .time-cell { grid-column: span 1; }
   .section-meta { flex-wrap: wrap; gap: 0 var(--space-xs); justify-content: flex-end; }
   .meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   input, select { font-size: var(--text-base); }

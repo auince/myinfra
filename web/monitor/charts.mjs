@@ -188,7 +188,8 @@ export function training(run, events, ended, selections, disposers) {
             ? `第 ${marker.step} 步续训${marker.resumedFrom ? `，来自 ${marker.resumedFrom}` : ''}`
             : `第 ${marker.step} 步采集缺口`))) : null),
     el('div', { class: 'charts' }, charts.map((chart) => {
-      const title = `${chart.title}${chart.unit ? `（${chart.unit}）` : ''}`;
+      const axisUnit = chart.unit === '1' ? '无量纲' : chart.unit;
+      const title = `${chart.title}${axisUnit ? `（${axisUnit}）` : ''}`;
       const caption = el('div', { class: 'chart-heading' }, el('h3', {}, title),
         el('span', { class: 'muted' }, [chart.stat ? statName(chart.stat) : null, chart.scope].filter(Boolean).join(' / ')));
       if (!chart.rows.length) return el('section', { class: 'chart' }, caption,
@@ -203,8 +204,9 @@ export function training(run, events, ended, selections, disposers) {
         selected = chart.rows.find((row) => row.seq === seq) ?? selected;
         selections.set(chart.key, selected.seq);
         control.value = selected.seq;
+        const unit = selected.unit === '1' ? '' : ` ${selected.unit ?? '（单位未提供）'}`;
         reading.replaceChildren(
-          el('strong', { class: 'reading-value' }, selected.value === null ? '未采集' : `${selected.value} ${selected.unit ?? '（单位未提供）'}`),
+          el('strong', { class: 'reading-value' }, selected.value === null ? '未采集' : `${selected.value}${unit}`),
           el('span', { class: 'muted' }, [phaseName(selected.phase), `尝试 ${run.attemptId}`].join(' / ')),
           time(selected.timestamp), ...(selected.reason ? [el('span', {}, selected.reason)] : []),
         );
