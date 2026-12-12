@@ -18,8 +18,9 @@ CLI 只检查组合目录，未启用传输或执行。顶层 `ok=false` 和 `er
 | `grant-count` | `91a2ed33dc001dce8931d1dfabd1b3b21aa072b4` | `43083a9da5613f6d097fda298c9da35b917eb251` | `549e298d224aee63f23b0eb4c0b7d97a24c0fe70` |
 | `grant-select` | 同上 | 同上 | `36f44e828ee669437bc906fd5aa09020d5522583` |
 | `profile-search` | `91a2ed33dc001dce8931d1dfabd1b3b21aa072b4` | `e692e967067c8bac3e9e65853064983779482ecb` | `549e298d224aee63f23b0eb4c0b7d97a24c0fe70` |
+| `edit-rollback` | 同 profile-search | 同 profile-search | 同 profile-search |
 
-在选定的组合根执行。第二组将环境值替换为 `grant-select`，并放入对应的 `tests/test_experience_selection.py`。分析到搜索选择 `profile-search`，从计数组只变更服务及其专测。三组还需下文列出的原作者测试样例。使用同一进程环境选择预检和测试，单次预检也可指定 `--profile`。禁用真实执行的退出码仍为 2，须另外确认每项 files 都是 match。缺少模块导致的跳过不能计为联调通过。
+在选定的组合根执行。第二组将环境值替换为 `grant-select`，并放入对应的 `tests/test_experience_selection.py`。分析到搜索选择 `profile-search`，从计数组只变更服务及其专测。四组还需下文列出的原作者测试样例。使用同一进程环境选择预检和测试，单次预检也可指定 `--profile`。禁用真实执行的退出码仍为 2，须另外确认每项 files 都是 match。缺少模块导致的跳过不能计为联调通过。
 
 ```sh
 export MYINFRA_AGENT_TOOLS_PROFILE=grant-count
@@ -34,12 +35,16 @@ python3.11 -B -m tests.test_integration_agent_tools_host
 
 ### 新版受信宿主和方法索引
 
-三组另需 #34 的 `tests/test_optimizer_tools_host.py` 与 #44 的 `tests/test_source_runtime.py`，须从固定对象核对测试文件来源。宿主专测只用这两份文件中的微型包、预审启动器和进程入口。API 的 Tools 和读取 Codex 配置的协议探针分别启动同一定义的 stdio 服务。先发端交替，另一端重放同一请求号。逐项比较工具清单、状态、回执和错误。每批关闭两个服务，避免把一个进程内的撤权当成跨进程操作。重连须由宿主重新授予权限。
+四组另需 #34 的 `tests/test_optimizer_tools_host.py` 与 #44 的 `tests/test_source_runtime.py`，须从固定对象核对测试文件来源。宿主专测只用这两份文件中的微型包、预审启动器和进程入口。API 的 Tools 和读取 Codex 配置的协议探针分别启动同一定义的 stdio 服务。先发端交替，另一端重放同一请求号。逐项比较工具清单、状态、回执和错误。每批关闭两个服务，避免把一个进程内的撤权当成跨进程操作。重连须由宿主重新授予权限。
 
 - `Service` 与 `serve(..., runtime_grant=...)` 只接受宿主持有的 `RuntimeGrant`。普通配置和自报 JSON 均为 missing_policy。错尝试为 denied。改动或恢复产生新提交，原授权为 unreviewed，即使恢复后文件树与初版相同。宿主核对原始 Git 对象、父提交和预先确定的树后才换发许可。
 - 三步真实构建输出为 1 → 7 → 1。每步核对独立活进程、任务身份、版本、构建和 proof_id，关闭后不能再次取证。报告只留进程记录的摘要。每个授权单独撤回，撤权或无授权重连均不得借用旧构建、验证或 request_status 回执。撤权不负责终止已启动的作业。
 - 新版 `test_scoped_methods_over_stdio` 在核对两路协议后，通过控制器的 `refreshMethods` 和 `readSkill` 查询授权索引和唯一许可的详情。切换到无授权任务只尝试列举，不读旧内容。内置方法不会成为项目经验候选。
 - 完整搜索的离线观察单列。API 作者的测量样例配合服务作者的测试源码与运行层，脚本模型只选一条授权摘要，核对后续调用号与正文摘要、撤权过滤和断点恢复。该观察依赖作者单独提供的样例，不包含在仓库专测中。受信宿主专测不注入测量，不据此推断真实优化、设备性能或终审。
+
+### 错误候选的独立组合
+
+设置 `MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback`，沿用 #41 的 `5297571bd4146066ad0000355a9c0115aded82e8` 按 `profile-search` 导出的全部业务模块与专测。仅在独立副本叠加本分支的接线和同名前缀测试。两组核对相同的 12 项文件指纹并复用下述分析专测。场景名只选择演练，不能改变宿主授权或正式测量条件。
 
 ### 分析到搜索的可移植专测
 

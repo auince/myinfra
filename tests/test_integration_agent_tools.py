@@ -33,7 +33,9 @@ def call(name, result, **args):
 
 class PreflightTests(unittest.TestCase):
     def test_only_explicit_complete_profile_changes_the_pins(self):
-        legacy, count, select, search = [preflight(profile=p)["modules"] for p in agent_tools.PROFILES]
+        legacy, count, select, search, rollback = [preflight(profile=p)["modules"] for p in agent_tools.PROFILES]
+        self.assertEqual(rollback, search)
+        self.assertEqual(preflight(profile="edit-rollback")["profile"], "edit-rollback")
         self.assertEqual({k for k in legacy if legacy[k]["pin"] != count[k]["pin"]},
                          {"mcp_service", "api_agent"})
         self.assertEqual({k for k in count if count[k]["pin"] != select[k]["pin"]}, {"experience"})

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 import unittest
 
-from agent_framework.integration.agent_tools import Capture, PROFILE_ENV, preflight, profile_name
+from agent_framework.integration.agent_tools import Capture, PROFILE_ENV, SEARCH_PROFILES, preflight, profile_name
 from agent_framework.integration.agent_tools.observations import unavailable
 from tests.test_integration_agent_tools_source import check_public, git, patch, seed
 
@@ -131,7 +131,7 @@ def injected_service(path, config, trees, candidate=None, *, kernel=None, rehear
                 or not raw.startswith(f"tree {trees[1]}\nparent {initial}\n".encode())):
             raise ValueError("Unreviewed candidate")
         approved[candidate] = trees[1]
-    if rehearsal and PROFILE != "profile-search":
+    if rehearsal and PROFILE not in SEARCH_PROFILES:
         raise ValueError("Unexpected profile")
     policy = source_runtime.TrustedLocal(
         projects={"micro": source_runtime.Project("micro", "1.0", native=("micro._value",))},

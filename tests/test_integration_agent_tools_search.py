@@ -12,6 +12,7 @@ from time import monotonic, perf_counter_ns
 import unittest
 from unittest.mock import Mock
 
+from agent_framework.integration.agent_tools import SEARCH_PROFILES
 from agent_framework.schemas import canonical_digest
 from tests.test_integration_agent_tools_knowledge import native_probe
 from tests.test_integration_agent_tools_mcp import (
@@ -20,7 +21,7 @@ from tests.test_integration_agent_tools_mcp import (
 from tests.test_integration_agent_tools_source import files
 
 
-READY = PROFILE == "profile-search" and SDK and all(item["files"] == "match" for item in MODULES.values())
+READY = PROFILE in SEARCH_PROFILES and SDK and all(item["files"] == "match" for item in MODULES.values())
 CARD = "tiered-profiling"
 # The same reviewed step-zero Python and C files as the five-step exercise.
 TREE = "8182d880f5a5ab6b9ed85c6cff6bf21db9049862"
