@@ -4,6 +4,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Protocol
 
+from agent_framework.schemas.contracts import canonical_digest
+
 from .receipts import failure, project
 from .registry import TOOLS
 
@@ -16,7 +18,7 @@ class Inspector(Protocol):
     """Independent trusted reader of job isolation, process and judge records."""
 
     def authorize(self, expected: dict) -> bool: ...
-    def inspect(self, evidence_id: str) -> dict: ...
+    def inspect(self, evidence_id: str) -> dict | None: ...
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,32 @@ def latest(db, workload, tool, build, *, timing=None):
          timing, "normal" if timing else None),
     ).fetchone()
     return row[0] if row else None
+
+
+def _attested(record, evidence_id, expected):
+    return (isinstance(record, dict) and record.get("evidence_id") == evidence_id
+            and record.get("process_verified") is True and record.get("registered") is True
+            and record.get("final") is False
+            and all(k in record and record[k] == v for k, v in expected.items()))
+
+
+def live_profile(db, inspector, identity, snapshot, build, evidence_id):
+    """Recheck an existing registration without executing or authorizing a new job."""
+    row = db.execute(
+        """SELECT e.request_key, e.workload, p.baseline FROM evidence e
+           JOIN profile_links p ON p.request_key=e.request_key AND p.evidence_id=e.id
+           WHERE e.id=? AND e.tool='profile_run' AND e.active=1
+           AND e.revision=? AND e.artifact=? AND e.proof=? AND e.generation=?""",
+        (evidence_id, build["revision"], build["artifact"], build["proof"], build["generation"]),
+    ).fetchone()
+    if not row:
+        return False
+    record = inspector.inspect(evidence_id)
+    expected = {**identity, **snapshot, "build_id": build["artifact"], "proof_id": build["proof"],
+                "workload_id": row["workload"], "operation": TOOLS["profile_run"].operation,
+                "baseline_id": row["baseline"], "timing_id": None, "final": False}
+    return (_attested(record, evidence_id, expected)
+            and canonical_digest({"request_id": record.get("request_id")}) == row["request_key"])
 
 
 def measure(db, adapters, identity, snapshot, build, name, args, repos, cancelled):
@@ -73,10 +101,7 @@ def measure(db, adapters, identity, snapshot, build, name, args, repos, cancelle
     # Only a trusted reader can attest an actual job's loaded files and process
     # tree. env_verify, client parameters and tool output cannot supply this.
     record = adapters.inspector.inspect(evidence_id)
-    if (not isinstance(record, dict) or record.get("evidence_id") != evidence_id
-            or record.get("process_verified") is not True
-            or record.get("registered") is not True or record.get("final") is not False
-            or any(k not in record or record[k] != v for k, v in expected.items())):
+    if not _attested(record, evidence_id, expected):
         return failure("invalid_evidence")
     result["data"].update(snapshot=snapshot, revision_id=args["revision_id"], proof_id=build["proof"],
                           build_id=args["build_id"], workload_id=workload,

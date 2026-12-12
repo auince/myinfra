@@ -417,6 +417,71 @@ class OptimizerToolsTest(unittest.TestCase):
         self.build("r1")
         self.call("bench_run", "invalid_evidence", **self.run)
 
+    def test_profile_missing_record_and_backend_fault_are_distinct_and_durable(self):
+        self.build()
+        with patch.object(self.fixture, "inspect", return_value=None):
+            self.call("profile_run", "invalid_evidence", request_id="missing", **self.run)
+        with patch.object(self.fixture, "inspect", side_effect=FileNotFoundError(SECRET)):
+            self.call("profile_run", "backend_error", request_id="fault", **self.run)
+        for key, code in (("missing", "invalid_evidence"), ("fault", "backend_error")):
+            self.call("profile_run", code, request_id=key, **self.run)
+            receipt = self.call("request_status", request_id=key)["receipt"]
+            self.assertEqual(receipt["error"]["code"], code)
+            self.call("kernel_util_analyze", "invalid_evidence", evidence_id="ev-" + key)
+        self.assertEqual(self.fixture.calls, ["profile_run", "profile_run"])
+
+    def test_profile_requires_visible_metrics_before_registration(self):
+        self.build()
+        for i, summary in enumerate(({}, {"private": SECRET}, {"synthetic": True})):
+            eid = f"empty-{i}"
+            with patch.object(self.fixture, "call", return_value=ok(evidence_id=eid, summary=summary)):
+                self.call("profile_run", "invalid_evidence", **self.run)
+            self.call("kernel_util_analyze", "invalid_evidence", evidence_id=eid)
+        profile = self.call("profile_run", **self.run)
+        with patch.object(self.fixture, "call", return_value=ok(summary={})):
+            self.call("kernel_util_analyze", "invalid_evidence", evidence_id=profile["evidence_id"])
+
+    def test_profile_replay_and_analysis_require_current_attestation(self):
+        self.build()
+        self.call("bench_run", request_id="base", **self.run)
+        args = dict(request_id="profile", **self.run)
+        profile = self.call("profile_run", **args)
+        analyze = dict(request_id="kernel", evidence_id=profile["evidence_id"])
+        kernel = self.call("kernel_util_analyze", **analyze)
+        self.s = fixture_service(self.path, self.fixture)
+        self.assertEqual(self.call("profile_run", **args), profile)
+        self.assertEqual(self.call("request_status", request_id="kernel")["receipt"]["data"], kernel)
+        # The independent reader must withhold absent, expired or damaged records.
+        live = self.fixture.inspect(profile["evidence_id"])
+        for stale in (None, {}, *(dict(live, **{k: "other"}) for k in
+                                  ("attempt_id", "request_id", "revision_id", "build_id", "proof_id",
+                                   "baseline_id", "workload_id", "repos", "operation"))):
+            with patch.object(self.fixture, "inspect", return_value=stale):
+                self.call("profile_run", "invalid_evidence", **args)
+                self.call("kernel_util_analyze", "invalid_evidence", **analyze)
+                self.call("kernel_util_analyze", "invalid_evidence", evidence_id=profile["evidence_id"])
+                for key in ("profile", "kernel"):
+                    self.call("request_status", "invalid_evidence", request_id=key)
+        self.assertEqual(self.fixture.calls.count("profile_run"), 1)
+        self.assertEqual(self.fixture.calls.count("kernel_util_analyze"), 1)
+        self.assertEqual(self.call("profile_run", **args), profile)
+        self.call("env_verify", revision_id="r0", build_id="br0")
+        self.call("profile_run", "invalid_evidence", **args)
+        self.call("request_status", "invalid_evidence", request_id="kernel")
+
+    def test_damaged_profile_receipt_or_missing_link_is_not_replayed(self):
+        self.build()
+        args = dict(request_id="profile", **self.run)
+        profile = self.call("profile_run", **args)
+        self.call("kernel_util_analyze", request_id="kernel", evidence_id=profile["evidence_id"])
+        with self.s.journal.session() as db, db:
+            altered = ok(**dict(profile, summary={"count": 99}))
+            db.execute("UPDATE requests SET result=? WHERE tool='profile_run'", (json.dumps(altered),))
+            db.execute("DELETE FROM profile_links WHERE request_key IN "
+                       "(SELECT key FROM requests WHERE tool='kernel_util_analyze')")
+        self.call("profile_run", "invalid_evidence", **args)
+        self.call("request_status", "invalid_evidence", request_id="kernel")
+
     def test_failed_recheck_cannot_reuse_old_success(self):
         self.build()
         self.call("bench_run", request_id="base", **self.run)

@@ -14,6 +14,10 @@ from agent_framework.store import timestamp
 from .config import IDENTITY, private_directory
 
 
+def _profile_digest(key, evidence_id, baseline, receipt):
+    return canonical_digest({"key": key, "evidence_id": evidence_id, "baseline": baseline, "receipt": receipt})
+
+
 @contextmanager
 def shared(path):
     with path.open("rb") as handle:
@@ -77,6 +81,8 @@ class Journal:
             CREATE TABLE IF NOT EXISTS evidence (
                 id TEXT PRIMARY KEY, tool TEXT, workload TEXT, revision TEXT,
                 artifact TEXT, proof TEXT, mode TEXT, timing TEXT, generation TEXT, request_key TEXT, active INTEGER);
+            CREATE TABLE IF NOT EXISTS profile_links (
+                request_key TEXT PRIMARY KEY, evidence_id TEXT, baseline TEXT, receipt_digest TEXT);
             CREATE TABLE IF NOT EXISTS changed (target_generation TEXT PRIMARY KEY, snapshot TEXT);
             CREATE TABLE IF NOT EXISTS reference (
                 workload TEXT PRIMARY KEY, original TEXT, best TEXT);
@@ -130,9 +136,27 @@ class Journal:
                     if name == "bench_run":
                         db.execute("INSERT OR IGNORE INTO reference VALUES (?, ?, NULL)",
                                    (args["workload_id"], data["evidence_id"]))
+                if name in ("profile_run", "kernel_util_analyze"):
+                    # The kernel receipt does not expose its input. Keep the private
+                    # link so both kinds of replay can check the original profile.
+                    if name == "profile_run":
+                        reference = db.execute("SELECT original FROM reference WHERE workload=?",
+                                               (args["workload_id"],)).fetchone()
+                        eid, baseline = data["evidence_id"], reference[0] if reference else None
+                    else:
+                        eid, baseline = args["evidence_id"], None
+                    db.execute("INSERT INTO profile_links VALUES (?, ?, ?, ?)",
+                               (key, eid, baseline, _profile_digest(key, eid, baseline, result)))
             if key:
                 db.execute("UPDATE requests SET result=? WHERE key=?", (json.dumps(result), key))
             self.event(db, name, "finished", key, result)
+
+    @staticmethod
+    def linked_profile(db, key, receipt):
+        row = db.execute("SELECT * FROM profile_links WHERE request_key=?", (key,)).fetchone()
+        if row and row["receipt_digest"] == _profile_digest(key, row["evidence_id"], row["baseline"], receipt):
+            return row["evidence_id"]
+        return None
 
     @staticmethod
     def progress(db):

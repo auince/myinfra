@@ -129,6 +129,19 @@ async def serve_attempt(config_path, *, task_id, run_id, attempt_id, state_dir,
 3. `judge.call("compare_runs", args)` 由外部独立判定方核对证据、规则和质量。结果除 decision 和简短 reason 代码外须确认 baseline_id、candidate_id、check_id、previous_best_id（首次为 null）。服务只做一致性检查。没有任何调用能设置或触发终审。
 4. `skills.call` 使用 `skills_list` 的 `data.skills=[{skill_id,summary}]` 和 `skills_read` 的 `data.content`。内建 ID 不使用保留的 `recipe:` 前缀。`kernel.call` 接收已登记的证据 ID，返回有限数字摘要。未接入的 trace 解析、内核计算及数值算法由各自模块实现。
 
+#### 分析记录和失败分类
+
+受信宿主将测量器、独立记录读取器和可选的内核分析器分别传入
+`Adapters(measurement=runner, inspector=reader, kernel=KernelBackend(resolve_profile), judge=judge)`。
+`profile_run` 由 runner 采集、登记实际进程和分析输入。只安装 #29 的 `KernelBackend` 不能生成这些记录。
+宿主的 `resolve_profile(evidence_id)` 仅为当前授权下可核验的轨迹提供私有解析参数。登记成功后才可调用
+`kernel_util_analyze(request_id, evidence_id)`。服务不接收轨迹路径。
+
+- 未接入测量器、缺少授权或当前操作不支持时返回 `unavailable`。缺独立记录、过期、撤销、完整性检查失败时，读取器应返回 `None`，服务报 `invalid_evidence`。读取器须从受信存储核实期限和内容，不能仅相信回执中的标记。
+- 未处理的读取异常或后端故障仍报 `backend_error`。原失败保留在请求日志中。复测样例 `LocalInspector` 只写计时和校验记录，不能用来跑完整分析。
+- 分析摘要至少要有一项可公开的有限数值。空摘要、只有布尔标记或脱敏后无数值均报 `invalid_evidence`。#31 只读取约定指标。若使用 #29 的有效诊断，宿主可将 `total_calls` 映射到 `count`，将 `total_kernel_us / 1000` 映射到 `duration_ms`（内核累计时长，可能重叠）。缺测时不得补零。合成轨迹仅供离线演练，不能登记为正式测量。
+- 重放成功的分析请求、通过 `request_status` 恢复或请求内核分析时，服务复查构建代次和独立记录，不重跑负载。两端的读取器必须能查到同一份受信记录。旧版缺少分析绑定的成功回执不可恢复，需要重新核验后用新请求 ID 采集。
+
 ## 对照与证据边界
 
 | 参考行为 | 已实现 | 待适配或阻断 |

@@ -43,9 +43,23 @@ def serve_fixture():
                     return {"ok": False, "error": {"code": "cancelled", "message": SECRET}}
             return super().call(name, args)
 
+    class SharedProfiles(Fixture):
+        """A synthetic registry shared only by this test's two stdio processes."""
+
+        def call(self, name, args):
+            result = super().call(name, args)
+            if name in ("profile_run", "bench_run", "check_run"):
+                eid = result["data"]["evidence_id"]
+                Path(sys.argv[1]).with_name(eid).write_text(json.dumps(super().inspect(eid)))
+            return result
+
+        def inspect(self, evidence_id):
+            path = Path(sys.argv[1]).with_name(evidence_id)
+            return json.loads(path.read_text()) if path.is_file() else None
+
     async def serve():
         async with stdio_server() as streams:
-            server = make_server(fixture_service(sys.argv[1], Fixture(), source_factory=CancellableSource))
+            server = make_server(fixture_service(sys.argv[1], SharedProfiles(), source_factory=CancellableSource))
             await server.run(*streams, server.create_initialization_options())
 
     anyio.run(serve)
@@ -146,6 +160,11 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
             await both("kernel_util_analyze", request_id="kernel", evidence_id=profile["evidence_id"])
             await both("kernel_util_analyze", "invalid_evidence", request_id="fake",
                        evidence_id=base["evidence_id"])
+            (self.root / profile["evidence_id"]).unlink()
+            await both("profile_run", "invalid_evidence", request_id="profile", **self.run)
+            await both("request_status", "invalid_evidence", request_id="kernel")
+            await both("kernel_util_analyze", "invalid_evidence", request_id="another",
+                       evidence_id=profile["evidence_id"])
             edited = await both("source_apply", **self.edit)
             self.assertEqual(edited["revision_id"], "r1")
             await both("source_apply", "conflict", **{**self.edit, "patch": PATCH + "+changed"})

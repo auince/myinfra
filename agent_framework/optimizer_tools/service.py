@@ -12,7 +12,7 @@ from threading import Event
 from agent_framework.schemas.contracts import canonical_digest
 
 from .config import load
-from .evaluation import Adapters, compare, measure
+from .evaluation import Adapters, compare, live_profile, measure
 from .host import REASONS, RuntimeAccess
 from .journal import AdmissionCancelled, Journal
 from .knowledge import PREFIX, Experience
@@ -182,8 +182,8 @@ class Service:
                 if not row["result"]:
                     return record(failure("interrupted"))
                 receipt = json.loads(row["result"])
-                if not self._recoverable(db, row["tool"], receipt):
-                    return record(failure("unavailable"), key=key)
+                if error := self._recovery_error(db, row["tool"], key, receipt):
+                    return record(failure(error), key=key)
                 if receipt.get("data", {}).get("adoption_allowed") is True:
                     # An audit record cannot authorize use. Recheck the original intent.
                     return record(failure("unavailable"), key=key)
@@ -198,8 +198,8 @@ class Service:
                 if not row["result"]:
                     return record(failure("interrupted"), key=key)
                 receipt = json.loads(row["result"])
-                if not self._recoverable(db, name, receipt):
-                    return record(failure("unavailable"), key=key)
+                if error := self._recovery_error(db, name, key, receipt):
+                    return record(failure(error), key=key)
                 if name == "recipe_feedback" and receipt.get("data", {}).get("adoption_allowed") is True:
                     # The library revalidates grants and evidence on an idempotent replay.
                     try:
@@ -248,16 +248,32 @@ class Service:
             return None
         return build
 
-    def _recoverable(self, db, name, receipt):
-        if name not in ("env_build", "env_verify") or not receipt["ok"]:
-            return True
+    def _recovery_error(self, db, name, key, receipt):
+        if name not in ("env_build", "env_verify", "profile_run", "kernel_util_analyze") or not receipt["ok"]:
+            return None
         if self.reason(name):
-            return False
-        build = self._current_build(db, self._snapshot())
+            return "unavailable"
+        snapshot = self._snapshot()
+        build = self._current_build(db, snapshot)
+        if not build:
+            return "unavailable"
+        if name in ("profile_run", "kernel_util_analyze"):
+            evidence_id = self.journal.linked_profile(db, key, receipt)
+            if not evidence_id:
+                return "invalid_evidence"
+            return self._profile_error(db, snapshot, build, evidence_id)
         data = receipt["data"]
-        return bool(build and data["revision_id"] == build["revision"]
-                    and data["build_id"] == build["artifact"]
-                    and (name == "env_build" or data["proof_id"] == build["proof"]))
+        if (data["revision_id"] != build["revision"] or data["build_id"] != build["artifact"]
+                or (name == "env_verify" and data["proof_id"] != build["proof"])):
+            return "unavailable"
+        return None
+
+    def _profile_error(self, db, snapshot, build, evidence_id):
+        if self.reason("profile_run"):
+            return "unavailable"
+        if not live_profile(db, self.adapters.inspector, self.journal.identity, snapshot, build, evidence_id):
+            return "invalid_evidence"
+        return None
 
     def _status(self, db):
         capabilities = {}
@@ -364,14 +380,8 @@ class Service:
             result = compare(db, self.adapters.judge, args, build)
         else:
             if spec.backend == "kernel":
-                profile = db.execute(
-                    "SELECT 1 FROM evidence WHERE id=? AND tool='profile_run' "
-                    "AND revision=? AND artifact=? AND proof=? AND generation=?",
-                    (args["evidence_id"], build["revision"], build["artifact"], build["proof"],
-                     build["generation"]),
-                ).fetchone()
-                if not profile:
-                    return failure("invalid_evidence")
+                if error := self._profile_error(db, snapshot, build, args["evidence_id"]):
+                    return failure(error)
             result = self._invoke(name, args)
         if result["ok"]:
             if not self.runtime.capability(snapshot)["available"]:

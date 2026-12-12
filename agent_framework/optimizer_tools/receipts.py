@@ -98,6 +98,10 @@ def project(name, args, result, repos):
                if valid_id(k) and type(v) in (int, float, bool)}
     if len(json.dumps(summary, allow_nan=False)) > 4096:
         raise ValueError
+    if name in ("profile_run", "kernel_util_analyze") and not any(
+            type(value) in (int, float) for value in summary.values()):
+        # Flags or redacted diagnostics alone cannot establish a measurement.
+        return failure("invalid_evidence")
     if name == "kernel_util_analyze":
         return success(summary=summary)
     return success(evidence_id=_identifier(data["evidence_id"]), summary=summary)
