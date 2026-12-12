@@ -13,8 +13,9 @@ LIST_CURSOR_SECONDS = 900
 CURSOR_FORMAT = re.compile(r"[A-Za-z0-9_-]+\.[a-f0-9]{64}")
 
 
-def public_summary(body, state, sealed, as_of):
+def public_summary(body, state, sealed, as_of, result=None):
     body = dict(body)
+    body.update(schema.result_summary(result))
     if sealed or body["status"] in schema.TERMINAL:
         freshness = "ended"
     elif state.get("archived_freshness") is not None:
@@ -72,7 +73,7 @@ def select_runs(snapshots, filters, sort, as_of, task_id=None, group_by=None):
     items, counts = [], {}
     search = filters.get("q")
     for data in snapshots:
-        body = public_summary(data["summary"], data["state"], data["sealed"], as_of)
+        body = public_summary(data["summary"], data["state"], data["sealed"], as_of, data.get("result_summary"))
         group = body.setdefault("task_id", f"~run.{body['run_id']}")
         body.setdefault("source_task_id", None)
         counts[group] = counts.get(group, 0) + 1
@@ -108,14 +109,18 @@ def detail(db, run_id, selected_id, as_of):
     selected = next((body for body in attempts if body["attempt_id"] == selected_id), None)
     if selected is None:
         raise schema.MonitorError("attempt_not_found", 404)
-    chosen = store.attempt(db, run_id, selected_id)
+    active_result = schema.loads(active["final_result"] or "null")
+    chosen = active if selected_id == active["attempt_id"] else store.attempt(db, run_id, selected_id)
+    final = schema.loads(chosen["final_result"] or "null")
+    if final is not None:
+        final.pop("timing_scope", None)
     return {
         "summary": dict(public_summary(schema.loads(active["summary"]), schema.loads(active["state"]),
-                                       active["sealed"], as_of), **task),
+                                       active["sealed"], as_of, active_result), **task),
         "attempts": attempts,
         "selected_attempt_id": selected_id,
         "selected": selected,
-        "final_result": schema.loads(chosen["final_result"]) if chosen["final_result"] else None,
+        "final_result": final,
     }
 
 

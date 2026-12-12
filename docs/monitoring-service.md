@@ -45,6 +45,7 @@ python3 -B -m agent_framework.monitoring serve \
 
 - 无参数的 `GET /api/v1/runs` 每轮一个 `run_id`，默认按 `updated_at`、`run_id` 双降序。支持 `q` 匹配运行 ID 或模型，以及 `type`、`status`、`freshness`、`sort`、`limit`。列表游标固定筛选条件、分组、来源库和快照，15 分钟后返回 410。刷新时省略游标。
 - `GET /api/v1/runs?group_by=task&limit=1` 每任务一行。先筛选运行，再挑选任务内最近匹配轮，`run_count` 仍是任务的全部运行数。重试只增加尝试。点开用 `GET /api/v1/runs?task_id=<返回的 task_id>&limit=1`，沿 `next_cursor` 查完所有轮次；每轮详情仍通过原 `run_id` 查询。可选 `task_name` 来自导入记录。
+- 普通列表、按任务展开、任务代表轮和详情的当前 `summary` 共用两个可选顶层字段。`speedup` 保留该轮当前尝试已存的有效正数倍率及精度。`timing_scope` 仅在有同一判定的主计时范围证据时出现。缺值省略相应字段。选择历史尝试时，`summary` 仍指当前轮次的当前尝试，原有 `final_result` 仍指所选尝试。
 - 一库可接同一数据种类的不同来源。首个明确映射任务的来源保留原始任务 ID。其他来源使用带命名空间的查询 ID，原值在 `source_task_id`。无明确任务 ID 时每轮使用自己的 `~run.<run_id>`，原 `run_id` 保留。前端直接使用 API 返回的任务 ID，无需拆解。JSONL 默认按流代次区分来源，跨代分组时明确给出稳定的 `--task-source` 或记录内的 `task_source`。一个回放库默认将无来源字段的包视为同一导出来源，额外独立来源使用 `--task-source` 或包顶层的 `task_source`。
 - 事件按尝试独立排 seq。每次在已连续接收的 `next_after_seq` 之后取下一页。已到暂时尾部时返回 200、空 `events` 和原游标，只有 `sealed=true` 且读完尾页才停止轮询。未知运行或尝试返回 404，非法参数和超出末尾的 seq 返回 400。
 - 所需历史不可见时，事件接口返回 410，顶层包含 `first_available_seq`、`last_seq`，并带 `error.code="cursor_expired"` 及标准元数据。从 `first_available_seq - 1` 重取可见区间，页面负责显示此前缺口。列表游标过期时重新查询第一页。
@@ -55,6 +56,8 @@ python3 -B -m agent_framework.monitoring serve \
 `import-events` 读取已脱敏的追加式 JSONL。每个文件有独立、稳定的 `--stream`，同一个代次可以追加后重跑。按每轮递增的 `ordinal` 声明尝试，支持 `event`、`seal` 和显式 `authoritative:true` 的 `result`。新尝试使用新的 `attempt_id`。仅提交完整行，尾部半行留到下次。事务同步提交摘要、事件和读取位置。轮转时换流代次，跨代去重请携带同一 `source_event_id`；缺 ID 时以流代次和行起始字节位置为键。已提交前缀被改写或同键记录的规范字段冲突时，导入报错并回滚。
 
 `import-replay` 使用包内 `runs_list.items`、`run_details[run_id]`、`attempt_events[run_id/attempt_id]`，一个事件流可提供单页或按序排列的页数组。可重导完整前缀，也可用带同一运行、尝试和事件序号的后续页增量追加。续页需要库中已经提交此前事件。只有封存尾页已导入的尝试才停止追加。只在同一运行和尝试 ID 匹配时用摘要补齐选中尝试；选中尝试的显式字段优先。旧回放的 `final_result.verdict` 归一到 `raw_verdict`，双键非空冲突时回滚。
+
+新版回放导入只在列表行与所选判定的运行及尝试相同，且列表来源的倍率和原判定码均与权威结果相符时，提取白名单主计时范围。事件、留出测量和其他扩展字段各自保留原有用途。旧 SQLite 库可直接用新版服务读取已存倍率，先前裁剪掉的范围保持未知。持有同一脱敏包时，可用新版导入为相同判定补齐已验证的范围；重复导入不会增加事件。同一权威结果已有的已验证范围与新证据冲突时，导入报错并保留原记录。
 
 ```sh
 replay_input='/path/to/sanitized-replay-v0.json'

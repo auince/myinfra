@@ -174,6 +174,42 @@ class HTTPTests(unittest.TestCase):
         self.get(port, path + "after_seq=5", 400)
         self.get(port, "/api/v1/runs/R7/attempts/nonexistent/events", 404)
 
+    def test_current_speedup_is_consistent_across_views_and_pinned_pages(self):
+        self.append_run("trial-one", "2026-12-12T08:08:00Z", "series", origin="source", status="succeeded")
+        self.append_run("trial-two", "2026-12-12T08:09:00Z", "series", origin="source", status="succeeded")
+        result_path = self.root / "results.jsonl"
+        records = [
+            {"record": "result", "run_id": run, "attempt_id": "A1", "authoritative": True,
+             "final_result": {"optimization_result": outcome, "speedup": speedup}}
+            for run, outcome, speedup in (("trial-one", "failed", 0.812345679), ("trial-two", "passed", 1.823456789))
+        ]
+        result_path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        importer.import_jsonl(self.db, result_path, "simulated", "results")
+        port = self.start()
+        route = "/api/v1/runs?"
+        previous = self.get(port, route + "task_id=series&limit=1")
+        representative = self.get(port, route + "task_id=series&group_by=task")["items"][0]
+        self.assertEqual((representative["speedup"], representative["run_count"]), (1.823456789, 2))
+        self.assertEqual(self.get(port, "/api/v1/runs/trial-two")["summary"], previous["items"][0])
+        self.append_run("trial-one", "2026-12-12T08:10:00Z", "series", origin="source", attempt=2)
+        pinned = self.get(port, route + urlencode({"task_id": "series", "cursor": previous["next_cursor"]}))
+        self.assertEqual((pinned["items"][0]["attempt_id"], pinned["items"][0]["speedup"]), ("A1", 0.812345679))
+        plain = self.get(port, route + "q=trial-one")["items"][0]
+        current = self.get(port, route + "task_id=series&limit=2")["items"][0]
+        grouped = self.get(port, route + "task_id=series&group_by=task")["items"][0]
+        filtered = self.get(port, route + "task_id=series&group_by=task&status=succeeded")["items"][0]
+        self.assertEqual((filtered["run_id"], filtered["speedup"], filtered["run_count"]),
+                         ("trial-two", 1.823456789, 2))
+        old = self.get(port, "/api/v1/runs/trial-one?attempt_id=A1")
+        self.assertEqual(old["final_result"]["speedup"], 0.812345679)
+        self.assertEqual((old["selected"]["status"], old["selected"]["optimization_result"]), ("succeeded", "failed"))
+        self.assertIsNone(old["selected"]["failure_reason"])
+        self.assertIsNone(self.get(port, "/api/v1/runs/trial-one")["final_result"])
+        for item in (plain, current, grouped, old["summary"]):
+            self.assertEqual(item["attempt_id"], "A2")
+            self.assertNotIn("speedup", item)
+            self.assertNotIn("timing_scope", item)
+
     def test_metrics_status_and_freshness_remain_independent(self):
         port = self.start()
         batch = self.get(port, "/api/v1/runs/B1")

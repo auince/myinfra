@@ -303,6 +303,21 @@ def verdict(value, legacy=False):
     return result
 
 
+def valid_speedup(value):
+    # This also excludes bool, non-finite values and out-of-range numbers.
+    return type(value) in (float, int) and 0 < value <= MAX_INTEGER
+
+
+def result_summary(result):
+    if not result or not valid_speedup(result.get("speedup")):
+        return {}
+    fields = {"speedup": result["speedup"]}
+    scope = result.get("timing_scope")
+    if isinstance(scope, str) and scope in SCOPES:
+        fields["timing_scope"] = scope
+    return fields
+
+
 def replay_optimization_reason(result, value):
     if result is None or result["optimization_result"] != "failed" or value.get("status") != "succeeded":
         return result

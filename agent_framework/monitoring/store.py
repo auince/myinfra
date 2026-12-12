@@ -172,6 +172,17 @@ def validate_resume(db, run_id, row, resumed_from, strict=True):
 
 
 def set_result(db, row, result, replace=False):
+    if row["final_result"] is not None and result is not None:
+        previous = schema.loads(row["final_result"])
+        previous_scope = previous.pop("timing_scope", None)
+        incoming = dict(result)
+        incoming_scope = incoming.pop("timing_scope", None)
+        if schema.dumps(previous) == schema.dumps(incoming):
+            schema.require(previous_scope is None or incoming_scope in (None, previous_scope),
+                           "timing_scope_conflict")
+            if previous_scope is not None:
+                result = dict(result, timing_scope=previous_scope)
+            replace = True
     encoded = schema.dumps(result)
     if row["final_result"] == encoded or (row["final_result"] is None and result is None):
         return
@@ -222,6 +233,7 @@ def publish_runs(db, run_ids):
             "summary": dict(schema.loads(row["summary"]), **task_fields(db, run_id)),
             "state": {name: state[name] for name in ("archived_freshness", "heartbeat_seconds", "receipt_at")
                       if name in state},
+            "result_summary": schema.result_summary(schema.loads(row["final_result"] or "null")),
             "sealed": bool(row["sealed"]),
         })
         prior = db.execute(
@@ -238,13 +250,25 @@ def latest_revision(db):
 
 def run_snapshot(db, revision):
     for row in db.execute(
-        """SELECT v.payload FROM run_versions v JOIN (
+        """SELECT v.run_id,v.payload,NOT EXISTS (
+               SELECT 1 FROM run_versions newer WHERE newer.run_id=v.run_id AND newer.revision>v.revision
+           ) AS latest_for_run FROM run_versions v JOIN (
                SELECT MAX(revision) AS revision FROM run_versions
                WHERE revision<=? GROUP BY run_id
            ) snapshot ON v.revision=snapshot.revision""",
         (revision,),
     ):
-        yield schema.loads(row["payload"])
+        data = schema.loads(row["payload"])
+        if "result_summary" not in data and row["latest_for_run"]:
+            # Legacy snapshots lack a versioned result. Only their latest row can
+            # use the retained verdict for that exact run/attempt without time travel.
+            current_result = db.execute(
+                "SELECT final_result FROM attempts WHERE run_id=? AND attempt_id=?",
+                (row["run_id"], data["summary"]["attempt_id"]),
+            ).fetchone()
+            if current_result is not None:
+                data["result_summary"] = schema.result_summary(schema.loads(current_result["final_result"] or "null"))
+        yield data
 
 
 def attempts_for_run(db, run_id):

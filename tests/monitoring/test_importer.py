@@ -300,6 +300,102 @@ class ImportTests(unittest.TestCase):
         self.assertNotIn("raw_verdict", schema.verdict({"optimization_result": "passed"}))
         self.assertNotIn("raw_verdict", schema.verdict({"optimization_result": "passed", "raw_verdict": "UNAPPROVED"}))
 
+    def test_replay_projects_only_the_corroborated_main_scope(self):
+        records = [
+            dict(event(attempt="new", key=scope, metric="batch_latency_ms", unit="ms",
+                       timing_scope=scope, value=value), seq=seq)
+            for seq, scope, value in ((1, "gpu_forward", 3.1), (2, "end_to_end", 19.8))
+        ]
+        value = package(records, sealed=True)
+        detail = value["run_details"]["test-run"]
+        detail["final_result"]["speedup"] = 1.23456789123
+        item = value["runs_list"]["items"][0]
+        item["speedup"] = 999
+        item["upstream_meta"] = {"speedup": 1.23456789123, "raw_verdict": "REJECT",
+                                 "timing_scope": "gpu_forward", "holdout_timing_scope": "end_to_end",
+                                 "holdout_speedup": 7.2, "source_ref": "/private/source-marker"}
+        self.assertEqual(self.replay(value)["added_events"], 2)
+        self.assertEqual(self.replay(value)["added_events"], 0)
+        exported, page = self.read("new")
+        self.assertEqual([row["timing_scope"] for row in page["events"]], ["gpu_forward", "end_to_end"])
+        self.assertEqual(schema.result_summary(exported["summary"]),
+                         {"speedup": 1.23456789123, "timing_scope": "gpu_forward"})
+        self.assertEqual(exported["final_result"]["speedup"], 1.23456789123)
+        self.assertNotIn("timing_scope", exported["final_result"])
+        self.assertNotIn("speedup", exported["selected"])
+        self.assertIsNone(exported["summary"]["failure_reason"])
+        with store.database(self.db) as (db, meta):
+            stored = store.current(db, "test-run")
+            entries = read_model.list_runs(db, meta["cursor_key"], {}, "-updated_at", 10, None, LATER, LATER)
+            self.assertEqual(entries["items"], [exported["summary"]])
+            snapshots = list(store.run_snapshot(db, store.latest_revision(db)))
+        for prohibited in ("upstream_meta", "holdout_timing_scope", "holdout_speedup", "source-marker"):
+            self.assertNotIn(prohibited, json.dumps([dict(stored), snapshots, exported, entries]))
+
+    def test_replay_leaves_scope_unknown_without_matching_evidence(self):
+        matching = {"speedup": 0.9, "raw_verdict": "REJECT", "timing_scope": "gpu_forward"}
+        cases = {
+            "absent": {},
+            "wrong-run": dict(matching, run_id="other"),
+            "wrong-attempt": dict(matching, attempt_id="other"),
+            "bad-enum": dict(matching, timing_scope="private-marker"),
+            "bad-value-type": dict(matching, speedup="0.9"),
+            "mismatched-value": dict(matching, speedup=1.9),
+            "mismatched-verdict": dict(matching, raw_verdict="PASS"),
+            "missing-verdict": {"speedup": 0.9, "timing_scope": "gpu_forward"},
+            "mismatched-direct-scope": matching,
+        }
+        for case, meta in cases.items():
+            with self.subTest(case=case):
+                self.db = self.root / (case + ".sqlite")
+                value = package()
+                value["runs_list"]["items"][0]["upstream_meta"] = meta
+                if case == "mismatched-direct-scope":
+                    value["run_details"]["test-run"]["final_result"]["timing_scope"] = "end_to_end"
+                self.replay(value)
+                detail, _ = self.read("new")
+                self.assertEqual(schema.result_summary(detail["summary"]), {"speedup": 0.9})
+                self.assertEqual(detail["final_result"]["raw_verdict"], "REJECT")
+                self.assertNotIn("timing_scope", detail["final_result"])
+
+    def test_speedup_defaults_and_mismatched_final_result_identity(self):
+        value = package(historical=True)
+        value["runs_list"]["items"][0]["upstream_meta"] = {
+            "speedup": 0.9, "raw_verdict": "REJECT", "timing_scope": "gpu_forward"
+        }
+        final = value["run_details"]["test-run"]["final_result"]
+        final["attempt_id"] = "new"
+        with self.assertRaisesRegex(schema.MonitorError, "result_identity_mismatch"):
+            self.replay(value)
+        final["attempt_id"] = "old"
+        self.replay(value)
+        old_detail, _ = self.read()
+        self.assertNotIn("speedup", old_detail["summary"])
+        self.assertEqual(old_detail["final_result"]["speedup"], 0.9)
+        self.assertNotIn("timing_scope", old_detail["final_result"])
+        for invalid in (None, 0, -1, True, "2.1", float("inf"), float("nan")):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(schema.result_summary({"speedup": invalid, "timing_scope": "gpu_forward"}), {})
+
+    def test_replay_scope_enrichment_is_idempotent_and_conflict_is_atomic(self):
+        value = package()
+        item = value["runs_list"]["items"][0]
+        self.replay(value)
+        detail, _ = self.read("new")
+        self.assertEqual(schema.result_summary(detail["summary"]), {"speedup": 0.9})
+        item["upstream_meta"] = {"speedup": 0.9, "raw_verdict": "REJECT", "timing_scope": "gpu_forward"}
+        self.assertEqual(self.replay(value)["added_events"], 0)
+        expected, _ = self.read("new")
+        self.assertEqual(schema.result_summary(expected["summary"]), {"speedup": 0.9, "timing_scope": "gpu_forward"})
+        before = self.db.read_bytes()
+        item["upstream_meta"]["timing_scope"] = "end_to_end"
+        with self.assertRaisesRegex(schema.MonitorError, "timing_scope_conflict"):
+            self.replay(value)
+        self.assertEqual(self.db.read_bytes(), before)
+        item["upstream_meta"]["speedup"] = 8.1
+        self.assertEqual(self.replay(value)["added_events"], 0)
+        self.assertEqual(self.read("new")[0], expected)
+
     def test_jsonl_and_replay_share_normalized_events_and_queries(self):
         self.records(
             header(task_id="training-series"),

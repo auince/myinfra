@@ -13,6 +13,10 @@ def identity(value):
     return schema.identifier(value.get("run_id")), schema.identifier(value.get("attempt_id"))
 
 
+def result_matches(value, run_id, attempt_id):
+    return value.get("run_id", run_id) == run_id and value.get("attempt_id", attempt_id) == attempt_id
+
+
 def later(value, old):
     return schema.time_key(value) >= schema.time_key(old)
 
@@ -108,9 +112,9 @@ def apply_record(db, raw, data_kind, origin, source_fallback, received_at):
     row = store.attempt(db, run_id, attempt_id)
     if kind == "result":
         schema.require(raw.get("authoritative") is True)
-        result = schema.verdict(raw.get("final_result"))
-        schema.require(result is not None)
-        store.set_result(db, row, result)
+        declared = schema.object_value(raw.get("final_result"))
+        schema.require(result_matches(declared, run_id, attempt_id), "result_identity_mismatch")
+        store.set_result(db, row, schema.verdict(declared))
     elif kind == "seal":
         schema.require(schema.loads(row["summary"])["status"] in schema.TERMINAL, "attempt_still_open")
         db.execute("UPDATE attempts SET sealed=1 WHERE run_id=? AND attempt_id=?", (run_id, attempt_id))
@@ -264,6 +268,24 @@ def replay_attempt(db, run_id, attempt_id, ordinal, raw, selected, final, pages)
     return added
 
 
+def replay_result(declared, item, run_id, selected_id, current_id):
+    result = schema.verdict(declared, legacy=True)
+    if result is None:
+        return None
+    schema.require(result_matches(declared, run_id, selected_id), "result_identity_mismatch")
+    meta = item.get("upstream_meta")
+    if selected_id != current_id or not isinstance(meta, dict) or not result_matches(meta, run_id, selected_id):
+        return result
+    speedup, scope = meta.get("speedup"), meta.get("timing_scope")
+    if (schema.valid_speedup(speedup) and speedup == result.get("speedup")
+            and "raw_verdict" in result and meta.get("raw_verdict") == result["raw_verdict"]
+            and isinstance(scope, str) and scope in schema.SCOPES
+            and declared.get("timing_scope", scope) in (None, scope)):
+        # Only keep the corroborated scalar alongside the authoritative result.
+        result["timing_scope"] = scope
+    return result
+
+
 def import_bundle(db_path, path, source=None):
     with open(path, "rb") as handle:
         content = handle.read(MAX_REPLAY + 1)
@@ -293,7 +315,7 @@ def import_bundle(db_path, path, source=None):
             selected = schema.object_value(detail.get("selected"))
             selected_id = schema.identifier(detail.get("selected_attempt_id"))
             schema.require(selected.get("attempt_id") == selected_id and selected.get("run_id", run_id) == run_id)
-            verdict = schema.verdict(detail.get("final_result"), legacy=True)
+            verdict = replay_result(detail.get("final_result"), item, run_id, selected_id, current_id)
             attempts = {}
             for row in schema.array(detail.get("attempts")):
                 row = schema.object_value(row)
