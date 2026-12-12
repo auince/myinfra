@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 
@@ -143,6 +144,34 @@ def _source_dirs(root: Path, source: Path, top_common: Path | None) -> tuple[Pat
     return common, objects
 
 
+def _pack_pinned(repo: Path, objects: Path, commits: list[str]):
+    """Import only these commits and their trees. No persistent alternates or hardlinks."""
+    tips = "".join(oid + "\n" for oid in dict.fromkeys(commits))
+    with (repo / "shallow").open("a", encoding="ascii") as shallow:
+        shallow.write(tips)
+    # Node IDs may contain ':'. Git accepts a C-quoted single alternate,
+    # preventing a path component from becoming another search directory.
+    alternate = str(objects)
+    if ":" in alternate:
+        alternate = json.dumps(alternate, ensure_ascii=False)
+    git(repo, "pack-objects", "--revs", "objects/pack/pack", data=tips.encode("ascii"),
+        GIT_ALTERNATE_OBJECT_DIRECTORIES=alternate)
+
+
+def import_snapshot(repo: Path, parent: Path, info: dict):
+    """Copy a verified private snapshot, independently of upstream and parent HEAD."""
+    objects = parent / "objects"
+    require(objects.resolve(strict=True) == objects and str(objects).isprintable(),
+            "unavailable", "Invalid parent object directory")
+    repo.mkdir()
+    fmt = "sha1" if len(info["commit"]) == 40 else "sha256"
+    _init_store(repo, fmt)
+    _check_format(parent, fmt)
+    _pack_pinned(repo, objects, [info["commit"], *(m["commit"] for m in info["submodules"])])
+    for module in info["submodules"]:
+        retain(repo, module["commit"])
+
+
 def import_repo(repo: Path, repo_id: str, source: Path, commit: str) -> dict:
     """Copy only pinned commits and reachable trees. Never clone, fetch, or checkout upstream."""
     repo.mkdir()
@@ -157,12 +186,7 @@ def import_repo(repo: Path, repo_id: str, source: Path, commit: str) -> dict:
         _check_format(root, fmt)
         require(git(root, "cat-file", "-t", oid) == b"commit\n",
                 "unavailable", "Pinned commit is unavailable")
-        # Alternates exist only for this pack operation. The resulting pack has no
-        # external dependencies, including on the lifetime of upstream branches.
-        with (repo / "shallow").open("a", encoding="ascii") as shallow:
-            shallow.write(oid + "\n")
-        git(repo, "pack-objects", "--revs", "objects/pack/pack", data=(oid + "\n").encode(),
-            GIT_ALTERNATE_OBJECT_DIRECTORIES=str(objects))
+        _pack_pinned(repo, objects, [oid])
         tree = tree_id(repo, oid)
         if prefix:
             modules.append({"path": prefix, "commit": oid, "tree": tree})

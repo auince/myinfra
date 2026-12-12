@@ -53,8 +53,17 @@ _STORAGE_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, subpr
 
 
 class SourceBackend:
-    def __init__(self, context: dict):
-        self.store = Store(context)
+    def __init__(self, context: dict, *, origin=None):
+        self.store = Store(context, origin=origin)
+
+    @property
+    def baseline_revision_id(self) -> str:
+        """Stable local rollback target, including after reopening a derived node."""
+        try:
+            with self.store.locked() as state:
+                return state["history"][0]["revision_id"]
+        except _STORAGE_ERRORS:
+            raise SourceError("unavailable", "Cannot read source baseline") from None
 
     def call(self, tool_name: str, arguments: dict) -> dict:
         try:
@@ -118,3 +127,46 @@ def create_backend(context: dict) -> SourceBackend:
         return SourceBackend(context)
     except _STORAGE_ERRORS:
         raise SourceError("unavailable", "Invalid source configuration") from None
+
+
+def derive_backend(context: dict, *, parent: SourceBackend, parent_node_id: str,
+                   parent_revision_id: str, parent_snapshot: dict) -> SourceBackend:
+    """Host only. Open a node against its independently pinned source receipt."""
+    require(isinstance(context, dict) and isinstance(parent, SourceBackend)
+            and isinstance(parent_snapshot, dict))
+    base = parent.store
+    require("node_id" in base.identity and parent_node_id == base.identity["node_id"]
+            and context.get("node_id") != parent_node_id
+            and all(context.get(k) == base.identity[k] for k in ("tree_id", "task_id")),
+            "conflict", "Parent belongs to a different node, tree or task")
+    require(parent_snapshot.get("revision_id") == parent_revision_id,
+            "stale_revision", "Parent receipt does not match the locked revision")
+    try:
+        # Resolve exactly the archived version, even if the parent has since
+        # advanced. Release its lock before packing the child's private store.
+        try:
+            resolved = parent.resolve_revision(parent_revision_id)
+        except SourceError as exc:
+            if exc.code == "unknown_revision":
+                raise SourceError("stale_revision", "Unknown parent revision") from None
+            raise
+        receipt = public(resolved)
+        require("repos" in parent_snapshot and parent_snapshot.keys() <= receipt.keys()
+                and all(receipt[key] == value for key, value in parent_snapshot.items()),
+                "invalid_evidence", "Parent receipt does not match the registered Git snapshot")
+        origin = {"identity": dict(base.identity), "revision_id": parent_revision_id,
+                  "repos": [{k: item[k] for k in ("repo_id", "commit", "tree", "submodules")}
+                            for item in resolved["repos"]]}
+        inherited = {name: {**spec, "source_roots": list(base.roots[name])}
+                     for name, spec in base.repos.items()}
+        child = SourceBackend({"repos": inherited, **context}, origin=origin)
+        store = child.store
+        require(store.repos == base.repos and store.roots == base.roots
+                and store.root.parent.parent == base.root.parent.parent
+                and store.root != base.root,
+                "conflict", "Child must own a sibling directory and inherit source scope")
+        with store.locked(parent=base) as state:
+            store.verify(state["history"][-1])
+        return child
+    except _STORAGE_ERRORS:
+        raise SourceError("unavailable", "Cannot open isolated node sources") from None

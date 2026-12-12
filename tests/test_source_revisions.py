@@ -13,7 +13,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from agent_framework.source_revisions import SourceError, create_backend
+from agent_framework.source_revisions import SourceError, create_backend, derive_backend
 from agent_framework.source_revisions import checkout, git as source_git, store
 
 
@@ -836,3 +836,200 @@ print(source.read_text().strip())
         path.parent.chmod(0o555)
         self.fail("source_apply", "dirty_workspace", **apply_args(base))
         self.assertEqual(original.read_text(), "print(0)\n")
+
+
+class RevisionTreeTest(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name).resolve()
+        self.source = self.work / "upstream"
+        spec = fixture(self.source, {"pkg/main.py": "print(0)\n", "other.py": "print(0)\n"})
+        spec["source_roots"] = ["pkg"]
+        self.root_context = {**self.context("root"), "repos": {"vllm": spec}}
+
+    def context(self, node):
+        return dict(task_id="t", tree_id="tree@1", node_id=node, run_id="run-" + node,
+                    attempt_id="attempt-" + node, state_dir=str(self.work / "nodes" / node))
+
+    def call(self, backend, name="source_status", **args):
+        result = backend.call(name, args)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn(str(self.work), json.dumps(result))
+        return result["data"]
+
+    def child(self, parent, receipt, node, *, parent_id="root", **overrides):
+        return derive_backend({**self.context(node), **overrides}, parent=parent,
+                              parent_node_id=parent_id, parent_revision_id=receipt["revision_id"],
+                              parent_snapshot=receipt)
+
+    def run_fixture(self, backend, record):
+        result = backend.resolve_revision(record["revision_id"])
+        root = Path(repos(result)["vllm"]["path"])
+        return subprocess.check_output([sys.executable, "-IB", str(root / "pkg/main.py")],
+                                       env=ENV, text=True, timeout=15).strip()
+
+    def test_parallel_forks_rollback_and_restart(self):
+        self.root_context["repos"]["torch"] = fixture(
+            self.work / "torch", {"pkg/main.py": "print(0)\n"})
+        before = fingerprint(self.source)
+        root = create_backend(self.root_context)
+        baseline = self.call(root)
+        self.source.rename(self.work / "offline")
+        self.assertEqual(fingerprint(self.work / "offline"), before)
+        rendezvous = threading.Barrier(2)
+        copy_snapshot = source_git.import_snapshot
+
+        def concurrent_pack(repo, parent, info):
+            if info["repo_id"] == "vllm":
+                rendezvous.wait(timeout=20)
+            copy_snapshot(repo, parent, info)
+
+        def branch(name, value):
+            backend = self.child(root, baseline, name)
+            initial = self.call(backend)
+            self.assertEqual(initial["repos"], baseline["repos"])
+            self.assertEqual(initial["parent_revision_id"], baseline["revision_id"])
+            applied = self.call(backend, "source_apply",
+                                **apply_args(initial, "same-request", diff=change(new=f"print({value})")))
+            return backend, initial, applied
+
+        with patch.object(source_git, "import_snapshot", concurrent_pack):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a_job, b_job = pool.submit(branch, "A", 1), pool.submit(branch, "B", 2)
+                a, a0, a_result = a_job.result(timeout=45)
+                b, b0, b_result = b_job.result(timeout=45)
+        self.assertEqual(len({row["revision_id"] for row in (baseline, a0, b0)}), 3)
+        self.assertEqual(self.run_fixture(a, a_result), "1")
+        self.assertEqual(self.run_fixture(b, b_result), "2")
+        self.assertEqual(self.run_fixture(root, baseline), "0")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            undo = pool.submit(self.call, b, "source_rollback", **rollback_args(b_result, b0))
+            a1 = self.child(a, a_result, "A1", parent_id="A")
+            a10 = self.call(a1)
+            reverted = undo.result(timeout=30)
+        self.assertEqual(a10["repos"], a_result["repos"])
+        self.assertEqual(self.run_fixture(a1, a10), "1")
+        a1_result = self.call(a1, "source_apply", **apply_args(
+            a10, diff=change(old="print(1)", new="print(11)")))
+        self.assertEqual(self.run_fixture(a1, a1_result), "11")
+        self.assertEqual(self.run_fixture(b, reverted), "0")
+        self.assertEqual(self.run_fixture(b, b_result), "2")
+        self.assertEqual(self.call(a), a_result)
+        self.assertEqual(self.call(root), baseline)
+        for backend, record, previous in [(a, a_result, a0), (b, reverted, b_result),
+                                          (a1, a1_result, a_result)]:
+            private = backend.store.repo("vllm")
+            self.assertFalse((private / "objects/info/alternates").exists())
+            self.assertEqual(git(private, "rev-parse", repos(record)["vllm"]["commit"] + "^"),
+                             repos(previous)["vllm"]["commit"])
+        script = """
+import json, sys
+from agent_framework.source_revisions import create_backend, derive_backend
+ctx, nodes = json.load(sys.stdin)
+backends = {"root": create_backend(ctx)}
+for context, parent, receipt in nodes:
+    child = derive_backend(context, parent=backends[parent], parent_node_id=parent,
+                           parent_revision_id=receipt["revision_id"], parent_snapshot=receipt)
+    backends[context["node_id"]] = child
+def inspect(backend):
+    current = backend.call("source_status", {})["data"]["revision_id"]
+    backend.resolve_revision(current)
+    return [backend.baseline_revision_id, current]
+print(json.dumps({name: inspect(backend) for name, backend in backends.items()}))
+"""
+        nodes = [(self.context("A"), "root", baseline), (self.context("B"), "root", baseline),
+                 (self.context("A1"), "A", a_result)]
+        result = subprocess.check_output([sys.executable, "-B", "-c", script], env=ENV, text=True,
+                                         input=json.dumps([self.root_context, nodes]), timeout=40)
+        self.assertEqual(json.loads(result), {
+            name: [initial["revision_id"], current["revision_id"]]
+            for name, initial, current in [("root", baseline, baseline), ("A", a0, a_result),
+                                           ("B", b0, reverted), ("A1", a10, a1_result)]})
+
+    def test_locked_historical_parent_with_submodule_and_wrong_evidence(self):
+        module = self.source / "vendor/lib"
+        fixture(module, {"module.py": "pinned\n"})
+        self.root_context["repos"]["vllm"]["commit"] = gitlink(self.source, "vendor/lib")
+        root = create_backend(self.root_context)
+        first = self.call(root)
+        archived = self.call(root, "source_apply", **apply_args(first))
+        latest = self.call(root, "source_rollback", **rollback_args(archived, first))
+        with self.assertRaises(SourceError) as caught:
+            derive_backend(self.context("A"), parent=root, parent_node_id="root",
+                           parent_revision_id=latest["revision_id"], parent_snapshot=archived)
+        self.assertEqual(caught.exception.code, "stale_revision")
+        for field in ("tree", "commit", "repo_id"):
+            bad = deepcopy(archived)
+            bad["repos"][0][field] = "f" * 40
+            with self.assertRaises(SourceError) as caught:
+                self.child(root, bad, "A")
+            self.assertEqual(caught.exception.code, "invalid_evidence")
+        self.assertFalse((self.work / "nodes/A").exists())
+        child = self.child(root, archived, "A")
+        initial = self.call(child)
+        self.assertEqual(initial["repos"], archived["repos"])
+        self.assertEqual(self.run_fixture(child, initial), "1")
+        parent_repo = root.resolve_revision(archived["revision_id"])["repos"][0]
+        child_repo = child.resolve_revision(initial["revision_id"])["repos"][0]
+        self.assertEqual(child_repo["submodules"], parent_repo["submodules"])
+        self.assertNotEqual(child_repo["path"], parent_repo["path"])
+        leaf = Path(child_repo["path"]) / "vendor/lib/module.py"
+        self.assertFalse(leaf.samefile(Path(parent_repo["path"]) / "vendor/lib/module.py"))
+        leaf.chmod(0o600)
+        leaf.write_text("forged\n")
+        leaf.chmod(0o444)
+        with self.assertRaises(SourceError):
+            child.resolve_revision(initial["revision_id"])
+        root.resolve_revision(archived["revision_id"])
+        self.assertEqual(self.call(root), latest)
+
+    def test_duplicate_node_reopens_without_rebinding_or_overwriting(self):
+        root = create_backend(self.root_context)
+        first = self.call(root)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one, two = list(pool.map(lambda _: self.child(root, first, "A"), range(2)))
+        self.assertEqual(one.baseline_revision_id, two.baseline_revision_id)
+        initial = self.call(one)
+        applied = self.call(one, "source_apply", **apply_args(initial))
+        self.assertEqual(self.call(two), applied)
+        newer = self.call(root, "source_apply", **apply_args(first))
+        with self.assertRaises(SourceError):
+            self.child(root, newer, "A")
+        with self.assertRaises(SourceError):
+            self.child(root, first, "A", attempt_id="other")
+        self.assertEqual(self.call(self.child(root, first, "A")), applied)
+        self.assertEqual(one.call("source_rollback", rollback_args(applied, first))["error"]["code"],
+                         "unknown_revision")
+        self.assertEqual(self.call(one), applied)
+
+    def test_colon_in_host_node_id_does_not_split_git_alternates(self):
+        root = create_backend(self.root_context)
+        a = self.child(root, self.call(root), "node:A")
+        a1 = self.child(a, self.call(a), "node:A1", parent_id="node:A")
+        self.assertEqual(self.call(a1)["repos"], self.call(root)["repos"])
+
+    def test_parent_scope_and_path_guards(self):
+        root = create_backend(self.root_context)
+        first = self.call(root)
+        link = self.work / "nodes/link"
+        link.symlink_to(self.work / "nodes/root")
+        broader = deepcopy(self.root_context["repos"])
+        del broader["vllm"]["source_roots"]
+        for args in ({"parent_id": "sibling"}, {"task_id": "other"}, {"tree_id": "other"},
+                     {"state_dir": str(self.work / "elsewhere/A")}, {"repos": broader},
+                     {"state_dir": str(link)}, {"state_dir": str(self.work / "nodes/root")}):
+            with self.subTest(fields=list(args)), self.assertRaises(SourceError):
+                self.child(root, first, "A", **args)
+        with self.assertRaises(SourceError):
+            self.child(root, first, "../invalid")
+        with self.assertRaises(SourceError):
+            self.child(root, first, "root")
+        child = self.child(root, first, "A")
+        denied = child.call("source_apply", apply_args(self.call(child), diff=change("other.py")))
+        self.assertEqual(denied["error"]["code"], "path_denied")
+        self.assertFalse(child.call("derive_backend", {})["ok"])
+        self.assertFalse(child.call("source_status", {"node_id": "root"})["ok"])
+        with self.assertRaises(SourceError):
+            self.child(root, self.call(child), "B")
+        self.assertEqual(self.call(root), first)

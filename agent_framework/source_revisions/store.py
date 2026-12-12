@@ -6,11 +6,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import time
 
 from . import checkout, git
 from .policy import COMMIT, IDENTIFIER, REPOSITORY, REVISION, patch_bytes, require, safe_name
+
+
+NODE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,159}")
 
 
 def encode(value):
@@ -44,20 +48,29 @@ def snapshot(state, repos, operation, request_id=None, target=None, repo_id=None
     record = {
         "repos": repos, "operation": operation, "request_id": request_id,
         "repo_id": repo_id, "target_revision_id": target,
-        "parent_revision_id": state["history"][-1]["revision_id"] if state["history"] else None,
+        "parent_revision_id": (state["history"][-1]["revision_id"] if state["history"]
+                               else state.get("origin", {}).get("revision_id")),
         "intent_sha256": state["requests"][request_id]["intent"] if request_id else None,
     }
     return {**record, "revision_id": digest([state["binding"], state["nonce"], record])}
 
 
 class Store:
-    def __init__(self, context: dict):
+    def __init__(self, context: dict, *, origin=None):
         configured(isinstance(context, dict))
         self.identity = {key: context.get(key) for key in ("task_id", "run_id", "attempt_id")}
         configured(all(isinstance(v, str) and v.strip() for v in self.identity.values()))
         state = context.get("state_dir")
         configured(isinstance(state, str) and Path(state).is_absolute())
         root = Path(state).resolve()
+        self.origin = origin
+        if "tree_id" in context or "node_id" in context or origin is not None:
+            for key in ("tree_id", "node_id"):
+                value = context.get(key)
+                configured(isinstance(value, str) and NODE_ID.fullmatch(value))
+                self.identity[key] = value
+            configured(root.name == self.identity["node_id"] and not Path(state).is_symlink()
+                       and ".." not in Path(state).parts)
         self.root = root / "revisions"
         self.db = self.root / "store"
         self.manifest = self.db / "manifest.json"
@@ -78,7 +91,10 @@ class Store:
             self.repos[name] = {"path": str(path), "commit": commit}
             self.roots[name] = tuple(roots)
         configured(len({name.lower() for name in repos}) == len(repos))
-        self.binding = digest([1, self.identity, self.repos, self.roots])
+        binding = [1, self.identity, self.repos, self.roots]
+        if origin is not None:
+            binding.append(origin)
+        self.binding = digest(binding)
 
     def repo(self, name):
         require(isinstance(name, str) and name in self.repos, "unknown_repo", "Unknown repository")
@@ -90,17 +106,22 @@ class Store:
     def tree(self, info):
         return self.db / "trees" / info["repo_id"] / info["commit"] / "src"
 
-    def _initialize(self):
+    def _initialize(self, parent=None):
         # The bootstrap directory is never a valid source of checkouts.
         tmp = self.root / "bootstrap"
         checkout.discard_stage(tmp)
         tmp.mkdir()
         (tmp / "git").mkdir()
         infos = []
-        for name, spec in sorted(self.repos.items()):
+        for index, (name, spec) in enumerate(sorted(self.repos.items())):
             repo = tmp / "git" / name
-            info = git.import_repo(repo, name, Path(spec["path"]), spec["commit"])
-            checkout.verify_local_modules(repo, info, Path(spec["path"]))
+            if self.origin is None:
+                info = git.import_repo(repo, name, Path(spec["path"]), spec["commit"])
+                checkout.verify_local_modules(repo, info, Path(spec["path"]))
+            else:
+                info = self.origin["repos"][index]
+                configured(name == info["repo_id"])
+                git.import_snapshot(repo, parent.repo(name), info)
             dest = tmp / "trees" / name / info["commit"] / "src"
             dest.parent.mkdir(parents=True)
             checkout.materialize(repo, info, dest)
@@ -109,6 +130,8 @@ class Store:
             infos.append(info)
         state = {"schema": 1, "identity": self.identity, "binding": self.binding,
                  "nonce": secrets.token_hex(16), "history": [], "requests": {}, "pending": None}
+        if self.origin is not None:
+            state["origin"] = self.origin
         state["history"].append(snapshot(state, infos, "baseline"))
         save(tmp / "manifest.json", state)
         tmp.rename(self.db)
@@ -119,7 +142,11 @@ class Store:
         configured(checksum == digest(state) and state["schema"] == 1
                    and state["identity"] == self.identity
                    and state["binding"] == self.binding and state["history"])
+        configured(state.get("origin") == self.origin)
         previous = None
+        if self.origin is not None:
+            previous = self.origin["revision_id"]
+            configured(state["history"][0]["repos"] == self.origin["repos"])
         for record in state["history"] + ([state["pending"]] if state["pending"] else []):
             values = dict(record)
             revision = values.pop("revision_id")
@@ -131,17 +158,22 @@ class Store:
             previous = revision
 
     @contextmanager
-    def locked(self):
+    def locked(self, *, parent=None):
+        configured(self.root.parent.resolve() == self.root.parent)
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         configured(self.root.resolve() == self.root and not self.db.is_symlink())
         with (self.root / "lock").open("ab") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not self.db.exists():
-                self._initialize()
+                configured(self.origin is None or parent is not None)
+                self._initialize(parent)
             configured(self.manifest.resolve() == self.manifest
                        and not self.stage.is_symlink()
                        and (self.db / "git").resolve() == self.db / "git")
             state = json.loads(self.manifest.read_bytes())
+            if parent is not None:
+                require(isinstance(state, dict) and state.get("binding") == self.binding,
+                        "conflict", "Node is already bound to a different source")
             self._validate(state)
             if state["pending"]:
                 self._publish(state)
