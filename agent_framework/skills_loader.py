@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Iterable, Optional
+import tempfile
+from typing import Any, Optional
 
 
 _STALE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -97,287 +100,241 @@ def parse_frontmatter(markdown_text: str) -> dict[str, Any]:
     return meta
 
 
-def _scope_matches(scope: str, site_id: Optional[str]) -> bool:
-    if scope == "generic":
+# Pin the reviewed source catalog. A filtered HOME snapshot is a delivery
+# artifact, never a new authority for list/read or future installations.
+INDEX_VERSION = "2.0"
+INDEX_SHA256 = "d09d31a1d3957655d6104c7ccbb3352d2dd3616ea138bdf69e1d97ec8b189280"
+_MARKER = ".myinfra-skills"
+
+
+@dataclass(frozen=True)
+class SkillContext:
+    task_id: str
+    site_id: str
+    workload: str
+    stage: str
+
+
+@dataclass(frozen=True)
+class SkillGrant:
+    context: SkillContext
+    names: frozenset[str]
+
+
+def _authorized(context, grant):
+    return (
+        isinstance(context, SkillContext)
+        and isinstance(grant, SkillGrant)
+        and grant.context == context
+        and all(isinstance(x, str) and x and x == x.strip()
+                for x in (context.task_id, context.site_id, context.workload, context.stage))
+        and isinstance(grant.names, frozenset)
+        and all(isinstance(name, str) and name for name in grant.names)
+        and bool(grant.names)
+    )
+
+
+def _verified(root: Path, relative: str, digest: str) -> bytes:
+    # A trusted, immutable source directory is required for the whole call.
+    path = root
+    parts = Path(relative)
+    if root.is_symlink() or parts.is_absolute() or ".." in parts.parts:
+        raise ValueError("Unsafe catalog path")
+    for name in parts.parts:
+        path = path / name
+        if path.is_symlink():
+            raise ValueError("Linked catalog path")
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("Missing or shared catalog file")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("Unreviewed catalog version")
+    return data
+
+
+def _discover_skills(root: Path) -> list[dict[str, Any]]:
+    catalog = json.loads(_verified(root, "index.json", INDEX_SHA256))
+    if catalog["version"] != INDEX_VERSION:
+        raise ValueError("Unsupported catalog")
+    return catalog["skills"]
+
+
+def _eligible(item, context):
+    if item["scope"] == "generic":
         return True
-    if scope.startswith("site:"):
-        required = scope[len("site:") :].strip()
-        if not required or not site_id:
-            return False
-        candidate = site_id.strip()
-        if candidate == required:
-            return True
-        if "@" not in required and candidate.split("@", 1)[0] == required:
-            return True
-        return False
-    return False
+    site = item["scope"].removeprefix("site:")
+    return (context.site_id in (site, site + "@" + item["site_revision"])
+            and context.workload == item["workload"] and context.stage in item["stages"])
 
 
-def _safe_resolve(root: Path, rel_path: str) -> Path:
-    root_resolved = root.resolve()
-    target = (root_resolved / rel_path).resolve()
-    try:
-        target.relative_to(root_resolved)
-    except ValueError as exc:
-        raise ValueError(f"Path escapes skills root: {rel_path!r}") from exc
-    return target
+def list_skills(skills_root, *, context=None, grant=None, site_id=None):
+    """Trusted Python API. Legacy site_id alone never grants access."""
+    if not _authorized(context, grant) or site_id is not None:
+        return []
+    return [item for item in _discover_skills(Path(skills_root))
+            if item["name"] in grant.names and _eligible(item, context)]
 
 
-def _discover_skills(skills_root: str | Path) -> list[dict[str, Any]]:
-    root = Path(skills_root)
-    if not root.is_dir():
-        raise FileNotFoundError(f"Skills root directory not found: {root}")
-
-    index_path = root / "index.json"
-    entries: list[dict[str, Any]] = []
-    if index_path.is_file():
-        payload = json.loads(index_path.read_text(encoding="utf-8"))
-        raw_skills = payload.get("skills", []) if isinstance(payload, dict) else payload
-        if not isinstance(raw_skills, list):
-            raise ValueError(f"Invalid index.json format in {index_path}")
-        for item in raw_skills:
-            if not isinstance(item, dict):
-                continue
-            desc = " ".join(str(item.get("description", "")).splitlines()).strip()
-            entries.append(
-                {
-                    "name": str(item["name"]),
-                    "path": str(item["path"]),
-                    "description": desc,
-                    "scope": str(item.get("scope", "generic")),
-                    "scripts": [str(s) for s in (item.get("scripts") or [])],
-                }
-            )
-        return entries
-
-    for skill_md in sorted(root.glob("*/SKILL.md")):
-        meta = parse_frontmatter(skill_md.read_text(encoding="utf-8"))
-        name = str(meta.get("name") or skill_md.parent.name)
-        desc = " ".join(str(meta.get("description", "")).splitlines()).strip()
-        scope = str(meta.get("scope", "generic"))
-        scripts_dir = skill_md.parent / "scripts"
-        scripts = (
-            sorted(str(p.relative_to(root)) for p in scripts_dir.rglob("*") if p.is_file())
-            if scripts_dir.is_dir()
-            else []
-        )
-        entries.append(
-            {
-                "name": name,
-                "path": str(skill_md.relative_to(root)),
-                "description": desc,
-                "scope": scope,
-                "scripts": scripts,
-            }
-        )
-    return entries
+def _content(root, item):
+    card = _verified(root, item["path"], item["sha256"]).decode("utf-8")
+    for path in item["scripts"]:
+        _verified(root, path, item["script_sha256"][path])
+    return card
 
 
-def list_skills(skills_root: str | Path, *, site_id: Optional[str] = None) -> list[dict[str, Any]]:
-    """Return 1-line skill metadata entries authorized for site_id."""
-    entries = _discover_skills(skills_root)
-    return [dict(entry) for entry in entries if _scope_matches(entry["scope"], site_id)]
+def read_skill(skills_root, name, *, context=None, grant=None, site_id=None):
+    """Use the same filtered index as listing. Unknown and denied IDs look alike."""
+    for item in list_skills(skills_root, context=context, grant=grant, site_id=site_id):
+        if item["name"] == name:
+            return _content(Path(skills_root), item)
+    raise PermissionError("No matching authorized card")
 
 
-def read_skill(skills_root: str | Path, name: str, *, site_id: Optional[str] = None) -> str:
-    """Load full SKILL.md content on demand, refusing cross-site cards on mismatch."""
-    root = Path(skills_root)
-    entries = _discover_skills(root)
-    matched = next((entry for entry in entries if entry["name"] == name), None)
-    if matched is None:
-        raise FileNotFoundError(f"Unknown skill: {name!r}")
-    if not _scope_matches(matched["scope"], site_id):
-        raise PermissionError(
-            f"Skill {name!r} has scope {matched['scope']!r} and is not authorized for site_id={site_id!r}"
-        )
-    skill_path = _safe_resolve(root, matched["path"])
-    if not skill_path.is_file():
-        raise FileNotFoundError(f"Skill file missing: {skill_path}")
-    return skill_path.read_text(encoding="utf-8")
+def _withdraw(root, destination):
+    if (destination.is_symlink() or root.resolve().is_relative_to(destination.resolve())
+            or destination.resolve().is_relative_to(root.resolve())):
+        raise ValueError("Separate, real delivery directory required")
+    if not destination.exists():
+        return
+    if not destination.is_dir():
+        raise ValueError("Invalid delivery directory")
+    if not any(destination.iterdir()):
+        destination.rmdir()
+        return
+    marker = destination / _MARKER
+    if marker.is_symlink() or not marker.is_file() or marker.read_bytes() != b"managed-v1\n":
+        raise ValueError("Unmanaged directory cannot be reused")
+    shutil.rmtree(destination)
 
 
-def install_skills_to_home(
-    skills_root: str | Path,
-    dst_dir: str | Path,
-    names: Optional[Iterable[str]] = None,
-    *,
-    site_id: Optional[str] = None,
-) -> list[Path]:
-    """Copy authorized skill cards (and scripts/) into <dst_dir>/<name>/."""
-    root = Path(skills_root)
-    dst_root = Path(dst_dir)
-    all_entries = _discover_skills(root)
-    by_name = {entry["name"]: entry for entry in all_entries}
+def install_skills_to_home(skills_root, dst_dir, names=None, *, context=None, grant=None, site_id=None):
+    """Replace one exclusively owned HOME leaf before exposing it to a task.
 
-    if names is None:
-        selected = [entry for entry in all_entries if _scope_matches(entry["scope"], site_id)]
-    else:
-        selected = []
-        for req_name in names:
-            entry = by_name.get(req_name)
-            if entry is None:
-                raise FileNotFoundError(f"Unknown skill: {req_name!r}")
-            if not _scope_matches(entry["scope"], site_id):
-                raise PermissionError(
-                    f"Skill {req_name!r} has scope {entry['scope']!r} and is not authorized for site_id={site_id!r}"
-                )
-            selected.append(entry)
+    Revoke first so a missing index, stale script or narrower grant cannot
+    leave previously delivered cards accessible. The parent must be private.
+    """
+    root, dst = Path(skills_root), Path(dst_dir)
+    if dst.parent.is_symlink() or dst.name in ("", ".", ".."):
+        raise ValueError("Invalid destination")
+    _withdraw(root, dst)
+    items = list_skills(root, context=context, grant=grant, site_id=site_id)
+    if names is not None:
+        requested = set(names)
+        if requested - {item["name"] for item in items}:
+            raise PermissionError("No matching authorized card")
+        items = [item for item in items if item["name"] in requested]
+    if not items:
+        return []
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent) as folder:
+        stage = Path(folder) / "skills"
+        stage.mkdir(mode=0o700)
+        (stage / _MARKER).write_bytes(b"managed-v1\n")
+        for item in items:
+            card = stage / item["path"]
+            card.parent.mkdir()
+            card.write_bytes(_verified(root, item["path"], item["sha256"]))
+            for relative in item["scripts"]:
+                target = stage / relative
+                target.parent.mkdir(exist_ok=True)
+                target.write_bytes(_verified(root, relative, item["script_sha256"][relative]))
+        index = {"version": INDEX_VERSION, "skills": items}
+        (stage / "index.json").write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+        stage.rename(dst)
+    return [dst / item["name"] for item in items]
 
-    installed: list[Path] = []
-    for entry in selected:
-        src_skill_file = _safe_resolve(root, entry["path"])
-        src_skill_dir = src_skill_file.parent
-        target_dir = dst_root / entry["name"]
-        target_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_skill_file, target_dir / "SKILL.md")
 
-        scripts_dir = src_skill_dir / "scripts"
-        if scripts_dir.is_dir():
-            shutil.copytree(
-                scripts_dir,
-                target_dir / "scripts",
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-            )
+class SkillsBackend:
+    """Bound by the service to one context. Resolve the current grant on each call."""
 
-        for script_rel in entry.get("scripts", []):
-            src_script = _safe_resolve(root, script_rel)
-            if src_script.is_file():
-                try:
-                    rel_in_skill = src_script.relative_to(src_skill_dir)
-                except ValueError:
-                    rel_in_skill = Path("scripts") / src_script.name
-                dst_script = target_dir / rel_in_skill
-                dst_script.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_script, dst_script)
+    def __init__(self, skills_root, context, resolve_grant):
+        self.root = Path(skills_root)
+        self.context = context
+        self.resolve_grant = resolve_grant
 
-        installed.append(target_dir)
-    return installed
+    def install(self, dst_dir, names=None):
+        """Refresh one private leaf while consumers are stopped."""
+        try:
+            grant = self.resolve_grant()
+            paths = install_skills_to_home(self.root, dst_dir, names, context=self.context, grant=grant)
+            if grant != self.resolve_grant():
+                raise PermissionError("Authorization changed during delivery")
+            return paths
+        except Exception:
+            install_skills_to_home(self.root, dst_dir)
+            raise
+
+    def call(self, name, arguments):
+        if not isinstance(arguments, dict):
+            return {"ok": False, "error": {"code": "invalid_arguments"}}
+        listing = name == "skills_list" and not arguments
+        reading = (name == "skills_read" and arguments.keys() == {"skill_id"}
+                   and isinstance(arguments["skill_id"], str))
+        if not (listing or reading):
+            return {"ok": False, "error": {"code": "invalid_arguments"}}
+        try:
+            grant = self.resolve_grant()
+            if not _authorized(self.context, grant):
+                return {"ok": False, "error": {"code": "unavailable"}}
+            if listing:
+                entries = list_skills(self.root, context=self.context, grant=grant)
+                data = {"skills": [{"skill_id": e["name"], "summary": e["description"]} for e in entries]}
+            else:
+                content = read_skill(self.root, arguments["skill_id"], context=self.context, grant=grant)
+                data = {"content": content}
+            if grant != self.resolve_grant():
+                return {"ok": False, "error": {"code": "unavailable"}}
+            return {"ok": True, "data": data}
+        except PermissionError:
+            return {"ok": False, "error": {"code": "not_found"}}
+        except Exception:
+            # Do not disclose host paths, backend exceptions or revoked metadata.
+            return {"ok": False, "error": {"code": "unavailable"}}
 
 
 def audit_skills_no_leakage(skills_root: str | Path, *, strict: bool = False) -> list[str]:
-    """Scan all SKILL.md cards and index.json for stale refs, speedup leaks, and metadata drift."""
+    """Offline maintainer audit. Never call this from a client query."""
     root = Path(skills_root)
-    violations: list[str] = []
+    violations = []
 
-    if not root.is_dir():
-        violations.append(f"Skills root directory does not exist: {root}")
-        if strict:
-            raise ValueError("\n".join(violations))
-        return violations
-
-    skill_files = sorted(root.glob("*/SKILL.md"))
-    if not skill_files:
-        violations.append(f"No SKILL.md files found under {root}")
-
-    parsed_cards: dict[str, tuple[Path, dict[str, Any]]] = {}
-    for skill_file in skill_files:
-        rel = str(skill_file.relative_to(root))
-        text = skill_file.read_text(encoding="utf-8")
-        try:
-            meta = parse_frontmatter(text)
-        except ValueError as exc:
-            violations.append(f"{rel}: {exc}")
-            continue
-
-        name = str(meta.get("name") or "").strip()
-        desc = str(meta.get("description") or "").strip()
-        scope = str(meta.get("scope") or "").strip()
-        if not name:
-            violations.append(f"{rel}: missing frontmatter 'name'")
-        if not desc or "\n" in desc:
-            violations.append(f"{rel}: 'description' must be a non-empty single line")
-        if scope != "generic" and not (scope.startswith("site:") and len(scope) > len("site:")):
-            violations.append(f"{rel}: invalid frontmatter 'scope': {scope!r}")
-
-        parsed_cards[rel] = (skill_file, meta)
-
-        for label, pattern in _STALE_PATTERNS:
+    def scan(label, text, generic=False):
+        for reason, pattern in _STALE_PATTERNS + _SPEEDUP_LEAK_PATTERNS:
             if pattern.search(text):
-                violations.append(f"{rel}: contains {label}")
-        for label, pattern in _SPEEDUP_LEAK_PATTERNS:
-            if pattern.search(text):
-                violations.append(f"{rel}: contains {label}")
-        if scope == "generic":
-            for pattern in _SITE_L40_PRIVATE_MARKERS:
-                if pattern.search(text):
-                    violations.append(
-                        f"{rel}: generic card leaks site-specific anchor {pattern.pattern!r}"
-                    )
+                violations.append(f"{label}: {reason}")
+        if generic and any(p.search(text) for p in _SITE_L40_PRIVATE_MARKERS):
+            violations.append(f"{label}: generic card includes a site anchor")
 
-    index_path = root / "index.json"
-    if index_path.is_file():
-        index_text = index_path.read_text(encoding="utf-8")
-        for label, pattern in _STALE_PATTERNS:
-            if pattern.search(index_text):
-                violations.append(f"index.json: contains {label}")
-        for label, pattern in _SPEEDUP_LEAK_PATTERNS:
-            if pattern.search(index_text):
-                violations.append(f"index.json: contains {label}")
-
-        try:
-            index_data = json.loads(index_text)
-        except json.JSONDecodeError as exc:
-            violations.append(f"index.json: invalid JSON ({exc})")
-            index_data = None
-
-        if isinstance(index_data, dict) and isinstance(index_data.get("skills"), list):
-            indexed_paths: set[str] = set()
-            seen_names: set[str] = set()
-            for entry in index_data["skills"]:
-                if not isinstance(entry, dict):
-                    violations.append(f"index.json: non-object entry {entry!r}")
-                    continue
-                ename = str(entry.get("name") or "")
-                epath = str(entry.get("path") or "")
-                edesc = str(entry.get("description") or "")
-                escope = str(entry.get("scope") or "")
-                if ename in seen_names:
-                    violations.append(f"index.json: duplicate skill name {ename!r}")
-                seen_names.add(ename)
-                indexed_paths.add(epath)
-
-                try:
-                    resolved_card = _safe_resolve(root, epath)
-                except ValueError as exc:
-                    violations.append(f"index.json: {exc}")
-                    continue
-                if not resolved_card.is_file():
-                    violations.append(f"index.json: missing skill file {epath!r}")
-                elif epath in parsed_cards:
-                    _, meta = parsed_cards[epath]
-                    if meta.get("name") != ename:
-                        violations.append(f"index.json: name mismatch for {epath!r}")
-                    if meta.get("description") != edesc:
-                        violations.append(f"index.json: description mismatch for {epath!r}")
-                    if meta.get("scope") != escope:
-                        violations.append(f"index.json: scope mismatch for {epath!r}")
-
-                for script_rel in entry.get("scripts") or []:
-                    try:
-                        resolved_script = _safe_resolve(root, str(script_rel))
-                    except ValueError as exc:
-                        violations.append(f"index.json: {exc}")
-                        continue
-                    if not resolved_script.is_file():
-                        violations.append(f"index.json: missing script {script_rel!r}")
-
-            for card_rel in parsed_cards:
-                if card_rel not in indexed_paths:
-                    violations.append(f"index.json: unindexed skill card {card_rel!r}")
-        else:
-            violations.append("index.json: must contain a JSON object with a 'skills' list")
-
-    readme_path = root / "README.md"
-    if readme_path.is_file():
-        readme_text = readme_path.read_text(encoding="utf-8")
-        for label, pattern in _STALE_PATTERNS:
-            if pattern.search(readme_text):
-                violations.append(f"README.md: contains {label}")
-        for label, pattern in _SPEEDUP_LEAK_PATTERNS:
-            if pattern.search(readme_text):
-                violations.append(f"README.md: contains {label}")
-
+    try:
+        items = _discover_skills(root)
+        scan("index.json", json.dumps(items, ensure_ascii=False))
+        seen = set()
+        for item in items:
+            name, path = item["name"], item["path"]
+            if (name in seen or not re.fullmatch("[a-z0-9-]+", name)
+                    or path != f"{name}/SKILL.md"):
+                violations.append("Invalid or duplicate indexed name")
+            seen.add(name)
+            content = _content(root, item)
+            meta = parse_frontmatter(content)
+            if any(item[k] != meta.get(k) for k in ("name", "scope", "description")):
+                violations.append(f"{path}: metadata drift")
+            if (not item["description"].strip() or len(item["description"].splitlines()) != 1
+                    or len(item["description"]) > 256 or len(content) > 65536):
+                violations.append(f"{path}: invalid disclosure size")
+            if item["scope"] != "generic" and not (
+                    item["scope"].startswith("site:") and item.get("site_revision")
+                    and item.get("workload") and item.get("stages")):
+                violations.append(f"{path}: incomplete site constraints")
+            if (set(item["scripts"]) != set(item["script_sha256"])
+                    or any(not f.startswith(f"{name}/scripts/") for f in item["scripts"])):
+                violations.append(f"{path}: script mismatch")
+            scan(path, content, item["scope"] == "generic")
+        if not seen or seen != {p.parent.name for p in root.glob("*/SKILL.md")}:
+            violations.append("Missing or unindexed cards")
+        if (root / "README.md").is_file() and not (root / "README.md").is_symlink():
+            scan("README.md", (root / "README.md").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, KeyError):
+        violations.append("Catalog, card or script missing, unsafe or modified")
     if strict and violations:
         raise ValueError("\n".join(violations))
     return violations

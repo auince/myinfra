@@ -19,7 +19,7 @@ Final verdicts come exclusively from the external harness (`check --final` + `ac
 
 - **Single-run multi-window check**: Compute per-window throughput across contiguous measurement windows; if **`(max - min) / median > 10%`**, mark the entire run **`INVALID`** to prevent symmetric drift or noisy results from passing.
 - **External `check --final` (B-C-B)**: Run three separate processes in **Baseline -> Candidate -> Baseline** order using an external evaluation marker inaccessible inside the sandbox.
-- **Minimum speedup gate**: Candidate must exceed `max(1.02, 1 + 2 * baseline_spread)` within identical SLO/quality constraints.
+- **Minimum speedup gate**: Use the frozen task's speedup rule within identical SLO and quality constraints. Missing bounds or evidence require review.
 
 ## 3. `INVALID` Run Signatures (Auto-Reject)
 

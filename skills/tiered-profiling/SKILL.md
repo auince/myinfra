@@ -13,7 +13,7 @@ Never guess bottlenecks from `nvidia-smi` utilization alone. Always drill top-do
 1. **Stage**: Decompose end-to-end step or request wall time into discrete phases (data/tokenization, rollout/prefill/decode, queue wait, weight sync, forward, backward, optimizer, checkpoint/GC). Compare exposed wall time against actual GPU execution spans (Amdahl ceiling).
 2. **Module**: Within the dominant stage, attribute time to Python/C++ modules (model blocks, attention wrapper, sampler, logprob/loss chunker, dataloader, collective launcher).
 3. **Op**: Inspect PyTorch dispatcher / autograd / Inductor ops and host launch gaps (Python overhead, `.item()` syncs, `.contiguous()` copies, recompiles, dynamic-shape graph breaks).
-4. **Kernel**: Run `kernel_util.py` on Kineto or `nsys` SQLite traces to measure SM grid coverage, `short` (< 5 us), `under-filled` (< 50% SM), `tail`, roofline bandwidth (`--bytes-model`), and recurring short-kernel chains.
+4. **Kernel**: Run `kernel_util.py` on Kineto or `nsys` SQLite traces to estimate SM grid coverage, `short` (< 5 us), `under-filled` (< 50% SM), `tail`, roofline bandwidth (`--bytes-model`), and recurring short-kernel chains.
 
 ## 2. Anti-Sync Profiling Hygiene
 

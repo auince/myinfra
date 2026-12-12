@@ -6,7 +6,7 @@ scope: generic
 
 # Numerics Validation & Measured `N0-N5` Tiers
 
-Numerical impact is **measured and audited** (`N0-N5`), never self-reported. Judge gates are calibrated during Formulation and cannot be relaxed because a candidate fails.
+Numerical impact is **measured and audited** (`N0-N5`), never self-reported. Use the frozen task's calibration, seeds, thresholds, approvals and rejection controls. This card cannot certify an implementation or override the judge.
 
 ## 1. Measured `N0-N5` Classification
 
@@ -21,10 +21,10 @@ Numerical impact is **measured and audited** (`N0-N5`), never self-reported. Jud
 
 ## 2. Gate 3 Envelope, FP64 Arbitration & `traj-loo`
 
-- **Single-step tensor/grad bound**: `gate = max(k * envelope, floor)` (`k = 2` forward, `k = 3` backward) against pre-recorded valid reference variants.
+- **Single-step tensor/grad bound**: `gate = max(k * envelope, floor)` with the task's forward and backward multipliers against pre-recorded valid reference variants.
 - **FP64 arbitration**: If exact metadata/RNG/shape checks pass but BF16/FP32 exceeds `k * envelope`, escalate to FP64 reference arbitration before accepting or rejecting.
-- **Multi-seed trajectory & `traj-loo`**: Pre-launch judge certification runs negative self-tests (e.g., dropped grads, broken RNG), a perturbed control arm (e.g., `lr * 1.02`), and **`traj-loo`** (leave-one-out across multi-seed trajectories: valid equivalents pass `3 * sigma` on every subset; control arm is rejected on every subset).
-- **Inference numerics**: Deterministic greedy subset requires exact token-for-token match (`N0`); reordering/bucketing changes (`N1`) require fixed-prefix logprob `cos_sim >= 0.9995` and paired eval non-inferiority.
+- **Multi-seed trajectory & `traj-loo`**: Pre-launch judge certification runs negative self-tests (e.g., dropped grads, broken RNG), a pre-registered perturbed control arm, and **`traj-loo`** (leave-one-out across multi-seed trajectories: valid equivalents meet the frozen bounds on every subset; control arm is rejected on every subset).
+- **Inference numerics**: Deterministic greedy subset requires exact token-for-token match (`N0`); reordering/bucketing changes (`N1`) require the task's fixed-prefix logprob checks and paired eval non-inferiority.
 
 ## 3. Deterministic Stand-In Protocol
 
