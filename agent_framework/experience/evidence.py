@@ -99,6 +99,29 @@ _REVIEW = _COMMON | {"trial_sha256", "independent", "correct", "comparable", "de
 _NORMAL = {"mode", "timing_id", "retested_sha256"}
 
 
+def staging_profile(profile):
+    return profile["task"] == "fixed_input_staging" and profile["goal"] == "lower_scratch_bytes"
+
+
+def staging_method(profile, staging):
+    """Recognize two observable allocation patterns in a fixed input window."""
+    require(staging_profile(profile)
+            and profile["timing_boundary"] == "stage_window" and len(profile["shape"]) == 2)
+    rows, width = profile["shape"]
+    require(isinstance(staging, dict) and staging.keys() == {"baseline", "candidate"})
+    for stats in staging.values():
+        require(isinstance(stats, dict) and stats.keys() == {"allocations", "calls", "bytes"})
+        require(all(type(n) is int and 0 < n < 2**63 for n in stats.values()))
+        require(stats["allocations"] <= stats["calls"] <= rows
+                and stats["bytes"] >= stats["allocations"] * width)
+    base, new = staging["baseline"], staging["candidate"]
+    require(base["allocations"] == base["calls"] == rows)
+    if new["calls"] == rows and new["allocations"] == 1 and rows > 1:
+        return "reuse"
+    require(new["allocations"] == new["calls"] < rows and new["bytes"] >= rows * width)
+    return "batch"
+
+
 def _classify(trial, review):
     if trial["simulated"] or (review and review["simulated"]):
         return "simulated"
@@ -109,9 +132,13 @@ def _classify(trial, review):
         return "incorrect"
     if not review["comparable"]:
         return "pending"
-    faster = trial["candidate_ns"] < trial["baseline_ns"]
-    require(review["decision"] == ("keep" if faster else "revert"))
-    return "supported" if faster else "no_gain"
+    if "staging" in trial:
+        stats = trial["staging"]
+        improved = stats["candidate"]["bytes"] < stats["baseline"]["bytes"]
+    else:
+        improved = trial["candidate_ns"] < trial["baseline_ns"]
+    require(review["decision"] == ("keep" if improved else "revert"))
+    return "supported" if improved else "no_gain"
 
 
 def resolve(context, ids, profile_hash, reuse=None, after=0.0):
@@ -123,7 +150,14 @@ def resolve(context, ids, profile_hash, reuse=None, after=0.0):
         kind = item.get("kind")
         require(kind in ("trial", "review") and kind not in records)
         if kind == "trial":
-            require(item.keys() in (_TRIAL, _TRIAL | {"edit_sha256", "share_code"}))
+            profile = context["experience"]["profile"]
+            if staging_profile(profile):
+                # A method hint only. Never infer an edit or use a timing
+                # comparison in place of the measured allocation objective.
+                require(item.keys() == _TRIAL | {"staging"} and not (reuse and "candidate_id" in reuse))
+                require(item["method"] == staging_method(profile, item["staging"]))
+            else:
+                require(item.keys() in (_TRIAL, _TRIAL | {"edit_sha256", "share_code"}))
             if "edit_sha256" in item:
                 validate_sha256(item["edit_sha256"])
                 require(type(item["share_code"]) is bool)
@@ -168,6 +202,8 @@ def resolve(context, ids, profile_hash, reuse=None, after=0.0):
                            context["experience"]["profile"].items()}
     facts.update(baseline_ns=trial["baseline_ns"], candidate_ns=trial["candidate_ns"],
                  trial_digest=canonical_digest(trial), simulated=trial["simulated"])
+    if "staging" in trial:
+        facts["staging"] = trial["staging"]
     if "edit_sha256" in trial:
         facts.update(share_code=trial["share_code"], edit_sha256=trial["edit_sha256"],
                      retested_sha256=canonical_digest({k: trial[k] for k in

@@ -11,7 +11,7 @@ import time
 from agent_framework.schemas import canonical_digest
 
 from .candidate import ApprovedEdit, approved_edits, target
-from .evidence import OPERATIONS, conditions, identifier, number, require
+from .evidence import OPERATIONS, conditions, identifier, number, require, staging_profile
 
 
 @dataclass(frozen=True)
@@ -68,8 +68,12 @@ def authorize(context, tool=None):
     require(number(ttl))
     profile = cfg["profile"]
     fingerprint = conditions(profile)
-    group = canonical_digest({"project": cfg["project_id"], "scope": cfg["scope"],
-                              "task": profile["task"], "goal": profile["goal"]})
+    scope = {"project": cfg["project_id"], "scope": cfg["scope"],
+             "task": profile["task"], "goal": profile["goal"]}
+    if staging_profile(profile):
+        # Prior latency-only observations cannot support byte-saving claims.
+        scope["metric"] = "scratch_bytes"
+    group = canonical_digest(scope)
     project = _directory(cfg["project_dir"])
     state = _directory(context["state_dir"])
     require(project != state and project not in state.parents and state not in project.parents)

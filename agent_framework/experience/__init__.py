@@ -8,7 +8,7 @@ import time
 from agent_framework.schemas import canonical_digest
 
 from . import candidate, library
-from .evidence import Refused, identifier, require, resolve, validate_draft
+from .evidence import Refused, identifier, require, resolve, staging_profile, validate_draft
 from .storage import authorize, transaction
 
 
@@ -114,7 +114,7 @@ class _Backend:
             skill = args["skill_id"]
             row, grant = self._authorized_row(db, skill)
             profile = self._context["experience"]["profile"]
-            content = library.render(row, candidate.public_environment(profile))
+            content = library.render(row, candidate.public_environment(profile), staging=staging_profile(profile))
             if not grant.viewed_at:
                 grant.viewed_at = time.time()
             library.event(db, binding, skill, row["version"], "viewed", source=row["source"])

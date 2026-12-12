@@ -12,6 +12,7 @@
 python3.11 -B -m unittest discover -s tests -p 'test_experience*.py' -v
 python3.11 -B -m unittest discover -s tests -p test_experience_selection.py -v
 PYTHONPATH=. python3.11 -B tests/test_experience_replay.py --demo
+PYTHONPATH=. python3.11 -B tests/test_experience_staging.py --demo
 python3.11 -B -m unittest discover -s tests -v
 python3.11 -B -c 'from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))'
 ```
@@ -27,6 +28,30 @@ A 在合成整数序列上分别尝试去重和分组，记录错误与正确结
 这是固定搜索顺序的合成演练，不能外推实际模型学习、正式 B0 增益或 GPU 性能。
 `model_usage`、`gpu_usage`、`framework_performance` 为 `null`，表示未测。
 单元测试还会注入固定耗时和反例来验证拒绝路径。
+
+## 从运行记录到下一任务的建议
+
+`test_experience_staging.py` 演练固定长度推理输入暂存。每次从空库开始，A 和 B 运行在
+独立 CPU 进程。各自用 #32 的 `ArtifactRegistry.register_workload_spec` 固定软件、计时、
+主指标及有序输入摘要，`put_artifact` 保存本次原版、候选、恢复原版的窗口和两条公开投影。
+测试中的受信记录器按本次运行、类型和摘要校验工件，只向 `resolve_evidence` 开放已登记
+的 trial 和 review。进程退出即销毁私有工件，下一进程只接项目演练库。实际接入仍需服务
+核验来源和独立裁判。没有读取旧任务记录、执行卡片或生成正式 BenchmarkResult。
+
+| 信息 | 来源与用途 |
+| --- | --- |
+| 适用条件 | 受信配置给出 Python 版本、单 CPU、热身后暂存窗口、65 行各 128 字节和重复分配假设。输入摘要绑定各自的 WorkloadSpec。匹配形状与环境，允许输入内容不同 |
+| 操作与检查步骤 | 本地程序提供两种操作、错误注入和搜索顺序。实测每行一次申请的基线，按调用与分配模式识别单区复用或相邻请求合批。覆盖旧字节、检查尾批和还原原版是模板提示，未定位真实根因 |
+| 结论与反例 | 每版热身后测三个窗口，计时为三次之和。独立检查函数逐条核对输出摘要和顺序，验证前后原版。错误输出即记反例。正确且单窗口显式暂存申请字节总量下降才记支持。该量不含结果、解释器或其他分配，不表示峰值内存或提速 |
+| 检索与试用 | B 无指定 ID 检索并读卡，按证据标签排除失败方向。用本地另写的视图实现和新输入重跑。卡片仅含方法提示，不含候选改法。反馈可记录尝试和反证，无代码采纳许可 |
+
+正常历史中合批遗漏尾部，复用正确。关闭学习的独立对照使用同一 B 输入、实现和尝试顺序。
+交换 A 的错误注入，改为复用漏写末字节，B 随新历史改试合批。B 自己的尾批缺陷触发
+拒绝和冻结。这只检验受控历史对选择的影响，不能推出最佳方案、模型学习效果或真实推理收益。
+
+若在隔离测试副本中另有 #35 的 `agent_framework/bench/{timing,gate0}.py` 和
+#36 的 `agent_framework/pilots/vllm_baseline/metrics.py`，可给暂存命令追加 `--pilots`，
+用 `measure_windows` 计时并用 `compare_outputs` 核对每个窗口的差异序号。缺文件时该模式失败。
 
 ## 与共用服务接线
 
@@ -105,12 +130,23 @@ ID 使用短 ASCII 标识。每次提交一个实际尝试 ID，可再给一条�
   工作量摘要绑定本次输入。原版和候选运行 ID 必须不同。方法属于获准操作集合。
   登记时 `reuse=None`。反馈时填读到的 `skill_id, version` 字典，记录时间不早于本会话阅读。
 - `kind="review"` 还需 `trial_sha256, independent, correct, comparable, decision`。摘要覆盖完整 trial，
-  判定只能是 `keep, revert, pending` 之一。独立判定和计时必须一致。
-- `supported` 仅代表演练中有独立正确性、可比且更快的证据。`no_gain` 表示正确但无收益，
+  判定只能是 `keep, revert, pending` 之一。独立判定和实测主指标必须一致。
+- `supported` 仅代表演练中有独立正确性、可比且主指标改善的证据。默认主指标为耗时。
+  `no_gain` 表示正确但无收益，
   `incorrect` 表示错误，即使更快也不采用。`pending` 和 `simulated` 不能作为支持或反证。
 - `lesson` 仅作短草稿，最长 240 字符。拒绝明显指令和路径，只留摘要。方法、标题、
   失败提示和步骤来自有限的受信结构化词表，不插入草稿、外部日志、提示词或任意可执行文本。
   证据、使用记录和条件保留可核对的摘要，不能由本接口回查原始记录。
+
+暂存演练仅在 `task=fixed_input_staging`、`goal=lower_scratch_bytes` 使用独立指标空间。
+要求 `timing_boundary=stage_window`、`shape=[行数, 每行字节数]`。trial 另需下列
+结构，按每窗累计，三个窗口的统计须相同。后端复核方法与统计是否一致。禁用改法字段，
+其他任务不接受该结构。下例为实测摘要片段，不能单独用于登记。
+
+```json
+{"method":"reuse","staging":{"baseline":{"allocations":65,"calls":65,"bytes":33280},
+                             "candidate":{"allocations":1,"calls":65,"bytes":512}}}
+```
 
 ## 具体改法与复测
 

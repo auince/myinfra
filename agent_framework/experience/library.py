@@ -55,13 +55,30 @@ def index(db, binding, query, limit):
         item = {"skill_id": skill, "version": str(row["version"]), "description": description,
                 "source": "experience", "method": method, "label": row["label"],
                 "status": "pending" if row["label"] in UNVERIFIED else row["label"],
-                "reason": "任务、目标、环境、框架、设备、负载、计时与瓶颈一致。"
+                "reason": "任务类别、目标、环境、框架、设备、输入形状、计时与瓶颈一致。"
                           + LABELS[row["label"]]}
         matches.append((item, row["epoch"], row["source"]))
     return matches[:limit]
 
 
-def render(row, environment):
+def _staging_hint(row):
+    # Only disclose the pattern and the direction of the reviewed finding.
+    finding = {
+        "supported": "历史逐项核对一致，单窗口暂存申请总字节数下降。",
+        "incorrect": "历史输出核对失败，先排查以下风险，勿照搬。",
+        "no_gain": "历史输出一致，单窗口暂存申请总字节数未下降。",
+    }.get(row["label"])
+    if finding is None:
+        return "尚无可复验的暂存分配结论。"
+    check = {
+        "reuse": "核对逐次写入同一缓冲区时是否完整覆盖旧数据。",
+        "batch": "核对相邻请求合并后的顺序和不足一批的尾部。",
+    }[row["method"]]
+    return (f"固定长度输入暂存。{finding}{check}"
+            "本轮逐条比对输出并统计相同窗口的暂存申请字节数。耗时单独记录。")
+
+
+def render(row, environment, *, staging=False):
     """Render a virtual SKILL.md from fixed text and safe identifiers only."""
     method = row["method"]
     require(re.fullmatch("[0-9a-f]{64}", row["source"]))
@@ -72,6 +89,8 @@ def render(row, environment):
     else:
         details = (f"计数任务，目标为降低计算耗时。单 CPU，toy@1、stdlib-v1、整数输入，"
                    f"形状 {environment['shape']}，热缓存。先确认相同数据被反复扫描。")
+    if staging:
+        details += _staging_hint(row)
     return f"""---
 name: {row['skill']}
 description: {OPERATIONS[method]}
