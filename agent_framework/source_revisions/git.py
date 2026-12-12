@@ -1,10 +1,11 @@
 """Git plumbing for private, shallow, offline object stores."""
 
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 import subprocess
 
-from .policy import MAX_FILE, SourceError, patch_paths, require, text_blob
+from .policy import COMMIT, MAX_FILE, SourceError, patch_paths, require, text_blob
 
 
 ENV = {
@@ -46,7 +47,8 @@ def entries(repo: Path, tree: str) -> dict[str, Entry]:
         meta, name = record.split(b"\t", 1)
         mode, _, oid, size = meta.decode("ascii").split()
         path = name.decode("utf-8")
-        require(mode in ("100644", "100755", "120000", "160000")
+        require(path not in files and mode in ("100644", "100755", "120000", "160000")
+                and (mode != "160000" or path.isprintable())
                 and "\\" not in path and all(part.lower() not in ("", ".", "..", ".git")
                                              for part in path.split("/")),
                 "path_denied", "Unsafe Git tree entry")
@@ -54,10 +56,39 @@ def entries(repo: Path, tree: str) -> dict[str, Entry]:
     return files
 
 
+def _object(repo: Path, kind: str, oid: str) -> bytes:
+    require(COMMIT.fullmatch(oid), "unavailable", "Invalid object ID")
+    raw = git(repo, "cat-file", kind, oid)
+    digest = hashlib.new("sha1" if len(oid) == 40 else "sha256")
+    digest.update(f"{kind} {len(raw)}\0".encode("ascii"))
+    digest.update(raw)
+    require(digest.hexdigest() == oid, "unavailable", "Git object identity mismatch")
+    return raw
+
+
 def tree_id(repo: Path, commit: str) -> str:
-    require(git(repo, "cat-file", "-t", commit) == b"commit\n",
-            "unavailable", "Expected a full commit object")
-    return git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+    header = _object(repo, "commit", commit).partition(b"\n")[0]
+    require(header.startswith(b"tree ") and len(header) == 5 + len(commit),
+            "unavailable", "Missing commit tree")
+    tree = header[5:].decode("ascii")
+    _object(repo, "tree", tree)
+    return tree
+
+
+def _check_module_root(root: Path, source: Path, common: Path):
+    """Permit an embedded repository or a local Git-managed submodule gitfile."""
+    admin = root / ".git"
+    require(not admin.is_symlink(), "unavailable", "Invalid submodule metadata")
+    if admin.is_dir():
+        return
+    require(admin.is_file() and admin.stat().st_size <= 4096,
+            "unavailable", "Submodule is not initialized")
+    pointer = admin.read_text().rstrip("\n")
+    require(pointer.startswith("gitdir: ") and "\n" not in pointer,
+            "unavailable", "Invalid submodule metadata")
+    directory = (root / pointer[8:]).resolve(strict=True)
+    require(directory.is_relative_to(common / "modules") or directory.is_relative_to(source),
+            "unavailable", "Submodule metadata outside repository")
 
 
 def import_repo(repo: Path, repo_id: str, source: Path, commit: str) -> dict:
@@ -66,10 +97,14 @@ def import_repo(repo: Path, repo_id: str, source: Path, commit: str) -> dict:
     fmt = "sha1" if len(commit) == 40 else "sha256"
     git(repo, "init", "--bare", "--template=", "--object-format=" + fmt, ".")
     modules = []
+    common = Path(git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                  .decode().rstrip("\n")).resolve(strict=True)
 
     def load(root, oid, prefix="", depth=0):
         require(depth <= 12 and root.resolve(strict=True) == root,
                 "unavailable", "Submodule source is unavailable")
+        if prefix:
+            _check_module_root(root, source, common)
         top = git(root, "rev-parse", "--show-toplevel").decode().rstrip("\n")
         require(Path(top).resolve() == root, "unavailable", "Expected a local Git repository")
         require(git(root, "cat-file", "-t", oid) == b"commit\n",
@@ -92,8 +127,9 @@ def import_repo(repo: Path, repo_id: str, source: Path, commit: str) -> dict:
                 load(root / path, entry.oid, (prefix + "/" if prefix else "") + path, depth + 1)
         return tree
 
-    return {"repo_id": repo_id, "commit": commit, "tree": load(source, commit),
-            "submodules": modules}
+    tree = load(source, commit)
+    return {"repo_id": repo_id, "commit": commit, "tree": tree,
+            "submodules": sorted(modules, key=lambda item: item["path"])}
 
 
 def retain(repo: Path, commit: str):
@@ -110,6 +146,10 @@ def read_blob(repo: Path, entry: Entry) -> str:
 def apply(repo: Path, parent: dict, index: Path, patch: bytes, roots: tuple[str, ...]) -> str:
     """Only an isolated index sees the raw patch. Check actual tree deltas before export."""
     paths = patch_paths(patch.decode(), roots)
+    for module in parent["submodules"]:
+        prefix = module["path"]
+        require(not any(path == prefix or path.startswith(prefix + "/") for path in paths),
+                "path_denied", "Submodules are read-only")
     env = {"GIT_INDEX_FILE": str(index)}
     git(repo, "read-tree", parent["tree"], **env)
     try:

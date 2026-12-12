@@ -8,8 +8,11 @@ from .store import Store
 
 
 def public(record):
-    return {key: record[key] for key in ("revision_id", "repos", "operation", "request_id",
-                                          "parent_revision_id", "target_revision_id")}
+    data = {key: record[key] for key in ("revision_id", "operation", "request_id",
+                                        "parent_revision_id", "target_revision_id")}
+    data["repos"] = [{key: item[key] for key in ("repo_id", "commit", "tree")}
+                     for item in record["repos"]]
+    return data
 
 
 def error(code, message):
@@ -100,9 +103,11 @@ class SourceBackend:
             with self.store.locked() as state:
                 record = self.store.find(state, revision_id)
                 self.store.verify(record)
-                return {**public(record), "repos": [
-                    {**info, "path": str(self.store.tree(info))} for info in record["repos"]
-                ]}
+                result = public(record)
+                for item, info in zip(result["repos"], record["repos"], strict=True):
+                    item["path"] = str(self.store.tree(info))
+                    item["submodules"] = sorted(info["submodules"], key=lambda mod: mod["path"])
+                return result
         except _STORAGE_ERRORS:
             raise SourceError("unavailable", "Cannot verify source checkout") from None
 

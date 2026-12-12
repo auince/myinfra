@@ -19,8 +19,12 @@ def clean(ok):
 def inventory(repo: Path, info: dict) -> dict[str, git.Entry]:
     """Expand gitlinks from the private object store, never from current submodule HEADs."""
     files = git.entries(repo, info["tree"])
+    clean(isinstance(info["submodules"], list))
     for module in info["submodules"]:
+        clean(isinstance(module, dict) and module.keys() == {"path", "commit", "tree"})
         prefix = module["path"]
+        # Only a still-unconsumed gitlink can authorize a path. This rejects
+        # aliases, duplicates, unknown paths and children without their parent.
         link = files.pop(prefix, None)
         clean(link and link.mode == "160000" and link.oid == module["commit"])
         clean(git.tree_id(repo, link.oid) == module["tree"])
@@ -30,9 +34,9 @@ def inventory(repo: Path, info: dict) -> dict[str, git.Entry]:
     return files
 
 
-def directories(files, info):
+def directories(files, modules=()):
     dirs = {""}
-    for name in list(files) + [module["path"] + "/_" for module in info["submodules"]]:
+    for name in list(files) + [module["path"] + "/_" for module in modules]:
         while "/" in name:
             name = name.rsplit("/", 1)[0]
             if name in dirs:
@@ -72,7 +76,7 @@ def check_links(links, names):
 
 def materialize(repo: Path, info: dict, root: Path):
     files = inventory(repo, info)
-    dirs = directories(files, info)
+    dirs = directories(files, info["submodules"])
     for name in sorted(dirs):
         (root / name).mkdir(mode=0o700)
 
@@ -111,7 +115,24 @@ def verify(repo: Path, info: dict, root: Path):
     """Reject missing, additional (including ignored), linked or altered files."""
     clean(git.tree_id(repo, info["commit"]) == info["tree"])
     files = inventory(repo, info)
-    dirs = directories(files, info)
+    _verify_files(root, files, directories(files, info["submodules"]), local=False)
+
+
+def verify_local_modules(repo: Path, info: dict, source: Path):
+    """Check each initialized checkout once, before publishing the offline baseline."""
+    for module in info["submodules"]:
+        root = source / module["path"]
+        clean(root.resolve(strict=True) == root)
+        clean(git.git(root, "rev-parse", "--verify", "HEAD").strip() == module["commit"].encode())
+        files = git.entries(repo, module["tree"])
+        # Avoid status/diff: a local clean filter must never be invoked.
+        index = git.git(root, "ls-files", "--stage", "-z").split(b"\0")
+        expected = [f"{item.mode} {item.oid} 0\t{name}".encode() for name, item in files.items()]
+        clean(sorted(index) == sorted(expected + [b""]))
+        _verify_files(root, files, directories(files), local=True)
+
+
+def _verify_files(root, files, dirs, *, local):
     names = files.keys() | dirs
     links = {}
     todo = [""]
@@ -119,9 +140,12 @@ def verify(repo: Path, info: dict, root: Path):
     while todo:
         name = todo.pop()
         directory = root / name
-        clean(name in dirs and directory.lstat().st_mode == stat.S_IFDIR | 0o555)
+        mode = directory.lstat().st_mode
+        clean(name in dirs and stat.S_ISDIR(mode) and (local or stat.S_IMODE(mode) == 0o555))
         dirs.remove(name)
         for path in directory.iterdir():
+            if local and not name and path.name == ".git":
+                continue
             relative = path.relative_to(root).as_posix()
             if relative in dirs:
                 todo.append(relative)
@@ -129,7 +153,11 @@ def verify(repo: Path, info: dict, root: Path):
             item = files.pop(relative, None)
             clean(item)
             meta = path.lstat()
-            clean(meta.st_nlink == 1)
+            if local and item.mode == "160000":
+                # The corresponding child is checked as a separate repository.
+                clean(stat.S_ISDIR(meta.st_mode))
+                continue
+            clean(local or meta.st_nlink == 1)
             digest = hashlib.new("sha1" if len(item.oid) == 40 else "sha256")
             digest.update(f"blob {item.size}\0".encode("ascii"))
             if item.mode == "120000":
@@ -137,12 +165,17 @@ def verify(repo: Path, info: dict, root: Path):
                 links[relative] = os.readlink(path)
                 digest.update(links[relative].encode())
             else:
-                clean(meta.st_mode == stat.S_IFREG | permissions(item) and meta.st_size == item.size)
+                clean(stat.S_ISREG(meta.st_mode) and meta.st_size == item.size)
+                if local:
+                    clean(bool(meta.st_mode & stat.S_IXUSR) == (item.mode == "100755"))
+                else:
+                    clean(stat.S_IMODE(meta.st_mode) == permissions(item))
                 with path.open("rb") as source:
                     hashlib.file_digest(source, lambda: digest)
             clean(digest.hexdigest() == item.oid)
     clean(not dirs and not files)
-    check_links(links, names)
+    if not local:
+        check_links(links, names)
 
 
 def discard_stage(stage: Path):

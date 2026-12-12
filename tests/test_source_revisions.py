@@ -27,9 +27,13 @@ def git(root, *args):
                                    stderr=subprocess.PIPE, text=True).strip()
 
 
-def fixture(root, files, fmt="sha1"):
+def fixture(root, files, fmt="sha1", *, gitdir=None):
     root.mkdir(parents=True)
-    git(root, "init", "-q", "--template=", "--object-format=" + fmt)
+    options = []
+    if gitdir is not None:
+        gitdir.parent.mkdir(parents=True, exist_ok=True)
+        options.append("--separate-git-dir=" + str(gitdir))
+    git(root, "init", "-q", "--template=", "--object-format=" + fmt, *options)
     for path, content in files.items():
         dest = root / path
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -41,6 +45,16 @@ def pin(root):
     git(root, "add", "--all")
     git(root, "commit", "-qm", "fixture")
     return {"path": str(root), "commit": git(root, "rev-parse", "HEAD")}
+
+
+def gitlink(parent, relative, name="local"):
+    """Register an already initialized local repository without cloning or fetching."""
+    oid = git(parent / relative, "rev-parse", "HEAD")
+    git(parent, "config", "-f", ".gitmodules", f"submodule.{name}.path", relative)
+    git(parent, "add", ".gitmodules")
+    git(parent, "update-index", "--add", "--cacheinfo", f"160000,{oid},{relative}")
+    git(parent, "commit", "-qm", "pinned gitlink")
+    return git(parent, "rev-parse", "HEAD")
 
 
 def fingerprint(root):
@@ -179,23 +193,189 @@ class Sources(unittest.TestCase):
     def test_pinned_submodule_and_offline_reopen(self):
         module = self.origin / "vendor/lib"
         pin0 = fixture(module, {"module.py": "original\n"})
-        git(self.origin, "update-index", "--add", "--cacheinfo", f"160000,{pin0['commit']},vendor/lib")
-        git(self.origin, "commit", "-qm", "pinned gitlink")
-        self.spec["commit"] = git(self.origin, "rev-parse", "HEAD")
-        (module / "module.py").write_text("later\n")
-        pin(module)
+        self.spec["commit"] = gitlink(self.origin, "vendor/lib")
         before = fingerprint(self.origin)
         base = self.start()
-        self.assertEqual(base["repos"][0]["submodules"], [
+        self.assertEqual(set(base["repos"][0]), {"repo_id", "commit", "tree"})
+        private = self.backend.resolve_revision(base["revision_id"])
+        self.assertEqual(private["repos"][0]["submodules"], [
             {"path": "vendor/lib", "commit": pin0["commit"],
              "tree": git(module, "rev-parse", pin0["commit"] + "^{tree}")}])
         self.assertEqual(before, fingerprint(self.origin))
+        (module / "module.py").write_text("later\n")
+        pin(module)
         self.origin.rename(self.root / "offline")
         self.assertEqual(self.start(), base)
         first = self.call("source_apply", **apply_args(base))
         self.assertEqual((self.resolve(first) / "vendor/lib/module.py").read_text(), "original\n")
         self.fail("source_read", repo_id="vllm", revision_id=base["revision_id"],
                   path="vendor/lib/module.py")
+
+    def nested_modules(self):
+        module = self.origin / "vendor/lib"
+        child = module / "deps/core"
+        admin = self.origin / ".git/modules/local"
+        fixture(module, {"module.py": "original\n", ".gitignore": "*.pyc\n"}, gitdir=admin)
+        fixture(child, {"leaf.py": "locked\n"}, gitdir=admin / "modules/local")
+        gitlink(module, "deps/core")
+        self.spec["commit"] = gitlink(self.origin, "vendor/lib")
+        return module, child
+
+    def test_nested_submodules_reverified_in_fresh_process_after_changes_and_recovery(self):
+        module, child = self.nested_modules()
+        expected = [{"path": path.relative_to(self.origin).as_posix(),
+                     "commit": git(path, "rev-parse", "HEAD"),
+                     "tree": git(path, "rev-parse", "HEAD^{tree}")}
+                    for path in (module, child)]
+        before = fingerprint(self.origin)
+        base = self.multiple()
+        one = self.call("source_apply", **apply_args(base))
+        two = self.call("source_apply", **apply_args(one, "second", "torch"))
+        undo = self.call("source_rollback", **rollback_args(two, one, "undo"))
+        reset = self.call("source_rollback", **rollback_args(undo, base, "reset"))
+        redo = self.call("source_rollback", **rollback_args(reset, two, "redo"))
+        self.assertEqual(before, fingerprint(self.origin))
+        self.origin.rename(self.root / "offline")
+        script = """
+import json, sys
+from pathlib import Path
+from agent_framework.source_revisions import create_backend
+context, revision = json.load(sys.stdin)
+resolved = create_backend(context).resolve_revision(revision)
+repos = {item["repo_id"]: item for item in resolved["repos"]}
+root = Path(repos["vllm"]["path"])
+assert not list(root.rglob(".git"))
+assert (root / "vendor/lib/deps/core/leaf.py").read_text() == "locked\\n"
+print(json.dumps({name: info["submodules"] for name, info in repos.items()}))
+"""
+        for record in (base, one, two, undo, reset, redo):
+            for info in record["repos"]:
+                self.assertEqual(set(info), {"repo_id", "commit", "tree"})
+            result = subprocess.check_output(
+                [sys.executable, "-B", "-c", script], env=ENV, text=True,
+                input=json.dumps([self.context, record["revision_id"]]), timeout=30)
+            self.assertEqual(json.loads(result), {"torch": [], "vllm": expected})
+        self.fail("source_apply", "path_denied", **apply_args(
+            redo, "nested-edit", diff=change("vendor/lib/deps/core/leaf.py", "locked", "new")))
+        self.fail("source_list", "path_denied", repo_id="vllm",
+                  revision_id=redo["revision_id"], path="vendor/lib")
+        self.fail("source_status", "invalid_arguments", submodules=expected)
+        self.assertEqual(self.call("source_status"), redo)
+
+    def test_submodule_wrong_head_including_same_tree_and_nested_commit(self):
+        module, child = self.nested_modules()
+        self.backend = create_backend(self.context)
+        for root in (child, module):
+            with self.subTest(root=root.name):
+                old = git(root, "rev-parse", "HEAD")
+                git(root, "commit", "--allow-empty", "-qm", "same files, different commit")
+                before = fingerprint(self.origin)
+                self.fail("source_status", "dirty_workspace")
+                self.assertFalse(self.backend.store.db.exists())
+                self.assertEqual(before, fingerprint(self.origin))
+                git(root, "checkout", "--detach", "-q", old)
+        self.start()
+
+    def test_submodule_paths_sorted_and_derived_only_from_gitlinks(self):
+        self.nested_modules()
+        fixture(self.origin / "vendor/lib-extra", {"extra.py": "separate\n"})
+        git(self.origin, "config", "-f", ".gitmodules", "submodule.fake.path", "../unknown")
+        self.spec["commit"] = gitlink(self.origin, "vendor/lib-extra", "extra")
+        self.spec["submodules"] = [{"path": "/fake", "commit": "0" * 40, "tree": "0" * 40}]
+        base = self.start()
+        private = repos(self.backend.resolve_revision(base["revision_id"]))["vllm"]
+        self.assertEqual([item["path"] for item in private["submodules"]],
+                         ["vendor/lib", "vendor/lib-extra", "vendor/lib/deps/core"])
+        self.fail("source_read", repo_id="vllm", revision_id=base["revision_id"], path=".gitmodules")
+
+    def test_missing_submodule_git_objects_block_even_intact_exports(self):
+        self.nested_modules()
+        key = self.start()["revision_id"]
+        private = repos(self.backend.resolve_revision(key))["vllm"]
+        leaf = private["submodules"][-1]
+        repo = self.backend.store.repo("vllm")
+        indexes = list((repo / "objects/pack").glob("*.idx"))
+        index = next(path for path in indexes if leaf["commit"] in git(repo, "verify-pack", "-v", str(path)))
+        pack = index.with_suffix(".pack")
+        pack.rename(self.root / pack.name)
+        index.rename(self.root / index.name)
+        self.assertEqual((Path(private["path"]) / leaf["path"] / "leaf.py").read_text(), "locked\n")
+        with self.assertRaises(SourceError):
+            self.backend.resolve_revision(key)
+        (self.root / pack.name).rename(pack)
+        (self.root / index.name).rename(index)
+        self.assertEqual(repos(self.backend.resolve_revision(key))["vllm"], private)
+
+    def test_submodule_missing_ignored_untracked_staged_or_replaced_source(self):
+        module, child = self.nested_modules()
+        self.backend = create_backend(self.context)
+        leaf = child / "leaf.py"
+        for extra in (module / "stale.pyc", child / "extra.py"):
+            extra.write_text("untracked\n")
+            self.fail("source_status", "dirty_workspace")
+            self.assertEqual(extra.read_text(), "untracked\n")
+            extra.unlink()
+        leaf.unlink()
+        self.fail("source_status", "dirty_workspace")
+        leaf.write_text("forged\n")
+        self.fail("source_status", "dirty_workspace")
+        git(child, "add", "leaf.py")
+        leaf.write_text("locked\n")
+        before = fingerprint(self.origin)
+        self.fail("source_status", "dirty_workspace")
+        self.assertEqual(before, fingerprint(self.origin))
+
+    def test_submodule_uninitialized_and_escaping_admin_or_checkout(self):
+        _, child = self.nested_modules()
+        self.backend = create_backend(self.context)
+        admin = child / ".git"
+        pointer = admin.read_bytes()
+        admin.unlink()
+        self.fail("source_status", "unavailable")
+        admin.write_text(f"gitdir: {self.root}\n")
+        self.fail("source_status", "unavailable")
+        admin.write_bytes(pointer)
+        moved = self.root / "external"
+        child.rename(moved)
+        child.symlink_to(moved)
+        self.fail("source_status", "unavailable")
+
+    def test_submodule_rejects_unregistered_bindings_and_dirty_export(self):
+        self.nested_modules()
+        base = self.start()
+        key = base["revision_id"]
+        private = repos(self.backend.resolve_revision(key))["vllm"]
+        root = Path(private["path"])
+        first, second = private["submodules"]
+        invalid = [
+            [], [first], [second], [first, first, second],
+            [first, {**second, "commit": first["commit"]}],
+            [first, {**second, "tree": first["tree"]}],
+            [first, {**second, "extra": "invalid"}],
+        ]
+        for path in ("/absolute", "../escape", "vendor//lib", "vendor/lib/../lib",
+                     "vendor/lib/module.py", "not-a-gitlink", "vendor/lib/.git"):
+            invalid.append([{**first, "path": path}, second])
+        repo = self.backend.store.repo("vllm")
+        for bindings in invalid:
+            with self.subTest(bindings=bindings), self.assertRaises(SourceError):
+                checkout.verify(repo, {**private, "submodules": bindings}, root)
+        leaf = root / second["path"] / "leaf.py"
+        leaf.chmod(0o600)
+        leaf.write_text("forged\n")
+        leaf.chmod(0o444)
+        with self.assertRaises(SourceError):
+            self.backend.resolve_revision(key)
+        self.fail("source_apply", "dirty_workspace", **apply_args(base))
+        leaf.chmod(0o600)
+        leaf.write_text("locked\n")
+        leaf.chmod(0o444)
+        self.backend.resolve_revision(key)
+        leaf.parent.chmod(0o755)
+        (leaf.parent / "untracked.py").touch()
+        leaf.parent.chmod(0o555)
+        with self.assertRaises(SourceError):
+            self.backend.resolve_revision(key)
 
     def test_missing_gitlink_cannot_fall_back_to_network_or_parent(self):
         git(self.origin, "update-index", "--add", "--cacheinfo",

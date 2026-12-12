@@ -100,6 +100,7 @@ class Store:
         for name, spec in sorted(self.repos.items()):
             repo = tmp / "git" / name
             info = git.import_repo(repo, name, Path(spec["path"]), spec["commit"])
+            checkout.verify_local_modules(repo, info, Path(spec["path"]))
             dest = tmp / "trees" / name / info["commit"] / "src"
             dest.parent.mkdir(parents=True)
             checkout.materialize(repo, info, dest)
