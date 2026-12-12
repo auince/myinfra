@@ -7,6 +7,7 @@
 在项目根目录用 Python 3.11 和系统 Git 运行。需要支持 `flock`、原子重命名和文件权限的本地文件系统。模块只依赖标准库。
 
 ```sh
+python3.11 -B -m unittest discover -s tests -p 'test_source_revisions*.py' -k RevisionTreeTest -v
 python3.11 -m unittest discover -s tests -p 'test_source_revisions*.py' -k legacy_git -k sha256 -k overlapping -v
 python3.11 -m unittest discover -s tests -p 'test_source_revisions*.py' -k submodule -k gitlink -v
 python3.11 -m unittest discover -s tests -p 'test_source_revisions*.py' -v
@@ -66,6 +67,42 @@ def bind(task_id, run_id, attempt_id, state_dir, local_repo, pinned_commit):
 两个写操作都返回发布后的版本信息。同一尝试中请求号在两个写操作间共享，限 1 至 128 个 ASCII 字符，须以字母或数字开头，可含 `_.:-`。同号同意图返回首次成功的快照，即使当前版本已推进。冲突返回 `request_conflict`。旧版本竞争失败返回 `revision_conflict`。需要新意图时先读取当前版本并使用新请求号。
 
 读写只允许 `policy.py` 中列出的 UTF-8 源码类型和安全相对路径。默认在仓库内按扩展名和保护规则筛选。隐藏文件、Git 元数据、裁判、基准、测试、数据、符号链接和子模块内容不向 Agent 开放。每个文件最多 2 MiB，补丁最多 256 KiB 和 32 个文件。先用私有临时索引应用补丁，再比较实际树变化与声明的路径。模式变化、二进制内容、改名和复制指令会被拒绝。可信仓库和目录范围必须由站点审核，文件名规则无法识别任意嵌在源码中的敏感内容。
+
+## 从已锁定的节点派生
+
+单线任务继续按原方式调用 `create_backend`。使用 `optimization-tree-v1` 时，宿主给根的上下文增加 `tree_id` 和 `node_id`，为根与每个节点分配同一棵树专用目录下的同级绝对目录，末级名须与节点 ID 相同，例如 `nodes/root`、`nodes/A`、`nodes/B`、`nodes/A1`。每个目录由对应节点的运行与尝试独占。不要使用符号链接，禁止从客户端接受路径或父快照。
+
+宿主保存根的 `source_status` 成功结果中的 `data`，将其中的 `revision_id` 作为调度基线。后续保存每次成功修改的 `data`。提案和分析通过调度核心的 `bound.call` 进行。领取到非空 `claim` 时，以 `claim["context"]` 中允许继续的 `parent_node_id` 和 `parent_revision_id` 生成后续提案。失败节点的后续提案可以指向可用祖先。实际派生使用宿主收到的执行作业和已封存的父节点回执。
+
+```python
+from agent_framework.source_revisions import derive_backend
+
+def prepare_patch(job, node_dir, parent, receipt, edit_id):
+    # 宿主已核验作业权限、租约和取消状态，并按树、节点和版本查到 parent 与 receipt。
+    context = {k: job[k] for k in ("task_id", "tree_id", "node_id", "run_id", "attempt_id")}
+    context["state_dir"] = str(node_dir)
+    child = derive_backend(
+        context, parent=parent, parent_node_id=job["parent_node_id"],
+        parent_revision_id=job["parent_revision_id"], parent_snapshot=receipt,
+    )
+    change = job["proposal"]["change"]
+    if change["kind"] != "patch":
+        raise ValueError("Expected an authorized source patch")
+    result = child.call("source_apply", {
+        "request_id": edit_id, "expected_revision_id": child.baseline_revision_id,
+        "repo_id": change["repo_id"], "patch": change["patch"],
+    })
+    if not result["ok"]:
+        raise RuntimeError(result["error"]["code"])
+    runtime_context = {**context, "resolve_revision": child.resolve_revision}
+    return child, result["data"], runtime_context
+```
+
+仅宿主可调用 `derive_backend`。子节点继承父节点的仓库范围及目录限制。宿主须将 `parent_snapshot` 中的 `revision_id` 和完整 `repos` 与调度授权一起保留。派生时从父解析器核验固定版本，检查回执、任务、树及父节点身份。在父节点推进后仍可使用已授权的历史快照。子节点在独立目录中建立浅 Git 仓库和只读检出，复制固定的提交、树、子模块对象，不共享可写目录。发布子基线时保留父绑定，首条记录的 `parent_revision_id` 指向父节点的锁定版本。子基线的提交和树与父快照逐仓相同，`baseline_revision_id` 属于本节点。
+
+构建和验证时使用返回的节点上下文及修改后的 `revision_id`。只有配置变化时可由宿主按白名单处理并直接使用节点基线。运行证据归属和成绩由执行器与调度核心核验。源码模块不认定证据或启动实验。若 B 失败，仅对 B 调用 `source_rollback`，传入当前版本和 B 的 `baseline_revision_id`。A1 可以同时从 A 的已锁定版本派生。
+
+重启时从根按原绑定逐级调用，使用原始编辑请求号重放可获得原提交。若需读取最新状态，再查询对应节点的 `source_status`。同一目录不能改绑其他父版本或尝试。错绑、陈旧版本、证据不一致会被拒绝。每个节点持有独立对象和完整检出，宿主须预留磁盘容量。
 
 ## 只读子模块
 
