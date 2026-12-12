@@ -17,7 +17,7 @@ CLI 只检查组合目录，未启用传输或执行。顶层 `ok=false` 和 `er
 | 推理 | `b2f78060ace165bfcdbfba270d521f82067e313f` | `pilots/vllm_baseline/*.py` |
 | 训练 | `d14482db4fb81a6e438e95d3cb7bc2b91653f7ad` | `pilots/grpo_baseline/*.py` |
 | 计时 | `7ab42b7675b8411aea51d5c0ac24e3fb62767aaa` | `bench/{gate0,timing,telemetry}.py`。试点接入和登记由另一条集成任务负责 |
-| API 优化 Agent | `fec484313841af20a74b1f4ff48cd7ea0d4d841f` | `agents/api-optimizer` 下的 src/*.js、CLI、包定义与锁文件 |
+| API 优化 Agent | `9b95026a486bf46cccbebb0ba13890420d0c9d21` | `agents/api-optimizer` 下的 src/*.js、CLI、包定义与锁文件 |
 | 共享工具服务 | `6fb3ebb7941bba340d2d00dd1d8a899e0684ca68` | `optimizer_tools/*.py`、Codex 和 Pi MCP 示例 |
 | 计时适配 | `e19f1edb58c8869b1dd4267ff585738f7b9e3f83` | `integration/measurements/*.py`。仅核对源码指纹 |
 | Git 版本 | `b929be3cf92f56c7c7ace7e2276291f68ad7e37f` | `source_revisions/*.py`。已实测快照与私有解析器 |
@@ -53,11 +53,15 @@ python3.11 -B -m tests.test_integration_agent_tools_mcp
 
 第二条以 JSON 输出三类核对结果。缺少固定交付或依赖时不能把单测跳过记为联调成功。
 
-1. **协议与配置。** 读取实际服务的 Codex TOML 及 Pi 示例，核对两份启动定义。固定 API 的 `Tools.open` 将 cwd 设为根目录且只接受 command 与 args，样例中的 cwd 不会自动传入。测试在两端的 `env -i` 命令中共同使用 `-C` 指向只读控制代码目录，覆盖样例占位值。控制端、API 的 MCP 客户端以及按 Codex 配置启动的 Python SDK 各自连接真实 stdio 服务，核对 21 项完整描述、任务权限和快照。SDK 序列化只保留线上实际出现的字段。API 侧控制器消费 16 项。原生 Codex 只核对配置和对应服务连接，未运行会话。
-2. **API 的两个停点。** 固定 Pi 会话用脚本响应通过真实客户端调用 `source_read`，随后 `stop_search`。这是独立读取核验。完整 `optimize` 在默认 CLI 中遇到 `env_build → unavailable`。服务传入的是 JSON 字典，运行层只接收类型为 `TrustedLocal` 的受信策略，须由服务与运行层作者提供控制端组合入口。测试另用工具作者的 `fixture_service`，在临时进程内注入仅许可自建包的策略，保留真实源码和构建工厂。此时 `env_build → env_verify → check_run` 的最后一步返回 `invalid_evidence`，API 报 `tool_failed`。两次完整循环均未到模型调用。
-3. **普通检查的前置条件。** 在真实 Service、真实源码和真实构建上，使用服务作者提供的合成测量、检查器及评判夹具，只验证调度规则。原版和候选各自构建并验证后都先做 `bench_run`，再做默认普通 `check_run`，须与同一任务、负载、源码、构建和验证代的最新计时关联。新计时使旧普通检查不能支持比较。快检不关联计时，也不能支持保留。请求 final 被拒绝。改源码、重建和恢复后旧证据不能沿用。固定 API 的 `src/loop.js` 在验证后先进入普通检查，未传 quick，需由 API 作者调整顺序。接线层不插入计时、不重排请求、不把快检转成普通或终审。
+1. **协议与配置。** 读取实际服务的 Codex TOML 及 Pi 示例，核对两份启动定义。固定 API 的 `Tools.open` 将 cwd 设为根目录且只接受 command 与 args，样例中的 cwd 不会自动传入。测试在两端的 `env -i` 命令中共同使用 `-C` 指向受信控制代码目录，覆盖样例占位值。控制端、API 的 MCP 客户端以及按 Codex 配置启动的 Python SDK 各自连接真实 stdio 服务，核对 21 项完整描述、任务权限和快照。SDK 序列化只保留线上实际出现的字段。API 侧控制器消费 17 项。原生 Codex 只核对配置和对应服务连接，未运行会话。
+2. **API 的两个停点。** 固定 Pi 会话用脚本响应通过真实客户端调用 `source_read`，随后 `stop_search`。这是独立读取核验。PR #31 的完整 `optimize` 在 `task_status` 确认测量等能力不可用后停于 initial，不进行写入。独立探测默认组合的 `env_build` 也返回 unavailable。服务传入的是 JSON 字典，运行层只接收类型为 `TrustedLocal` 的受信策略，须由服务与运行层作者提供控制端组合入口。测试另用工具作者的 `fixture_service`，在临时进程内注入仅许可自建包的策略，保留真实源码和构建工厂。此时实测 `env_build → env_verify → check_run(mode=quick)`，服务测试夹具没有提供明确的检查通过信号，API 报 `unverified_check`。两次完整循环均未到模型调用。
+3. **普通检查的前置条件。** 在真实 Service、真实源码和真实构建上，使用服务作者提供的合成测量、检查器及评判夹具，只验证调度规则。原版和候选各自构建并验证后都先做 `bench_run`，再做默认普通 `check_run`，须与同一任务、负载、源码、构建和验证代的最新计时关联。新计时使旧普通检查不能支持比较。快检不关联计时，也不能支持保留。请求 final 被拒绝。改源码、重建和恢复后旧证据不能沿用。PR #31 的 `src/loop.js` 规定快检、计时、普通检查的顺序，本次完整控制循环只到快检。接线层不插入计时、不重排请求、不把快检转成普通或终审。
 
-条目 34 使用新隔离目录，不提供 `experience`，服务策略不授予经验后端。实测 API 仍尝试 `recipe_match`，服务拒绝，未加载历史匹配或项目缓存。允许单独配置内置技能，保留 `recipe:` 命名边界。尚未验证真实项目库的读写、晋升和原生会话冷启动。
+条目 34 使用新隔离目录，不提供 `experience`，服务策略不授予经验后端。完整 API 默认路径未调用经验工具。独立的拒绝测试向服务请求 `recipe_match`，返回 unavailable。允许单独配置内置技能，保留 `recipe:` 命名边界。尚未验证真实项目库的读写、晋升和原生会话冷启动。
+
+### 开发经验接口的缺口
+
+只有开发任务可显式启用项目经验及具体代码。PR #31 先按 `recipe_match` 授权索引读取 `skills_read`，应用代码前重新匹配并核对版本、正文与候选。候选须绑定 profile、当前构建与版本、负载及修改摘要，初次读取只供复测。普通检查须指向当前最新计时，随后 `recipe_feedback` 按计时、普通检查的顺序传递两项证据。只有回执确认同一 candidate_id、submitted 和 adoption_allowed 才进入独立比较。当前服务 `6fb3ebb` 的 `receipts.py` 只投影正文，`knowledge.py` 未传递复测授权，未提供经验后端固定组合。授权撤回、旧构建复用、当前复测失败和有效采纳路径均未实测。
 
 ## 受信启动与核对顺序
 

@@ -39,10 +39,10 @@ _PINS = {
         "9d6de17b30c8698105ae3633932a8f73d816b881b1c4f3601ec4bde775a3b745",
     ),
     "api_agent": (
-        "fec484313841af20a74b1f4ff48cd7ea0d4d841f",
+        "9b95026a486bf46cccbebb0ba13890420d0c9d21",
         ("agents/api-optimizer/src/*.js", "agents/api-optimizer/cli.js",
          "agents/api-optimizer/package.json", "agents/api-optimizer/package-lock.json"),
-        "b6ed4f21989f4e547859137babc10fe8a2c4bc5bcee2ddf18ce3a63b1f1e83e8",
+        "b0df8c4f9c0a37290b6a1d83f8355de864abf3afc9e28975b72ea6f2ff34e36e",
     ),
     "source_revisions": (
         "b929be3cf92f56c7c7ace7e2276291f68ad7e37f", ("source_revisions/*.py",),
@@ -130,8 +130,9 @@ def preflight(*, context: dict | None = None, source: dict | None = None,
         "blocked": {
             "composition": [*missing_sources, "trusted_runtime_policy_binding"],
             "api": (["api_agent"] if modules["api_agent"]["files"] != "match" else [])
-                   + ["composition", "normal_check_before_timing"],
+                   + ["composition", "independent_measurement_and_check"],
             "native_codex": ["native_session_unverified", "composition"],
+            "development_reuse": ["experience_backend", "authorized_candidate", "retest_receipt"],
             "execution": ["trusted_isolation", "engine", "verified_workload_process"],
         },
         "observations": check_connections(context=context, source=source, build_id=build_id,

@@ -233,7 +233,17 @@ class ClientTests(unittest.TestCase):
         check_public(events)
         self.assertFalse(run["accepted"])
         self.assertEqual(run["model_calls"], 0)
-        self.assertEqual(run["calls"][-1], "env_build")
+        self.assertEqual(run["calls"], ["task_status"])
+        self.assertEqual(run["reason"], "unavailable")
+        self.assertEqual(events[-1]["tool"], "task_status")
+        # The optimizer stopped on absent measurement capabilities. Exercise
+        # the default JSON-to-runtime composition independently.
+        from agent_framework.optimizer_tools.service import Service
+        built = Service(path).call("env_build", {"request_id": "policy-probe",
+                                                "revision_id": source["revision_id"]})
+        self.assertEqual(built["error"]["code"], "unavailable")
+        events = read_events(config["state_dir"])
+        check_public(events)
         self.assertEqual(events[-1]["code"], "unavailable")
         self.assertTrue(any(e["tool"] == "recipe_match" and e["code"] == "unavailable" for e in events))
         self.report = dict(discovered=parity["data"]["tool_count"], api_consumed=api_view["consumed"],
@@ -246,9 +256,9 @@ class ClientTests(unittest.TestCase):
             self.assertFalse(run["accepted"])
             self.assertEqual(run["model_calls"], 0)
             self.assertEqual(run["calls"][-3:], ["env_build", "env_verify", "check_run"])
-            self.assertEqual(run["phase"], "baseline_check")
-            self.assertEqual(run["reason"], "tool_failed")
-            self.assertEqual(run["trace"][-1], ["check_run", None, "invalid_evidence"])
+            self.assertEqual(run["phase"], "baseline_quick")
+            self.assertEqual(run["reason"], "unverified_check")
+            self.assertEqual(run["trace"][-1], ["check_run", "quick", "ok"])
             self.report = run
 
 
