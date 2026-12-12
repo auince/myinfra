@@ -1,0 +1,95 @@
+# MyInfra 共用优化工具
+
+一个 stdio MCP 连接对应一个服务进程。原生 Codex 和 API Agent 分别启动进程，使用同一可信配置和尝试目录。服务没有模型、站点启动器、终审入口或通用命令工具。[registry.py](registry.py) 定义唯一清单，客户端从 `tools/list` 获取工具名、输入和输出 schema、读写提示。调用前读取 `task_status().data.capabilities[工具名]` 的 `available` 和 `reason`。注解只帮助客户端展示，服务每次自行校验授权和执行条件。
+
+## 本地复跑
+
+在可信控制代码根目录使用 Python 3.11+、POSIX 本地文件系统和与 A0 相同的官方 SDK。以下命令只启动测试客户端和临时服务。
+
+```sh
+scratch=$(mktemp -d)
+python3.11 -m venv "$scratch/venv"
+py="$scratch/venv/bin/python"
+"$py" -m pip install -r agent_framework/optimizer_tools/requirements.txt
+"$py" -m unittest discover -s tests -p 'test_optimizer_tools*.py' -v
+"$py" -m agent_framework.optimizer_tools.smoke
+"$py" -m unittest discover -s tests -v
+"$py" -c 'from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))'
+```
+
+- [smoke.py](smoke.py) 用临时 Git 仓库、真实命令行服务、官方 Python `ClientSession` 和独立 JSON-RPC 进程客户端完成握手、清单与权限对照。源码模块缺席时会明确报告跳过编辑。合入后加 `--require-source` 强制实测编辑、重启重放与回滚。另可加 `--runtime /private/cpu-demo.json`，文件只含经批准、适用于 `demo/model.py` 的 CPU 构建配置。该样例把 `VALUE = 1` 改为 `VALUE = 2` 再还原，不能代替实际框架加载证明。
+- [双客户端测试](../../tests/test_optimizer_tools_stdio.py) 另起仅测试用的进程，向同一传输层注入替身，验证并发写一次、重复恢复、负向用例、取消、脱敏、分析、评判和经验流转。测试数据没有正式效力。生产 CLI 没有替身选项。未安装指定 SDK 时协议测试会跳过，验收需检查实际运行数。
+- [单元测试](../../tests/test_optimizer_tools.py) 直接验证注册、隔离、交错读写、构建与进程证据、崩溃重启等。上述客户端均未启动 Codex、Pi 或真实模型。
+
+## 启动与授权
+
+```sh
+python -m agent_framework.optimizer_tools --config /srv/myinfra/private/attempt.json
+```
+
+由可信控制器准备 [attempt.json 样例](examples/attempt.json)，替换部署路径、仓库路径和完整 Git 提交。配置须为当前用户独有的普通文件（建议 0600），不可用链接。私有目录的父目录须已存在且受信。每次尝试独占一个绝对 `state_dir`（0700），与源码原仓库互不包含。服务仅维护 `tools/`，源码与构建分别使用 `revisions/`、`runtime/`。禁止把控制器、虚拟环境、服务配置、原仓库或状态目录放在优化方可改位置。不可在模型可写工作目录运行 Python 模块。
+
+可信配置绑定 `task_id`、`run_id`、`attempt_id`、`repos`、`runtime` 和 `workload_ids`，复用同一目录时必须一致。可选 `caller` 只写审计。除已绑定任务的 `task_status` 外，一切操作须列入 `allow_tools`。权限按启动时快照生效，收回授权应结束旧进程再重连。路径不可信、配置错误或归属冲突时仍能发现清单，所有调用拒绝并返回固定原因。模型不能传模块名、命令、设备、站点、构建证明、权限、身份或结论。
+
+### 单次会话
+
+- **原生 Codex** 使用 [codex.toml](examples/codex.toml) 作为此次会话独立 `CODEX_HOME/config.toml`，指定受信、空白、只读的 `-C` 目录，保留项目既定的 Mac 工作目录约束。使用 `-s read-only -a never` 并关掉 `features.shell_tool`。样例仅对受信的 myinfra 服务器设置工具批准，实际写权限由本任务的 `allow_tools` 控制。不要添加写目录、旁路 MCP、插件、项目钩子或自动提权。参考 [Codex MCP](https://developers.openai.com/codex/mcp/)、[命令行参数](https://developers.openai.com/codex/cli/reference/)、[配置项](https://developers.openai.com/codex/config-reference/) 和 [独立配置目录](https://developers.openai.com/codex/config-advanced/)。
+- **Pi SDK** 将 [pi-mcp.json](examples/pi-mcp.json) 用作空白、私有的会话 `agentDir/mcp.json`，进程级 `PI_CODING_AGENT_DIR` 指向同处。见 [pi-session.ts](examples/pi-session.ts)。SDK 显式加载 MCP 扩展、绑定会话，只开放 `mcp__myinfra__*`，直接展示工具，禁用自动 codemode。控制器检查可用工具后再发请求，发现额外工具或连接失败就停止。不要加载用户配置、项目扩展、原生编辑、Shell 或第二套 MCP 适配器。参考 [Pi MCP](https://docs.pi.dev/latest/mcp)、[SDK](https://docs.pi.dev/latest/sdk) 和 [官方接线示例](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/examples/sdk/14-codemode-mcp.ts)。示例仅说明工具接入，模型和优化循环由 API Agent 负责。
+- 两份配置的启动命令、参数与 cwd 一致。按部署修改绝对路径并创建空白的 service-home。示例通过 `env -i` 隔离模型凭据，控制器也要限制子进程的环境。只读设置不能隔离所有主机读取或同 UID 的其他程序。生产部署仍须由系统权限或独立沙箱隔离 Agent 与服务的私有目录，禁止模型直接启动另一份可写服务。若 MCP 子进程继承的沙箱禁止受管写入，接入受信执行边界后再授权写，禁止放宽 Agent 的原生文件权限。
+
+## 业务接口与恢复
+
+`tools/call` 的 `structuredContent` 与首个文本项解析后的 JSON 相同。成功为 `{"ok":true,"data":{...}}`，失败为 `{"ok":false,"error":{"code":"unavailable","message":"...","retryable":false}}` 且 `isError=true`。协议格式错误交给 MCP SDK。业务错误码与消息见 [注册表](registry.py)，不会反射模型输入、异常、原始命令或后端日志。公开源码和技能内容仍由相应后端负责授权与内容安全。
+
+| 用途 | 操作与限制 |
+| --- | --- |
+| 状态 | `task_status()` 给出绑定身份、当前快照、能力与进度。按负载分开记录原始 `baseline_id` 和 `best_id`。`request_status(request_id)` 仅恢复本尝试仍有权读取的写回执。 |
+| 源码 | `source_status`、`source_list`、`source_read` 查询不可变版本。要求仓库相对路径，起始行从 1 开始。`source_search` 在指定文件行窗口做文本匹配，`source_diff` 用 `base_revision_id` 与 `revision_id` 比较同一窗口，默认 200 行，行号相对窗口。二者均需要 `source_read`。 |
+| 写入 | `source_apply` 接收 Git unified diff，`source_rollback` 指定历史目标，均校验 `expected_revision_id` 和新快照。后端仍负责解析所有变更、Git 提交、历史归属、文件权限和链接安全。 |
+| 构建与诊断 | `env_build` 和 `env_verify` 绑定当前各仓库 commit、tree 与构建 ID。每次构建或复验开启新一代证据。受管测试走 `check_run`，没有 pytest、Shell、任意脚本或进程入口。 |
+| 分析与校验 | `bench_run` 对应 time，`profile_run` 对应 profile，`check_run` 对应 check。四个必填项均为 request_id、revision_id、build_id、workload_id。仅 check 允许 `mode=quick|normal`，缺省 normal。quick 用于筛查，不能支持保留结论。normal 须绑定同代最新计时。拒绝 final、命令选项或自报结论。 |
+| 评判 | `compare_runs` 只接受本尝试原始基线和同负载、当前构建的最新计时证据。普通校验必须绑定该次计时。失败重测使旧结果失效。来自独立评判的 keep 更新最佳候选，revert 和 pending 不改最佳。均不代表终审。 |
+| 技能与内核 | `skills_list()` 返回内建卡片摘要，`skills_read(skill_id)` 返回 `data.content`。`kernel_util_analyze(request_id,evidence_id)` 限当前已验证构建的 profile 证据，不接收 trace 路径。 |
+
+同一写意图在本尝试内重用 `request_id`。服务先写申请再调用后端，重放返回原回执，换内容或工具返回 `conflict`。新意图用新 ID。同一尝试共享进程间读写锁，只读可并发，写操作独占。锁等待最多 30 秒。取消通知触发协作式 `cancelled()`，后端需主动检查。已发生的写入以最终记录为准，断线后查回执。硬退出遗留未决申请时 `interrupted` 阻止后续写，需控制器核对副作用，保留原记录并在新尝试恢复。服务不负责强杀作业组。
+
+审计保留请求摘要、工具、时间、状态、错误码和可信调用方标签，不保存补丁或读取正文。可选监控进程调用 `journal.read_events(state_dir, after=0, limit=100)`，按 seq 续读。未启用时无需任何操作，服务不调用监控。
+
+## 后端组合
+
+仅由部署代码提供 `create_backend(context: dict)`，返回对象实现 `call(tool_name: str, arguments: dict) -> dict`，沿用上述信封。共用 context 含 task_id、run_id、attempt_id、state_dir 与同步 `cancelled()`。模块名在服务内部固定，缺依赖只影响相关能力。
+
+- `agent_framework.source_revisions` 额外接收 `repos`，例如 `{"torch":{"path":"/trusted/repo","commit":"完整提交"}}`。私有 `resolve_revision(revision_id)` 的本地检出路径只供构建后端使用。
+- `agent_framework.source_runtime` 接收 `resolve_revision` 和可信 `runtime` 字典。构建返回 build_id、revision_id，验证返回 verified=true 和 proof_id。引擎作业必须另外验证所有实际加载的源码与编译产物。
+- `agent_framework.experience` 需要可信 `experience` 配置对象和授权，额外接收 `context["experience"]` 与 `context["resolve_evidence"](evidence_id)`。后者仅返回本尝试已登记测量的公开数据和三项身份，缺失返回 None。控制器在可信配置内绑定环境与经验库。未配置时基础工具独立工作。
+
+### 历史经验与候选
+
+| 工具 | 往返约定 |
+| --- | --- |
+| `recipe_match(query?,limit?)` | 限 1–20 项。后端 `data.items` 每项需有 skill_id、version、description、reason，只能返回有权使用的历史技能。服务对公开 ID 加 `recipe:` 前缀，避免与内建卡混用。 |
+| `skills_read(skill_id)` | 使用索引原样返回的公开 ID。服务核对本尝试和配置范围的授权，去掉前缀后将 `{"skill_id":"原始ID"}` 传给经验后端。后端应复核当前授权和版本并给出 content，可回显 skill_id、version。其他 ID 仅送内建卡后端。 |
+| `recipe_register(request_id,evidence_ids,lesson)` | 只提交待审候选。lesson 为单行、最多 1024 字符的非可信文本，不能充当任何验收结果。 |
+| `recipe_feedback(request_id,skill_id,version,evidence_ids)` | 只关联已经匹配的技能版本与本次复用证据。两种写入都限定 1–32 个互异证据 ID，返回 submitted 和后端提供的 candidate_id 或 feedback_id。无证据、自报审核字段、跨任务或版本不符均拒绝。 |
+
+后端负责在读取时复核权限、候选与正式库隔离及内容审核。服务不提供发布、覆盖、删除或执行技能脚本的能力。自动经验总结和复用决策由上层 Agent 负责。
+
+### 实机阻断与后续适配
+
+默认 CLI 不注入测量、评判、内建技能或内核后端。受信集成进程可使用 `Service(config_path, adapters=Adapters(...))` 和 `make_server(service)`。Adapters 的 measurement、judge、skills、kernel 使用同一 call 接口。对应外部职责如下。
+
+1. 独立 inspector 的 `authorize(expected)` 必须在任何工作负载前确认受信隔离、引擎、设备租约、预算及独立验收均就绪。expected 含三项身份、原始调用字段、快照的 revision_id 和排序后的 repos、proof_id、operation、final=false、baseline_id、timing_id。基线只允许在可信原始提交上建立。代理不能传 expected。
+2. `measurement.call` 返回 evidence_id 和有限数字摘要 summary。`inspector.inspect(evidence_id)` 必须从独立作业记录核验实际进程树的加载证据，返回完整匹配的 expected、evidence_id、registered=true 和 process_verified=true。服务复核快照并登记证据。测试返回值、本地构建自测和历史回放都不能作实机证明。
+3. `judge.call("compare_runs", args)` 由外部独立判定方核对证据、规则和质量。结果除 decision 和简短 reason 代码外须确认 baseline_id、candidate_id、check_id、previous_best_id（首次为 null）。服务只做一致性检查。没有任何调用能设置或触发终审。
+4. `skills.call` 使用 `skills_list` 的 `data.skills=[{skill_id,summary}]` 和 `skills_read` 的 `data.content`。内建 ID 不使用保留的 `recipe:` 前缀。`kernel.call` 接收已登记的证据 ID，返回有限数字摘要。未接入的 trace 解析、内核计算及数值算法由各自模块实现。
+
+## 对照与证据边界
+
+| 参考行为 | 已实现 | 待适配或阻断 |
+| --- | --- | --- |
+| [ResearchBoost 方法](https://github.com/DAGroup-PKU/ResearchBoost-Agent/blob/f55512babed53dbe80f81c76eebcbf94b439b44a/docs/methodology.md) 与 [评判](https://github.com/DAGroup-PKU/ResearchBoost-Agent/blob/f55512babed53dbe80f81c76eebcbf94b439b44a/docs/judge.md) | 三个操作、快速与普通模式、固定原始基线、独立最佳候选、版本与证据门禁 | 单窗有效性、统计门、skip-timing、n1、独立三进程终审和真实负载均未在此实现。 |
+| [Goal](https://github.com/DAGroup-PKU/ResearchBoost-Agent/blob/f55512babed53dbe80f81c76eebcbf94b439b44a/goal/README.md) 与 [技能](https://github.com/DAGroup-PKU/ResearchBoost-Agent/blob/f55512babed53dbe80f81c76eebcbf94b439b44a/skills/README.md) | 尝试状态、回执恢复、受控索引与详情、内核分析入口 | 外部执行者管理隔离、终审标记、REAL_PATH、长作业与停止清理。 |
+| Codex [路由](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/core/src/tools/router.rs)、[授权](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/core/src/tools/orchestrator.rs)、[并发](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/core/src/tools/parallel.rs) 和 [技能选择](https://github.com/openai/codex/tree/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/skills/src) | 单清单、逐操作授权、只读并发、写互斥、失败与取消 | 原生决策保留在 Codex。双协议客户端测试不证明两种真实 Agent 的端到端表现。 |
+| [Hermes 技能管理](https://github.com/NousResearch/hermes-agent/blob/778d3a03ad9d1ad9ddb6b18c9dbbaedb44e2c6dc/tools/skill_manager_tool.py) | 经验发现、证据引用、候选提交和反馈接口 | 需要经验后端。候选不会自动推广，不写系统技能。 |
+
+以上仅参考公开行为，未复制或执行上游代码。项目方向见 [#19](https://github.com/auince/myinfra/issues/19) 和 [#20](https://github.com/auince/myinfra/issues/20)。本模块复用 A0 的锁、时间戳与项目规范摘要函数，保留冻结探针和真实账本原状。
