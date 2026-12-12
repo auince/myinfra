@@ -3,7 +3,7 @@ import { digest, checkChange, checkPatch, Fault, id, metrics, relative, requireT
 import { modelTools, observation } from "./mcp.js";
 import { search } from "./pi.js";
 import { project, resetWindow, resultFor, revise } from "./context.js";
-import { adoption, historyEnabled, prepareSkills, readSkill, reflect, revalidate } from "./skills.js";
+import { adoption, historyEnabled, prepareSkills, readSkill, reflect, refreshMethods, revalidate } from "./skills.js";
 import { Runtime } from "./runtime.js";
 
 function checkPassed(data) {
@@ -42,6 +42,8 @@ function improvesBest(candidate, best) {
 export class Optimizer extends Runtime {
   get round() { return this.state.rounds.at(-1); }
   get checkModes() { return Boolean(this.tools.registry.get("check_run").schema.properties.mode); }
+  // Candidate and possible restore, both source operations and the comparison.
+  get evaluationReserve() { return this.checkModes ? 13 : 11; }
 
   startRound() {
     const s = this.state;
@@ -129,11 +131,15 @@ export class Optimizer extends Runtime {
     const pending = s.privateState.inflight;
     if (pending) await this.act(pending.name, pending.args, pending.callId, true);
     const session = this.session ?? search;
+    let first = true;
     await session({
-      target: this.target, key: this.key, definitions: modelTools(this.tools.registry, historyEnabled(this)),
+      target: this.target, key: this.key,
+      definitions: modelTools(this.tools.registry, historyEnabled(this), this.methods.length > 0),
       prompt: { goal: this.task.goal },
-      request: (body, signal) => {
+      request: async (body, signal) => {
         revise(this);
+        if (!first && this.methods.length) await refreshMethods(this);
+        first = false;
         return this.request(project(this, body), signal);
       },
       act: (name, args, id) => this.act(name, args, id),
@@ -145,9 +151,7 @@ export class Optimizer extends Runtime {
     const expected_revision_id = s.current.revision_id;
     const target = this.round.start;
     if (!rollback && !this.recovered) {
-      // Two full evaluations (candidate + possible restore), two source
-      // operations and one independent comparison.
-      const reserve = (this.checkModes ? 13 : 11) + (this.round.change.reuse?.candidate_id ? 1 : 0);
+      const reserve = this.evaluationReserve + (this.round.change.reuse?.candidate_id ? 1 : 0);
       requireThat(s.budget.tool_calls - s.used.tool_calls >= reserve, "tool_calls_limit");
     }
     const data = rollback
@@ -309,15 +313,18 @@ export class Optimizer extends Runtime {
     if (!s.pending && ["round", "search", "apply"].includes(s.phase)) revise(this);
     if (s.phase === "round") return this.startRound();
     if (s.phase === "search") return this.search();
-    if (s.phase === "apply" && !s.pending && !(await revalidate(this))) {
-      // A revoked or changed grant cancels only the unsubmitted proposal.
-      resetWindow(s);
-      s.privateState.noHistory = true;
-      delete s.privateState.proposal;
-      delete this.round.change;
-      s.phase = "search";
-      this.save();
-      return;
+    if (s.phase === "apply" && !s.pending) {
+      const methodsValid = !s.privateState.method || await refreshMethods(this);
+      if (!methodsValid || !(await revalidate(this))) {
+        // A revoked or changed grant cancels only the unsubmitted proposal.
+        resetWindow(s);
+        if (methodsValid) s.privateState.noHistory = true;
+        delete s.privateState.proposal;
+        delete this.round.change;
+        s.phase = "search";
+        this.save();
+        return;
+      }
     }
     try {
       if (s.phase === "apply" || s.phase === "rollback") await this.changeSource(s.phase === "rollback");

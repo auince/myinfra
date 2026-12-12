@@ -6,19 +6,74 @@ export function historyEnabled(loop) {
     && !loop.disabled?.has("recipe_match") && !loop.disabled?.has("skills_read");
 }
 
-function optional(loop, name, reserve = 0) {
-  return historyEnabled(loop) && loop.tools.registry.has(name) && !loop.disabled?.has(name)
+function available(loop, name, reserve = 0) {
+  return loop.tools.registry.has(name) && !loop.disabled?.has(name)
     && loop.state.used.tool_calls + reserve < loop.state.budget.tool_calls;
 }
 
 async function readOptional(loop, name, args, reserve) {
-  if (!optional(loop, name, reserve)) return null;
+  if (!available(loop, name, reserve)) return null;
   try {
     return await loop.read(name, args);
   } catch (error) {
     if (!(error instanceof Fault) || ["cancelled", "wall_limit"].includes(error.code)) throw error;
     return null;
   }
+}
+
+const historical = id => id.startsWith("recipe:");
+
+function methodReserve(loop) {
+  // Keep the evaluation/restore budget intact, including rematch, reread and
+  // feedback if the same proposal also references a historical edit.
+  return loop.evaluationReserve + (loop.state.privateState.loaded.some(item => item.candidate) ? 3 : 0);
+}
+
+// The service resolves grants on every list/read. Never persist the index or
+// infer access from a task hint, a prior connection or a historical match.
+export async function refreshMethods(loop) {
+  const p = loop.state.privateState;
+  const requested = loop.task.skills ?? [];
+  const enabled = loop.task.experience?.purpose !== "blind" && !p.goal
+    && available(loop, "skills_read") && loop.tools.registry.get("skills_read").schema.properties?.skill_id;
+  // After listing, allow one selection, one source read, both follow-up
+  // checks and one last grant check before applying a proposal.
+  const applying = loop.state.phase === "apply";
+  const reserve = methodReserve(loop) + (applying ? 0 : p.method ? 1 : 5);
+  if (applying) requireThat(loop.state.used.tool_calls + reserve < loop.state.budget.tool_calls, "tool_calls_limit");
+  const data = enabled && await readOptional(loop, "skills_list", {}, reserve);
+  const entries = Array.isArray(data?.skills) ? data.skills : [];
+  loop.methods = entries.filter(item => validId(item?.skill_id) && !historical(item.skill_id)
+    && safeText(item.summary, loop.key) && item.summary.trim() && item.summary.length <= 256)
+    .map(({ skill_id, summary }) => ({ skill_id, summary }))
+    .sort((a, b) => Number(requested.includes(b.skill_id)) - Number(requested.includes(a.skill_id)))
+    .slice(0, 8);
+  const permitted = pair => pair.name !== "skills_read" || historical(pair.args.skill_id)
+    || loop.methods.some(item => item.skill_id === pair.args.skill_id);
+  p.pairs = p.pairs.filter(permitted);
+  if (p.inflight && !permitted(p.inflight)) delete p.inflight;
+  if (p.method && !loop.methods.some(item => digest(item) === p.method)) {
+    delete p.method;
+    delete p.agentPlan;
+    if (p.inflight?.name === "update_plan") delete p.inflight;
+    p.pairs = p.pairs.filter(pair => pair.name !== "update_plan"
+      && (pair.name !== "skills_read" || historical(pair.args.skill_id)));
+    p.compacted = p.compacted.filter(pair => !["skills_read", "update_plan"].includes(pair.tool));
+    return false;
+  }
+  return true;
+}
+
+async function readMethod(loop, skill_id) {
+  const p = loop.state.privateState;
+  const item = loop.methods?.find(entry => entry.skill_id === skill_id);
+  if (!item || p.method || p.goal) return { unavailable: true };
+  const data = await readOptional(loop, "skills_read", { skill_id }, methodReserve(loop) + 4);
+  // The built-in contract returns only content. Never accept an offer here.
+  if (!data || Object.keys(data).length !== 1 || !safeText(data.content, loop.key)
+    || !data.content.trim() || data.content.length > 65536) return { unavailable: true };
+  p.method = digest(item);
+  return { content: data.content };
 }
 
 function focusOf(round) {
@@ -37,11 +92,12 @@ export async function recall(loop, round) {
   loop.focus = focus;
   // The service itself binds the environment and bottleneck. Concatenating
   // unrelated ids into a single substring query would discard valid hits.
-  const query = loop.task.skills?.length === 1 ? loop.task.skills[0].replace(/^recipe:/, "") : undefined;
-  const data = await readOptional(loop, "recipe_match", { ...(query && { query }), limit: 20 }, 15);
+  const hints = loop.task.skills?.filter(historical);
+  const query = hints?.length === 1 ? hints[0].slice("recipe:".length) : undefined;
+  const data = historyEnabled(loop) && await readOptional(loop, "recipe_match", { ...(query && { query }), limit: 20 }, 15);
   const items = Array.isArray(data?.items) ? data.items : [];
   p.skillIndex = items.slice(0, 20).flatMap(item => {
-    if (!validId(item?.skill_id) || !validId(item.version) || item.applicable === false
+    if (!validId(item?.skill_id) || !historical(item.skill_id) || !validId(item.version) || item.applicable === false
       || !safeText(item.description, loop.key) || !safeText(item.reason, loop.key)
       || !item.reason.trim() || ["candidate", "pending", "rejected", "unverified"].includes(item.status)) return [];
     return [{ skill_id: item.skill_id, version: item.version,
@@ -77,6 +133,8 @@ function suggestion(loop, item, edit) {
 }
 
 export async function readSkill(loop, skill_id) {
+  if (!historical(skill_id)) return readMethod(loop, skill_id);
+  if (!historyEnabled(loop)) return { unavailable: true };
   const p = loop.state.privateState;
   if (!loop.matched) await recall(loop, loop.round);
   const item = p.skillIndex.find(item => item.skill_id === skill_id);
@@ -113,9 +171,12 @@ export async function prepareSkills(loop) {
     if (entry) entry.content = result.content;
     loop.save();
   }
+  await refreshMethods(loop);
   // A new stdio service may have rescoped or revoked old results. A
   // previously cached body is not authority to reuse a different version.
   p.pairs = p.pairs.filter(pair => pair.name !== "skills_read"
+    || (!historical(pair.args.skill_id) && loop.methods.some(item => digest(item) === p.method
+      && item.skill_id === pair.args.skill_id))
     || p.loaded.some(entry => entry.skill_id === pair.args.skill_id));
 }
 
@@ -198,7 +259,7 @@ export async function reflect(loop) {
       s.reason = "external_review_required";
     }
   };
-  if (!loop.recovered && !optional(loop, name)) {
+  if (!loop.recovered && (!historyEnabled(loop) || !available(loop, name))) {
     finish("unavailable");
     loop.save();
     return;

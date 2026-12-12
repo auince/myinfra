@@ -10,6 +10,7 @@
 npm ci --ignore-scripts --no-audit --no-fund
 npm test
 node --test test/cli.test.js
+node --test test/methods.test.js
 node --test test/skills.test.js
 ```
 
@@ -70,11 +71,17 @@ node cli.js resume --state .state --task task.local.json --api-config provider.l
 3. 基线、每次修改和恢复版本都依次执行 `env_build`、`env_verify`、`check_run(mode=quick)`、`bench_run`、`check_run(mode=normal)`。若服务未声明 mode 则跳过快速筛查，仍要求普通检查绑定最新计时。检查必须有证据号和明确通过信号，例如 `summary.passed=true`。候选再调用 `compare_runs`，核对原始计时、候选计时、普通检查和先前最佳四个标识。快速检查不能替代普通检查。指标摘要支持 `latency_ms`、`throughput`、`speedup` 等。拒绝或结论待定时回到本轮起点，核对树、重建并重验。失败和无收益均入记录。
 4. `keep` 只保留候选。共用 v1 未提供外部终审和真实流程验收回执，所以 `accepted=false`，`final_review` 与 `real_path` 均为 `pending`。不得据此发布实测增益。
 
+## 内置优化方法
+
+普通任务在剖析后调用共用服务的 `skills_list({})`，仅向模型提供 `methods` 中最多 8 条授权编号与摘要。模型根据目标和实测问题决定是否调用 `skills_read({skill_id})`，每轮最多选一项。任务 `skills` 中的内置编号只影响排序。控制器不传站点、路径或授权信息，不执行卡片脚本。下一次请求将选中正文作为不可信工具结果与调用号配对，超长正文截断并保留引用。窗口不足先裁减索引。
+
+授权由服务按任务绑定。后续模型请求、恢复和提交前复查仍在用的索引。失权或摘要变动后清除旧方法和相关计划，撤销未提交的提案。功能未配置、没有匹配或预算紧张时可直接从源码开始。变更目标和显式盲测停用内置方法。专项测试使用真实 Pi 会话、脚本响应与独立的 stdio 协议替身。
+
 ## 历史经验
 
-- 缺省及 `experience.purpose="blind"` 的任务禁用历史检索、正文读取、登记和反馈。正式盲测服务端还应撤销相应授权。只有可信配置指定 `development` 且服务授权，才按环境匹配索引与正文。模型不能切换用途或放宽条件。
+- 缺省及 `experience.purpose="blind"` 的任务禁用历史检索、历史正文读取、登记和反馈。正式盲测服务端还应撤销相应授权。只有可信配置指定 `development` 且服务授权，才按环境匹配索引与正文。模型不能切换用途或放宽条件。历史项必须带 `recipe:` 前缀并来自 `recipe_match`，内置编号不能用于历史复用或反馈。
 - 普通开发可在 `experience` 内另设 `allow_code=true`、`profile_sha256` 和 `workload_sha256`。控制器核对授权版本、条件指纹、当前版本和构建绑定的负载摘要、改动摘要与原始证据标识。仅展示受信服务给出的单行 `before` 和 `after` 建议。源文件须在本轮读过，模型根据当前内容生成差异并引用经验，提交前再查授权。变更目标使旧授权失效。
 - 具体建议经当前环境重建、快检、计时和普通校验后，用本轮计时与普通检查证据请求 `recipe_feedback`。仅当回执确认同一 `candidate_id`、`submitted=true` 和 `adoption_allowed=true` 才进入独立比较。未复测、无许可或比较拒绝时不得采纳。
-- 上述建议依赖 `skills_read.data.candidate` 和复测回执扩展。共用工具版本 `6fb3ebb` 只转发技能正文和提交标识，实际接入该版本只能复用方法。具体改法测试在独立协议替身上完成，生产服务、历史授权和真实框架均待联调。
+- 上述建议依赖 `skills_read.data.candidate` 和复测回执扩展。仅转发技能正文和提交标识的服务只能复用方法。具体改法测试在独立协议替身上完成，生产服务、历史改法授权和真实框架均待联调。
 
 更多接入约束、经验工具和实现依据见[能力对照](CAPABILITIES.md)。

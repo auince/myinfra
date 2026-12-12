@@ -34,6 +34,7 @@ if (config.store) Object.assign(signatures, {
   recipe_register: ["request_id", "evidence_ids", "lesson"],
   recipe_feedback: ["request_id", "skill_id", "version", "evidence_ids"],
 });
+if (config.methods) Object.assign(signatures, { skills_list: [], skills_read: ["skill_id"] });
 let matched;
 server.setRequestHandler(ListToolsRequestSchema, request => {
   const tools = Object.entries(signatures).filter(([name]) => name !== config.omit).map(([name, fields]) => {
@@ -60,12 +61,20 @@ function simulate(name, args) {
   switch (name) {
     case "recipe_match":
       matched = existsSync(config.store) && !JSON.parse(readFileSync(configFile)).denied && config.allowFixture;
-      return { items: matched ? [{ skill_id: "eliminate-temp", version: "v1",
+      return { items: matched ? [{ skill_id: "recipe:eliminate-temp", version: "v1",
         description: "Investigate repeated work", reason: "same hotspot", applicable: config.applicable }] : [] };
-    case "skills_read":
-      if (!matched || args.skill_id !== "eliminate-temp") throw new Error("not matched");
+    case "skills_list":
+      return { skills: JSON.parse(readFileSync(configFile)).methods };
+    case "skills_read": {
+      if (!args.skill_id.startsWith("recipe:")) {
+        const item = JSON.parse(readFileSync(configFile)).methods.find(m => m.skill_id === args.skill_id);
+        if (!item) throw new Error("not matched");
+        return item.reply ?? { content: item.body };
+      }
+      if (!matched || args.skill_id !== "recipe:eliminate-temp") throw new Error("not matched");
       return { content: readFileSync(config.store, "utf8"), version: config.stale ? "v2" : "v1",
         candidate: config.offer };
+    }
     case "recipe_register":
       if (!existsSync(config.store)) writeFileSync(config.store, args.lesson);
       return { candidate_id: "draft" };

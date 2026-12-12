@@ -16,9 +16,12 @@ export function revise(loop) {
       s.goal_digest = digest(input.goal);
       // Experience grants were bound to the previous trusted goal.
       p.noHistory = true;
+      loop.methods = [];
+      delete p.method;
       p.skillIndex = [];
       p.loaded = [];
-      p.pairs = p.pairs.filter(pair => pair.name !== "skills_read");
+      p.pairs = p.pairs.filter(pair => !["skills_read", "update_plan"].includes(pair.name));
+      if (["skills_read", "update_plan"].includes(p.inflight?.name)) delete p.inflight;
     }
     if (input.plan) p.userPlan = input.plan;
     if (input.note) p.notes.push(input.note);
@@ -40,6 +43,8 @@ export function revise(loop) {
 
 export function resetWindow(s) {
   const p = s.privateState;
+  if (p.method) delete p.agentPlan;
+  delete p.method;
   p.reads = [];
   p.compacted = [];
   p.pairs = [];
@@ -87,6 +92,7 @@ function facts(loop) {
     previous: s.rounds.slice(-4, -1).map(r => ({ outcome: r.decision, reason: r.reason,
       change: r.change?.method, measurement: r.candidate?.bench?.summary,
       evidence: r.candidate?.bench?.evidence_id ?? r.candidate?.check?.evidence_id })),
+    methods: !p.method && loop.methods?.length ? loop.methods : undefined,
     skills: p.skillIndex, loaded: p.loaded, compacted: p.compacted,
   };
 }
@@ -113,6 +119,11 @@ export function project(loop, body) {
     return { ...body, input: [user, ...pairs] };
   };
   let request = render();
+  // Drop optional summaries before compacting source or the selected tool result.
+  while (size(request) > limit && !p.method && loop.methods?.length) {
+    loop.methods.pop();
+    request = render();
+  }
   if (size(request) > limit && p.pairs.length > 1) {
     s.compactions++;
     do {

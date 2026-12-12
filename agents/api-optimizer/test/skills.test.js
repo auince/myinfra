@@ -12,8 +12,8 @@ function fixture(...args) {
   return f;
 }
 
-const select = ["skills_read", { skill_id: "eliminate-temp" }];
-const reuse = { skill_id: "eliminate-temp", version: "v1",
+const select = ["skills_read", { skill_id: "recipe:eliminate-temp" }];
+const reuse = { skill_id: "recipe:eliminate-temp", version: "v1",
   fit: "same allocation in current measured hotspot" };
 
 test("independent session B uses a scoped lesson from A, then feeds back B's own evidence", async t => {
@@ -32,7 +32,7 @@ test("independent session B uses a scoped lesson from A, then feeds back B's own
     const index = JSON.parse(body.input[0].content).skills;
     requests.push(body);
     if (requests.length === 1) {
-      assert.equal(index[0].skill_id, "eliminate-temp");
+      assert.equal(index[0].skill_id, "recipe:eliminate-temp");
       assert.doesNotMatch(JSON.stringify(body), /rolled back after/);
       return response(select, 1);
     }
@@ -52,7 +52,7 @@ test("independent session B uses a scoped lesson from A, then feeds back B's own
   assert.equal(result.rounds[0].feedback.outcome, "recorded");
   const calls = b.tools().calls;
   const lookup = calls.find(c => c.name === "skills_read");
-  assert.deepEqual(lookup.args, { skill_id: "eliminate-temp" });
+  assert.deepEqual(lookup.args, { skill_id: "recipe:eliminate-temp" });
   const feedback = calls.find(c => c.name === "recipe_feedback");
   assert.equal(feedback.args.version, "v1");
   assert.deepEqual(feedback.args.evidence_ids, ["bench-r1", "check-r1"]);
@@ -68,7 +68,7 @@ test("explicit selection reads only a matched id, version drift and denial allow
   await optimize(a.options);
   for (const variant of [{}, { denied: true }, { stale: true }, { fail: "recipe_match" }]) {
     const b = fixture(t, { store, allowFixture: true, ...variant });
-    b.task.skills = ["eliminate-temp"];
+    b.task.skills = ["recipe:eliminate-temp"];
     const result = await optimize(b.options);
     const context = JSON.parse(b.requests[0].input[0].content);
     assert.equal(result.best.revision_id, "r1");

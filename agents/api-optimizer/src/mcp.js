@@ -6,7 +6,7 @@ import { Fault, record, requireThat, relative, safeText, planSchema } from "./po
 const required = new Set(["task_status", "source_status", "source_list", "source_read",
   "source_apply", "source_rollback", "env_build", "env_verify", "profile_run",
   "check_run", "bench_run", "compare_runs"]);
-const optional = new Set(["request_status", "recipe_match", "skills_read", "recipe_register", "recipe_feedback"]);
+const optional = new Set(["request_status", "recipe_match", "skills_list", "skills_read", "recipe_register", "recipe_feedback"]);
 
 // These are controller permissions. The actual input schemas come from tools/list.
 const exposed = {
@@ -20,7 +20,7 @@ const descriptions = {
   source_apply: "Propose one change to previously read files. Include method, hypothesis and a complete Git unified diff.",
 };
 
-export function modelTools(registry, history = true) {
+export function modelTools(registry, history = true, methods = false) {
   const tools = Object.entries(exposed).map(([name, allowed]) => {
     const schema = registry.get(name).schema;
     const properties = {};
@@ -55,8 +55,8 @@ export function modelTools(registry, history = true) {
   });
   tools.push({ name: "update_plan", description: "Revise your optimization plan without changing user constraints.",
     parameters: { type: "object", properties: { steps: planSchema }, required: ["steps"], additionalProperties: false } });
-  if (history && registry.get("skills_read")?.schema.properties?.skill_id && registry.has("recipe_match")) {
-    tools.push({ name: "skills_read", description: "Read one currently matched method by skill_id before deciding to reuse it.",
+  if ((methods || (history && registry.has("recipe_match"))) && registry.get("skills_read")?.schema.properties?.skill_id) {
+    tools.push({ name: "skills_read", description: "Select at most one built-in from methods for this hotspot. Only recipe: entries in skills qualify for reuse.",
       parameters: { type: "object", properties: { skill_id: { type: "string" } },
         required: ["skill_id"], additionalProperties: false } });
   }
