@@ -77,7 +77,8 @@ EXTRA_FILES = {
     "selection": {"experience": ("tests/test_experience_selection.py",)},
     "wiring": {"agent_tools": ("agent_framework/integration/agent_tools/__init__.py",)},
     "search": {
-        "agent_tools": ("tests/test_integration_agent_tools_host.py",),
+        "agent_tools": ("tests/test_integration_agent_tools_host.py",
+                        "tests/test_integration_agent_tools_search.py"),
         "optimizer_tools": ("agent_framework/optimizer_tools/evaluation.py",
                             "agent_framework/optimizer_tools/journal.py",
                             "agent_framework/optimizer_tools/receipts.py"),

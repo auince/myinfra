@@ -213,12 +213,18 @@ class LocalBundleTest(unittest.TestCase):
                                  "agent_tools" if "agent_tools" in changed else None)
                 self.assertEqual("tests/test_integration_agent_tools_host.py" in owners,
                                  variant == "profile-search")
+                search = "tests/test_integration_agent_tools_search.py"
+                self.assertEqual(owners.get(search), "agent_tools" if variant == "profile-search" else None)
                 if variant == "profile-search":
                     self.assertEqual(owners["tests/test_source_runtime.py"], "source_runtime")
                     self.assertEqual(owners["tests/test_optimizer_tools_host.py"], "optimizer_tools")
                     self.assertEqual(versions["modules"]["experience"], self.commits["experience"])
                     for name, sha in lock["comparisons"]["search"].items():
                         self.assertEqual(versions["modules"][name], sha)
+                    pins = versions["modules"]
+                    pins["agent_tools"] = self.commit(pins["agent_tools"], {search: None})
+                    with self.assertRaisesRegex(bundle.BundleError, "missing required paths.*" + search):
+                        bundle.plan(self.repo, versions)
         self.assertEqual(bundle.read_versions(self.repo, commit, {})["modules"], self.commits)
         with self.assertRaisesRegex(bundle.BundleError, "unknown comparison"):
             bundle.read_versions(self.repo, commit, {}, "latest")

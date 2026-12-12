@@ -85,7 +85,7 @@ python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --varian
 | --- | --- | ---: |
 | `grant-count` | `comparisons.host` 的 #31、#34 和 `comparisons.wiring` 的 #42，沿用主版本经验 | 205 |
 | `grant-select` | 在 grant-count 基础上应用 `comparisons.selection` 的 #37 选读增量，结果单列 | 206 |
-| `profile-search` | 在 grant-count 基础上仅用 `comparisons.search` 替换 #34 和 #42，保留计数版 #37 和 #31 方法选读版 | 206 |
+| `profile-search` | 在 grant-count 基础上仅用 `comparisons.search` 替换 #34 和 #42，保留计数版 #37 和 #31 方法选读版 | 207 |
 | `host` | 使用 `comparisons.host` 的 #31 方法选读和 #34 宿主授权版本，经验仍为主版本 | 205 |
 | `host-selection` | 在 host 基础上应用 `comparisons.selection` 的 #37 选读增量，单列且不计入主结果 | 206 |
 
@@ -97,7 +97,7 @@ python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --varian
 MYINFRA_AGENT_TOOLS_PROFILE=profile-search python3.11 -B -m agent_framework.integration.agent_tools
 ```
 
-在 profile-search 根执行上面的预检，预期退出 2。`--check` 在组合根旁保存 `preflight.json`。它要求预检明确返回 `unavailable`，且 12 个来源的完整提交与当前清单一致、文件全部为 `match`。任一来源缺失或不符都会使检查失败。缺少受信宿主、实际测量与独立核验仍会阻断正式运行。此接线版本只验证来源和现有授权样例，未提供可复跑的控制器从有效分析记录进入搜索的专测。
+在 profile-search 根执行上面的预检，预期退出 2。`--check` 在组合根旁保存 `preflight.json`。它要求预检明确返回 `unavailable`，且 12 个来源的完整提交与当前清单一致、文件全部为 `match`。任一来源缺失或不符都会使检查失败。缺少受信宿主、实际测量与独立核验仍会阻断正式运行。
 
 ## 验证与缺口
 
@@ -166,6 +166,13 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
     "$NODE" "$NPM_CLI" ci --offline --cache="$work/cache" --ignore-scripts \
     --no-audit --no-fund --no-update-notifier --logs-max=0
   cd "$work/src"
+  if [ "$variant" = profile-search ]; then
+    env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL='' \
+      PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 "$@" "$PY" -B \
+      -m tests.test_integration_agent_tools_search > "$work/search.json"
+    echo "搜索专测记录保存在 $work/search.json"
+  fi
   env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL='' \
     PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 "$@" "$PY" -B -c '
@@ -179,6 +186,15 @@ if not result.wasSuccessful() or not result.testsRun or result.skipped:
 )
 ```
 
-选择 `VARIANT=grant-count`、`VARIANT=grant-select` 或 `VARIANT=profile-search` 各执行一次以上命令。接线专项用 `"$PY" -B -m unittest discover -s tests -p "test_integration_agent_tools*.py" -v` 在上述副本与相同环境执行。核对主组合 27 项、两种 grant 组合各 28 项、profile-search 29 项是否实际运行。profile-search 需要 #42 的 `tests/test_integration_agent_tools_host.py`、#34 的 `tests/test_optimizer_tools_host.py` 和 #44 的 `tests/test_source_runtime.py` 同树存在。测试使用本地微型源码、脚本模型、协议客户端和合成测量，仍需分别记录正式缺口。
+选择 `VARIANT=grant-count`、`VARIANT=grant-select` 或 `VARIANT=profile-search` 各执行一次以上命令。接线专项用 `"$PY" -B -m unittest discover -s tests -p "test_integration_agent_tools*.py" -v` 在上述副本与相同环境执行。核对主组合 27 项、两种 grant 组合各 28 项、profile-search 31 项是否实际运行。profile-search 需要 #42 的宿主和搜索专测、#34 的四份专测、#44 的 `tests/test_source_runtime.py` 和 #29 的 `skills`、`tests/test_kernel_util.py` 同树存在。
+
+在完整依赖的 profile-search 副本中单独复查两项搜索测试，第二条命令在跳过或失败时返回非零。
+
+```sh
+MYINFRA_AGENT_TOOLS_PROFILE=profile-search "$PY" -B -m unittest -v tests.test_integration_agent_tools_search
+MYINFRA_AGENT_TOOLS_PROFILE=profile-search "$PY" -B -m tests.test_integration_agent_tools_search
+```
+
+八个场景中只有 valid 进入搜索。测试宿主把合成轨迹的 7 次调用、50 微秒累计内核时长投影为 `count=7`、`duration_ms=0.05`。该时长与微型 CPU 进程的往返耗时分别记录。原始字段被过滤、无授权、缺记录、读失败等场景各自保留停点。脚本模型和原生配置协议探针只验证离线流程，不能证明真实模型、设备性能或正式验收。
 
 设置 `VARIANT=host` 或 `VARIANT=host-selection` 复跑来源不符的对照。完整依赖命令遇到跳过会退出非零。可在对应副本的同一环境单独运行 `"$PY" -B -m unittest discover -s tests -p test_optimizer_tools_host.py -v` 以及 `(cd agents/api-optimizer && "$NODE" --test test/*.test.js)`，分别核对授权与 API 包。不要把这些分项重复加入完整回归总数。
