@@ -28,6 +28,8 @@ export function id(s) {
 }
 
 const int = maximum => ({ type: "integer", minimum: 1, maximum });
+const short = { type: "string", minLength: 1, maxLength: 320 };
+export const planSchema = { type: "array", minItems: 1, maxItems: 6, items: short };
 function fields(properties, required = Object.keys(properties)) {
   return { type: "object", properties, required, additionalProperties: false };
 }
@@ -35,6 +37,11 @@ const token = { type: "string", pattern: identifier.source };
 const validate = new Ajv().compile(fields({
   task_id: token, run_id: token, attempt_id: token, workload_id: token,
   goal: { type: "string", minLength: 1, maxLength: 500 },
+  instructions: { type: "array", items: short, maxItems: 6 },
+  plan: planSchema,
+  skills: { type: "array", items: token, uniqueItems: true, maxItems: 4 },
+  context_bytes: { type: "integer", minimum: 7000, maximum: 120000 },
+  tool_output_bytes: { type: "integer", minimum: 512, maximum: 24000 },
   budget: fields({
     rounds: int(100), no_gain: int(100), model_calls: int(1000), tool_calls: int(5000),
     tokens: int(100000000), wall_ms: int(604800000), timeout_ms: int(86400000),
@@ -44,11 +51,20 @@ const validate = new Ajv().compile(fields({
     command: { type: "string", minLength: 1 },
     args: { type: "array", maxItems: 32, items: { type: "string", maxLength: 4096 } },
   }),
-}));
+}, ["task_id", "run_id", "attempt_id", "workload_id", "goal", "budget", "mcp"]));
+
+const change = new Ajv().compile(fields({ goal: short, plan: planSchema, note: short }, []));
+export function validateChange(input, key) {
+  requireThat(change(input) && Object.keys(input).length > 0
+    && Object.values(input).flat().every(s => safeText(s, key) && s.trim()), "invalid_guidance");
+}
 
 export function validateTask(task, key) {
   requireThat(validate(task) && isAbsolute(task.mcp.command)
     && safeText(task.goal, key) && task.goal.trim()
+    && [...task.instructions ?? [], ...task.plan ?? [], ...task.skills ?? []]
+      .every(s => safeText(s, key) && s.trim())
+    && !(key && JSON.stringify(task).includes(key))
     && [task.task_id, task.run_id, task.attempt_id, task.workload_id].every(validId)
     && ![task.mcp.command, ...task.mcp.args].some(arg => arg.includes("\0")
       || (key && arg.includes(key)) || /bearer |(?:api[_-]?key|secret|token|password)=/i.test(arg)),
@@ -80,6 +96,7 @@ export function checkChange(before, after, repoId, rollbackTarget) {
 export function relative(path) {
   return typeof path === "string" && path.length <= 512
     && path.split("/").every(part => /^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$/.test(part))
+    && !/(?:^|\/)(?:secrets?|credentials?|private|datasets?|training_data|passwords?)(?:\.|\/|$)/i.test(path)
     && !/\.(?:jsonl?|csv|parquet|pem|key|env|bin|pt|safetensors|log|db|sqlite)$/i.test(path);
 }
 

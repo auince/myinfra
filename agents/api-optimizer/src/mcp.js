@@ -1,11 +1,12 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import Ajv from "ajv";
-import { Fault, record, requireThat, relative, safeText } from "./policy.js";
+import { Fault, record, requireThat, relative, safeText, planSchema } from "./policy.js";
 
 const required = new Set(["task_status", "source_status", "source_list", "source_read",
   "source_apply", "source_rollback", "env_build", "env_verify", "profile_run",
   "check_run", "bench_run", "compare_runs"]);
+const optional = new Set(["recipe_match", "skills_read", "recipe_register", "recipe_feedback"]);
 
 // These are controller permissions. The actual input schemas come from tools/list.
 const exposed = {
@@ -39,11 +40,26 @@ export function modelTools(registry) {
       "incompatible_schema");
     if (name === "source_apply") {
       properties.hypothesis = { type: "string", minLength: 5, maxLength: 500 };
+      properties.method = { type: "string", enum: ["reduce_allocations", "reuse_fast_path",
+        "reduce_launches", "improve_locality", "remove_redundant_work", "reduce_synchronization", "other"] };
+      if (registry.has("skills_read") && registry.has("recipe_match")) {
+        properties.reuse = { type: "object", properties: {
+          skill_id: { type: "string" }, version: { type: "string" },
+          fit: { type: "string", minLength: 5, maxLength: 200 },
+        }, required: ["skill_id", "version", "fit"], additionalProperties: false };
+      }
       required.push("hypothesis");
     }
     return { name, description: descriptions[name],
       parameters: { type: "object", properties, required, additionalProperties: false } };
   });
+  tools.push({ name: "update_plan", description: "Revise your optimization plan without changing user constraints.",
+    parameters: { type: "object", properties: { steps: planSchema }, required: ["steps"], additionalProperties: false } });
+  if (registry.get("skills_read")?.schema.properties?.skill_id && registry.has("recipe_match")) {
+    tools.push({ name: "skills_read", description: "Read one currently matched method by skill_id before deciding to reuse it.",
+      parameters: { type: "object", properties: { skill_id: { type: "string" } },
+        required: ["skill_id"], additionalProperties: false } });
+  }
   tools.push({ name: "stop_search", description: "Stop if no further safe improvement is apparent.",
     parameters: { type: "object", properties: {}, required: [], additionalProperties: false } });
   return tools;
@@ -51,7 +67,7 @@ export function modelTools(registry) {
 
 export function observation(name, data, key) {
   if (name === "source_read") {
-    requireThat(safeText(data.content, key) && Buffer.byteLength(data.content) <= 24000,
+    requireThat(safeText(data.content, key) && Buffer.byteLength(data.content) <= 524288,
       "unsafe_source");
     return { content: data.content };
   }
@@ -83,14 +99,14 @@ export class Tools {
       requireThat(++pages <= 16, "incompatible_schema");
       const result = await this.client.listTools({ cursor }, options());
       for (const { name, inputSchema } of result.tools) {
-        if (!required.has(name)) continue;
+        if (!required.has(name) && !optional.has(name)) continue;
         requireThat(!this.registry.has(name), "incompatible_schema");
         const { $schema, ...schema } = inputSchema;
         this.registry.set(name, { schema, validate: ajv.compile(schema) });
       }
       cursor = result.nextCursor;
     } while (cursor);
-    requireThat(this.registry.size === required.size, "unavailable");
+    requireThat([...required].every(name => this.registry.has(name)), "unavailable");
     this.definitions = modelTools(this.registry);
   }
 

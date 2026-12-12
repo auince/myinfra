@@ -22,9 +22,10 @@ function certificate(root) {
   return { cert, key };
 }
 
-async function cliFixture(t, handler) {
+async function cliFixture(t, handler, configure = () => {}) {
   const f = fixture(t, { decisions: ["revert", "keep"] });
   f.task.budget.rounds = 2;
+  configure(f);
   const { key, cert } = certificate(f.root);
   const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, handler);
   server.listen(0, "127.0.0.1");
@@ -43,7 +44,9 @@ async function cliFixture(t, handler) {
     OTHER_PRIVATE: "canary" };
   const cli = (mode, extra = []) => promisify(execFile)(process.execPath,
     ["cli.js", mode, "--state", f.root, ...extra], { env, timeout: 25000 });
-  return { ...f, cli, run: () => cli("run", ["--task", task, "--api-config", provider, "--events"]) };
+  const crash = () => promisify(execFile)(process.execPath,
+    ["test/crash-owner.js", f.root, task, provider], { env, timeout: 20000 });
+  return { ...f, cli, crash, run: (mode = "run") => cli(mode, ["--task", task, "--api-config", provider, "--events"]) };
 }
 
 test("CLI → real Pi session → loopback TLS Responses → stdio MCP, revert then keep", async t => {
@@ -96,7 +99,7 @@ test("CLI → real Pi session → loopback TLS Responses → stdio MCP, revert t
     assert.equal(body.model, "synthetic");
     assert.equal(body.max_output_tokens, 2000);
     assert.deepEqual(body.tools.map(tool => tool.name).sort(),
-      ["source_apply", "source_list", "source_read", "stop_search"]);
+      ["source_apply", "source_list", "source_read", "stop_search", "update_plan"]);
     assert.doesNotMatch(JSON.stringify(body),
       /credential|task-20|\/private\/|\/Users\/|AGENTS\.md|request_id|expected_revision_id|train.jsonl/);
   }
@@ -130,4 +133,62 @@ test("never follow a Responses redirect, log a body, or silently retry", async t
     return true;
   });
   assert.equal(count, 1);
+});
+
+test("two compactions, correction, hard process exit and resume without replaying completed operations", async t => {
+  const requests = [];
+  const f = await cliFixture(t, async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    requests.push(JSON.parse(raw));
+    const n = requests.length;
+    const action = n === 1 ? ["update_plan", { steps: ["Investigate launches"] }]
+      : n <= 9 ? ["source_read", { ...read[1], start_line: n }]
+      : apply();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(response(action, n)));
+  }, f => {
+    f.task.budget.rounds = 1;
+    f.task.instructions = ["Preserve model semantics", "Only inspect hot path"];
+    f.task.context_bytes = 9000;
+    f.task.tool_output_bytes = 1200;
+    f.configure({ source: "def hot(): return sum([1,2])\n" + "# bounded\n".repeat(3000) });
+  });
+  await assert.rejects(f.crash(), error => error.code === 77);
+  const before = JSON.parse((await f.cli("status")).stdout);
+  assert.ok(before.compactions >= 2);
+  assert.equal(before.guidance_revision, 1);
+  assert.equal(before.plan_revision, 2);
+  assert.equal(before.pending, null);
+  const boundary = requests.length;
+  const after = JSON.parse((await f.run("resume")).stdout);
+  assert.equal(after.best.revision_id, "r1");
+  assert.equal(after.used.model_calls, 10);
+  assert.equal(requests.length, 10);
+  const args = f.tools().calls.filter(c => c.name === "source_read").map(c => c.args.start_line);
+  assert.deepEqual(args, [2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.equal(f.tools().calls.filter(c => c.name === "profile_run").length, 1);
+  for (const body of requests.slice(boundary)) {
+    assert.ok(Buffer.byteLength(JSON.stringify(body)) <= f.task.context_bytes);
+    const state = JSON.parse(body.input[0].content);
+    assert.equal(state.goal, "Prioritize memory traffic");
+    assert.deepEqual(state.project_instructions, f.task.instructions);
+    assert.equal(state.plan[1], "Keep dtype fixed");
+    assert.equal(state.corrections[0], "Preserve deterministic output");
+    assert.equal(state.original.time, "bench-r0");
+    assert.equal(state.current.proof_id, "proof-r0");
+    assert.equal(state.best.revision_id, "r0");
+    assert.ok(state.compacted.length);
+    assert.ok(body.input.length > 1);
+    for (let i = 1; i < body.input.length; i += 2) {
+      const call = body.input[i];
+      const out = body.input[i + 1];
+      assert.equal(call.call_id, out.call_id);
+      assert.equal(out.type, "function_call_output");
+      assert.ok(Buffer.byteLength(out.output) <= 1200);
+      assert.ok(JSON.parse(out.output).ref);
+      assert.ok(JSON.parse(out.output).truncated);
+    }
+  }
+  assert.doesNotMatch(JSON.stringify(after), /def hot|memory traffic|bounded|Preserve deterministic/);
 });

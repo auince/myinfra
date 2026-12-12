@@ -22,13 +22,26 @@ export function initial(task, target) {
     final_review: "pending", real_path: "pending", accepted: false,
     used: { model_calls: 0, tool_calls: 0, tokens: 0 }, no_gain: 0,
     original: null, current: null, best: null, rounds: [], requests: [], pending: null,
-    privateState: { signature: digest([task, target]), reads: [] },
+    compactions: 0, guidance_revision: 0, plan_revision: 0,
+    privateState: { signature: digest([task, target]), reads: [], pairs: [], compacted: [],
+      skillIndex: [], loaded: [], notes: [], seenCalls: [] },
   };
 }
 
 export class Runtime {
-  constructor({ task, target, key, tools, journal, state, signal, send = post }) {
-    Object.assign(this, { task, target, key, tools, journal, state, signal, send });
+  constructor({ task, target, key, tools, journal, state, signal, send = post, session }) {
+    Object.assign(this, { task, target, key, tools, journal, state, signal, send, session });
+  }
+
+  checkResult(data, requestId) {
+    requireThat(record(data) && !JSON.stringify(data).includes(this.key), "invalid_receipt");
+    for (const k of ["task_id", "run_id", "attempt_id"]) {
+      requireThat(data[k] === undefined || data[k] === this.state[k], "identity_mismatch");
+    }
+    if (requestId && data.request_id !== undefined) {
+      requireThat(data.request_id === requestId, "receipt_mismatch");
+    }
+    return data;
   }
 
   save() { this.journal.save(this.state); }
@@ -85,7 +98,7 @@ export class Runtime {
     }
     this.settle(entry, result.ok ? "received" : "error");
     if (!result.ok) throw toolError(result.error);
-    return result.data;
+    return this.checkResult(result.data);
   }
 
   async connect() {
@@ -126,7 +139,7 @@ export class Runtime {
       requireThat(this.recovered.tool === name, "reconcile");
       const result = this.recovered.result;
       this.recovered = null;
-      return result.data;
+      return this.checkResult(result.data, this.state.pending.request_id);
     }
     const entry = this.reserve(name, true);
     const input = { ...args, request_id: entry.request_id };
@@ -152,7 +165,7 @@ export class Runtime {
       }
       throw failure;
     }
-    return result.data;
+    return this.checkResult(result.data, entry.request_id);
   }
 
   commitReceipt() {

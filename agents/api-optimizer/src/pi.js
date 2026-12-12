@@ -76,9 +76,9 @@ export async function search({ target, key, definitions, prompt, request, act })
   requireThat(model, "invalid_provider");
   const customTools = definitions.map(definition => ({
     ...definition, label: definition.name,
-    async execute(_id, args) {
+    async execute(callId, args) {
       try {
-        const result = await act(definition.name, args);
+        const result = await act(definition.name, args, callId);
         finished = result.terminate;
         return { content: [{ type: "text", text: JSON.stringify(result.output) }], terminate: finished };
       } catch (error) {

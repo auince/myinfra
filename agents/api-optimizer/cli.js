@@ -3,13 +3,14 @@ import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Fault, requireThat } from "./src/policy.js";
 import { route } from "./src/responses.js";
-import { optimize, status, stop } from "./src/index.js";
+import { optimize, status, stop, steer } from "./src/index.js";
 
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
       state: { type: "string" }, task: { type: "string" }, model: { type: "string" },
+      change: { type: "string" },
       "api-config": { type: "string" }, events: { type: "boolean" },
     },
   });
@@ -17,6 +18,9 @@ async function main() {
   requireThat(positionals.length === 1 && values.state, "invalid_arguments");
   if (mode === "status") return status(values.state);
   if (mode === "stop") return stop(values.state);
+  if (mode === "steer") {
+    return steer(values.state, JSON.parse(readFileSync(values.change === "-" ? 0 : values.change, "utf8")));
+  }
   requireThat(values.task && ["run", "resume"].includes(mode), "invalid_arguments");
   const task = JSON.parse(readFileSync(values.task, "utf8"));
   const config = values["api-config"];
