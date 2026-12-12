@@ -9,6 +9,7 @@
 在仓库根目录用带 `venv` 和 `ensurepip/_bundled/pip-*.whl` 的 CPython 3.11 运行。无需网络、外部依赖、模型或显卡。C 扩展用系统 `cc` 和当前解释器的 `Python.h`，缺少时对应测试会显示跳过。macOS 使用 dyld，Linux 需要可读的 `/proc/self/maps`。
 
 ```sh
+python3.11 -B -m unittest discover -s tests -p 'test_source_runtime_git.py' -v
 python3.11 -B -m unittest discover -s tests -p 'test_source_runtime_submodules.py' -v
 python3.11 -B -m unittest discover -s tests -p 'test_source_runtime*.py' -v
 python3.11 -B -m unittest discover -s tests -v
@@ -53,6 +54,14 @@ with backend.process(revision_id, built["data"]["build_id"], checked["data"]["pr
 - `env_verify` 新请求启动独立导入自检，返回 `verified` 和 `proof_id`。仅允许服务端通过 `inspect(revision_id, build_id)` 读取内部清单。自检凭证不包含作业执行结论。
 - `process` 只运行策略中固定的无参函数，返回非空的 JSON 结果。由实际执行该函数的子进程在调用前后报告解释器、模块路径、加载器、文件 SHA-256、安装来源、映射的框架原生库和适用的 PyTorch ABI。父进程用独占 socket、随机挑战、Popen PID、实例随机数、任务三元组、版本、构建、角色、目标和负载摘要核对。重复调用前后与取证时都重新检查，关闭或校验失败后句柄失效。遇到不能关联本地 wheel 的动态模块、JIT 库或导入别名时保守拒绝。该通道不能证明不受信任的进程自行上报的内容，也不能证明某个 GPU 内核确实执行。
 - `adapters.deployment_fields(manifest)` 给出 #4 冻结前的部署字段。以 `canonical_digest(frozen["workload"])` 绑定服务，`inference_projection(backend, job, revision_id, build_id, frozen, target)` 返回本地 `source_proof` 格式，不签发站点授权。#5 用 `source_lock(manifest, {"trainer:0": ["trl","torch"], "rollout:0": ["trl","torch","vllm"]})` 预登记各进程。每个 rank 独立启动并以 `canonical_digest(plan)` 绑定，`grpo_projection(backend, jobs_by_slot, revision_id, build_id, plan)` 核对全部槽位和活进程后返回本地 `receipts`。两种封装均标记 `kind=local_exercise`，只用于格式对接。禁止将投影或自检写成正式站点证据。真实服务另需站点核实服务所有者、全部工作进程、存活区间、独占和运行隔离条件。
+
+## Git 兼容与隔离
+
+普通 SHA-1 夹具直接执行 `git init`，不指定对象格式。运行端读取本地检出时，核对 `rev-parse --show-toplevel` 的完整输出与已解析的绝对根路径，拒绝额外行、选项回显或其他目录。随后用 `hash-object --stdin` 对空输入实测对象格式，核对完整对象 ID，再用原始 commit 字节和逐层展开的文件内容复算提交与树。版本号和命令退出状态都不足以确认能力。
+
+只有 64 位十六进制对象 ID 才需要 SHA-256 能力。无 `.git` 的 SHA-256 导出在本次尝试的临时目录初始化空的 SHA-256 裸仓库，用同样的空对象测试核实结果。初始化不支持、格式不符或输出异常时返回 `unavailable`，禁止回落到 SHA-1。运行端 Git 子进程禁用传输和交互，隔离系统、用户与继承的 Git 配置。测试夹具只允许本地文件协议。
+
+[Git 专项测试](../../tests/test_source_runtime_git.py)区分本机实测和模拟响应。若当前 Git 明确拒绝 SHA-256 初始化，则跳过真实 SHA-256 正例，仍执行不支持、格式降级及未知选项回显等拒绝用例。
 
 ## 只读 Git 子模块
 

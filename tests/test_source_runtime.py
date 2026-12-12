@@ -5,6 +5,7 @@ from importlib import import_module
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sysconfig
@@ -73,17 +74,22 @@ def workspace_module(name, *, package=False):
 
 
 def git(root, *args):
-    env = {"PATH": os.defpath, "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_CONFIG_GLOBAL": os.devnull}
-    return subprocess.check_output(
-        ["git", "-c", "user.name=fixture", "-c", "user.email=test@example.invalid", *args],
-        env=env, cwd=root, stderr=subprocess.DEVNULL,
-    ).decode().strip()
+    env = {"PATH": os.defpath, "HOME": os.devnull, "XDG_CONFIG_HOME": os.devnull,
+           "GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    raw = subprocess.check_output(
+        ["git", "-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
+         "-c", "core.hooksPath=/dev/null", *args],
+        env=env, cwd=root, stderr=subprocess.DEVNULL, input=b"", timeout=30,
+    )
+    if args[0] == "rev-parse" and not re.fullmatch(rb"[0-9a-f]{40}([0-9a-f]{24})?\n", raw):
+        raise AssertionError("expected exactly one full Git object ID")
+    return raw.decode().strip()
 
 
-def fixture(root, name="tiny"):
+def fixture(root, name="tiny", *, sha256=False):
     root.mkdir()
-    git(root, "init")
+    git(root, "init", "--template=", *(["--object-format=sha256"] if sha256 else []))
     (root / "pyproject.toml").write_text(
         '[build-system]\nrequires=[]\nbuild-backend="backend"\nbackend-path=["."]\n')
     (root / "backend.py").write_text(PEP517)

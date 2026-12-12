@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 
 from agent_framework.schemas import canonical_digest
 from .policy import require
@@ -15,18 +16,43 @@ def _oid(kind, data, size):
     return hashlib.new({40: "sha1", 64: "sha256"}[size], header + data).hexdigest()
 
 
-def _commit_tree(root, commit, policy):
-    if not (root / ".git").exists():
-        # For a resolver exporting just files, the operator must pin the association.
-        return policy.exported_trees[commit]
-    raw = subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(root), "cat-file", "commit", commit],
-        env={"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-             "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0"},
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=15,
+def _git(root, *args):
+    # Old Git may ignore GIT_CONFIG_GLOBAL. Do not expose a real HOME or inherit
+    # Git's repository, replacement, config or transport overrides.
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(root), *args],
+        env={"PATH": os.defpath, "HOME": os.devnull, "XDG_CONFIG_HOME": os.devnull,
+             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+             "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0",
+             "GIT_CEILING_DIRECTORIES": str(root.parent), "GIT_TERMINAL_PROMPT": "0"},
+        input=b"", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=15,
     ).stdout
+
+
+def _check_object_format(root, size):
+    # Do not rely on an exit code or a version string: an unsupported rev-parse
+    # option can simply be echoed. Hash a known blob without writing an object.
+    expected = _oid("blob", b"", size).encode() + b"\n"
+    require(_git(root, "hash-object", "--stdin") == expected, "Git object format mismatch")
+
+
+def _check_export_sha256(runtime):
+    # A pure export has no object store to probe. Never retry as SHA-1.
+    with TemporaryDirectory(dir=runtime) as tmp:
+        try:
+            _git(Path(tmp), "init", "--bare", "--template=", "--object-format=sha256", ".")
+            _check_object_format(Path(tmp), 64)
+        except subprocess.CalledProcessError as exc:
+            raise ValueError("Git SHA-256 unavailable") from exc
+
+
+def _commit_tree(root, commit):
+    require(_git(root, "rev-parse", "--show-toplevel") == os.fsencode(root) + b"\n",
+            "unexpected Git checkout root")
+    _check_object_format(root, len(commit))
+    raw = _git(root, "cat-file", "commit", commit)
     require(_oid("commit", raw, len(commit)) == commit and raw.startswith(b"tree "), "Git commit")
-    return raw.splitlines()[0][5:].decode()
+    return raw.partition(b"\n")[0][5:].decode("ascii")
 
 
 def _bindings(item, tree_pins):
@@ -50,27 +76,27 @@ def _bindings(item, tree_pins):
     return result
 
 
-def _copy_tree(root, dest, size, files, pending, git_policy, prefix=""):
+def _copy_tree(root, dest, size, files, pending, checkout, prefix=""):
     records = []
     if dest:
         dest.mkdir()
     for path in root.iterdir():
-        if path.name == ".git" and git_policy and (not prefix or prefix[:-1] in pending):
+        if path.name == ".git" and checkout and (not prefix or prefix[:-1] in pending):
             require(not path.is_symlink(), "linked Git metadata")
             continue
         require(path.name.casefold() != ".git", "reserved path")
         relative = prefix + path.name
         out = dest / path.name if dest else None
         if not path.is_symlink() and path.is_dir():
-            subtree = _copy_tree(path, out, size, files, pending, git_policy, relative + "/")
+            subtree = _copy_tree(path, out, size, files, pending, checkout, relative + "/")
             mode = "40000"
             if relative in pending:
                 # Verify the expanded bytes first. The parent hashes the commit,
                 # never the expanded directory tree or a moving submodule HEAD.
                 commit, tree = pending.pop(relative)
                 require(subtree == tree, "expanded submodule differs from its tree")
-                if git_policy and (path / ".git").exists():
-                    require(_commit_tree(path, commit, git_policy) == tree, "submodule commit")
+                if checkout and (path / ".git").exists():
+                    require(_commit_tree(path, commit) == tree, "submodule commit")
                 subtree, mode = commit, "160000"
             records.append((os.fsencode(path.name), mode, subtree))
             continue
@@ -128,9 +154,9 @@ def _check_links(root, files, bindings):
         require((root / name).resolve(strict=True).is_relative_to(root), "escaping link")
 
 
-def _contents(root, dest, tree, bindings, git_policy=None):
+def _contents(root, dest, tree, bindings, checkout=False):
     files, pending = {}, bindings.copy()
-    actual = _copy_tree(root, dest, len(tree), files, pending, git_policy)
+    actual = _copy_tree(root, dest, len(tree), files, pending, checkout)
     require(not pending and tree == actual and files, "dirty or incomplete snapshot")
     _check_links(dest or root, files, bindings)
     return canonical_digest({"files": files, "submodules": {
@@ -153,7 +179,7 @@ def verify_copy(root, record, *, submodules_only=False):
             _, tree = bindings.pop(name)
             path = root / name
             require(path.resolve(strict=True) == path and path.is_dir()
-                    and _copy_tree(path, None, len(tree), {}, bindings, None, name + "/") == tree,
+                    and _copy_tree(path, None, len(tree), {}, bindings, False, name + "/") == tree,
                     "changed build submodule")
 
 
@@ -165,6 +191,7 @@ def snapshot(resolve, revision, policy, runtime, destination=None):
     policy.check({key: item["commit"] for key, item in repos.items()})
     result = {}
     tree_pins = policy.exported_trees.copy()
+    checked_sha256 = False
     for key, project in policy.projects.items():
         item = repos[key]
         commit, tree = item["commit"], item["tree"]
@@ -173,14 +200,20 @@ def snapshot(resolve, revision, policy, runtime, destination=None):
         path = path.resolve(strict=True)
         require(not path.is_relative_to(runtime) and not runtime.is_relative_to(path),
                 "overlapping source and build roots")
-        require(isinstance(tree, str) and len(tree) == len(commit)
-                and not (path / ".git").is_symlink()
-                and _commit_tree(path, commit, policy) == tree, "commit/tree mismatch")
+        require(isinstance(tree, str) and re.fullmatch(f"[0-9a-f]{{{len(commit)}}}", tree)
+                and not (path / ".git").is_symlink(), "invalid tree or Git metadata")
+        checkout = (path / ".git").exists()
+        if checkout:
+            require(_commit_tree(path, commit) == tree, "commit/tree mismatch")
+        else:
+            require(policy.exported_trees.get(commit) == tree, "missing or incorrect export pin")
+            if len(commit) == 64 and not checked_sha256:
+                _check_export_sha256(runtime)
+                checked_sha256 = True
         require(tree_pins.setdefault(commit, tree) == tree, "conflicting tree pin")
         bindings = _bindings(item, tree_pins)
         out = destination / key if destination else None
-        git_policy = policy if (path / ".git").exists() else None
-        source_hash = _contents(path, out, tree, bindings, git_policy)
+        source_hash = _contents(path, out, tree, bindings, checkout)
         result[project.name] = {
             "repo_id": key, "commit": commit, "tree": tree,
             "submodules": {name: binding[0] for name, binding in bindings.items()},

@@ -93,7 +93,8 @@ class TrustedLocal:
         names = set()
         for repo, project in self.projects.items():
             name = project.name
-            require(identifier(repo) and re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", commits[repo]),
+            require(identifier(repo) and re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", commits[repo])
+                    and commits[repo].strip("0"),
                     "full Git commit required")
             require(name.isidentifier() and project.version and normalized(name) not in names,
                     "invalid project")
