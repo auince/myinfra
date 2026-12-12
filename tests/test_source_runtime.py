@@ -1,6 +1,7 @@
 """Real offline installs of tiny, reviewed PEP 517 fixtures. No external project is executed."""
 
 from dataclasses import replace
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,21 @@ static PyMethodDef methods[] = {{"answer", answer, METH_NOARGS, NULL}, {NULL}};
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_C", NULL, -1, methods};
 PyMODINIT_FUNC PyInit__C(void) {return PyModule_Create(&module);}
 '''
+
+
+def workspace_module(name, *, package=False):
+    """Only an absent sibling is optional. A broken or foreign implementation fails."""
+    base = Path(__file__).resolve().parents[1] / "agent_framework"
+    path = base.joinpath(*name.split("."))
+    expected = path / "__init__.py" if package else path.with_suffix(".py")
+    if not expected.exists():
+        raise unittest.SkipTest(f"optional worktree module agent_framework.{name} absent")
+    if expected.resolve(strict=True) != expected:
+        raise AssertionError("linked worktree module")
+    module = import_module(f"agent_framework.{name}")
+    if Path(module.__file__).resolve(strict=True) != expected:
+        raise AssertionError("foreign worktree module")
+    return module
 
 
 def git(root, *args):

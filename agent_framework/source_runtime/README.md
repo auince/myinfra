@@ -17,7 +17,7 @@ python3.11 -B -c 'from agent_framework.site import PACKAGE, verify; print(verify
 
 [演练数据与最小构建入口](../../tests/test_source_runtime.py)在临时目录生成 Git 仓库、零外部依赖的 PEP 517 后端和 C 扩展。每次提交用新 venv 和新进程安装并执行。五次输出应为 `[1,2] → [7,2] → [7,9] → [7,2] → [1,2]`。第三次取证成功后测试刻意覆盖旧扩展，要求拒绝继续取证和再次启动。其余负例包括无审批、缺提交、脏目录、跨尝试复用、伪造证明、可变导入路径、构建失败和只握手未执行。
 
-[格式测试](../../tests/test_source_runtime_adapters.py)自行生成名为 torch、vllm、trl 的微型替身，分别执行推理、训练和生成角色的本地函数。若本地 Git 有 `b2f7806` 和 `d14482d`，还会把两份校验器只读导出到临时目录，实际调用 `bind_source` 和 `bind_processes`。测试只在内存模拟站点字段。无对应提交时跳过该项兼容校验。
+[格式测试](../../tests/test_source_runtime_adapters.py)自行生成名为 torch、vllm、trl 的微型替身，分别执行推理、训练和生成角色的本地函数。若同一工作树包含两个试点的校验器，还会调用 `bind_source` 和 `bind_processes`，仅在内存模拟站点字段。缺少校验器时仅跳过该项兼容校验。
 
 ## 服务端组合
 
@@ -56,7 +56,7 @@ with backend.process(revision_id, built["data"]["build_id"], checked["data"]["pr
 
 ## 只读 Git 子模块
 
-构建端直接消费 `resolve_revision(revision_id)`。原版 `b929be3` 已提供所需的子模块表，`0392585` 保留私有接口并去除了公开响应中的子模块表。下例省略了完整对象哈希，实际值必须是与顶仓格式一致的 40 或 64 位小写十六进制串。
+构建端直接消费 `resolve_revision(revision_id)` 返回的私有子模块表。下例省略了完整对象哈希，实际值必须是与顶仓格式一致的 40 或 64 位小写十六进制串。
 
 ```python
 {"revision_id": revision_id, "repos": [{
@@ -72,7 +72,21 @@ with backend.process(revision_id, built["data"]["build_id"], checked["data"]["pr
 
 构建端从叶子向上复算每层展开内容。子树匹配后，父树以 `160000` 和子模块提交计算对应项。普通目录仍按 `040000` 和子树计算。顶仓树和所有绑定均须核验，文件、执行位、符号链接和路径均参与校验。符号链接不能离开所属子模块。构建前复查实际暂存副本，框架准备脚本和 wheel 构建完成后再次检查子模块。子模块改动、额外文件、失配或缺失均阻止安装或复用。需要生成文件时使用独立构建目录。
 
-[专项测试](../../tests/test_source_runtime_submodules.py)用本地 Git 初始化单层和嵌套同名子模块。若本地包含指定的 `0392585` 提交，则临时导出该版本端，实测普通包与单层子模块共同构建。在嵌套场景调用修改和回退，分别安装并启动三个新进程，预期输出 `[1,7,13] → [5,7,13] → [1,7,13]`。移走临时版本库的子模块提交对象后，即使展开文件完整，新建和复用都应失败。缺少指定版本端对象时仅跳过两项联调，其余校验用可信解析器夹具。全程不补拉对象。
+[专项测试](../../tests/test_source_runtime_submodules.py)用本地 Git 初始化单层和嵌套同名子模块。直接导入同一工作树的 `agent_framework.source_revisions`，不查询项目历史或补拉对象。实测普通包与单层子模块共同构建。在嵌套场景调用修改和回退，分别安装并启动三个新进程，预期输出 `[1,7,13] → [5,7,13] → [1,7,13]`。移走临时版本库的子模块提交对象后，即使展开文件完整，新建和复用都应失败。单模块缺少版本端时跳过两项联调，其余校验用可信解析器夹具。
+
+组合验收在两端代码所在的仓库根目录运行以下命令。缺少版本端、未收集到两项测试、跳过或失败均返回非零退出码。
+
+```sh
+python3.11 -B -c '
+import sys, unittest
+loader = unittest.TestLoader()
+loader.testNamePatterns = ["*test_pinned_resolver_*"]
+suite = loader.discover("tests", pattern="test_source_runtime_submodules.py")
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+if not result.wasSuccessful() or result.testsRun != 2 or result.skipped:
+    sys.exit("Both source_revisions integration tests must run and pass")
+'
+```
 
 ## 三类源码构建
 

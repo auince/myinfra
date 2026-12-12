@@ -1,13 +1,9 @@
 """Tiny local packages with pilot import names. No models, service or site credentials."""
 
 from contextlib import ExitStack
-import importlib
-import importlib.util
 import os
 from pathlib import Path
 import shutil
-import subprocess
-import sys
 import sysconfig
 from tempfile import TemporaryDirectory
 import unittest
@@ -18,25 +14,7 @@ from agent_framework.source_runtime import Project, create_backend
 from agent_framework.source_runtime.adapters import (
     deployment_fields, grpo_projection, inference_projection, source_lock,
 )
-from test_source_runtime import NATIVE, build_verify, commit, context, fixture
-
-
-def _consumer(root, commit_id, name, files):
-    """Load only the pinned validators into a disposable Python package."""
-    repo = Path(__file__).resolve().parents[1]
-    dest = root / "agent_framework" / "pilots" / name
-    dest.mkdir(parents=True)
-    for file in [*["pilots/" + name + "/" + f + ".py" for f in files], "sites/l40-frp.json"]:
-        path = root / "agent_framework" / file
-        path.parent.mkdir(exist_ok=True)
-        path.write_bytes(subprocess.check_output(
-            ["git", "--no-replace-objects", "show", commit_id + ":agent_framework/" + file],
-            cwd=repo, env={"PATH": os.defpath, "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1"},
-            stderr=subprocess.DEVNULL))
-    module = "_source_test_" + name
-    spec = importlib.util.spec_from_file_location(module, dest / "__init__.py")
-    sys.modules[module] = importlib.util.module_from_spec(spec)
-    return importlib.import_module(module + "." + files[-1])
+from test_source_runtime import NATIVE, build_verify, commit, context, fixture, workspace_module
 
 
 @unittest.skipUnless(shutil.which("cc", path=os.defpath)
@@ -118,14 +96,9 @@ class AdapterTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grpo_projection(backend, jobs, *ids, {**plan, "data_kind": "simulated"})
 
-        with self.subTest("local B0 consumer snapshots"), patch.dict(sys.modules):
-            try:
-                vllm = _consumer(root, "b2f78060ace165bfcdbfba270d521f82067e313f",
-                                 "vllm_baseline", ("freeze", "binding"))
-                grpo = _consumer(root, "d14482db4fb81a6e438e95d3cb7bc2b91653f7ad",
-                                 "grpo_baseline", ("config", "provenance"))
-            except subprocess.CalledProcessError:
-                self.skipTest("optional B0 commits absent from checkout")
+        with self.subTest("current worktree B0 consumers"):
+            vllm = workspace_module("pilots.vllm_baseline.binding")
+            grpo = workspace_module("pilots.grpo_baseline.provenance")
             # In-memory mock only. No site record, file or authorizing API is produced.
             site_stub = {"task_id": "task", "target": target, "deployment": dep,
                          "service_process_sha256": source["packages"]["torch"]["service_process_sha256"],
