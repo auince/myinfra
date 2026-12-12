@@ -1,6 +1,7 @@
 """One exclusive attempt, shared by independent stdio processes."""
 
 from contextlib import closing, contextmanager
+import fcntl
 import json
 from pathlib import Path
 import sqlite3
@@ -13,12 +14,28 @@ from agent_framework.store import timestamp
 from .config import IDENTITY, private_directory
 
 
+@contextmanager
+def shared(path):
+    with path.open("rb") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+class AdmissionCancelled(Exception):
+    pass
+
+
 class Journal:
     def __init__(self, config):
         self.directory = private_directory(Path(config["state_dir"]) / "tools")
         self.path = self.directory / "journal.sqlite3"
         self.lock = self.directory / "dispatch.lock"
         self.identity = {k: config[k] for k in IDENTITY}
+        self.experience_scope = canonical_digest({"experience": config.get("experience")})
         self.caller = config.get("caller", "local")
         for path in (self.lock, self.path):
             if path.is_symlink() or (path.exists() and
@@ -26,17 +43,20 @@ class Journal:
                 raise ValueError
 
     @contextmanager
-    def session(self):
+    def session(self, *, read_only=False, stop=None):
         # A0's non-blocking flock also serializes other MCP server processes.
         # Never wait for a SQLite transaction while another process runs code.
         deadline = time.monotonic() + 30
+        acquire = shared if read_only else exclusive
         while True:
-            with exclusive(self.lock) as held:
+            with acquire(self.lock) as held:
                 if held:
                     with closing(sqlite3.connect(self.path)) as db:
                         db.row_factory = sqlite3.Row
                         yield db
                     return
+            if stop is not None and stop.is_set():
+                raise AdmissionCancelled
             if time.monotonic() >= deadline:
                 raise TimeoutError
             time.sleep(0.02)
@@ -53,10 +73,12 @@ class Journal:
                 seq INTEGER PRIMARY KEY, at TEXT, caller TEXT, tool TEXT,
                 request_digest TEXT, phase TEXT, code TEXT);
             CREATE TABLE IF NOT EXISTS build (
-                id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT, snapshot TEXT, artifact TEXT, proof TEXT);
+                id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT, snapshot TEXT, artifact TEXT, proof TEXT, generation TEXT);
             CREATE TABLE IF NOT EXISTS evidence (
                 id TEXT PRIMARY KEY, tool TEXT, workload TEXT, revision TEXT,
-                artifact TEXT, proof TEXT, mode TEXT, timing TEXT);
+                artifact TEXT, proof TEXT, mode TEXT, timing TEXT, generation TEXT, request_key TEXT);
+            CREATE TABLE IF NOT EXISTS grants (
+                scope TEXT, skill TEXT, version TEXT, PRIMARY KEY(scope, skill));
             CREATE TABLE IF NOT EXISTS reference (
                 workload TEXT PRIMARY KEY, original TEXT, best TEXT);
         """)
@@ -76,28 +98,30 @@ class Journal:
         # claim. Never infer that an unacknowledged side effect didn't happen.
         with db:
             db.execute("INSERT INTO requests VALUES (?, ?, ?, NULL)", (key, intent, name))
-            if name in ("source_apply", "source_rollback", "env_build"):
-                db.execute("DELETE FROM build")
-            elif name == "env_verify":
-                db.execute("UPDATE build SET proof=NULL")
             self.event(db, name, "started", key)
+
+    def resolve_evidence(self, evidence_id):
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT r.result FROM requests r JOIN evidence e ON r.key=e.request_key "
+                             "WHERE e.id=?", (evidence_id,)).fetchone()
+            return {**self.identity, **json.loads(row[0])["data"]} if row else None
 
     def finish(self, db, name, args, key, result):
         with db:
             if result["ok"]:
                 data = result["data"]
                 if name == "env_build":
-                    db.execute("INSERT INTO build VALUES (1, ?, ?, ?, NULL)",
-                               (data["revision_id"], canonical_digest(data["snapshot"]), data["build_id"]))
+                    db.execute("INSERT INTO build VALUES (1, ?, ?, ?, NULL, ?)",
+                               (data["revision_id"], canonical_digest(data["snapshot"]), data["build_id"], key))
                 elif name == "env_verify":
-                    db.execute("UPDATE build SET proof=?", (data["proof_id"],))
+                    db.execute("UPDATE build SET proof=?, generation=?", (data["proof_id"], key))
                 elif name == "compare_runs" and data["decision"] == "keep":
                     db.execute("UPDATE reference SET best=? WHERE original=?",
                                (args["candidate_id"], args["baseline_id"]))
                 elif "evidence_id" in data:
-                    db.execute("INSERT INTO evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    db.execute("INSERT INTO evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT generation FROM build), ?)",
                                (data["evidence_id"], name, args["workload_id"], args["revision_id"],
-                                args["build_id"], data["proof_id"], args.get("mode"), data.get("timing_id")))
+                                args["build_id"], data["proof_id"], args.get("mode"), data.get("timing_id"), key))
                     if name == "bench_run":
                         db.execute("INSERT OR IGNORE INTO reference VALUES (?, ?, NULL)",
                                    (args["workload_id"], data["evidence_id"]))

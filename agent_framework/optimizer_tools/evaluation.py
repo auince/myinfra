@@ -31,9 +31,9 @@ class Adapters:
 def latest(db, workload, tool, build, *, timing=None):
     row = db.execute(
         """SELECT id FROM evidence WHERE workload=? AND tool=? AND revision=?
-           AND artifact=? AND proof=? AND timing IS ? AND mode IS ?
+           AND artifact=? AND proof=? AND generation=? AND timing IS ? AND mode IS ?
            ORDER BY rowid DESC LIMIT 1""",
-        (workload, tool, build["revision"], build["artifact"], build["proof"],
+        (workload, tool, build["revision"], build["artifact"], build["proof"], build["generation"],
          timing, "normal" if timing else None),
     ).fetchone()
     return row[0] if row else None
@@ -67,7 +67,8 @@ def measure(db, adapters, identity, snapshot, build, name, args, repos, cancelle
     # Only a trusted reader can attest an actual job's loaded files and process
     # tree. env_verify, client parameters and tool output cannot supply this.
     record = adapters.inspector.inspect(evidence_id)
-    if (not isinstance(record, dict) or record.get("process_verified") is not True
+    if (not isinstance(record, dict) or record.get("evidence_id") != evidence_id
+            or record.get("process_verified") is not True
             or record.get("registered") is not True or record.get("final") is not False
             or any(k not in record or record[k] != v for k, v in expected.items())):
         return failure("invalid_evidence")

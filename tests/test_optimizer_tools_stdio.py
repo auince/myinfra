@@ -57,7 +57,7 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.config = config(self.root)
+        self.config = {**config(self.root), "experience": {"fixture": True}}
         self.path = write_config(self.root, self.config)
         self.edit = dict(request_id="edit", repo_id="demo", patch=PATCH, expected_revision_id="r0")
         self.run = dict(workload_id="example", revision_id="r0", build_id="br0")
@@ -122,11 +122,23 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
             await both("source_read", "backend_error", repo_id="demo", path="fail", revision_id="r0")
             await both("source_read", "backend_error", repo_id="demo", path="deny", revision_id="r0")
             await both("source_list", repo_id="demo", revision_id="r0")
+            await both("source_search", repo_id="demo", path="model.py", revision_id="r0", query="old")
+            await both("source_diff", repo_id="demo", path="model.py", revision_id="r0", base_revision_id="r0")
             await both("skills_list")
             await both("skills_read", skill_id="demo")
             await both("bench_run", "unverified_build", request_id="unverified", **self.run)
             await build("r0")
             base = await both("bench_run", request_id="base", **self.run)
+            await both("skills_read", "not_found", skill_id="recipe:demo")
+            match = (await both("recipe_match", query="lookup", limit=1))["items"][0]
+            skill = dict(skill_id=match["skill_id"])
+            await both("skills_read", **skill)
+            evidence = [base["evidence_id"]]
+            await both("recipe_register", "invalid_evidence", request_id="missing", lesson="no evidence",
+                       evidence_ids=["foreign"])
+            await both("recipe_register", request_id="learn", lesson="fixture", evidence_ids=evidence)
+            await both("recipe_register", "conflict", request_id="learn", lesson="changed", evidence_ids=evidence)
+            await both("recipe_feedback", request_id="reuse", **skill, version=match["version"], evidence_ids=evidence)
             profile = await both("profile_run", request_id="profile", **self.run)
             await both("kernel_util_analyze", request_id="kernel", evidence_id=profile["evidence_id"])
             await both("kernel_util_analyze", "invalid_evidence", request_id="fake",
@@ -147,6 +159,8 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
 
         async with clients(self.path, FIXTURE_CLI) as (sdk, raw, _):
             await both("source_apply", **self.edit)
+            await both("skills_read", **skill)
+            await both("recipe_register", request_id="learn", lesson="fixture", evidence_ids=evidence)
             recovered = await both("request_status", request_id="decision")
             self.assertEqual(recovered["receipt"]["data"], decision)
             await both("source_rollback", request_id="rollback", expected_revision_id="r1", target_revision_id="r0")

@@ -10,7 +10,7 @@ from .registry import TOOLS, valid_id
 
 
 IDENTITY = ("task_id", "run_id", "attempt_id")
-KEYS = {*IDENTITY, "state_dir", "allow_tools", "repos", "runtime", "workload_ids", "caller"}
+KEYS = {*IDENTITY, "state_dir", "allow_tools", "repos", "runtime", "workload_ids", "caller", "experience"}
 
 
 def _unique(pairs):

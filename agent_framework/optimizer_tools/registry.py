@@ -21,6 +21,11 @@ MESSAGES = {
 
 ID = {"type": "string", "pattern": r"^[a-zA-Z0-9][a-zA-Z0-9._:@-]*$", "maxLength": 160}
 FIELDS = {
+    "query": {"type": "string", "minLength": 1, "maxLength": 256},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+    "lesson": {"type": "string", "minLength": 1, "maxLength": 1024},
+    "evidence_ids": {"type": "array", "minItems": 1, "maxItems": 32,
+                     "uniqueItems": True, "items": ID},
     "mode": {"type": "string", "enum": ["quick", "normal"], "default": "normal"},
     "request_id": {**ID, "description": "Unique per intent in this attempt. Reuse on replay."},
     "path": {"type": "string", "minLength": 1, "maxLength": 1024,
@@ -109,6 +114,10 @@ class Tool:
             if spec["type"] == "integer":
                 if type(value) is not int or not spec["minimum"] <= value <= spec["maximum"]:
                     return False
+            elif spec["type"] == "array":
+                if (type(value) is not list or not spec["minItems"] <= len(value) <= spec["maxItems"]
+                        or not all(map(valid_id, value)) or len(set(value)) != len(value)):
+                    return False
             elif "enum" in spec:
                 if value not in spec["enum"]:
                     return False
@@ -119,6 +128,8 @@ class Tool:
                 if (not isinstance(value, str) or not spec["minLength"] <= len(value) <= spec["maxLength"]
                         or "\0" in value or re.search(r"[\ud800-\udfff]", value)):
                     return False
+                if key in ("lesson", "query") and (not value.strip() or "\n" in value or "\r" in value):
+                    return False
                 if key == "path" and not valid_path(value):
                     return False
                 if key == "patch" and not _valid_patch(value):
@@ -128,9 +139,10 @@ class Tool:
 
 OUTPUT_TYPES = {
     **{k: {"type": "object"} for k in ("summary", "capabilities", "progress", "receipt")},
-    **{k: {"type": "array"} for k in ("repos", "entries", "skills")},
+    **{k: {"type": "array"} for k in ("repos", "entries", "skills", "items", "matches")},
     "revision_id": {"type": ["string", "null"]},
     "content": {"type": "string"},
+    "submitted": {"const": True},
     "verified": {"const": True},
     "decision": {"enum": ["keep", "revert", "pending"]},
 }
@@ -147,6 +159,12 @@ TOOLS = {
                         ("repo_id", "revision_id"), ("path",)),
     "source_read": Tool("source", "Read lines from a snapshot, starting at line 1 by default.",
                         ("content",), ("repo_id", "revision_id", "path"), ("start_line", "max_lines")),
+    "source_search": Tool("source", "Find literal matches in one authorized source window.",
+                          ("matches",), ("repo_id", "revision_id", "path", "query"),
+                          ("start_line", "max_lines")),
+    "source_diff": Tool("source", "Compare the same visible file window in two snapshots.",
+                        ("content",), ("repo_id", "base_revision_id", "revision_id", "path"),
+                        ("start_line", "max_lines")),
     "source_apply": Tool("source", "Commit a Git patch if the current snapshot still matches.",
                          SNAPSHOT, ("request_id", "repo_id", "expected_revision_id", "patch")),
     "source_rollback": Tool("source", "Restore a snapshot from this attempt in a new revision.",
@@ -165,6 +183,12 @@ TOOLS = {
                          ("decision", "reason"), ("request_id", "baseline_id", "candidate_id")),
     "skills_list": Tool("skills", "List approved skill IDs and summaries on demand.", ("skills",)),
     "skills_read": Tool("skills", "Read one approved skill card.", ("content",), ("skill_id",)),
+    "recipe_match": Tool("experience", "Find authorized experience cards for this task.",
+                         ("items",), (), ("query", "limit")),
+    "recipe_register": Tool("experience", "Submit a short unverified candidate against local evidence.",
+                            ("submitted",), ("request_id", "evidence_ids", "lesson")),
+    "recipe_feedback": Tool("experience", "Record evidence for a matched skill version.",
+                            ("submitted",), ("request_id", "skill_id", "version", "evidence_ids")),
     "kernel_util_analyze": Tool("kernel", "Analyze registered profile evidence from this build.",
                                 ("summary",), ("request_id", "evidence_id")),
 }

@@ -2,6 +2,7 @@
 
 from contextvars import ContextVar
 from copy import deepcopy
+from difflib import unified_diff
 from importlib import import_module
 import json
 from threading import Event
@@ -10,7 +11,8 @@ from agent_framework.schemas.contracts import canonical_digest
 
 from .config import load
 from .evaluation import Adapters, compare, measure
-from .journal import Journal
+from .journal import AdmissionCancelled, Journal
+from .knowledge import PREFIX, experience
 from .receipts import failure, project, success
 from .registry import TOOLS
 
@@ -57,6 +59,13 @@ class Service:
                            "resolve_revision": resolve})
         else:
             self.missing["runtime"] = "Current source snapshot resolver not configured."
+        options = self.config.get("experience")
+        if "experience" in enabled and isinstance(options, dict):
+            self._install("experience", "agent_framework.experience",
+                          {**context, "experience": deepcopy(options),
+                           "resolve_evidence": self.journal.resolve_evidence})
+        else:
+            self.missing["experience"] = "Experience backend not configured."
         for name in ("skills", "kernel", "measurement", "judge"):
             backend = getattr(self.adapters, name)
             if name in enabled and callable(getattr(backend, "call", None)):
@@ -81,9 +90,15 @@ class Service:
         if name != "task_status" and name not in self.config["allow_tools"]:
             return "Operation disabled by task policy."
         kind = TOOLS[name].backend
+        if name == "skills_read" and not self.reason("recipe_match"):
+            return None
+        if name in ("source_search", "source_diff") and self.reason("source_read"):
+            return "Source read access required."
+        if name == "recipe_feedback" and self.reason("recipe_match"):
+            return "Experience lookup access required."
         if kind in self.missing:
             return self.missing[kind]
-        if TOOLS[name].writes and "source_status" not in self.config["allow_tools"]:
+        if TOOLS[name].writes and kind != "experience" and self.reason("source_status"):
             return "Current source status required."
         if kind == "measurement" and (not self.config["workload_ids"] or
                                       not callable(getattr(self.adapters.inspector, "authorize", None)) or
@@ -96,8 +111,11 @@ class Service:
             return failure("unavailable", self.problem)
         token = _stop.set(stop)
         try:
-            with self.journal.session() as db:
+            read_only = name in TOOLS and not TOOLS[name].writes
+            with self.journal.session(read_only=read_only, stop=stop) as db:
                 return self._call(db, name, arguments)
+        except AdmissionCancelled:
+            return failure("cancelled")
         except TimeoutError:
             return failure("busy")
         except Exception:
@@ -135,7 +153,9 @@ class Service:
                 return record(success(tool=row["tool"], receipt=json.loads(row["result"])), "recovered", key)
             if name == "check_run":
                 args = {"mode": "normal", **args}
-            intent = canonical_digest({"tool": name, "arguments": args})
+            intent = canonical_digest({"tool": name, "arguments": args,
+                                       "scope": self.journal.experience_scope
+                                       if spec.backend == "experience" else None})
             if row:
                 if row["intent"] != intent:
                     return record(failure("conflict"), key=key)
@@ -180,10 +200,43 @@ class Service:
         return success(**self.journal.identity, revision_id=snapshot.get("revision_id"),
                        repos=snapshot.get("repos", []), capabilities=capabilities, progress=progress)
 
+    def _inspect_file(self, name, args):
+        window = {k: v for k, v in args.items() if k not in ("query", "base_revision_id")}
+        window.setdefault("max_lines", 200)
+        result = self._invoke("source_read", window)
+        if not result["ok"]:
+            return result
+        lines = result["data"]["content"].splitlines()
+        start = window.get("start_line", 1)
+        if name == "source_search":
+            matches = [{"line": n, "text": line} for n, line in enumerate(lines, start)
+                       if args["query"] in line]
+            return success(matches=matches, start_line=start)
+        if cancelled():
+            return failure("cancelled")
+        window["revision_id"] = args["base_revision_id"]
+        before = self._invoke("source_read", window)
+        if not before["ok"]:
+            return before
+        diff = unified_diff(before["data"]["content"].splitlines(), lines, fromfile=args["base_revision_id"],
+                            tofile=args["revision_id"], lineterm="")
+        return success(content="\n".join(diff), start_line=start)
+
     def _dispatch(self, db, name, args):
         if name == "task_status":
             return self._status(db)
         spec = TOOLS[name]
+        if name in ("source_search", "source_diff"):
+            return self._inspect_file(name, args)
+        if name == "skills_read":
+            if args["skill_id"].startswith(PREFIX):
+                if self.reason("recipe_match"):
+                    return failure("unavailable")
+                return experience(db, self.journal, self.backends["experience"], name, args)
+            if "skills" in self.missing:
+                return failure("unavailable", self.missing["skills"])
+        if spec.backend == "experience":
+            return experience(db, self.journal, self.backends["experience"], name, args)
         if not spec.writes:
             return self._invoke(name, args)
 
@@ -192,6 +245,9 @@ class Service:
             return failure("stale_revision")
         if cancelled():
             return failure("cancelled")
+        if name in ("source_apply", "source_rollback", "env_build"):
+            with db:
+                db.execute("DELETE FROM build")
         if spec.backend == "source":
             result = self._invoke(name, args)
             if result["ok"]:
@@ -204,6 +260,9 @@ class Service:
                                     or args.get("build_id", build["artifact"]) != build["artifact"]
                                     or (name != "env_verify" and not build["proof"])):
             return failure("unverified_build")
+        if name == "env_verify":
+            with db:
+                db.execute("UPDATE build SET proof=NULL")
         if spec.backend == "measurement":
             result = measure(db, self.adapters, self.journal.identity, snapshot, build, name,
                              args, self.config["repos"], cancelled)
@@ -213,8 +272,9 @@ class Service:
             if spec.backend == "kernel":
                 profile = db.execute(
                     "SELECT 1 FROM evidence WHERE id=? AND tool='profile_run' "
-                    "AND revision=? AND artifact=? AND proof=?",
-                    (args["evidence_id"], build["revision"], build["artifact"], build["proof"]),
+                    "AND revision=? AND artifact=? AND proof=? AND generation=?",
+                    (args["evidence_id"], build["revision"], build["artifact"], build["proof"],
+                     build["generation"]),
                 ).fetchone()
                 if not profile:
                     return failure("invalid_evidence")

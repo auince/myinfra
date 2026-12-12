@@ -6,7 +6,7 @@ from itertools import count
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -92,7 +92,7 @@ class Fixture:
         return self.permit
 
     def inspect(self, evidence_id):
-        return dict({**self.expected, "process_verified": True, "registered": True},
+        return dict({**self.expected, "evidence_id": evidence_id, "process_verified": True, "registered": True},
                     **(self.tamper or {}))
 
     def call(self, name, args):
@@ -110,9 +110,28 @@ class Fixture:
                   summary={"sample": 1, "secret": SECRET}, logs=SECRET)
 
 
+class Recipes:
+    def __init__(self, context):
+        self.context = context
+        self.calls = []
+
+    def call(self, name, args):
+        self.calls.append(name)
+        if name == "recipe_match":
+            return ok(items=[dict(skill_id="demo", version="v1", description="Fixture",
+                                  reason="local", private=SECRET)])
+        if name == "skills_read":
+            return ok(skill_id=args["skill_id"], content="Historical fixture", version="v1", private=SECRET)
+        for eid in args["evidence_ids"]:
+            receipt = self.context["resolve_evidence"](eid)
+            if receipt["attempt_id"] != self.context["attempt_id"] or receipt["evidence_id"] != eid:
+                raise ValueError
+        return ok(candidate_id="pending", private=SECRET)
+
+
 def fixture_service(path, fixture, *, source_factory=Source, runtime_factory=Runtime, adapters=None):
     factories = {"agent_framework.source_revisions": source_factory,
-                 "agent_framework.source_runtime": runtime_factory}
+                 "agent_framework.source_runtime": runtime_factory, "agent_framework.experience": Recipes}
 
     def module(name):
         return SimpleNamespace(create_backend=factories[name])
@@ -250,6 +269,97 @@ class OptimizerToolsTest(unittest.TestCase):
         self.assertEqual(first["error"]["code"], "cancelled")
         self.assertEqual(self.s.call("source_apply", self.apply), first)
         self.assertEqual(self.call("source_status")["revision_id"], "r0")
+
+    def test_parallel_reads_exclude_writes_and_queue_is_cancellable(self):
+        admitted, release, cancelled = Event(), Event(), Event()
+        pair = Barrier(2)
+
+        class Parallel(Source):
+            def call(self, name, args):
+                if name == "source_read":
+                    pair.wait(3)
+                    admitted.set()
+                    release.wait(4)
+                return super().call(name, args)
+
+        service = fixture_service(self.path, self.fixture, source_factory=Parallel)
+        read = dict(repo_id="demo", revision_id="r0", path="model.py")
+        with ThreadPoolExecutor(4) as pool:
+            a, b = [pool.submit(service.call, "source_read", read) for _ in range(2)]
+            try:
+                self.assertTrue(admitted.wait(3))
+                writer = pool.submit(self.s.call, "source_apply", self.apply)
+                stopped = pool.submit(self.s.call, "source_apply", self.apply, cancelled)
+                cancelled.set()
+                self.assertEqual(stopped.result(timeout=1)["error"]["code"], "cancelled")
+                self.assertFalse(writer.done())
+            finally:
+                release.set()
+            self.assertTrue(a.result()["ok"] and b.result()["ok"] and writer.result()["ok"])
+
+    def test_search_and_diff_follow_source_authorization(self):
+        class Windows(Source):
+            def call(self, name, args):
+                if name == "source_read":
+                    return ok(content="before\n" if args["revision_id"] == "r0" else "after\n")
+                return super().call(name, args)
+
+        self.s = fixture_service(self.path, self.fixture, source_factory=Windows)
+        read = dict(repo_id="demo", revision_id="r1", path="model.py", start_line=3)
+        self.assertEqual(self.call("source_search", query="after", **read)["matches"][0]["line"], 3)
+        diff = self.call("source_diff", base_revision_id="r0", **read)
+        self.assertIn("-before\n+after", diff["content"])
+        self.config["allow_tools"].remove("source_read")
+        self.s = fixture_service(write_config(self.root, self.config), self.fixture)
+        self.call("source_search", "unavailable", query="after", **read)
+        self.call("source_diff", "unavailable", base_revision_id="r0", **read)
+
+    def test_no_cross_generation_or_wrong_tree(self):
+        self.build()
+        self.call("bench_run", **self.run)
+        self.build()
+        self.call("check_run", "invalid_evidence", **self.run)
+        source = self.s.backends["source"]
+        actual = source.snapshot()
+        actual["repos"][0]["tree"] = "1" * 40
+        with patch.object(source, "snapshot", return_value=actual):
+            self.call("bench_run", "unverified_build", **self.run)
+
+    def test_recipes_require_grants_evidence_and_an_independent_backend(self):
+        self.call("recipe_match", "unavailable")
+        self.config["experience"] = {"group": "alpha"}
+        self.s = fixture_service(write_config(self.root, self.config), self.fixture)
+        self.call("skills_read", "not_found", skill_id="recipe:demo")
+        item = self.call("recipe_match", query="demo", limit=1)["items"][0]
+        self.assertEqual(self.call("skills_read", skill_id=item["skill_id"])["content"], "Historical fixture")
+        self.assertEqual(self.call("skills_read", skill_id="demo")["content"], "Fixture card")
+        self.call("recipe_feedback", "not_found", skill_id=item["skill_id"], version="other",
+                  evidence_ids=["ev-base"])
+        for bad in ([], "id", ["id", "id"], [""], ["../outside"], [False], [{}]):
+            self.call("recipe_register", "invalid_arguments", evidence_ids=bad, lesson="sample")
+        self.call("recipe_register", "invalid_arguments", evidence_ids=["ev-base"], lesson="x", approved=True)
+        self.call("recipe_match", "invalid_arguments", limit=True)
+        self.call("recipe_register", "invalid_evidence", evidence_ids=["ev-base"], lesson="no data")
+        self.build()
+        self.call("bench_run", request_id="base", **self.run)
+        feedback = dict(skill_id=item["skill_id"], version=item["version"], evidence_ids=["ev-base"])
+        self.call("recipe_feedback", **feedback)
+        lesson = dict(evidence_ids=["ev-base"], request_id="learn", lesson="sample")
+        self.call("recipe_register", **lesson)
+        self.call("recipe_register", **lesson)
+        self.assertEqual(self.s.backends["experience"].calls.count("recipe_register"), 1)
+        self.call("recipe_register", "conflict", **{**lesson, "lesson": "modified"})
+        self.config.update(task_id="other", state_dir=str(self.root / "other"))
+        self.s = fixture_service(write_config(self.root, self.config), self.fixture)
+        self.call("skills_read", "not_found", skill_id=item["skill_id"])
+        self.call("recipe_register", "invalid_evidence", **lesson)
+        self.call("request_status", "not_found", request_id="base")
+        self.config["allow_tools"].remove("recipe_match")
+        self.s = fixture_service(write_config(self.root, self.config), self.fixture)
+        self.call("recipe_match", "unavailable")
+        self.call("recipe_feedback", "unavailable", **feedback)
+        self.call("skills_read", "unavailable", skill_id=item["skill_id"])
+        self.assertEqual(self.call("skills_read", skill_id="demo")["content"], "Fixture card")
 
     def test_build_and_process_evidence_fail_closed(self):
         self.call("bench_run", "unverified_build", **self.run)
