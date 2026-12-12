@@ -58,7 +58,8 @@
       }
     },
     "comparison_run_id": {
-      "type": ["string", "null"]
+      "type": ["string", "null"],
+      "minLength": 1
     },
     "provenance": {
       "type": "object",
@@ -177,12 +178,12 @@
         "step_mean_s": {"type": ["number", "null"], "minimum": 0},
         "step_p90_s": {"type": ["number", "null"], "minimum": 0},
         "is_ratio_p05_p50_p95": {"type": ["array", "null"]},
-        "is_ratio_mean": {"type": ["number", "null"]},
-        "clip_fraction": {"type": ["number", "null"]},
+        "is_ratio_mean": {"type": ["number", "null"], "minimum": 0},
+        "clip_fraction": {"type": ["number", "null"], "minimum": 0},
         "policy_lag_histogram": {"type": ["object", "array", "null"]},
-        "stale_drop_fraction": {"type": ["number", "null"]},
+        "stale_drop_fraction": {"type": ["number", "null"], "minimum": 0},
         "drop_counts_by_reason": {"type": ["object", "null"]},
-        "gpu_active_concurrency_frac": {"type": ["number", "null"]},
+        "gpu_active_concurrency_frac": {"type": ["number", "null"], "minimum": 0},
         "phase_times_ref": {"type": ["string", "null"]}
       },
       "additionalProperties": true

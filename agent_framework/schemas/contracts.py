@@ -341,6 +341,11 @@ def _validate_provenance(provenance: dict[str, Any]) -> None:
     _require_non_empty_str(
         provenance, "constraints_file", prefix="benchmark_result.provenance"
     )
+    snapshot = provenance.get("workload_snapshot")
+    if snapshot is not None and not isinstance(snapshot, (str, dict)):
+        raise ContractError(
+            "benchmark_result.provenance.workload_snapshot: expected string or object"
+        )
 
     cache_state = provenance.get("compile_cache_state")
     if cache_state not in COMPILE_CACHE_STATES:
@@ -463,6 +468,9 @@ def _validate_judge_section(judge: dict[str, Any]) -> None:
             "benchmark_result.judge.final_mode: expected boolean, "
             f"got {judge.get('final_mode')!r}"
         )
+    real_path_passed = judge.get("real_path_passed")
+    if real_path_passed is not None and not isinstance(real_path_passed, bool):
+        raise ContractError("benchmark_result.judge.real_path_passed: expected boolean")
 
     signatures = _require_list(
         judge, "invalid_run_signatures_hit", prefix="benchmark_result.judge"
@@ -514,6 +522,8 @@ def validate_benchmark_result(
     validate_ref(result.get("workload_ref"), field="benchmark_result.workload_ref")
     _require_non_empty_str(result, "experiment_id", prefix="benchmark_result")
     _require_non_empty_str(result, "run_id", prefix="benchmark_result")
+    if result.get("comparison_run_id") is not None:
+        _require_non_empty_str(result, "comparison_run_id", prefix="benchmark_result")
     _require_str_dict(result, "engine_refs", prefix="benchmark_result")
 
     provenance = _require_mapping(
