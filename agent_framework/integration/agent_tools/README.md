@@ -14,16 +14,18 @@ CLI 只检查组合目录，未启用传输或执行。顶层 `ok=false` 和 `er
 | 组件 | 固定提交或缺口 | 对接要求 |
 | --- | --- | --- |
 | 登记 | `335c3c950b5f92c923050accd22797047a03a585` | 基点的 `core/registry.py`。登记比较本身不签发终审 |
-| 推理 | `b2f78060ace165bfcdbfba270d521f82067e313f` | `pilots/vllm_baseline/*.py` |
-| 训练 | `d14482db4fb81a6e438e95d3cb7bc2b91653f7ad` | `pilots/grpo_baseline/*.py` |
-| 计时 | `7ab42b7675b8411aea51d5c0ac24e3fb62767aaa` | `bench/{gate0,timing,telemetry}.py`。试点接入和登记由另一条集成任务负责 |
+| 推理 | `f675c8f7261d65e78415652f4b11dde81cbe2775` | `pilots/vllm_baseline/*.py` |
+| 训练 | `9087b44783f4892103d2f54206bee4063aec04ca` | `pilots/grpo_baseline/*.py` |
+| 计时 | `464fb9cc2fe70f9bc1f9daa0b2ba70a2b4ff9f40` | `bench/{gate0,timing,telemetry}.py`。试点接入和登记由另一条集成任务负责 |
 | API 优化 Agent | `9b95026a486bf46cccbebb0ba13890420d0c9d21` | `agents/api-optimizer` 下的 src/*.js、CLI、包定义与锁文件 |
-| 共享工具服务 | `6fb3ebb7941bba340d2d00dd1d8a899e0684ca68` | `optimizer_tools/*.py`、Codex 和 Pi MCP 示例 |
-| 计时适配 | `e19f1edb58c8869b1dd4267ff585738f7b9e3f83` | `integration/measurements/*.py`。仅核对源码指纹 |
+| 共享工具服务 | `107c2a08d1892e54a4814f2780bb020a2f63bec3` | `optimizer_tools/*.py`、Codex 和 Pi MCP 示例 |
+| 项目经验 | `549e298d224aee63f23b0eb4c0b7d97a24c0fe70` | `experience/*.py`。仅在授权的独立开发演练中启用 |
+| 内建方法与内核分析 | `416f97d1e8745f79a2af8ff74ae05c539a2bcdff` | `skills_loader.py`、`skills/index.json`、`skills/kernel-utilization-analysis/scripts/kernel_util.py` |
+| 计时适配 | `6f5816051335bf081a65deae969121c5c983a04d` | `integration/measurements/*.py`。仅核对源码指纹 |
 | Git 版本 | `de13841e588669063b11e88c3c9d13e541e0463f` | `source_revisions/*.py`。已实测快照与私有解析器 |
 | 源码运行环境 | `a0a557c54d9c4b172f7aadc3f0f4091e1a38396a` | `source_runtime/*.py`。已实测普通仓、单层与嵌套子模块构建和活进程 |
 
-最小复现为上述第一条命令。基点应只有登记 `match`，其余已定版组件为 `missing`。组合目录中每项按相对 `agent_framework/` 的文件名排序（API 使用项目根目录），依次串接 UTF-8 路径、零字节、文件 SHA-256 原始摘要，再算 SHA-256。只核对表中范围，不检查仓库历史、测试文件或运行结果。内容不符报 `mismatch`，链接或不可读文件无法确认时阻断。当前不通过推测包名、安装依赖或套用 A0 启动命令继续。
+最小复现为上述第一条命令。基点应只有登记 `match`，其余已定版组件为 `missing`。组合目录中每项按相对 `agent_framework/` 的文件名排序（API、skills 索引和分析脚本使用项目根目录），依次串接 UTF-8 路径、零字节、文件 SHA-256 原始摘要，再算 SHA-256。只核对表中范围，不检查仓库历史、测试文件或运行结果。内容不符报 `mismatch`，链接或不可读文件无法确认时阻断。当前不通过推测包名、安装依赖或套用 A0 启动命令继续。
 
 ## 版本到进程的直接复跑
 
@@ -44,14 +46,15 @@ python3.11 -B -S -W error -m tests.test_integration_agent_tools_source
 
 ## 在固定组合内核对 MCP 和调用顺序
 
-组合根需包含本包与专属测试、版本层、运行层、整个 `agents/api-optimizer`、`agent_framework/optimizer_tools` 及工具作者的 `tests/test_optimizer_tools.py`。保留两个模块随附的演练数据，不向正式服务加入测试开关。准备 Node 24、按固定锁文件离线安装的包和装有 mcp 2.3.0 的私有 Python 3.11。不要在源码项目中写入依赖。以下命令在独立组合目录运行，`python3.11` 指向该解释器，`node` 位于本次命令的 PATH。
+组合根需包含本包与专属测试、版本层、运行层、整个 `agents/api-optimizer`、`agent_framework/optimizer_tools`、`agent_framework/experience`、`agent_framework/skills_loader.py`、`skills`，以及作者的 `tests/test_optimizer_tools{,_stdio,_retest}.py`、`tests/test_experience_replay.py` 和 `tests/test_kernel_util.py`。保留两个模块随附的演练数据，不向正式服务加入测试开关。准备 Node 24、按固定锁文件离线安装的包和装有 mcp 2.3.0 的私有 Python 3.11。不要在源码项目中写入依赖。以下命令在独立组合目录运行，`python3.11` 指向该解释器，`node` 位于本次命令的 PATH。
 
 ```sh
 python3.11 -B -m unittest discover -s tests -p 'test_integration_agent_tools*.py' -v
 python3.11 -B -m tests.test_integration_agent_tools_mcp
+python3.11 -B -m tests.test_integration_agent_tools_knowledge
 ```
 
-第二条以 JSON 输出三类核对结果。缺少固定交付或依赖时不能把单测跳过记为联调成功。
+第二条以 JSON 输出协议与顺序核对结果，第三条输出授权和复测演练。缺少固定交付或依赖时不能把单测跳过记为联调成功。
 
 1. **协议与配置。** 读取实际服务的 Codex TOML 及 Pi 示例，核对两份启动定义。固定 API 的 `Tools.open` 将 cwd 设为根目录且只接受 command 与 args，样例中的 cwd 不会自动传入。测试在两端的 `env -i` 命令中共同使用 `-C` 指向受信控制代码目录，覆盖样例占位值。控制端、API 的 MCP 客户端以及按 Codex 配置启动的 Python SDK 各自连接真实 stdio 服务，核对 21 项完整描述、任务权限和快照。SDK 序列化只保留线上实际出现的字段。API 侧控制器消费 17 项。原生 Codex 只核对配置和对应服务连接，未运行会话。
 2. **API 的两个停点。** 固定 Pi 会话用脚本响应通过真实客户端调用 `source_read`，随后 `stop_search`。这是独立读取核验。PR #31 的完整 `optimize` 在 `task_status` 确认测量等能力不可用后停于 initial，不进行写入。独立探测默认组合的 `env_build` 也返回 unavailable。服务传入的是 JSON 字典，运行层只接收类型为 `TrustedLocal` 的受信策略，须由服务与运行层作者提供控制端组合入口。测试另用工具作者的 `fixture_service`，在临时进程内注入仅许可自建包的策略，保留真实源码和构建工厂。此时实测 `env_build → env_verify → check_run(mode=quick)`，服务测试夹具没有提供明确的检查通过信号，API 报 `unverified_check`。两次完整循环均未到模型调用。
@@ -59,9 +62,13 @@ python3.11 -B -m tests.test_integration_agent_tools_mcp
 
 条目 34 使用新隔离目录，不提供 `experience`，服务策略不授予经验后端。完整 API 默认路径未调用经验工具。独立的拒绝测试向服务请求 `recipe_match`，返回 unavailable。允许单独配置内置技能，保留 `recipe:` 命名边界。尚未验证真实项目库的读写、晋升和原生会话冷启动。
 
-### 开发经验接口的缺口
+### 开发经验和内建方法
 
-只有开发任务可显式启用项目经验及具体代码。PR #31 先按 `recipe_match` 授权索引读取 `skills_read`，应用代码前重新匹配并核对版本、正文与候选。候选须绑定 profile、当前构建与版本、负载及修改摘要，初次读取只供复测。普通检查须指向当前最新计时，随后 `recipe_feedback` 按计时、普通检查的顺序传递两项证据。只有回执确认同一 candidate_id、submitted 和 adoption_allowed 才进入独立比较。当前服务 `6fb3ebb` 的 `receipts.py` 只投影正文，`knowledge.py` 未传递复测授权，未提供经验后端固定组合。授权撤回、旧构建复用、当前复测失败和有效采纳路径均未实测。
+- 默认服务在独立开发演练中加载真实经验后端。API 的 `recall` 按 `recipe_match` 获取带 `recipe:` 前缀的索引，Pi 用脚本响应触发 `readSkill`。没有已验证目标构建时，索引可以匹配，具体改法返回 `unavailable`。错版、撤权、跨会话未重匹配和缺证反馈均不得授权。旧服务只返回正文的问题已在 #34 变更。
+- 单独使用 #34 的 `test_optimizer_tools_retest` 演练入口及 #37 的真实经验库。服务进程、API MCP 客户端、Pi 会话和库真实运行。源码、构建、进程记录、计时、检查、比较均为 #34 的测试夹具。Pi 读卡后由 API 的 `revalidate` 重新匹配、核对授权。接下来测试驱动通过同一连接执行服务作者的 `steps()`，所用补丁仅供协议演练，未实际采用或执行返回的建议。
+- 改前目标绑定版本、构建和负载。改后重建验证，先快检，再计时、普通检查。按计时和普通检查的 ID 顺序提交反馈。只在本次读卡后由作者的 `attach` 注入私有 trial、review。核对去前缀的 reuse、修改摘要、改后版本和构建、相同负载、普通检查的 timing_id 及两项摘要。旧构建、错任务、读卡前取证、快检、缺证与复测失败均返回 `invalid_evidence`。仅有效样例返回相同 candidate_id、submitted 和 adoption_allowed 为真，随后调用比较，理由为 `fixture_only`。没有独立实测或终审。
+- 另跑完整 `optimize`。在 #34 这套夹具中，基线按快检、计时、普通检查执行。其 LocalInspector 只保存计时和检查记录，`profile_run` 缺记录报 `backend_error`，控制循环停在 profile，未请求模型，也没有走到自主修改和比较。
+- #29 的 SkillsBackend 按任务授权，经真实服务对两路 SDK 的列表、详情、越权和换任务结果逐项核对。#31 的控制器没有消费 `skills_list`，因此索引一致仅指底层 MCP 探针。实际 KernelBackend 使用 #34 合成的 profile 登记和 #29 离线数据，空轨迹必须返回 `invalid_evidence`。平台期与设备性能均待实测。
 
 ## 受信启动与核对顺序
 
@@ -87,8 +94,8 @@ python3.11 -B -m tests.test_integration_agent_tools_mcp
 | 行为 | 本轮离线核对 | 仍缺的执行和验收证据 |
 | --- | --- | --- |
 | 计时 time → `bench_run` | 模拟不可用。错构建阻断，构建自测通过仍禁测 | 受信隔离、真实引擎和每个作业进程的源码与产物、冻结计时区间、有效样本和资源记录 |
-| 内核分析 profile → `profile_run` | 模拟不可用，保留 unknown | 真实阶段、模块、算子和内核轨迹，短内核及利用率分析 |
-| 技能卡 | 核对内建卡与项目经验的分离，未取得正文 | 服务发现的按需方法索引与任务资料隔离 |
+| 内核分析 profile → `profile_run` | 合成 profile 登记，离线内核分析，保留 unknown | 真实阶段、模块、算子和内核轨迹，短内核及利用率分析 |
+| 技能卡 | 受权详情可读，越权与换任务拒绝 | API 控制器消费内置索引、真实会话隔离 |
 | 数值 check → `check_run` | 模拟不可用或伪报通过，均无终审 | 独立核对冻结工作量、漏答、损失与梯度、精度和数值规则。错误、无收益、执行失败须区分 |
 | 真实路径 | 无调用，待验 | 推理并发与缓存、训练存盘再恢复的真实工件 |
 

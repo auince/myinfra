@@ -46,12 +46,14 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(report["modules"]["registry"]["files"], "match")
         for name in ("inference", "training", "timing", "measurements", "source_revisions", "source_runtime"):
             self.assertRegex(report["modules"][name]["pin"], r"^[0-9a-f]{40}$")
-        for name in ("api_agent", "mcp_service"):
+        for name in ("api_agent", "mcp_service", "experience", "methods", "kernel"):
             self.assertRegex(report["modules"][name]["pin"], r"^[0-9a-f]{40}$")
         for name in ("measurement", "kernel_analysis", "skill_cards", "numerics", "real_path",
                      "comparison", "final_review"):
             self.assertFalse(report[name]["ok"])
-            self.assertFalse(report[name]["backend_delivered"])
+            module = {"kernel_analysis": "kernel", "skill_cards": "methods"}.get(name)
+            delivered = bool(module and report["modules"][module]["files"] == "match")
+            self.assertEqual(report[name]["backend_delivered"], delivered)
             self.assertFalse(report[name]["real_call"])
             self.assertEqual(report[name]["error"]["code"], "unavailable")
             self.assertTrue(report[name]["missing"])

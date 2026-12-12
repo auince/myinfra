@@ -32,17 +32,21 @@ HAS_CLIENT = (SDK and NODE and MODULES["api_agent"]["files"] == "match"
 
 
 # Execute only pinned application modules. No model transport or inherited credentials.
-CLIENT = r"""
+IMPORTS = r"""
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { Tools } from "./src/mcp.js";
 import { optimize } from "./src/index.js";
 import { search } from "./src/pi.js";
 import { response } from "./test/fixture.js";
-const {task, stateDir, probe} = JSON.parse(readFileSync(0, "utf8"));
+"""
+SETUP = r"""
 const target = {model:"script", endpoint:"https://offline.invalid/responses", env:"MYINFRA_API_KEY"};
 const marker = randomUUID();
 globalThis.fetch = async () => { throw Error("network disabled"); };
+"""
+CLIENT_COMMON = IMPORTS + 'const {task, stateDir, probe} = JSON.parse(readFileSync(0, "utf8"));' + SETUP
+CLIENT = CLIENT_COMMON + r"""
 if (probe) {
   const tools = new Tools();
   const actions = [];
@@ -109,7 +113,7 @@ def setup_attempt(root):
     return path, config, trees
 
 
-def injected_service(path, config, trees, candidate=None):
+def injected_service(path, config, trees, candidate=None, *, kernel=None):
     """Upstream test composition. Measurement, inspector and judge are fixtures."""
     from agent_framework import source_revisions, source_runtime
     from agent_framework.optimizer_tools.evaluation import Adapters
@@ -134,7 +138,7 @@ def injected_service(path, config, trees, candidate=None):
     return fixture_service(
         path, fixture, source_factory=source_revisions.create_backend,
         runtime_factory=lambda ctx: source_runtime.create_backend({**ctx, "runtime": {"policy": policy}}),
-        adapters=Adapters(measurement=fixture, inspector=fixture, judge=fixture),
+        adapters=Adapters(measurement=fixture, inspector=fixture, judge=fixture, kernel=kernel),
     )
 
 
@@ -164,8 +168,12 @@ def api(root, binding, probe=False):
                 goal="Read the reviewed package", mcp=binding,
                 budget=dict(rounds=1, no_gain=1, model_calls=3, tool_calls=25, tokens=50000,
                             wall_ms=90000, timeout_ms=40000, output_tokens=500))
+    return run_node(root, CLIENT, task, probe)
+
+
+def run_node(root, client, task, probe):
     result = subprocess.run(
-        [NODE, "--input-type=module", "-e", CLIENT], cwd=API, timeout=100,
+        [NODE, "--input-type=module", "-e", client], cwd=API, timeout=100,
         input=json.dumps(dict(task=task, stateDir=str(root / "controller"), probe=probe)),
         text=True, capture_output=True, env={"HOME": str(root), "PATH": os.defpath, "TMPDIR": str(root)},
     )

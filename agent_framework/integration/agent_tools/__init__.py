@@ -16,27 +16,40 @@ _PINS = {
         "82e1a20da98d110861c60c3973e7983c521240eca1f853bfb9ab08c1e18c448b",
     ),
     "inference": (
-        "b2f78060ace165bfcdbfba270d521f82067e313f", ("pilots/vllm_baseline/*.py",),
-        "8f6565edff1c14623548ef448e81eca60d3d4ddfc6ccdc17186773525c5ac81a",
+        "f675c8f7261d65e78415652f4b11dde81cbe2775", ("pilots/vllm_baseline/*.py",),
+        "7b39f4986676cc31913913e40eb657f0b13fba9de2251f589a01d243e53fec36",
     ),
     "training": (
-        "d14482db4fb81a6e438e95d3cb7bc2b91653f7ad", ("pilots/grpo_baseline/*.py",),
+        "9087b44783f4892103d2f54206bee4063aec04ca", ("pilots/grpo_baseline/*.py",),
         "e1e8a8d554c9fa405e29067329553b79e698a37ef9db189311367b921eace2b9",
     ),
     "timing": (
-        "7ab42b7675b8411aea51d5c0ac24e3fb62767aaa",
+        "464fb9cc2fe70f9bc1f9daa0b2ba70a2b4ff9f40",
         ("bench/gate0.py", "bench/timing.py", "bench/telemetry.py"),
         "28f37a85b2f2163dc02efe65bb390d7973620a8e9285be9995561d89109993d7",
     ),
     "measurements": (
-        "e19f1edb58c8869b1dd4267ff585738f7b9e3f83", ("integration/measurements/*.py",),
-        "41d5cb44cb150616c628ebbf632c636db0653f66a52db97bf8b632ee2d72ea14",
+        "6f5816051335bf081a65deae969121c5c983a04d", ("integration/measurements/*.py",),
+        "6c464829b67413a093df415934ffbcc3fbada9d03e514a7ee40e037f3304dbe5",
     ),
     "mcp_service": (
-        "6fb3ebb7941bba340d2d00dd1d8a899e0684ca68",
+        "107c2a08d1892e54a4814f2780bb020a2f63bec3",
         ("optimizer_tools/*.py", "optimizer_tools/examples/codex.toml",
          "optimizer_tools/examples/pi-mcp.json"),
-        "9d6de17b30c8698105ae3633932a8f73d816b881b1c4f3601ec4bde775a3b745",
+        "d83a6ac11eb7c5f8be1d239d53bad57a81bf2588ac93bcfa8561b1042551a4ee",
+    ),
+    "experience": (
+        "549e298d224aee63f23b0eb4c0b7d97a24c0fe70", ("experience/*.py",),
+        "8ba20ec058e0f9c6dcd9e9da0d2144f40471104a172f6f950862575ef24ec257",
+    ),
+    "methods": (
+        "416f97d1e8745f79a2af8ff74ae05c539a2bcdff", ("skills_loader.py",),
+        "d4ec789e5a6ea3d49b159f4dc3311abb61fb2049653bf8f5493359ceb66bb14e",
+    ),
+    "kernel": (
+        "416f97d1e8745f79a2af8ff74ae05c539a2bcdff",
+        ("skills/kernel-utilization-analysis/scripts/kernel_util.py", "skills/index.json"),
+        "f4f4d7d0df98d67cbc3a155f026a7bb61a052551cbb5558d57dfb687fa2da0f5",
     ),
     "api_agent": (
         "9b95026a486bf46cccbebb0ba13890420d0c9d21",
@@ -58,7 +71,7 @@ _PINS = {
 def _files(patterns, expected):
     digest = sha256()
     try:
-        root = _ROOT.parent if patterns[0].startswith("agents/") else _ROOT
+        root = _ROOT.parent if patterns[0].startswith(("agents/", "skills/")) else _ROOT
         selected = []
         for pattern in patterns:
             directory = root
@@ -132,7 +145,10 @@ def preflight(*, context: dict | None = None, source: dict | None = None,
             "api": (["api_agent"] if modules["api_agent"]["files"] != "match" else [])
                    + ["composition", "independent_measurement_and_check"],
             "native_codex": ["native_session_unverified", "composition"],
-            "development_reuse": ["experience_backend", "authorized_candidate", "retest_receipt"],
+            "development_reuse": (
+                (["experience_backend"] if modules["experience"]["files"] != "match" else [])
+                + ["authorized_candidate", "retest_receipt"]
+            ),
             "execution": ["trusted_isolation", "engine", "verified_workload_process"],
         },
         "observations": check_connections(context=context, source=source, build_id=build_id,
@@ -142,8 +158,10 @@ def preflight(*, context: dict | None = None, source: dict | None = None,
         "measurement": _blocked("execution", "measurement_backend", "verified_workload_process",
                                 "independent_validation", mock_call="bench_run"),
         "kernel_analysis": {**_blocked("execution", "profiler", "kernel_trace", mock_call="profile_run"),
+                            "backend_delivered": modules["kernel"]["files"] == "match",
                             "optimization_potential": "unknown"},
-        "skill_cards": _blocked("method_index", "task_isolation"),
+        "skill_cards": {**_blocked("trusted_grant", "task_isolation"),
+                        "backend_delivered": modules["methods"]["files"] == "match"},
         "experience": {"mode": "cold_start", "project_read": False, "project_write": False,
                        "reuse_matches": False, "builtin_skills": "separate",
                        "service_tested": False},
