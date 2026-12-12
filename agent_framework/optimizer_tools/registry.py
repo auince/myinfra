@@ -1,0 +1,116 @@
+"""The single v1 tool catalog used for both discovery and dispatch."""
+
+from dataclasses import dataclass
+import re
+
+
+ID = {"type": "string", "pattern": r"^[a-zA-Z0-9][a-zA-Z0-9._:@-]*$", "maxLength": 160}
+FIELDS = {
+    "request_id": {**ID, "description": "Unique per intent in this attempt. Reuse on replay."},
+    "path": {"type": "string", "minLength": 1, "maxLength": 1024,
+             "description": "Repository-relative path. Omit for root."},
+    "start_line": {"type": "integer", "minimum": 1, "maximum": 2**31 - 1},
+    "max_lines": {"type": "integer", "minimum": 1, "maximum": 1000},
+    "patch": {"type": "string", "minLength": 1, "maxLength": 262144,
+              "description": "Git unified diff for one repository, with a/ and b/ prefixes."},
+}
+
+
+def valid_id(value):
+    return (isinstance(value, str) and len(value) <= ID["maxLength"]
+            and re.fullmatch(ID["pattern"], value) is not None)
+
+
+def valid_path(path):
+    return (isinstance(path, str) and len(path) <= FIELDS["path"]["maxLength"]
+            and not re.search(r"[\x00-\x1f\x7f\\:]", path)
+            and all(part.casefold() not in ("", ".", "..", ".git")
+                    for part in path.split("/")))
+
+
+def _valid_patch(patch):
+    # Early rejection of host paths. The source backend must independently parse
+    # the diff, enforce its file policy and reject links at the actual checkout.
+    if not patch.startswith(("diff --git ", "--- a/")):
+        return False
+    for line in patch.split("\n"):
+        if line.startswith("diff --git "):
+            paths = line[11:].split(" b/", 1)
+            if len(paths) != 2 or not paths[0].startswith("a/"):
+                return False
+            if not valid_path(paths[0][2:]) or not valid_path(paths[1]):
+                return False
+        if line.startswith(("--- ", "+++ ")):
+            path = line[4:].split("\t", 1)[0]
+            if path != "/dev/null" and not (path.startswith(("a/", "b/")) and valid_path(path[2:])):
+                return False
+        if line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            if not valid_path(line.split(" ", 2)[2]):
+                return False
+    return True
+
+
+@dataclass(frozen=True)
+class Tool:
+    backend: str
+    description: str
+    required: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
+
+    @property
+    def writes(self):
+        return "request_id" in self.required
+
+    @property
+    def schema(self):
+        return {"type": "object", "additionalProperties": False,
+                "properties": {k: FIELDS.get(k, ID).copy() for k in self.required + self.optional},
+                "required": list(self.required)}
+
+    def valid(self, arguments):
+        if type(arguments) is not dict or not set(self.required) <= arguments.keys():
+            return False
+        fields = self.schema["properties"]
+        for key, value in arguments.items():
+            if key not in fields:
+                return False
+            spec = fields[key]
+            if spec["type"] == "integer":
+                if type(value) is not int or not spec["minimum"] <= value <= spec["maximum"]:
+                    return False
+            elif "pattern" in spec:
+                if not valid_id(value):
+                    return False
+            else:
+                if (not isinstance(value, str) or not spec["minLength"] <= len(value) <= spec["maxLength"]
+                        or "\0" in value or re.search(r"[\ud800-\udfff]", value)):
+                    return False
+                if key == "path" and not valid_path(value):
+                    return False
+                if key == "patch" and not _valid_patch(value):
+                    return False
+        return True
+
+
+RUN = ("request_id", "revision_id", "build_id", "workload_id")
+TOOLS = {
+    "task_status": Tool("local", "Inspect the bound attempt, revision, capabilities and progress."),
+    "source_status": Tool("source", "Get the current cross-repository Git snapshot."),
+    "source_list": Tool("source", "List a directory in a recorded snapshot.",
+                        ("repo_id", "revision_id"), ("path",)),
+    "source_read": Tool("source", "Read lines from a snapshot, starting at line 1 by default.",
+                        ("repo_id", "revision_id", "path"), ("start_line", "max_lines")),
+    "source_apply": Tool("source", "Commit a Git patch if the current snapshot still matches.",
+                         ("request_id", "repo_id", "expected_revision_id", "patch")),
+    "source_rollback": Tool("source", "Restore a snapshot from this attempt in a new revision.",
+                            ("request_id", "expected_revision_id", "target_revision_id")),
+    "env_build": Tool("runtime", "Build a local source environment for the current snapshot.",
+                      ("request_id", "revision_id")),
+    "env_verify": Tool("runtime", "Verify the current build. Does not attest a workload process.",
+                       ("request_id", "revision_id", "build_id")),
+    "profile_run": Tool("measurement", "Collect a trusted profile for a verified build.", RUN),
+    "check_run": Tool("measurement", "Request independent correctness checks.", RUN),
+    "bench_run": Tool("measurement", "Measure a registered workload under trusted isolation.", RUN),
+    "compare_runs": Tool("judge", "Compare registered baseline and candidate evidence.",
+                         ("request_id", "baseline_id", "candidate_id")),
+}

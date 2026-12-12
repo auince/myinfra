@@ -1,0 +1,2 @@
+# Same official Python SDK as A0. Only needed by the stdio adapter and its tests.
+mcp==2.3.0

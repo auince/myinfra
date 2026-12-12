@@ -1,0 +1,114 @@
+"""One exclusive attempt, shared by independent stdio processes."""
+
+from contextlib import closing, contextmanager
+import json
+from pathlib import Path
+import sqlite3
+import time
+
+from agent_framework.schemas.contracts import canonical_digest
+from agent_framework.site import exclusive
+from agent_framework.store import timestamp
+
+from .config import IDENTITY, private_directory
+
+
+class Journal:
+    def __init__(self, config):
+        self.directory = private_directory(Path(config["state_dir"]) / "tools")
+        self.path = self.directory / "journal.sqlite3"
+        self.lock = self.directory / "dispatch.lock"
+        self.identity = {k: config[k] for k in IDENTITY}
+        self.caller = config.get("caller", "local")
+        for path in (self.lock, self.path):
+            if path.is_symlink() or (path.exists() and
+                                     (not path.is_file() or path.stat().st_nlink != 1)):
+                raise ValueError
+
+    @contextmanager
+    def session(self):
+        # A0's non-blocking flock also serializes other MCP server processes.
+        # Never wait for a SQLite transaction while another process runs code.
+        deadline = time.monotonic() + 30
+        while True:
+            with exclusive(self.lock) as held:
+                if held:
+                    with closing(sqlite3.connect(self.path)) as db:
+                        db.row_factory = sqlite3.Row
+                        yield db
+                    return
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            time.sleep(0.02)
+
+    def bind(self, db, config):
+        # Authorization is rechecked on replay. It may be narrower on reconnect.
+        binding = canonical_digest({k: config[k] for k in (*IDENTITY, "repos", "runtime")})
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS owner (
+                id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT, identity TEXT);
+            CREATE TABLE IF NOT EXISTS requests (
+                key TEXT PRIMARY KEY, intent TEXT, tool TEXT, result TEXT);
+            CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY, at TEXT, caller TEXT, tool TEXT,
+                request_digest TEXT, phase TEXT, code TEXT);
+            CREATE TABLE IF NOT EXISTS build (
+                id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT, artifact TEXT, proof TEXT);
+            CREATE TABLE IF NOT EXISTS evidence (
+                id TEXT PRIMARY KEY, tool TEXT, workload TEXT, revision TEXT);
+        """)
+        with db:
+            db.execute("INSERT OR IGNORE INTO owner VALUES (1, ?, ?)",
+                       (binding, json.dumps(self.identity)))
+            if db.execute("SELECT binding FROM owner").fetchone()[0] != binding:
+                raise ValueError
+
+    def event(self, db, name, phase, key=None, result=None):
+        code = result["error"]["code"] if result and not result["ok"] else None
+        db.execute("INSERT INTO events VALUES (NULL, ?, ?, ?, ?, ?, ?)",
+                   (timestamp(), self.caller, name, key, phase, code))
+
+    def claim(self, db, name, key, intent):
+        # Commit BEFORE dispatch. A killed worker leaves a visible unresolved
+        # claim. Never infer that an unacknowledged side effect didn't happen.
+        with db:
+            db.execute("INSERT INTO requests VALUES (?, ?, ?, NULL)", (key, intent, name))
+            if name in ("source_apply", "source_rollback", "env_build"):
+                db.execute("DELETE FROM build")
+            elif name == "env_verify":
+                db.execute("UPDATE build SET proof=NULL")
+            self.event(db, name, "started", key)
+
+    def finish(self, db, name, args, key, result):
+        with db:
+            if result["ok"]:
+                data = result["data"]
+                if name == "env_build":
+                    db.execute("INSERT INTO build VALUES (1, ?, ?, NULL)",
+                               (data["revision_id"], data["build_id"]))
+                elif name == "env_verify":
+                    db.execute("UPDATE build SET proof=?", (data["proof_id"],))
+                elif "evidence_id" in data:
+                    db.execute("INSERT INTO evidence VALUES (?, ?, ?, ?)",
+                               (data["evidence_id"], name, args["workload_id"], args["revision_id"]))
+            if key:
+                db.execute("UPDATE requests SET result=? WHERE key=?", (json.dumps(result), key))
+            self.event(db, name, "finished", key, result)
+
+    @staticmethod
+    def progress(db):
+        count, pending = db.execute("SELECT count(*), count(*) - count(result) FROM requests").fetchone()
+        last = db.execute("SELECT tool, phase, code FROM events WHERE request_digest IS NOT NULL "
+                          "ORDER BY seq DESC LIMIT 1").fetchone()
+        return {"requests": count, "unresolved": pending, "last_write": dict(last) if last else None}
+
+
+def read_events(state_dir, after=0, limit=100):
+    """Pull from a separate monitor. No external callback runs on the write path."""
+    path = Path(state_dir) / "tools" / "journal.sqlite3"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        db.row_factory = sqlite3.Row
+        identity = json.loads(db.execute("SELECT identity FROM owner").fetchone()[0])
+        rows = db.execute("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?",
+                          (after, max(1, min(limit, 1000))))
+        return [{**identity, **row} for row in rows]
