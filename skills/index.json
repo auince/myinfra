@@ -1,0 +1,63 @@
+{
+  "version": "1.0",
+  "skills": [
+    {
+      "name": "tiered-profiling",
+      "path": "tiered-profiling/SKILL.md",
+      "description": "Four-tier Stage->Module->Op->Kernel attribution, anti-sync hygiene, hotspot classification, and RmProfilingAdminOnly=1 fallback.",
+      "scope": "generic",
+      "scripts": []
+    },
+    {
+      "name": "kernel-utilization-analysis",
+      "path": "kernel-utilization-analysis/SKILL.md",
+      "description": "Analyze Kineto and nsys SQLite GPU traces for SM coverage, short/under-filled/tail/bw-poor flags, short-kernel chains, and plateau veto.",
+      "scope": "generic",
+      "scripts": [
+        "kernel-utilization-analysis/scripts/kernel_util.py"
+      ]
+    },
+    {
+      "name": "action-ladder",
+      "path": "action-ladder/SKILL.md",
+      "description": "L0->L4 optimization ladder, confirming ablations, straggler/GC/NUMA comm checks, and torch.compile poisoning defense.",
+      "scope": "generic",
+      "scripts": []
+    },
+    {
+      "name": "measurement-and-fingerprints",
+      "path": "measurement-and-fingerprints/SKILL.md",
+      "description": "Target per_rank_batch freeze, 10% multi-window spread veto, B-C-B interleave, INVALID signatures, zero_token_requests, and NVML parity.",
+      "scope": "generic",
+      "scripts": []
+    },
+    {
+      "name": "numerics-validation",
+      "path": "numerics-validation/SKILL.md",
+      "description": "Measured N0-N5 tiers, k*envelope with FP64 arbitration, traj-loo calibration, Deterministic Stand-In, and no_grad KV ghost-gradient check.",
+      "scope": "generic",
+      "scripts": []
+    },
+    {
+      "name": "fusion-patterns",
+      "path": "fusion-patterns/SKILL.md",
+      "description": "Fuse memory-bound chains between GEMMs first, register fake/meta and autograd custom ops, and enforce FP32-safe reductions.",
+      "scope": "generic",
+      "scripts": []
+    },
+    {
+      "name": "l40-vllm-fast-paths",
+      "path": "l40-vllm-fast-paths/SKILL.md",
+      "description": "Site-scoped Fast-Path Inventory verification checklist for vllm@5df63a7203 on l40-frp (pure BF16, spawn + real .py rule).",
+      "scope": "site:l40-frp",
+      "scripts": []
+    },
+    {
+      "name": "l40-trl-grpo-fast-paths",
+      "path": "l40-trl-grpo-fast-paths/SKILL.md",
+      "description": "Site-scoped Fast-Path Inventory checklist for trl@3dc70fba + vllm@5df63a7203 GRPO on l40-frp (N4 isolation, kernels, IPC, NUMA).",
+      "scope": "site:l40-frp",
+      "scripts": []
+    }
+  ]
+}
