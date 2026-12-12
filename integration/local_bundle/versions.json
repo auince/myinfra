@@ -1,0 +1,18 @@
+{
+  "base": "335c3c950b5f92c923050accd22797047a03a585",
+  "modules": {
+    "vllm": null,
+    "grpo": null,
+    "bench": null,
+    "measurements": null,
+    "agent_tools": null
+  },
+  "instructions": "integration/local_bundle/README.md",
+  "pending": [
+    "vllm",
+    "grpo",
+    "bench",
+    "measurements",
+    "agent_tools"
+  ]
+}

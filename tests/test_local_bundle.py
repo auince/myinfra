@@ -1,0 +1,172 @@
+"""Exporter tests use only disposable Git objects, including in shallow CI checkouts."""
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from integration.local_bundle import bundle
+
+
+class LocalBundleTest(unittest.TestCase):
+    @classmethod
+    def fixture_git(cls, *args, data=b""):
+        # The fixture's private index constructs unrelated sibling commits without checkouts.
+        env = {**bundle.OFFLINE, "GIT_INDEX_FILE": str(cls.tmp / "fixture-index")}
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", *args],
+            cwd=cls.repo, input=data, env=env,
+        ).decode().strip()
+
+    @classmethod
+    def commit(cls, parent, changes):
+        cls.fixture_git("read-tree", parent or "--empty")
+        index = []
+        for path, content in changes.items():
+            if content is None:
+                mode, oid = "0", "0" * 40
+            else:
+                mode, data = content if isinstance(content, tuple) else ("100644", content)
+                oid = cls.fixture_git("hash-object", "-w", "--stdin", data=data)
+            index.append(f"{mode} {oid}\t{path}\n")
+        cls.fixture_git("update-index", "--index-info", data="".join(index).encode())
+        tree = cls.fixture_git("write-tree")
+        parents = ["-p", parent] if parent else []
+        return cls.fixture_git("commit-tree", tree, *parents, "-m", "fixture")
+
+    @classmethod
+    def setUpClass(cls):
+        sandbox = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(sandbox.cleanup)
+        cls.tmp = Path(sandbox.name).resolve()
+        cls.repo = cls.tmp / "source"
+        cls.repo.mkdir()
+        cls.fixture_git("init", "--quiet", "--template=", "--object-format=sha1", ".")
+        cls.base = cls.commit(None, {"original": ("100755", b"base\x00")})
+        cls.early = "agent_framework/pilots/vllm_baseline/early"
+        first = cls.commit(cls.base, {cls.early: b"early"})
+        cls.lock = json.loads(Path(bundle.__file__).with_name("versions.json").read_bytes())
+        cls.lock["base"] = cls.base
+        cls.commits = {}
+        for name, scope in bundle.SCOPES.items():
+            files = {s + "__main__.py" if s.endswith("/") else s: name.encode() for s in scope}
+            cls.commits[name] = cls.commit(first if name == "vllm" else cls.base, files)
+            cls.lock["modules"][name] = None if name in bundle.OPTIONAL else cls.commits[name]
+        cls.lock["pending"] = [k for k, v in cls.lock["modules"].items() if v is None]
+        cls.entry = cls.commit(cls.base, {
+            "integration/local_bundle/bundle.py": Path(bundle.__file__).read_bytes(),
+            "integration/local_bundle/versions.json": bundle.encode(cls.lock),
+        })
+
+    def setUp(self):
+        self.versions = bundle.read_versions(self.repo, self.entry, {})
+        self.enterContext(patch.object(tempfile, "tempdir", str(self.tmp)))
+
+    def test_cli_fails_closed_on_nonfixed_input_and_failed_checks(self):
+        def invoke(*args):
+            return subprocess.run(
+                [sys.executable, "-I", "-S", "-B", bundle.__file__, "--entry", self.entry, *args],
+                cwd=self.repo, env={**bundle.OFFLINE, "TMPDIR": str(self.tmp)},
+                text=True, capture_output=True,
+            )
+
+        rejected = invoke("--measurements", "HEAD")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("measurements: expected a full", rejected.stderr)
+        self.assertEqual(rejected.stdout, "")
+        # The fixture contains inert file markers and no A0 package.
+        failed = invoke("--check")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("local check failed: unittest, a0", failed.stderr)
+        run = Path(failed.stdout.strip()).parent
+        self.assertTrue(run.is_relative_to(self.tmp))
+        for name in ("manifest.json", "unittest.log", "a0.log"):
+            self.assertTrue((run / name).is_file())
+
+    def test_parallel_exports_match_and_ignore_workspace_and_old_state(self):
+        source = self.repo / "original"
+        source.write_bytes(b"local edits")
+        index = self.repo / ".git/index"
+        index.write_bytes(b"untouched")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.map(lambda _: bundle.export(self.repo, self.versions), range(2))
+        self.assertNotEqual(a.parent, b.parent)
+        self.assertEqual(a.parent.stat().st_mode & 0o077, 0)
+        (a.parent / "state/ledger").write_bytes(b"other attempt")
+        (a / self.early).write_bytes(b"changed")
+        self.assertFalse((b.parent / "state/ledger").exists())
+        self.assertEqual((b / self.early).read_bytes(), b"early")
+        self.assertEqual((b / "original").read_bytes(), b"base\x00")
+        self.assertTrue((b / "original").stat().st_mode & 0o111)
+        self.assertEqual(source.read_bytes(), b"local edits")
+        self.assertEqual(index.read_bytes(), b"untouched")
+        self.assertEqual((a.parent / "manifest.json").read_bytes(),
+                         (b.parent / "manifest.json").read_bytes())
+        manifest = json.loads((b.parent / "manifest.json").read_bytes())
+        self.assertEqual(manifest["versions"]["entry"], self.entry)
+        self.assertEqual(manifest["files"][self.early]["owner"], "vllm")
+        self.assertEqual(manifest["files"]["original"]["owner"], "base")
+        for path, row in manifest["files"].items():
+            self.assertEqual(row["sha256"], hashlib.sha256((b / path).read_bytes()).hexdigest())
+        self.assertEqual(bundle.git(b, "rev-parse", "HEAD").decode().strip(),
+                         manifest["local_snapshot"]["commit"])
+        self.assertEqual(bundle.git(b, "status", "--porcelain"), b"")
+        self.assertFalse((b / ".git/objects/info/alternates").exists())
+        self.assertFalse((b / "integration").exists())
+
+    def test_optional_pins_independently_and_together(self):
+        for pair in (("agent_tools",), ("measurements",), bundle.OPTIONAL):
+            overrides = {name: self.commits[name] for name in pair}
+            versions = bundle.read_versions(self.repo, self.entry, overrides)
+            _, owners = bundle.plan(self.repo, versions)
+            for name in bundle.OPTIONAL:
+                self.assertEqual(name in owners.values(), name in pair)
+        with self.assertRaisesRegex(bundle.BundleError, "locked commit"):
+            bundle.read_versions(self.repo, self.entry, {"bench": self.entry})
+
+    def test_reject_missing_symbolic_short_wrong_type_and_unrelated_versions(self):
+        tree = self.fixture_git("rev-parse", self.base + "^{tree}")
+        unrelated = self.commit(None, {"unrelated": b"x"})
+        for sha, error in ((None, "full"), ("HEAD", "full"), (self.base[:12], "full"),
+                           ("f" * 40, "missing"), (tree, "not a commit"), (unrelated, "ancestor")):
+            with self.subTest(sha=sha), self.assertRaisesRegex(bundle.BundleError, error):
+                bundle.require_commit(self.repo, "module", sha, self.base)
+        with self.assertRaisesRegex(bundle.BundleError, "differs"):
+            altered = self.commit(self.entry, {"integration/local_bundle/bundle.py": b"altered"})
+            bundle.read_versions(self.repo, altered, {})
+
+    def test_no_rewrite_delete_escape_links_or_conflict(self):
+        for changes, message in (
+            ({"original": None}, "deletion or rewrite.*original"),
+            ({"original": b"base\x00"}, "deletion or rewrite.*original"),  # mode only
+            ({"original": b"changed"}, "deletion or rewrite.*original"),
+            ({"agent_framework/integration/__init__.py": b""}, "outside approved scope"),
+            ({"tests/test_bench_timing.py.extra": b""}, "outside approved scope"),
+            ({"tests/test_bench_timing.py": ("120000", b"../original")}, "120000"),
+            ({self.early: b"conflicting"}, "conflict.*early.*vllm.*bench"),
+            ({"tests/test_bench_timing.py": None}, "missing required paths"),
+        ):
+            with self.subTest(changes=changes):
+                versions = deepcopy(self.versions)
+                versions["modules"]["bench"] = self.commit(self.commits["bench"], changes)
+                with self.assertRaisesRegex(bundle.BundleError, message):
+                    bundle.export(self.repo, versions)
+
+    def test_unsafe_and_alias_paths(self):
+        for path in ("../x", "x/./b", "a//b", "/tmp/x", "a\\b", "x/.Git/config", "x\ny"):
+            with self.subTest(path=path), self.assertRaises(bundle.BundleError):
+                bundle.safe_path(path)
+        for left, right in (("x", "x/a"), ("A/b", "a/b"), ("É/a", "E\u0301/b")):
+            with self.subTest(left=left), self.assertRaisesRegex(bundle.BundleError, "conflict"):
+                bundle.check_collisions({left: "first", right: "second"})
+
+    def test_no_output_below_source(self):
+        with patch.object(tempfile, "tempdir", str(self.repo)):
+            with self.assertRaisesRegex(bundle.BundleError, "outside the source"):
+                bundle.export(self.repo, self.versions)
