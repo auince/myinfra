@@ -20,6 +20,7 @@ CLI 只检查组合目录，未启用传输或执行。顶层 `ok=false` 和 `er
 | `profile-search` | `91a2ed33dc001dce8931d1dfabd1b3b21aa072b4` | `e692e967067c8bac3e9e65853064983779482ecb` | `549e298d224aee63f23b0eb4c0b7d97a24c0fe70` |
 | `edit-rollback` | 同 profile-search | 同 profile-search | 同 profile-search |
 | `edit-rollback-confirmed` | `accf9e4a057ecc1725f3ed81b52e9dccb37b0358` | 同 profile-search | 同 profile-search |
+| `time-inspector` | 同 edit-rollback-confirmed | 同 profile-search | 同 profile-search |
 
 在选定的组合根执行。第二组将环境值替换为 `grant-select`，并放入对应的 `tests/test_experience_selection.py`。分析到搜索选择 `profile-search`，从计数组只变更服务及其专测。各组还需下文列出的原作者测试样例。使用同一进程环境选择预检和测试，单次预检也可指定 `--profile`。禁用真实执行的退出码仍为 2，须另外确认每项 files 都是 match。缺少模块导致的跳过不能计为联调通过。
 
@@ -133,6 +134,38 @@ observation = read_local_process(
 - #34 的独立测量路径仍经 evaluation.measure。服务用 authorize(expected) 预审三元组、请求、负载、操作、快照、构建、proof、baseline_id、timing_id、适用的 mode 和 final=false。测量后以返回的 evidence_id 从独立 inspector.inspect 取回同一组字段及 registered=true、process_verified=true。检查器必须自行核实进程树和加载证据。协议没有约定 evidence_id 等于本地进程摘要，也没有提供把本地观察导入独立账本的接口。环境自检、历史回执、单个 PID 或客户端自报无法填补这一缺口。
 - 本地宿主专测没有接独立检查器、站点隔离与实际作业登记，bench_run 不可用。#44 仅覆盖其本地子进程，不能证明外部推理服务、训练和生成各角色的真实部署、执行和生命周期。需站点受信读端从实际任务与负载独立解析对应作业记录，并在 #34 原接口提供核验结果。试点消费映射由 #40 负责。此入口不授予执行权或生成通过结论。
 
+### 缺批准时的计时拒绝专项
+
+`time-inspector` 单独固定 #40 `f56672ac867d4df4e4ee522e6bd68e77d9bd7867`，按原规则核对六个 Python 文件的合并摘要 `2689dbef09ff4c23e6ade85277a1215840f6e0d814f78c8391e9b2386b0fcb2d`。另外 11 项与 edit-rollback-confirmed 相同。旧组合保持原测量版本 `6f5816051335bf081a65deae969121c5c983a04d`。早期在旧组合单独替换测量文件的专项得到 measurements=mismatch，旧配置现在仍应拒绝该输入。
+
+在含固定对象的项目根执行，WIRE 使用本次 #42 完整提交。在 #41 尚未纳入本组合时，按以下方式从已发布的 edit-rollback-confirmed 快照新建副本。准备 Python 3.11、开发头文件、解释器自带的离线打包组件、Git 和 C 编译器即可。
+
+```sh
+set -eu
+ENTRY=272c7f8ff1b6b39e9986f97005a6639582a383b1
+MEASURE=f56672ac867d4df4e4ee522e6bd68e77d9bd7867
+test "$(git rev-parse --verify "$WIRE^{commit}")" = "$WIRE"
+work=$(mktemp -d)
+mkdir "$work/run"
+git cat-file blob "${ENTRY}:integration/local_bundle/bundle.py" > "$work/bundle.py"
+src=$(python3.11 -I -B -S "$work/bundle.py" --entry "$ENTRY" --variant edit-rollback-confirmed --require-rollback-test)
+test "$(git -C "$src" rev-parse HEAD)" = fbbb20a1494e135a5be076c420421cc159fbf00d
+git -C "$src" archive HEAD | tar xf - -C "$work/run"
+git archive "$MEASURE" agent_framework/integration/measurements tests/test_integration_measurements.py | tar xf - -C "$work/run"
+git archive "$WIRE" agent_framework/integration/agent_tools 'tests/test_integration_agent_tools*.py' | tar xf - -C "$work/run"
+cd "$work/run"
+```
+
+在匹配的组合根只运行下列两条。第一条预检应退出 2，正式测量仍不可用。第二条只运行已有的拒绝专测，匹配 12 项并核对拒绝结果后退出 0。来源不符、依赖缺失或断言失败均不能算通过。
+
+```sh
+export MYINFRA_AGENT_TOOLS_PROFILE=time-inspector
+python3.11 -B -S -m agent_framework.integration.agent_tools || test $? = 2
+python3.11 -B -S -m tests.test_integration_agent_tools_host
+```
+
+使用 #43 和 #44 的预审 CPU 微型包及导入自检，#34 的真实分发通过本宿主绑定 #40 两个核对函数。两个缺件探针只返回 None。审批只读一次，授权为 false，bench_run 返回 unavailable。重放、查询原回执、重开服务都维持拒绝。测量调用、按号读证、证据表行数均为零。审批缺失时服务在调用纯核对函数前停止，另将原 expected 和缺失原件直接交两函数，均须返回 False。没有实际站点审批、业务执行、正向读证或正式判定。此配置不运行回退、搜索、模型或客户端。
+
 ### 私有计时审批与独立回查
 
 在上述新版组合中运行 `python3.11 -B -m unittest -v tests.test_integration_agent_tools_host.TimeHostTests`。仅覆盖缺件和拒绝。原有 `local.read_local_process` 仍只给出本机观察。以下是宿主内的组装接口，不能由工具参数或 JSON 指定读端。依赖未到时保留空值，原服务阻断计时。
@@ -155,7 +188,7 @@ server = make_server(host)
 - #34 在启动前调用 `HostInspector.authorize(expected)`。time 的 expected 含 task_id、run_id、attempt_id、request_id、operation=time、workload_id、revision_id、排序后的 repos、build_id、proof_id、baseline_id、timing_id=null、final=false。没有 mode、slot 或 workload_sha256。宿主的 `read_approval(expected)` 必须回查该请求在执行前已经获得、当前仍有效的原始批准。站点负责实际权限、隔离、预算和可信来源。#40 的 `validate_launch(expected, approval)` 只核字段，须严格返回 True。服务仅向测量端传 request_id、revision_id、build_id、workload_id。读端缺失、拒绝、异常或核对不通过均不得启动。
 - 测量完成后，#34 取有限摘要和 evidence_id。宿主的 `read_record(evidence_id)` 从独立登记方回查原件，不能使用调用方回执。#34 的 _attested 要求同一 expected、evidence_id、registered=true、process_verified=true。接线重新读取原授权，比对授权摘要，再交 #40 的 `validate_observation(expected, approval, record)` 核对负载、角色、槽位、进程、加载文件和窗口。两份原字典均不补字段。构建描述、源码、轮包、导入文件、原生映射分别核摘要。站点读端需独立保证记录真实、当前有效且可追溯。任一条件缺失时 inspect 返回 None。
 - 固定 #34 的 _recovery_error 默认不重查成功计时。上述私有入口在原分发锁内扩展同一钩子。重放成功的 bench_run 或 request_status 时须为当前构建代次与负载的最新有效计时，按号复读登记和授权，核原请求、原记录与回执摘要。撤权、换绑、失效或缺少本进程持有的事前关联均拒绝。服务重启不能用结果倒推授权。失败记录仍按原服务幂等查询。不能将原服务的普通 serve 直接当作带此重查逻辑的接线。
-- 当前 source-runtime-live/v1 仅 checks_only。没有批准原件、独立读端、工作负载到计划摘要的可信映射、完整进程记录或计时单位。推理需关联同一服务、全部 worker 及每个请求从计划到达到流结束的窗口。训练需独立 trainer 和 rollout、步骤、评估、保存及从任务启动到末次存盘的窗口。固定 #40 未提供上述核对函数。未核实成功测量、重放成功证据、正式登记或终审。服务版本变化需重新核对内部钩子与字段。
+- 当前 source-runtime-live/v1 仅 checks_only。没有批准原件、独立读端、工作负载到计划摘要的可信映射、完整进程记录或计时单位。推理需关联同一服务、全部 worker 及每个请求从计划到达到流结束的窗口。训练需独立 trainer 和 rollout、步骤、评估、保存及从任务启动到末次存盘的窗口。旧版 #40 未提供上述核对函数，独立的 time-inspector 组合另行锁定新版。未核实成功测量、重放成功证据、正式登记或终审。服务版本变化需重新核对内部钩子与字段。
 
 ## 原固定版本和责任边界
 

@@ -104,11 +104,14 @@ class HostInspector:
 def create_time_host(config, *, runtime_grant, measurement=None, read_approval=None, read_record=None,
                      validate_launch=None, validate_observation=None):
     """Bind one trusted process to #34. Use its make_server(host) for stdio."""
-    from . import SEARCH_PROFILES, preflight, profile_name
+    from . import SEARCH_PROFILES, TIME_PROFILE, preflight, profile_name
 
-    modules = preflight()["modules"]
-    if profile_name() not in SEARCH_PROFILES or any(modules[name]["files"] != "match" for name in (
-            "mcp_service", "source_revisions", "source_runtime")):
+    profile = profile_name()
+    modules = preflight(profile=profile)["modules"]
+    required = modules if profile == TIME_PROFILE else (
+        "mcp_service", "source_revisions", "source_runtime", "measurements")
+    if profile not in (*SEARCH_PROFILES, TIME_PROFILE) or any(
+            modules[name]["files"] != "match" for name in required):
         raise ValueError("Missing pinned host modules")
     from agent_framework.optimizer_tools.evaluation import Adapters, latest
     from agent_framework.optimizer_tools.service import Service

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from agent_framework.integration.agent_tools import SEARCH_PROFILES
+from agent_framework.integration.agent_tools import SEARCH_PROFILES, TIME_PROFILE
 from agent_framework.integration.agent_tools.local import read_local_process
 from agent_framework.schemas import canonical_digest
 from tests.test_integration_agent_tools_knowledge import native_probe
@@ -236,9 +236,14 @@ class TimeHostTests(unittest.TestCase):
         self.assertFalse(reader.authorize({}))
         self.assertIsNone(reader.inspect("unknown"))
 
-    @unittest.skipUnless(PINS and PROFILE in SEARCH_PROFILES and MODULES["measurements"]["files"] == "match",
-                         "Requires pinned timing host, source, runtime and measurement modules")
+    @unittest.skipUnless(PROFILE == TIME_PROFILE or (
+        PINS and PROFILE in SEARCH_PROFILES and MODULES["measurements"]["files"] == "match"),
+        "Requires pinned timing host, source, runtime and measurement modules")
     def test_real_dispatch_blocks_before_measurement(self):
+        timing = PROFILE == TIME_PROFILE
+        if timing:
+            self.assertEqual(len(MODULES), 12)
+            self.assertEqual({item["files"] for item in MODULES.values()}, {"match"})
         from agent_framework import source_runtime
         from agent_framework.integration import measurements
         from agent_framework.integration.agent_tools.inspector import create_time_host
@@ -250,17 +255,22 @@ class TimeHostTests(unittest.TestCase):
             path, config, trees = setup_attempt(Path(tmp).resolve())
             self.assertEqual(trees[0], TREE)
             commit = config["repos"]["micro"]["commit"]
+            if timing:
+                from tests.test_integration_agent_tools_rollback import ORIGIN
+                self.assertEqual(commit, ORIGIN)
             policy = source_runtime.TrustedLocal(
                 projects={"micro": source_runtime.Project("micro", "1.0", native=("micro._value",))},
                 reviewed=({"micro": commit},), exported_trees={commit: TREE})
             scope = {k: config[k] for k in ("task_id", "run_id", "attempt_id")}
             grant = RuntimeGrant(**scope, state_dir=config["state_dir"], policy=policy)
             backend = measurements.create_backend(config)
-            missing = create_time_host(path, runtime_grant=grant, measurement=backend)
-            self.assertFalse(missing.call("task_status", {})["data"]["capabilities"]["bench_run"]["available"])
+            if not timing:
+                missing = create_time_host(path, runtime_grant=grant, measurement=backend)
+                caps = missing.call("task_status", {})["data"]["capabilities"]
+                self.assertFalse(caps["bench_run"]["available"])
 
             # Negative-only probes. Never supply a site approval, registration or successful check.
-            approvals, unexpected = [], []
+            approvals, authorizations, lookups, unexpected = [], [], [], []
 
             def denied(expected):
                 approvals.append(expected)
@@ -270,36 +280,72 @@ class TimeHostTests(unittest.TestCase):
                 unexpected.append(True)
                 return False
 
-            host = create_time_host(path, runtime_grant=grant, measurement=backend,
-                                    read_approval=denied, read_record=unreachable,
-                                    validate_launch=unreachable, validate_observation=unreachable)
+            def missing_record(evidence_id):
+                lookups.append(evidence_id)
+                return None
+
+            def opened():
+                return create_time_host(
+                    path, runtime_grant=grant, measurement=backend,
+                    read_approval=denied, read_record=missing_record,
+                    validate_launch=measurements.validate_launch if timing else unreachable,
+                    validate_observation=measurements.validate_observation if timing else unreachable)
+
+            host = opened()
+            authorize = host.adapters.inspector.authorize
+
+            def observe(expected):
+                decision = authorize(expected)
+                authorizations.append(decision)
+                return decision
+
             snapshot = host.call("source_status", {})["data"]
             built = host.call("env_build", dict(request_id="build", revision_id=snapshot["revision_id"]))["data"]
             self.assertEqual(built.pop("snapshot"), snapshot)
             verified = host.call("env_verify", dict(request_id="verify", **built))["data"]
+            self.assertIs(verified["verified"], True)
             args = dict(request_id="measure", workload_id="local", **built)
-            self.assertEqual(host.call("bench_run", dict(args, approved=True))["error"]["code"],
-                             "invalid_arguments")
-            self.assertFalse(approvals)
+            if not timing:
+                self.assertEqual(host.call("bench_run", dict(args, approved=True))["error"]["code"],
+                                 "invalid_arguments")
+                self.assertFalse(approvals)
             with patch.object(backend, "call", wraps=backend.call) as measured:
-                refused = host.call("bench_run", args)
+                with patch.object(host.adapters.inspector, "authorize", observe):
+                    refused = host.call("bench_run", args)
+                self.assertIs(refused["ok"], False)
                 self.assertEqual(refused["error"]["code"], "unavailable")
-                self.assertEqual(host.call("bench_run", args), refused)
-                status = host.call("request_status", {"request_id": args["request_id"]})
-                self.assertEqual(status["data"]["receipt"], refused)
+                for current in ((host, opened()) if timing else (host,)):
+                    self.assertEqual(current.call("bench_run", args), refused)
+                    status = current.call("request_status", {"request_id": args["request_id"]})
+                    self.assertEqual(status["data"]["receipt"], refused)
+                    self.assertIsNone(current.adapters.inspector.inspect("unknown"))
                 measured.assert_not_called()
             self.assertEqual(approvals, [{**scope, **args, **snapshot, "proof_id": verified["proof_id"],
                                           "operation": "time", "final": False, "baseline_id": None,
                                           "timing_id": None}])
-            self.assertIsNone(host.adapters.inspector.inspect("unknown"))
-            self.assertFalse(unexpected)
+            self.assertEqual(len(authorizations), 1)
+            self.assertIs(authorizations[0], False)
+            self.assertFalse(lookups or unexpected)
+            if timing:
+                with host.journal.session(read_only=True) as db:
+                    rows = db.execute("SELECT COUNT(*) FROM evidence").fetchone()[0]
+                self.assertEqual(rows, 0)
+                # Missing approval stops dispatch before these pure checks. Check them separately.
+                self.assertIs(measurements.validate_launch(approvals[0], None), False)
+                self.assertIs(measurements.validate_observation(approvals[0], None, None), False)
+                self.report = dict(profile=PROFILE, matched=len(MODULES), formal=False,
+                                   error=refused["error"]["code"], approval_reads=len(approvals),
+                                   authorized=authorizations[0], measurement_calls=measured.call_count,
+                                   evidence_reads=len(lookups), evidence_rows=rows, reopen="same_refusal")
             grant.revoke()
-            self.assertFalse(host.call("bench_run", dict(args, request_id="after"))["ok"])
-            self.assertEqual(len(approvals), 1)
+            if not timing:
+                self.assertFalse(host.call("bench_run", dict(args, request_id="after"))["ok"])
+                self.assertEqual(len(approvals), 1)
 
 
 if __name__ == "__main__":
-    case = HostTests("test_shared_grant_and_live_recovery")
+    case = (TimeHostTests("test_real_dispatch_blocks_before_measurement") if PROFILE == TIME_PROFILE
+            else HostTests("test_shared_grant_and_live_recovery"))
     result = case.run()
     if result.skipped or not result.wasSuccessful():
         print(json.dumps({"ok": False, "error": {"code": "unavailable"}}))

@@ -73,7 +73,8 @@ _PINS = {
 PROFILE_ENV = "MYINFRA_AGENT_TOOLS_PROFILE"
 ROLLBACK_PROFILES = ("edit-rollback", "edit-rollback-confirmed")
 SEARCH_PROFILES = ("profile-search", *ROLLBACK_PROFILES)
-PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES)
+TIME_PROFILE = "time-inspector"
+PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE)
 _GRANT = {
     "mcp_service": (
         "43083a9da5613f6d097fda298c9da35b917eb251", _PINS["mcp_service"][1],
@@ -87,6 +88,10 @@ _GRANT = {
 _CONFIRMED_API = (
     "accf9e4a057ecc1725f3ed81b52e9dccb37b0358", _PINS["api_agent"][1],
     "ef8c9313c6c465a83e6668fdc701f6089395c0c1697a18f49b5b56a18026a5c2",
+)
+_TIME_MEASUREMENTS = (
+    "f56672ac867d4df4e4ee522e6bd68e77d9bd7867", _PINS["measurements"][1],
+    "2689dbef09ff4c23e6ade85277a1215840f6e0d814f78c8391e9b2386b0fcb2d",
 )
 _SEARCH_SERVICE = (
     "e692e967067c8bac3e9e65853064983779482ecb", _PINS["mcp_service"][1],
@@ -111,10 +116,12 @@ def _pins(profile):
     pins = {**_PINS, **_GRANT}
     if profile == "grant-select":
         pins["experience"] = _SELECT
-    if profile in SEARCH_PROFILES:
+    if profile in (*SEARCH_PROFILES, TIME_PROFILE):
         pins["mcp_service"] = _SEARCH_SERVICE
-    if profile == "edit-rollback-confirmed":
+    if profile in ("edit-rollback-confirmed", TIME_PROFILE):
         pins["api_agent"] = _CONFIRMED_API
+    if profile == TIME_PROFILE:
+        pins["measurements"] = _TIME_MEASUREMENTS
     return pins
 
 
