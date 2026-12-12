@@ -1,0 +1,264 @@
+"""SQLite persistence and consistent read snapshots for one data kind."""
+
+import hashlib
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+from . import schema
+
+
+DDL = """
+CREATE TABLE IF NOT EXISTS monitor_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    data_kind TEXT NOT NULL,
+    cursor_key BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS attempts (
+    run_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    metadata TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    state TEXT NOT NULL,
+    last_seq INTEGER NOT NULL DEFAULT 0,
+    sealed INTEGER NOT NULL DEFAULT 0,
+    resumed_from TEXT,
+    final_result TEXT,
+    PRIMARY KEY (run_id, attempt_id),
+    UNIQUE (run_id, ordinal)
+);
+CREATE TABLE IF NOT EXISTS events (
+    run_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    seq INTEGER NOT NULL CHECK (seq > 0),
+    source TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (run_id, attempt_id, seq),
+    UNIQUE (run_id, attempt_id, source, source_key),
+    FOREIGN KEY (run_id, attempt_id) REFERENCES attempts(run_id, attempt_id)
+);
+CREATE TABLE IF NOT EXISTS stream_positions (
+    stream TEXT PRIMARY KEY,
+    offset INTEGER NOT NULL,
+    prefix_digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS primary_task_source (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    origin TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_tasks (
+    run_id TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    source_task_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    task_name TEXT
+);
+CREATE TABLE IF NOT EXISTS run_versions (
+    revision INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS by_run_revision ON run_versions(run_id, revision DESC);
+"""
+
+
+@contextmanager
+def database(path, write_kind=None):
+    if write_kind is None:
+        connection = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    else:
+        connection = sqlite3.connect(path)
+    connection.row_factory = sqlite3.Row
+    try:
+        if write_kind is not None:
+            schema.choice(write_kind, schema.DATA_KINDS)
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            names = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
+            )}
+            schema.require(not names or "monitor_meta" in names, "foreign_database")
+            for statement in DDL.split(";"):
+                if statement.strip():
+                    connection.execute(statement)
+            connection.execute(
+                "INSERT OR IGNORE INTO monitor_meta VALUES (1, ?, ?)",
+                (write_kind, secrets.token_bytes(32)),
+            )
+        else:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+        meta = connection.execute("SELECT * FROM monitor_meta WHERE singleton=1").fetchone()
+        schema.require(meta is not None, "uninitialized_database")
+        schema.require(write_kind is None or write_kind == meta["data_kind"], "data_kind_mismatch")
+        yield connection, meta
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def current(db, run_id):
+    return db.execute(
+        "SELECT * FROM attempts WHERE run_id=? ORDER BY ordinal DESC LIMIT 1", (run_id,)
+    ).fetchone()
+
+
+def bind_task(db, run_id, raw, origin):
+    raw_task_id = schema.optional(raw.get("task_id"), schema.identifier)
+    name = schema.optional(raw.get("task_name"), schema.label)
+    if raw_task_id is None:
+        schema.require(name is None, "task_name_without_id")
+        return
+    db.execute("INSERT OR IGNORE INTO primary_task_source VALUES (1, ?)", (origin,))
+    primary = db.execute("SELECT origin FROM primary_task_source WHERE singleton=1").fetchone()[0]
+    namespace = hashlib.sha256(origin.encode("utf-8")).hexdigest()
+    task_id = raw_task_id if origin == primary else f"~source.{namespace}.{raw_task_id}"
+    prior = db.execute("SELECT * FROM run_tasks WHERE run_id=?", (run_id,)).fetchone()
+    if prior is None:
+        db.execute("INSERT INTO run_tasks VALUES (?,?,?,?,?)", (run_id, origin, raw_task_id, task_id, name))
+    else:
+        schema.require((prior["origin"], prior["source_task_id"]) == (origin, raw_task_id), "task_conflict")
+        if name is not None and prior["task_name"] != name:
+            schema.require(prior["task_name"] is None, "task_name_conflict")
+            db.execute("UPDATE run_tasks SET task_name=? WHERE run_id=?", (name, run_id))
+
+
+def task_fields(db, run_id):
+    row = db.execute("SELECT * FROM run_tasks WHERE run_id=?", (run_id,)).fetchone()
+    if row is None:
+        return {"task_id": f"~run.{run_id}", "source_task_id": None}
+    fields = {"task_id": row["task_id"], "source_task_id": row["source_task_id"]}
+    if row["task_name"] is not None:
+        fields["task_name"] = row["task_name"]
+    return fields
+
+
+def attempt(db, run_id, attempt_id):
+    row = db.execute(
+        "SELECT * FROM attempts WHERE run_id=? AND attempt_id=?", (run_id, attempt_id)
+    ).fetchone()
+    if row is None:
+        raise schema.MonitorError("attempt_not_found", 404)
+    return row
+
+
+def create_attempt(db, run_id, attempt_id, ordinal, metadata, summary, state, resumed_from):
+    try:
+        db.execute(
+            """INSERT INTO attempts
+               (run_id,attempt_id,ordinal,metadata,summary,state,resumed_from)
+               VALUES (?,?,?,?,?,?,?)""",
+            (run_id, attempt_id, ordinal, schema.dumps(metadata), schema.dumps(summary),
+             schema.dumps(state), schema.dumps(resumed_from)),
+        )
+    except sqlite3.IntegrityError:
+        raise schema.MonitorError("attempt_order_conflict") from None
+
+
+def validate_resume(db, run_id, row, resumed_from, strict=True):
+    if resumed_from is None:
+        return
+    previous = db.execute(
+        "SELECT ordinal FROM attempts WHERE run_id=? AND attempt_id=?",
+        (run_id, resumed_from["attempt_id"]),
+    ).fetchone()
+    if previous is None:
+        schema.require(not strict and resumed_from["attempt_id"] != row["attempt_id"], "invalid_resume")
+    else:
+        schema.require(previous["ordinal"] < row["ordinal"], "invalid_resume")
+
+
+def set_result(db, row, result, replace=False):
+    encoded = schema.dumps(result)
+    if row["final_result"] == encoded or (row["final_result"] is None and result is None):
+        return
+    schema.require(row["final_result"] is None or replace, "result_conflict")
+    body = schema.loads(row["summary"])
+    body["optimization_result"] = "unevaluated" if result is None else result["optimization_result"]
+    db.execute(
+        "UPDATE attempts SET summary=?,final_result=? WHERE run_id=? AND attempt_id=?",
+        (schema.dumps(body), encoded, row["run_id"], row["attempt_id"]),
+    )
+
+
+def append_event(db, row, event, source_key, expected_seq=None):
+    encoded = schema.dumps(event)
+    run_id, attempt_id = row["run_id"], row["attempt_id"]
+    prior = db.execute(
+        "SELECT seq,body FROM events WHERE run_id=? AND attempt_id=? AND source=? AND source_key=?",
+        (run_id, attempt_id, event["source"], source_key),
+    ).fetchone()
+    if expected_seq is not None:
+        at_seq = db.execute(
+            "SELECT * FROM events WHERE run_id=? AND attempt_id=? AND seq=?",
+            (run_id, attempt_id, expected_seq),
+        ).fetchone()
+        if at_seq is not None:
+            schema.require(at_seq["body"] == encoded and at_seq["source_key"] == source_key,
+                           "event_conflict")
+    if prior is not None:
+        schema.require(prior["body"] == encoded and expected_seq in (None, prior["seq"]),
+                       "event_conflict")
+        return False
+    schema.require(not row["sealed"], "attempt_sealed")
+    seq = row["last_seq"] + 1
+    schema.require(expected_seq in (None, seq), "event_sequence_gap")
+    db.execute(
+        "INSERT INTO events VALUES (?,?,?,?,?,?)",
+        (run_id, attempt_id, seq, event["source"], source_key, encoded),
+    )
+    db.execute("UPDATE attempts SET last_seq=? WHERE run_id=? AND attempt_id=?", (seq, run_id, attempt_id))
+    return True
+
+
+def publish_runs(db, run_ids):
+    for run_id in sorted(run_ids):
+        row = current(db, run_id)
+        state = schema.loads(row["state"])
+        payload = schema.dumps({
+            "summary": dict(schema.loads(row["summary"]), **task_fields(db, run_id)),
+            "state": {name: state[name] for name in ("archived_freshness", "heartbeat_seconds", "receipt_at")
+                      if name in state},
+            "sealed": bool(row["sealed"]),
+        })
+        prior = db.execute(
+            "SELECT payload FROM run_versions WHERE run_id=? ORDER BY revision DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if prior is None or prior["payload"] != payload:
+            db.execute("INSERT INTO run_versions (run_id,payload) VALUES (?,?)", (run_id, payload))
+
+
+def latest_revision(db):
+    return db.execute("SELECT COALESCE(MAX(revision),0) FROM run_versions").fetchone()[0]
+
+
+def run_snapshot(db, revision):
+    for row in db.execute(
+        """SELECT v.payload FROM run_versions v JOIN (
+               SELECT MAX(revision) AS revision FROM run_versions
+               WHERE revision<=? GROUP BY run_id
+           ) snapshot ON v.revision=snapshot.revision""",
+        (revision,),
+    ):
+        yield schema.loads(row["payload"])
+
+
+def attempts_for_run(db, run_id):
+    return db.execute("SELECT * FROM attempts WHERE run_id=? ORDER BY ordinal", (run_id,))
+
+
+def first_event_seq(db, run_id, attempt_id):
+    return db.execute(
+        "SELECT MIN(seq) FROM events WHERE run_id=? AND attempt_id=?", (run_id, attempt_id)
+    ).fetchone()[0]
+
+
+def events_after(db, run_id, attempt_id, after_seq, limit):
+    return db.execute(
+        """SELECT seq,body FROM events WHERE run_id=? AND attempt_id=? AND seq>?
+           ORDER BY seq LIMIT ?""", (run_id, attempt_id, after_seq, limit),
+    )

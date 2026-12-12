@@ -1,0 +1,112 @@
+# myInfra 单站点监控服务 v0
+
+服务使用 Python 3.9+ 标准库和独立 SQLite 文件。HTTP 只监听 `127.0.0.1`，只支持 GET。运行以下命令时请处于项目根目录。
+
+## 模拟数据与启动
+
+```sh
+monitor_tmp=$(mktemp -d)
+export MONITOR_DB="$monitor_tmp/simulated.sqlite"
+python3 -B -m agent_framework.monitoring import-events \
+  --db "$MONITOR_DB" --data-kind simulated --stream demo-v0 \
+  --input agent_framework/monitoring/examples/simulated-v0.jsonl
+python3 -B -m agent_framework.monitoring serve \
+  --db "$MONITOR_DB" --port 8765 --as-of 2026-12-12T08:05:12Z
+```
+
+首导新增 13 个事件，重复执行相同导入新增 0 个。`--as-of` 固定模拟遥测时钟，方便重现新鲜度。它仅适用于模拟库。默认端口为 8765，测试可用 `--port 0` 由操作系统选端口，监听成功后命令打印实际地址。
+
+另一终端可运行以下三个 GET。
+
+```sh
+curl -fsS 'http://127.0.0.1:8765/api/v1/runs?q=GRPO&limit=1'
+curl -fsS 'http://127.0.0.1:8765/api/v1/runs/R7?attempt_id=A1'
+curl -fsS 'http://127.0.0.1:8765/api/v1/runs/R7/attempts/A2/events?after_seq=1&limit=2'
+```
+
+- 列表的 R7 当前尝试为 A2，状态 `running`，遥测 `fresh`，进度为 42 步，总量为 `null`，最后一次有效样本为 `08:05:11Z`。
+- 历史详情的 `summary.attempt_id` 为 A2，`selected.attempt_id` 为 A1，执行失败说明为「进程退出」，事件流封存于 seq 2。省略 `attempt_id` 时选中 A2，续训来源为 A1 的第 40 步，`final_result` 为 `null`。
+- A2 首条事件为续训。从 seq 1 补读得到 seq 2、3，分别是 step 42 的 train loss 0.62、eval loss 0.71，`next_after_seq=3`、`has_more=true`。从 3 补读得到 seq 4，step 43 的 train loss 为 `null`、原因是「未采集」，`sealed=false`。
+- B1 离线批耗时为 120 ms，执行成功，独立模拟优化结论未通过。O1 的在线超时次数为 0、TTFT 为 42 ms，连接记录为 `disconnected`。V1 分别提供 `gpu_forward` 和 `end_to_end`，此时遥测 `stale`。Q1 排队且 `no_telemetry`，C1 已取消并封存。
+
+## 同源构建目录
+
+停止上面的服务后，在持有相同 `MONITOR_DB` 的终端指定构建产物目录。
+
+```sh
+python3 -B -m agent_framework.monitoring serve \
+  --db "$MONITOR_DB" --port 8765 --as-of 2026-12-12T08:05:12Z \
+  --static-dir web/monitor/dist
+```
+
+同一端口的 `/` 提供构建目录下的 `index.html`，资源沿其构建路径访问。静态文件按公开扩展名提供，目录、隐藏文件、链接和上层路径不可访问。API 路由始终返回独立的 JSON 响应。省略 `--static-dir` 或缺少所请求文件时，三个 API 仍可查询，缺失的页面或资源返回 404。退出服务后可删除上述临时目录。
+
+## 查询任务、尝试和事件
+
+- 无参数的 `GET /api/v1/runs` 每轮一个 `run_id`，默认按 `updated_at`、`run_id` 双降序。支持 `q` 匹配运行 ID 或模型，以及 `type`、`status`、`freshness`、`sort`、`limit`。列表游标固定筛选条件、分组、来源库和快照，15 分钟后返回 410。刷新时省略游标。
+- `GET /api/v1/runs?group_by=task&limit=1` 每任务一行。先筛选运行，再挑选任务内最近匹配轮，`run_count` 仍是任务的全部运行数。重试只增加尝试。点开用 `GET /api/v1/runs?task_id=<返回的 task_id>&limit=1`，沿 `next_cursor` 查完所有轮次；每轮详情仍通过原 `run_id` 查询。可选 `task_name` 来自导入记录。
+- 一库可接同一数据种类的不同来源。首个明确映射任务的来源保留原始任务 ID。其他来源使用带命名空间的查询 ID，原值在 `source_task_id`。无明确任务 ID 时每轮使用自己的 `~run.<run_id>`，原 `run_id` 保留。前端直接使用 API 返回的任务 ID，无需拆解。JSONL 默认按流代次区分来源，跨代分组时明确给出稳定的 `--task-source` 或记录内的 `task_source`。一个回放库默认将无来源字段的包视为同一导出来源，额外独立来源使用 `--task-source` 或包顶层的 `task_source`。
+- 事件按尝试独立排 seq。每次在已连续接收的 `next_after_seq` 之后取下一页。已到暂时尾部时返回 200、空 `events` 和原游标，只有 `sealed=true` 且读完尾页才停止轮询。未知运行或尝试返回 404，非法参数和超出末尾的 seq 返回 400。
+- 所需历史不可见时，事件接口返回 410，顶层包含 `first_available_seq`、`last_seq`，并带 `error.code="cursor_expired"` 及标准元数据。从 `first_available_seq - 1` 重取可见区间，页面负责显示此前缺口。列表游标过期时重新查询第一页。
+- 执行状态和失败原因分别在 `summary.status`、`summary.failure_reason` 或对应的 `selected`、`attempts[]`。优化字段只来自所选尝试的明确判定，可查 `final_result.optimization_result`、`final_result.raw_verdict` 和可选 `final_result.reason`。执行成功而未达加速门槛时，执行失败原因仍为空。训练按 `global_step` 和 `phase` 分组，同一步多条按 seq 保留。续训和缺测用明确事件标记，吞吐使用各自的单位和统计范围。
+
+## 导入与外部回放
+
+`import-events` 读取已脱敏的追加式 JSONL。每个文件有独立、稳定的 `--stream`，同一个代次可以追加后重跑。按每轮递增的 `ordinal` 声明尝试，支持 `event`、`seal` 和显式 `authoritative:true` 的 `result`。新尝试使用新的 `attempt_id`。仅提交完整行，尾部半行留到下次。事务同步提交摘要、事件和读取位置。轮转时换流代次，跨代去重请携带同一 `source_event_id`；缺 ID 时以流代次和行起始字节位置为键。已提交前缀被改写或同键记录的规范字段冲突时，导入报错并回滚。
+
+`import-replay` 使用包内 `runs_list.items`、`run_details[run_id]`、`attempt_events[run_id/attempt_id]`，一个事件流可提供单页或按序排列的页数组。可重导完整前缀，也可用带同一运行、尝试和事件序号的后续页增量追加。续页需要库中已经提交此前事件。只有封存尾页已导入的尝试才停止追加。只在同一运行和尝试 ID 匹配时用摘要补齐选中尝试；选中尝试的显式字段优先。旧回放的 `final_result.verdict` 归一到 `raw_verdict`，双键非空冲突时回滚。
+
+```sh
+replay_input='/path/to/sanitized-replay-v0.json'
+replay_tmp=$(mktemp -d)
+replay_db="$replay_tmp/replay.sqlite"
+python3 -B -m agent_framework.monitoring import-replay --db "$replay_db" --input "$replay_input"
+python3 -B -m agent_framework.monitoring import-replay --db "$replay_db" --input "$replay_input"
+python3 -B -m agent_framework.monitoring serve --db "$replay_db" --port 8765
+```
+
+外部联调映射通过临时副本传入。将下方的占位运行 ID、任务 ID 替换为获准映射，另起新库验证普通列表与任务列表。
+
+```sh
+export MONITOR_TASK_MAP='{"<run-a>":"<task-a>","<run-b>":"<task-b>","<run-c>":"<task-b>"}'
+replay_copy="$replay_tmp/mapped.json"
+python3 -B -c '
+import json, os, sys
+from pathlib import Path
+source, destination = map(Path, sys.argv[1:])
+mapping = json.loads(os.environ["MONITOR_TASK_MAP"])
+bundle = json.loads(source.read_text(encoding="utf-8"))
+for item in bundle["runs_list"]["items"]:
+    if item["run_id"] in mapping:
+        item["task_id"] = mapping[item["run_id"]]
+for run_id, detail in bundle["run_details"].items():
+    if run_id in mapping:
+        detail["summary"]["task_id"] = mapping[run_id]
+destination.write_text(json.dumps(bundle), encoding="utf-8")
+' "$replay_input" "$replay_copy"
+python3 -B -m agent_framework.monitoring import-replay \
+  --db "$replay_tmp/grouped-replay.sqlite" --input "$replay_copy"
+python3 -B -m agent_framework.monitoring serve \
+  --db "$replay_tmp/grouped-replay.sqlite" --port 8765
+```
+
+浏览列表与展开页时可用以下命令。下一页使用响应中的 `next_cursor`，直到其为 `null`。
+
+```sh
+curl -fsS 'http://127.0.0.1:8765/api/v1/runs'
+curl -fsS 'http://127.0.0.1:8765/api/v1/runs?group_by=task&limit=1'
+curl -fsS --get 'http://127.0.0.1:8765/api/v1/runs' \
+  --data-urlencode 'task_id=<返回的 task_id>' --data-urlencode 'limit=1'
+```
+
+每个 SQLite 文件固定一种 `data_kind`，模拟、回放和 live 使用不同文件。所有响应标明 `schema_version="v0"`、`data_kind` 和 `acceptance_eligible=false`。回放裁剪设备标识、来源私有引用、任意嵌套扩展和未授权自由文本，不推定引擎。停服后可删除本节创建的临时副本及 SQLite 文件。
+
+## 验证
+
+```sh
+python3 -B -m unittest discover -s tests/monitoring -p 'test_importer.py' -v
+python3 -B -m unittest discover -s tests/monitoring -p 'test_http.py' -v
+python3 -B -m unittest discover -s tests/monitoring -v
+```
+
+`schema.py` 统一规范化两种输入的事件，`importer.py` 负责输入适配和更新摘要，`store.py` 持久化运行、尝试和事件，`query.py` 统一组装筛选、分组、游标和分页，`server.py` 负责 HTTP 和可选静态资源。测试使用合成数据、临时 SQLite 和真实回环端口，也直接比较两种导入的存储和查询结果。受控 410 测试只在测试库里移除一个历史前缀。此版本保留全部已提交历史，提供 v0 导入边界供后续接线。正式账本、直接接入生产采集和页面联调属于后续验证。
