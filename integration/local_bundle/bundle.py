@@ -85,7 +85,7 @@ EXTRA_FILES = {
                             "agent_framework/optimizer_tools/journal.py",
                             "agent_framework/optimizer_tools/receipts.py"),
     },
-    "rollback": {"agent_tools": ("agent_framework/integration/agent_tools/README.md",)},
+    "rollback": {"agent_tools": ("agent_framework/integration/agent_tools/README.md", ROLLBACK_TEST)},
 }
 SEARCH_SOURCES = {
     "registry": "base", "inference": "vllm", "training": "grpo", "timing": "bench",

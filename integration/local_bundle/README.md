@@ -86,7 +86,7 @@ python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --varian
 | `grant-count` | `comparisons.host` 的 #31、#34 和 `comparisons.wiring` 的 #42，沿用主版本经验 | 205 |
 | `grant-select` | 在 grant-count 基础上应用 `comparisons.selection` 的 #37 选读增量，结果单列 | 206 |
 | `profile-search` | 在 grant-count 基础上仅用 `comparisons.search` 替换 #34 和 #42，保留计数版 #37 和 #31 方法选读版 | 207 |
-| `edit-rollback` | 在 profile-search 基础上仅用 `comparisons.rollback` 替换 #42，当前只检查兼容性 | 207 |
+| `edit-rollback` | 在 profile-search 基础上仅用 `comparisons.rollback` 替换 #42，包含错误候选与丢回执回退专测 | 208 |
 | `host` | 使用 `comparisons.host` 的 #31 方法选读和 #34 宿主授权版本，经验仍为主版本 | 205 |
 | `host-selection` | 在 host 基础上应用 `comparisons.selection` 的 #37 选读增量，单列且不计入主结果 | 206 |
 
@@ -102,21 +102,19 @@ MYINFRA_AGENT_TOOLS_PROFILE=profile-search python3.11 -B -m agent_framework.inte
 
 ### edit-rollback 的版本要求
 
-当前 #42 的固定增量支持独立选择和搜索兼容测试。预检要求组名为 `edit-rollback` 且 12 项完整提交和文件指纹均匹配。请在项目根执行第一条命令。第二条命令要求导出包含回退专测，当前应在写入前退出 2。
+在项目根使用严格导出。要求 #42 同时提供搜索与回退专测。兼容版缺少 `tests/test_integration_agent_tools_rollback.py` 时退出 2。预检要求组名为 `edit-rollback` 且 12 项完整提交和文件指纹均匹配。
 
 ```sh
-python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant edit-rollback
 python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant edit-rollback --require-rollback-test
 ```
 
-标准错误和 `manifest.json` 的 `versions.pending_tests` 标明未交付的 `tests/test_integration_agent_tools_rollback.py`。缺项不计入发现或跳过数。传入旧组 SHA 或使用旧预检报告均会被拒绝。在下述装齐离线依赖的副本中，使用相同隔离环境复跑兼容专项，要求 18 项实际执行且无跳过。
+只复核回退时，在下述装齐离线依赖的独立副本根，沿用隔离环境执行以下命令。它只跑正常和丢回执两个场景，跳过或失败时退出非零。
 
 ```sh
-MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback "$PY" -B -m unittest -v \
-  tests.test_integration_agent_tools tests.test_integration_agent_tools_search
+MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback "$PY" -B -m tests.test_integration_agent_tools_rollback
 ```
 
-搜索在读取方法后停止，不能证明修改、检错或回退。收到获准增量后，须更新接线锁和必需文件列表，复验时区分控制器触发的恢复与测试清理，逐步核实原版、错误候选和恢复版的提交、构建、进程输出及回执。
+核对 `runs` 中的脚本应答与工具调用、`history` 中的提交和父链、`jobs` 中的构建与进程输出、`stale` 中的旧证据拒绝。脚本仅请求读卡、读源码和修改。按实际调用核对控制器是否发起一次回退。预期输出固定为 [2,3]，候选输出 [5,3]。恢复必须形成新提交并重建、重验，重启查账不应重复写入。分开记录请求结果 `invalid_receipt`、轮次拒绝 `incorrect` 和会话预算停点 `no_gain`。未比较性能。脚本应答、合成内核轨迹和微型 CPU 进程均不能签发正式结论。
 
 ## 验证与缺口
 
