@@ -20,8 +20,8 @@ CLI 只检查组合目录，未启用传输或执行。顶层 `ok=false` 和 `er
 | API 优化 Agent | `9b95026a486bf46cccbebb0ba13890420d0c9d21` | `agents/api-optimizer` 下的 src/*.js、CLI、包定义与锁文件 |
 | 共享工具服务 | `6fb3ebb7941bba340d2d00dd1d8a899e0684ca68` | `optimizer_tools/*.py`、Codex 和 Pi MCP 示例 |
 | 计时适配 | `e19f1edb58c8869b1dd4267ff585738f7b9e3f83` | `integration/measurements/*.py`。仅核对源码指纹 |
-| Git 版本 | `b929be3cf92f56c7c7ace7e2276291f68ad7e37f` | `source_revisions/*.py`。已实测快照与私有解析器 |
-| 源码运行环境 | `b4b04b6ff363b766352d1bf235b37fcd2514f231` | `source_runtime/*.py`。已实测普通微型包构建和活进程 |
+| Git 版本 | `de13841e588669063b11e88c3c9d13e541e0463f` | `source_revisions/*.py`。已实测快照与私有解析器 |
+| 源码运行环境 | `a0a557c54d9c4b172f7aadc3f0f4091e1a38396a` | `source_runtime/*.py`。已实测普通仓、单层与嵌套子模块构建和活进程 |
 
 最小复现为上述第一条命令。基点应只有登记 `match`，其余已定版组件为 `missing`。组合目录中每项按相对 `agent_framework/` 的文件名排序（API 使用项目根目录），依次串接 UTF-8 路径、零字节、文件 SHA-256 原始摘要，再算 SHA-256。只核对表中范围，不检查仓库历史、测试文件或运行结果。内容不符报 `mismatch`，链接或不可读文件无法确认时阻断。当前不通过推测包名、安装依赖或套用 A0 启动命令继续。
 
@@ -34,11 +34,11 @@ python3.11 -B -S -W error -m unittest discover -s tests -p 'test_integration_age
 python3.11 -B -S -W error -m tests.test_integration_agent_tools_source
 ```
 
-未组合固定模块时，发现模式跳过依赖项，第二条直接返回 unavailable 和退出码 2。组合后第二条输出脱敏的五步 JSON。单次演练将受信源码预先写入独立样例库，用 Git 在启动后端前计算三种完整树。用版本服务保留引用里的原始提交对象重算完整 ID，核对父链、预期树及每个导出文件的内容。审核输入只限内置样例，禁止从模型或解析器自动批准新版本。
+未组合固定模块时，发现模式跳过依赖项，第二条直接返回 unavailable 和退出码 2。组合后第二条输出普通仓的五步 JSON 及 `gitlink_exercises` 两组同样的轨迹。单次演练将受信源码预先写入独立样例库，用 Git 在启动后端前计算三种完整树。用版本服务保留引用里的原始提交对象重算完整 ID，核对父链、预期树及每个导出文件的内容。审核输入只限内置样例，禁止从模型或解析器自动批准新版本。
 
 `local.bind_runtime` 用同一上下文重开版本层，核对公开快照、独立审批的 `TrustedLocal.reviewed` 和 `exported_trees`，检查只读目录、普通文件、路径及链接。运行层接收真实 `resolve_revision`，复算 Git 树并使用独立副本建设新环境。清单、进程路径和原始观察只在控制端使用。每步核对源码副本的内容及独立 inode、wheel、加载的 Python 和映射的 C 扩展、返回的子进程号及其活句柄。输出应为 `[2,3] → [5,3] → [5,7] → [5,3] → [2,3]`。恢复生成新提交，保留旧历史。另用一次性构建替换旧扩展，取证、重启及复核必须拒绝。
 
-**含子模块时阻断。** 在第一条命令后加 `-k expanded_gitlink` 复现。版本层把树中模式 160000 的 Git 链接展开为无 `.git` 的只读文件，仍保留子模块提交与树。运行层 `snapshot._copy_tree` 只在子目录有 `.git` 时按 gitlink 计算，否则按普通目录复算，导致 `dirty or incomplete snapshot`，公开 `env_build` 返回 `unavailable`。需由运行环境作者与版本作者核准递归的 gitlink 提交、树和展开内容，不能改写预期树或补造 Git 元数据。
+**子模块复验。** 在第一条命令后加 `-k gitlink`。早期组合把展开后的 160000 链接算作目录，导致 `dirty or incomplete snapshot`。现由 #43 私有 `resolve_revision` 提供相对顶仓的 path、commit、tree。测试单独从原始依赖仓库固定这些值，并核对父仓链接、展开内容、只读副本和原仓清洁度。#44 验证展开内容后按受信 gitlink 计算父树。普通、单层和嵌套三组各自做两改两退，修改限于顶仓的 Python 和 C 源文件。子模块表只供内部使用。缺表、漏嵌套、错误提交或树、篡改展开字节均须阻断，负例不执行未审查代码。
 
 **条目 34 冷启动。** 本地演练首次使用 `check_cold_start` 核查全新、空白、私有的状态目录和仅含任务身份、目录与仓库的输入。盲测不注入项目经验配置、授权、匹配或缓存，不复用会话。内置方法与项目经验库分开。正式经验读写、晋升及客户端隔离仍需服务验收。
 

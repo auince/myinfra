@@ -87,11 +87,26 @@ def git(repo, *args):
     )
 
 
-def seed(repo):
+def seed(repo, depth=0):
     """Compute reviewed trees with Git *before* invoking either backend. Leave V0 clean."""
     repo.mkdir()
-    git(repo, "init", "--template=", "--object-format=sha1", ".")
+    git(repo, "init", "--template=", ".")
     (repo / "micro").mkdir()
+
+    def dependency(parent, remaining):
+        child = parent / "lib"
+        child.mkdir()
+        git(child, "init", "--template=", ".")
+        if remaining > 1:
+            dependency(child, remaining - 1)
+        (child / "value.py").write_text(f"VALUE = {remaining + 2}\n")
+        git(child, "add", "value.py")
+        git(child, "commit", "-m", "Local dependency")
+        commit = git(child, "rev-parse", "HEAD").decode().strip()
+        git(parent, "update-index", "--add", "--cacheinfo", f"160000,{commit},lib")
+
+    if depth:
+        dependency(repo, depth)
     trees = {}
     for step in (2, 1, 0):
         for name, text in files(step).items():
@@ -132,6 +147,8 @@ class SourceRuntimeTests(unittest.TestCase):
     def call(self, backend, tool, *, error=None, **arguments):
         result = backend.call(tool, arguments)
         check_public(result)
+        self.assertNotIn('"submodules"', json.dumps(result))
+        self.assertNotIn('"submodule_trees"', json.dumps(result))
         self.assertNotIn(str(self.root), json.dumps(result))
         if error:
             self.assertFalse(result["ok"])
@@ -158,11 +175,12 @@ class SourceRuntimeTests(unittest.TestCase):
         if not step:
             self.assertEqual(commit, self.initial)
         resolved = self.source.resolve_revision(status["revision_id"])
+        self.assertEqual(resolved["repos"][0]["submodules"], self.modules)
         checkout = Path(resolved["repos"][0]["path"])
         self.assertTrue(checkout.is_absolute() and checkout.is_relative_to(self.state / "revisions"))
         self.assertFalse((checkout / ".git").exists())
         self.assertEqual({p.relative_to(checkout).as_posix(): p.read_text()
-                          for p in checkout.rglob("*") if p.is_file()}, files(step))
+                          for p in checkout.rglob("*") if p.is_file()}, {**files(step), **self.extra})
         return commit, checkout
 
     def check_wrong_owner(self, backend, trusted, status, job, observed):
@@ -200,46 +218,47 @@ class SourceRuntimeTests(unittest.TestCase):
             self.fail("A stale extension reached the child")
         return self.call(backend, "env_verify", request_id="stale", **built, error="unavailable")
 
-    def test_expanded_gitlink_cannot_be_approved_as_an_ordinary_directory(self):
+    def test_gitlink_faults(self):
         from agent_framework import source_revisions, source_runtime
-        from agent_framework.source_runtime.snapshot import snapshot
-
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         repo, state = self.root / "repo", self.root / "state"
-        seed(repo)
-        sub = repo / "lib"
-        sub.mkdir()
-        git(sub, "init", "--template=", "--object-format=sha1", ".")
-        (sub / "value.py").write_text("VALUE = 3\n")
-        git(sub, "add", "value.py")
-        git(sub, "commit", "-m", "Local dependency")
-        nested = git(sub, "rev-parse", "HEAD").decode().strip()
-        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{nested},lib")
-        tree = git(repo, "write-tree").decode().strip()
-        git(repo, "commit", "-m", "Include reviewed gitlink")
-        commit = git(repo, "rev-parse", "HEAD").decode().strip()
+        commit, trees = seed(repo, 2)
         policy = source_runtime.TrustedLocal(
             projects={"micro": source_runtime.Project("micro", "1.0", native=("micro._value",))},
-            reviewed=({"micro": commit},), exported_trees={commit: tree},
+            reviewed=({"micro": commit},), exported_trees={commit: trees[0]},
         )
         context = dict(task_id="gitlink", run_id="local", attempt_id="isolated", state_dir=str(state),
                        repos={"micro": {"path": str(repo), "commit": commit}}, runtime={"policy": policy})
         source = source_revisions.create_backend(context)
         status = self.call(source, "source_status")
         revision = status["revision_id"]
-        info, = source.resolve_revision(revision)["repos"]
-        self.assertEqual(info["submodules"][0]["commit"], nested)
-        exported = Path(info["path"]) / "lib"
-        self.assertFalse((exported / ".git").exists())
-        self.assertEqual((exported / "value.py").read_text(), "VALUE = 3\n")
-        with self.assertRaisesRegex(ValueError, "gitlinks"):
+        with self.assertRaisesRegex(ValueError, "gitlink"):
             bind_runtime(context, status)
-        backend = source_runtime.create_backend({**context, "resolve_revision": source.resolve_revision})
-        self.call(backend, "env_build", request_id="gitlink", revision_id=revision, error="unavailable")
-        with self.assertRaisesRegex(ValueError, "dirty or incomplete snapshot"):
-            snapshot(source.resolve_revision, revision, policy, state / "runtime")
+        # Only negative cases perturb real resolver output. None is approved for execution.
+        for fault in ("missing", "nested", "commit", "tree", "outer_tree", "bytes"):
+            def broken(rev):
+                doc = source.resolve_revision(rev)
+                item, = doc["repos"]
+                modules = item["submodules"]
+                if fault == "missing":
+                    del item["submodules"]
+                elif fault == "nested":
+                    modules.pop()
+                elif fault == "outer_tree":
+                    item["tree"] = "a" * 40
+                elif fault == "bytes":
+                    file = Path(item["path"]) / "lib/lib/value.py"
+                    file.chmod(0o600)
+                    file.write_text("VALUE = 4\n")
+                    file.chmod(0o400)
+                else:
+                    modules[0][fault] = "a" * 40
+                return doc
+            with self.subTest(fault=fault):
+                backend = source_runtime.create_backend({**context, "resolve_revision": broken})
+                self.call(backend, "env_build", request_id=fault, revision_id=revision, error="unavailable")
 
     def test_writable_or_modified_export_is_rejected_by_the_real_resolver(self):
         from agent_framework import source_revisions
@@ -267,6 +286,15 @@ class SourceRuntimeTests(unittest.TestCase):
             self.assertEqual(git(repo, "status", "--porcelain"), b"")
 
     def test_five_fresh_native_builds(self):
+        self.exercise(0)
+
+    def test_single_gitlink(self):
+        self.exercise(1)
+
+    def test_nested_gitlinks(self):
+        self.exercise(2)
+
+    def exercise(self, depth):
         from agent_framework import source_revisions, source_runtime
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -274,8 +302,16 @@ class SourceRuntimeTests(unittest.TestCase):
         self.state = self.root / "attempt"
         self.state.mkdir(mode=0o700)
         seed_dir = self.root / "seed"
-        self.initial, self.trees = seed(seed_dir)
-        identity = dict(task_id="micro", run_id="local", attempt_id="isolated")
+        self.initial, self.trees = seed(seed_dir, depth)
+        self.modules, self.extra = [], {}
+        for level in range(1, depth + 1):
+            name = "/".join(["lib"] * level)
+            folder = seed_dir / name
+            commit, tree = git(folder, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+            self.modules.append(dict(path=name, commit=commit, tree=tree))
+            self.extra[name + "/value.py"] = f"VALUE = {depth - level + 3}\n"
+        approved = {entry["commit"]: entry["tree"] for entry in self.modules}
+        identity = dict(task_id=f"micro-{depth}", run_id="local", attempt_id="isolated")
         context = dict(**identity, state_dir=str(self.state),
                        repos={"micro": dict(path=str(seed_dir), commit=self.initial,
                                             source_roots=["micro"])})
@@ -317,12 +353,12 @@ class SourceRuntimeTests(unittest.TestCase):
             self.call(self.source, "source_read", **read, path=".git/config", error="path_denied")
             policy = source_runtime.TrustedLocal(
                 projects={"micro": source_runtime.Project("micro", "1.0", native=("micro._value",))},
-                reviewed=({"micro": commit},), exported_trees={commit: self.trees[step]},
+                reviewed=({"micro": commit},), exported_trees={commit: self.trees[step], **approved},
                 entrypoints={"trainer": "micro:exercise"},
             )
             trusted = {**context, "runtime": {"policy": policy}}
             if not step:
-                missing = {**context, "runtime": {"policy": replace(policy, exported_trees={})}}
+                missing = {**context, "runtime": {"policy": replace(policy, exported_trees=approved)}}
                 with self.assertRaisesRegex(ValueError, "independent"):
                     bind_runtime(missing, status)
                 unapproved = source_runtime.create_backend(
@@ -360,7 +396,7 @@ class SourceRuntimeTests(unittest.TestCase):
             self.assertEqual((package["commit"], package["tree"]), (commit, self.trees[step]))
             copy = Path(package["source_root"])
             self.assertTrue(copy.is_relative_to(self.state / "runtime"))
-            for name, text in files(step).items():
+            for name, text in {**files(step), **self.extra}.items():
                 self.assertFalse((copy / name).samefile(checkout / name))
                 self.assertEqual((copy / name).read_text(), text)
             args = (revision, build_id, proof, "trainer:0", binding)
@@ -406,19 +442,23 @@ class SourceRuntimeTests(unittest.TestCase):
             historical = self.source.resolve_revision(item["revision_id"])
             self.assertEqual(historical["repos"][0]["commit"], item["commit"])
         self.assertEqual(self.call(self.source, "source_status"), status)
-        self.assertEqual(git(seed_dir, "status", "--porcelain"), b"")
+        for folder in (seed_dir, *(seed_dir / mod["path"] for mod in self.modules)):
+            self.assertEqual(git(folder, "status", "--porcelain"), b"")
         self.report = {"kind": "local_exercise", "steps": steps, "formal_measurement": False,
                        "scope": identity, "binding_sha256": binding, "slot": "trainer:0",
-                       "distinct_processes": len(pids),
+                       "distinct_processes": len(pids), "depth": depth,
                        "rejected": rejected, "mcp_tested": False, "agent_tested": False}
         check_public(self.report)
         self.assertNotIn(str(self.root), json.dumps(self.report))
 
 
 if __name__ == "__main__":
-    test = SourceRuntimeTests("test_five_fresh_native_builds")
-    result = test.run()
-    if not result.wasSuccessful() or result.skipped:
-        print(json.dumps(unavailable("Pinned local exercise unavailable or verification failed")))
-        raise SystemExit(2)
-    print(json.dumps(test.report, sort_keys=True))
+    reports = []
+    for name in ("test_five_fresh_native_builds", "test_single_gitlink", "test_nested_gitlinks"):
+        test = SourceRuntimeTests(name)
+        result = test.run()
+        if not result.wasSuccessful() or result.skipped:
+            print(json.dumps(unavailable("Pinned local exercise unavailable or verification failed")))
+            raise SystemExit(2)
+        reports.append(test.report)
+    print(json.dumps({**reports[0], "gitlink_exercises": reports[1:]}, sort_keys=True))

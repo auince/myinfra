@@ -20,7 +20,7 @@ def check_cold_start(context):
 def _check_export(path, root):
     if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_relative_to(root):
         raise ValueError("Unexpected checkout location")
-    # The local fixture has no symlinks or gitlinks. General checkouts need site review.
+    # The local fixture has no symlinks. General checkouts need site review.
     for item in (path, *path.rglob("*")):
         info = item.lstat()
         if (item.name.casefold() == ".git" or info.st_mode & 0o222
@@ -46,15 +46,16 @@ def bind_runtime(context, expected):
     source = source_revisions.create_backend(context)
     private = source.resolve_revision(expected["revision_id"])
     public = {**private, "repos": [
-        {k: v for k, v in item.items() if k != "path"} for item in private["repos"]
+        {k: v for k, v in item.items() if k not in ("path", "submodules")} for item in private["repos"]
     ]}
     if public != expected:
         raise ValueError("Wrong source snapshot")
     policy.check({item["repo_id"]: item["commit"] for item in private["repos"]})
     root = Path(context["state_dir"]).resolve() / "revisions"
     for item in private["repos"]:
-        if item["submodules"]:
-            raise ValueError("Expanded gitlinks require independent runtime support")
+        for entry in item["submodules"]:
+            if policy.exported_trees.get(entry["commit"]) != entry["tree"]:
+                raise ValueError("Missing independent gitlink approval")
         if policy.exported_trees.get(item["commit"]) != item["tree"]:
             raise ValueError("Missing independent commit/tree approval")
         _check_export(Path(item["path"]), root)
