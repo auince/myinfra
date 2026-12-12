@@ -41,6 +41,23 @@ python3.11 -B -m tests.test_integration_agent_tools_host
 - 新版 `test_scoped_methods_over_stdio` 在核对两路协议后，通过控制器的 `refreshMethods` 和 `readSkill` 查询授权索引和唯一许可的详情。切换到无授权任务只尝试列举，不读旧内容。内置方法不会成为项目经验候选。
 - 完整搜索的离线观察单列。API 作者的测量样例配合服务作者的测试源码与运行层，脚本模型只选一条授权摘要，核对后续调用号与正文摘要、撤权过滤和断点恢复。该观察依赖作者单独提供的样例，不包含在仓库专测中。受信宿主专测不注入测量，不据此推断真实优化、设备性能或终审。
 
+### 分析到搜索的可移植专测
+
+在上述计数组的独立副本中，使用表中 `profile-search` 对应的整个 #34 服务及其四份专测。保留 #29 的 skills 目录与 `tests/test_kernel_util.py`。使用本模块的微型包，不需要作者的临时演练目录、站点配置或模型。
+
+```sh
+export MYINFRA_AGENT_TOOLS_PROFILE=profile-search
+python3.11 -B -m agent_framework.integration.agent_tools || test $? = 2
+python3.11 -B -m unittest -v tests.test_integration_agent_tools_search
+python3.11 -B -m tests.test_integration_agent_tools_search
+```
+
+专测要求 12 项指纹全匹配。第二条有两个测试，第三条输出 JSON。缺少依赖时不能把跳过当成成功。真实 #31 控制器通过 stdio 调用 #34。原生配置用协议探针走同一启动定义和字段映射，另开隔离状态。两次核对同一预审的初版 commit/tree，各自经 #43 快照和 #44 独立构建。快检、计时、普通检查和分析各运行一次新的 CPU 子进程，核对 PID、绑定、加载的 Python 与 C 扩展和输出。测试内 evidence_id 是活进程记录的摘要。仅对 CPU 往返计时，不做速度比较。
+
+内核输入另用 #29 合成的 abc 轨迹，由实际 KernelBackend 分析。它与 CPU 进程证据分开，未采集设备轨迹。复用 #34 的内存夹具模拟登记与读证，核对有效期和内容。仅当独立核对的合成输入有效，且总调用次数与累计内核时长符合样例时，宿主把 total_calls 映射到 count，把 total_kernel_us 除以 1000 映射到 duration_ms。后者为累计内核毫秒数，与墙钟口径不同。两端均得到 7 次、0.05 毫秒。原始字段单独返回时，#31 过滤后在 profile 停止。有效映射才进入 search，脚本模型选读一项，核对下一请求的调用号和内容摘要后自行停止。比较器仅作占位，调用即失败。无真实模型或终审。
+
+未接测量器、拒绝授权或缺少内核分析均为 unavailable。缺记录和空摘要为 invalid_evidence，读取异常为 backend_error。轨迹被改或记录过期后，重放分析、内核分析及查询两份回执均需拒绝，不重新执行。另有两种旧样例的停点需分开记录。旧方法演示把 commit 填作 tree，授权未通过，初始 task_status 即停。服务自带 LocalInspector 演练只保存计时和检查，读分析文件失败，保留 profile_run 的 backend_error。
+
 ## 原固定版本和责任边界
 
 | 组件 | 固定提交或缺口 | 对接要求 |

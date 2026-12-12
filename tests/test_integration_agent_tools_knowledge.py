@@ -137,6 +137,8 @@ async def native_probe(binding, calls):
                                                       exclude_none=True, exclude_unset=True)
         bodies = []
         for name, args in calls:
+            if callable(args):
+                args = args(bodies)
             reply = await sdk.call_tool(name, args)
             if json.loads(reply.content[0].text) != reply.structured_content:
                 raise ValueError("Inconsistent protocol output")

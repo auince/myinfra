@@ -114,7 +114,7 @@ def setup_attempt(root):
     return path, config, trees
 
 
-def injected_service(path, config, trees, candidate=None, *, kernel=None):
+def injected_service(path, config, trees, candidate=None, *, kernel=None, rehearsal=None):
     """Upstream test composition. Measurement, inspector and judge are fixtures."""
     from agent_framework import source_revisions, source_runtime
     from agent_framework.optimizer_tools.evaluation import Adapters
@@ -131,9 +131,12 @@ def injected_service(path, config, trees, candidate=None, *, kernel=None):
                 or not raw.startswith(f"tree {trees[1]}\nparent {initial}\n".encode())):
             raise ValueError("Unreviewed candidate")
         approved[candidate] = trees[1]
+    if rehearsal and PROFILE != "profile-search":
+        raise ValueError("Unexpected profile")
     policy = source_runtime.TrustedLocal(
         projects={"micro": source_runtime.Project("micro", "1.0", native=("micro._value",))},
         reviewed=tuple({"micro": commit} for commit in approved), exported_trees=approved,
+        entrypoints={"inference": "micro:exercise"} if rehearsal else {},
     )
     fixture = Fixture()
     adapters = Adapters(measurement=fixture, inspector=fixture, judge=fixture, kernel=kernel)
@@ -142,7 +145,7 @@ def injected_service(path, config, trees, candidate=None, *, kernel=None):
         from agent_framework.optimizer_tools.service import Service
 
         identity = {key: config[key] for key in ("task_id", "run_id", "attempt_id", "state_dir")}
-        return Service(path, adapters=adapters, runtime_grant=RuntimeGrant(**identity, policy=policy))
+        return Service(path, adapters=rehearsal or adapters, runtime_grant=RuntimeGrant(**identity, policy=policy))
     return fixture_service(
         path, fixture, source_factory=source_revisions.create_backend,
         runtime_factory=lambda ctx: source_runtime.create_backend({**ctx, "runtime": {"policy": policy}}),
