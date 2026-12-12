@@ -26,7 +26,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     files = {f"{name}/__init__.py": Path("init.py").read_bytes()}
     tag = "py3-none-any"
     if Path("native.c").exists():
-        ext = "_C" + sysconfig.get_config_var("EXT_SUFFIX")
+        ext = ("_C_stable_libtorch" if name == "vllm" else "_C") + sysconfig.get_config_var("EXT_SUFFIX")
         flags = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
         subprocess.run([os.environ["CC"], "-fPIC", *flags, "-I" + sysconfig.get_path("include"),
                         "native.c", "-o", ext], check=True)
@@ -134,18 +134,18 @@ class SourceRuntimeTest(unittest.TestCase):
 
     def test_git_validation(self):
         item = commit(self.repo, self.root / "source")
-        for bad in ({"commit": ""}, {"tree": "a" * 40}, {"commit": "b" * 40},
-                    {"path": "relative"}, {"path": str(self.root / "absent")}):
+        for index, bad in enumerate(({"commit": ""}, {"tree": "a" * 40}, {"commit": "b" * 40},
+                                     {"path": "relative"}, {"path": str(self.root / "absent")})):
             revisions = {"bad": [{**item, **bad}]}
             ctx = context(self.root, revisions, {"tiny": Project("tiny", "1.0")})
-            response = create_backend(ctx).call("env_build", {"request_id": "bad", "revision_id": "bad"})
+            response = create_backend(ctx).call("env_build", {"request_id": f"bad{index}", "revision_id": "bad"})
             self.assertEqual(response["error"]["code"], "unavailable")
             self.assertNotIn(str(self.root), json.dumps(response))
         for filename in ("init.py", "stale.so"):
             (self.root / "source" / filename).write_text("not the commit")
             ctx = context(self.root, {"dirty": [item]}, {"tiny": Project("tiny", "1.0")})
             self.assertFalse(create_backend(ctx).call(
-                "env_build", {"request_id": "dirty", "revision_id": "dirty"})["ok"])
+                "env_build", {"request_id": filename, "revision_id": "dirty"})["ok"])
             if filename == "init.py":
                 shutil.copyfile(self.repo / filename, self.root / "source" / filename)
 
