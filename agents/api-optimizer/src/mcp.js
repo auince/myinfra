@@ -20,7 +20,7 @@ const descriptions = {
   source_apply: "Propose one change to previously read files. Include method, hypothesis and a complete Git unified diff.",
 };
 
-export function modelTools(registry) {
+export function modelTools(registry, history = true) {
   const tools = Object.entries(exposed).map(([name, allowed]) => {
     const schema = registry.get(name).schema;
     const properties = {};
@@ -42,7 +42,7 @@ export function modelTools(registry) {
       properties.hypothesis = { type: "string", minLength: 5, maxLength: 500 };
       properties.method = { type: "string", enum: ["reduce_allocations", "reuse_fast_path",
         "reduce_launches", "improve_locality", "remove_redundant_work", "reduce_synchronization", "other"] };
-      if (registry.has("skills_read") && registry.has("recipe_match")) {
+      if (history && registry.has("skills_read") && registry.has("recipe_match")) {
         properties.reuse = { type: "object", properties: {
           skill_id: { type: "string" }, version: { type: "string" },
           fit: { type: "string", minLength: 5, maxLength: 200 },
@@ -55,7 +55,7 @@ export function modelTools(registry) {
   });
   tools.push({ name: "update_plan", description: "Revise your optimization plan without changing user constraints.",
     parameters: { type: "object", properties: { steps: planSchema }, required: ["steps"], additionalProperties: false } });
-  if (registry.get("skills_read")?.schema.properties?.skill_id && registry.has("recipe_match")) {
+  if (history && registry.get("skills_read")?.schema.properties?.skill_id && registry.has("recipe_match")) {
     tools.push({ name: "skills_read", description: "Read one currently matched method by skill_id before deciding to reuse it.",
       parameters: { type: "object", properties: { skill_id: { type: "string" } },
         required: ["skill_id"], additionalProperties: false } });

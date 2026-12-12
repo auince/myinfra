@@ -1,8 +1,13 @@
 import { Fault, digest, requireThat, safeText, validId } from "./policy.js";
 import { resultFor } from "./context.js";
 
+export function historyEnabled(loop) {
+  return loop.task.experience?.purpose === "development" && !loop.state.privateState.noHistory
+    && !loop.disabled?.has("recipe_match") && !loop.disabled?.has("skills_read");
+}
+
 function optional(loop, name, reserve = 0) {
-  return loop.tools.registry.has(name) && !loop.disabled?.has(name)
+  return historyEnabled(loop) && loop.tools.registry.has(name) && !loop.disabled?.has(name)
     && loop.state.used.tool_calls + reserve < loop.state.budget.tool_calls;
 }
 
@@ -30,16 +35,19 @@ export async function recall(loop, round) {
   if (loop.matched && loop.focus === focus) return;
   loop.matched = true;
   loop.focus = focus;
-  const query = [focus, ...loop.task.skills ?? []].filter(Boolean).join(" ");
-  const data = await readOptional(loop, "recipe_match", { ...(query && { query }), limit: 5 }, 12);
+  // The service itself binds the environment and bottleneck. Concatenating
+  // unrelated ids into a single substring query would discard valid hits.
+  const query = loop.task.skills?.length === 1 ? loop.task.skills[0].replace(/^recipe:/, "") : undefined;
+  const data = await readOptional(loop, "recipe_match", { ...(query && { query }), limit: 20 }, 15);
   const items = Array.isArray(data?.items) ? data.items : [];
-  p.skillIndex = items.slice(0, 5).flatMap(item => {
+  p.skillIndex = items.slice(0, 20).flatMap(item => {
     if (!validId(item?.skill_id) || !validId(item.version) || item.applicable === false
       || !safeText(item.description, loop.key) || !safeText(item.reason, loop.key)
-      || !item.reason.trim()) return [];
+      || !item.reason.trim() || ["candidate", "pending", "rejected", "unverified"].includes(item.status)) return [];
     return [{ skill_id: item.skill_id, version: item.version,
       description: item.description.slice(0, 180), reason: item.reason.slice(0, 120) }];
-  });
+  }).sort((a, b) => Number(loop.task.skills?.includes(b.skill_id) ?? false)
+    - Number(loop.task.skills?.includes(a.skill_id) ?? false)).slice(0, 5);
   p.loaded = p.loaded.filter(old => p.skillIndex.some(item => same(old, item)));
   if (round) round.matched = p.skillIndex.map(({ skill_id, version }) => ({ skill_id, version }));
   loop.save();
@@ -49,12 +57,31 @@ function same(a, b) {
   return a.skill_id === b.skill_id && a.version === b.version;
 }
 
+// An optional, service-approved before/after pair is a proposal, never a
+// runnable patch. Only expose it when both fingerprints match this build.
+function suggestion(loop, item, edit) {
+  const policy = loop.task.experience;
+  if (policy?.allow_code !== true || !historyEnabled(loop) || !edit) return;
+  const { revision_id, build_id } = loop.state.current;
+  const target = digest({ build_id, revision_id, workload_sha256: policy.workload_sha256 });
+  const { after, before, candidate_id } = edit;
+  const fragment = s => safeText(s, loop.key) && /^[\x20-\x7e]{1,1024}$/.test(s);
+  if (edit.adoption_allowed !== false || edit.retest_required !== true
+    || edit.version !== item.version || ![item.skill_id, item.skill_id.replace(/^recipe:/, "")].includes(edit.skill_id)
+    || ![edit.source_ref, candidate_id].every(v => typeof v === "string" && /^[0-9a-f]{64}$/.test(v))
+    || edit.profile_sha256 !== policy.profile_sha256 || edit.target_sha256 !== target
+    || !fragment(after) || !fragment(before) || after === before || edit.edit_sha256 !== digest({ after, before })) {
+    return;
+  }
+  return { before, after, candidate_id, retest_required: true };
+}
+
 export async function readSkill(loop, skill_id) {
   const p = loop.state.privateState;
   if (!loop.matched) await recall(loop, loop.round);
   const item = p.skillIndex.find(item => item.skill_id === skill_id);
   if (!item) return { unavailable: true };
-  const data = await readOptional(loop, "skills_read", { skill_id }, 11);
+  const data = await readOptional(loop, "skills_read", { skill_id }, 14);
   if (!data || data.applicable === false || (data.skill_id && data.skill_id !== skill_id)
     || (data.version && data.version !== item.version) || !safeText(data.content, loop.key)
     || !data.content.trim()) {
@@ -65,9 +92,13 @@ export async function readSkill(loop, skill_id) {
     return { unavailable: true };
   }
   const result = resultFor(loop.task, { content: data.content });
-  if (!p.loaded.some(old => same(old, item))) {
-    p.loaded.push({ skill_id, version: item.version, ref: result.ref });
+  const previous = p.loaded.find(old => same(old, item));
+  const candidate = suggestion(loop, item, data.candidate);
+  if (data.candidate && !candidate) {
+    p.loaded = p.loaded.filter(old => !same(old, item));
+    return { unavailable: true };
   }
+  if (!previous) p.loaded.push({ skill_id, version: item.version, ref: result.ref, candidate });
   return result;
 }
 
@@ -88,12 +119,49 @@ export async function prepareSkills(loop) {
     || p.loaded.some(entry => entry.skill_id === pair.args.skill_id));
 }
 
-export function adoption(loop, reuse) {
-  if (!reuse) return;
+export function adoption(loop, reuse, patch) {
   const p = loop.state.privateState;
-  requireThat(p.loaded.some(item => same(item, reuse)) && p.skillIndex.some(item => same(item, reuse))
+  const edits = p.loaded.filter(entry => entry.candidate);
+  const used = edits.filter(({ candidate }) => patch.split("\n").some(line =>
+    line.startsWith("+") && line.slice(1).includes(candidate.after)));
+  requireThat(!used.length || (used.length === 1 && reuse && same(used[0], reuse)), "unmatched_skill");
+  if (!reuse) return;
+  const loaded = p.loaded.find(item => same(item, reuse));
+  requireThat(historyEnabled(loop) && loaded && p.skillIndex.some(item => same(item, reuse))
     && safeText(reuse.fit, loop.key) && reuse.fit.trim().length >= 5, "unmatched_skill");
-  return { skill_id: reuse.skill_id, version: reuse.version, fit_digest: digest(reuse.fit) };
+  const result = { skill_id: reuse.skill_id, version: reuse.version, fit_digest: digest(reuse.fit) };
+  if (loaded.candidate) {
+    const { before, candidate_id } = loaded.candidate;
+    requireThat(used.length === 1 && patch.split("\n").some(line => line.startsWith("-") && line.slice(1).includes(before))
+      && p.pairs.some(pair => pair.name === "source_read" && pair.output.content?.includes(before)
+        && patch.includes("--- a/" + pair.args.path + "\n")), "unmatched_source");
+    result.candidate_id = candidate_id;
+    result.adoption = "pending_retest";
+  }
+  return result;
+}
+
+export async function revalidate(loop) {
+  const p = loop.state.privateState;
+  const used = p.requiredGrants ?? p.loaded;
+  if (!used.length) return !loop.round.change.reuse;
+  if (!historyEnabled(loop)) return false;
+  // A resume creates a new stdio service. Renew the scoped grant and compare
+  // the authorized content with the exact version used for this proposal.
+  if (loop.matched && !used.some(item => item.candidate)) return true;
+  if (used.some(item => item.candidate)
+    && (!loop.tools.registry.has("recipe_feedback") || loop.disabled?.has("recipe_feedback"))) return false;
+  p.loaded = [];
+  loop.matched = false;
+  await recall(loop, loop.round);
+  for (const old of used) {
+    const result = await readSkill(loop, old.skill_id);
+    const fresh = p.loaded.find(item => same(item, old));
+    if (!fresh || result.ref !== old.ref || digest(fresh.candidate ?? null) !== digest(old.candidate ?? null)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function lesson(round) {
@@ -113,9 +181,10 @@ export async function reflect(loop) {
   const feedback = s.phase === "feedback";
   const name = feedback ? "recipe_feedback" : "recipe_register";
   const reuse = r.change.reuse;
-  const evidence_ids = [...new Set([r.profile.evidence_id, r.candidate.check?.evidence_id,
-    r.candidate.bench?.evidence_id, r.restored?.check?.evidence_id].filter(Boolean))];
-  const next = feedback || !reuse ? "round" : "feedback";
+  const evidence_ids = [r.candidate.bench?.evidence_id, r.candidate.check?.evidence_id
+    ?? r.candidate.quick?.evidence_id].filter(Boolean);
+  if (!evidence_ids.length) evidence_ids.push(r.profile.evidence_id);
+  const next = feedback || !reuse || r.feedback ? "round" : "feedback";
   const field = feedback ? "feedback" : "lesson";
   const finish = outcome => {
     r[field] = { outcome, evidence_ids };

@@ -34,12 +34,15 @@ function fields(properties, required = Object.keys(properties)) {
   return { type: "object", properties, required, additionalProperties: false };
 }
 const token = { type: "string", pattern: identifier.source };
+const sha = { type: "string", pattern: "^[0-9a-f]{64}$" };
 const validate = new Ajv().compile(fields({
   task_id: token, run_id: token, attempt_id: token, workload_id: token,
   goal: { type: "string", minLength: 1, maxLength: 500 },
   instructions: { type: "array", items: short, maxItems: 6 },
   plan: planSchema,
   skills: { type: "array", items: token, uniqueItems: true, maxItems: 4 },
+  experience: fields({ purpose: { enum: ["development", "blind"] }, allow_code: { type: "boolean" },
+    profile_sha256: sha, workload_sha256: sha }, ["purpose"]),
   context_bytes: { type: "integer", minimum: 7000, maximum: 120000 },
   tool_output_bytes: { type: "integer", minimum: 512, maximum: 24000 },
   allocation: fields({ cards: int(1024), card_seconds: int(604800000) }),
@@ -61,6 +64,10 @@ export function validateChange(input, key) {
 }
 
 export function validateTask(task, key) {
+  const policy = task?.experience;
+  if (policy?.allow_code === true) {
+    requireThat(policy.purpose === "development" && policy.profile_sha256 && policy.workload_sha256, "invalid_task");
+  }
   requireThat(validate(task) && isAbsolute(task.mcp.command)
     && safeText(task.goal, key) && task.goal.trim()
     && [...task.instructions ?? [], ...task.plan ?? [], ...task.skills ?? []]

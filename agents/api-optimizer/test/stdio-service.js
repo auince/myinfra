@@ -59,16 +59,19 @@ function simulate(name, args) {
   }
   switch (name) {
     case "recipe_match":
-      matched = existsSync(config.store) && !config.denied && config.allowFixture;
+      matched = existsSync(config.store) && !JSON.parse(readFileSync(configFile)).denied && config.allowFixture;
       return { items: matched ? [{ skill_id: "eliminate-temp", version: "v1",
-        description: "Investigate repeated work", reason: "same hotspot" }] : [] };
+        description: "Investigate repeated work", reason: "same hotspot", applicable: config.applicable }] : [] };
     case "skills_read":
       if (!matched || args.skill_id !== "eliminate-temp") throw new Error("not matched");
-      return { content: readFileSync(config.store, "utf8"), version: config.stale ? "v2" : "v1" };
+      return { content: readFileSync(config.store, "utf8"), version: config.stale ? "v2" : "v1",
+        candidate: config.offer };
     case "recipe_register":
       if (!existsSync(config.store)) writeFileSync(config.store, args.lesson);
       return { candidate_id: "draft" };
-    case "recipe_feedback": return { recorded: true };
+    case "recipe_feedback": return { submitted: true, candidate_id: config.offer?.candidate_id,
+      adoption_allowed: config.retest === true && state.normal === args.evidence_ids[1]
+        && state.latest === args.evidence_ids[0] };
     case "task_status":
       return { ...identity, ...config.identity, revision_id, capabilities: config.capabilities,
         progress: { requests: Object.keys(state.receipts).length, unresolved: config.unresolved ?? 0 } };

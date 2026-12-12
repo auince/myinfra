@@ -14,6 +14,11 @@ export function revise(loop) {
     if (input.goal) {
       p.goal = input.goal;
       s.goal_digest = digest(input.goal);
+      // Experience grants were bound to the previous trusted goal.
+      p.noHistory = true;
+      p.skillIndex = [];
+      p.loaded = [];
+      p.pairs = p.pairs.filter(pair => pair.name !== "skills_read");
     }
     if (input.plan) p.userPlan = input.plan;
     if (input.note) p.notes.push(input.note);
@@ -39,6 +44,7 @@ export function resetWindow(s) {
   p.compacted = [];
   p.pairs = [];
   p.loaded = [];
+  delete p.requiredGrants;
   delete p.inflight;
 }
 

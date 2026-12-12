@@ -1,9 +1,9 @@
 import { digest, checkChange, checkPatch, Fault, id, metrics, relative, requireThat, sourceFile,
   safeText, snapshot } from "./policy.js";
-import { observation } from "./mcp.js";
+import { modelTools, observation } from "./mcp.js";
 import { search } from "./pi.js";
 import { project, resetWindow, resultFor, revise } from "./context.js";
-import { adoption, prepareSkills, readSkill, reflect } from "./skills.js";
+import { adoption, historyEnabled, prepareSkills, readSkill, reflect, revalidate } from "./skills.js";
 import { Runtime } from "./runtime.js";
 
 function checkPassed(data) {
@@ -86,8 +86,9 @@ export class Optimizer extends Runtime {
       requireThat(!blocked.some(text => args.patch.includes(text)), "unsafe_patch");
       this.round.change = { repo_id: args.repo_id, patch_digest: digest(args.patch),
         hypothesis_digest: digest(args.hypothesis), method: args.method ?? "other",
-        reuse: adoption(this, args.reuse) ?? null };
+        reuse: adoption(this, args.reuse, args.patch) ?? null };
       p.proposal = { repo_id: args.repo_id, patch: args.patch };
+      p.requiredGrants = structuredClone(p.loaded);
       s.phase = "apply";
       this.save();
       return { terminate: true, output: { proposed: true } };
@@ -129,7 +130,7 @@ export class Optimizer extends Runtime {
     if (pending) await this.act(pending.name, pending.args, pending.callId, true);
     const session = this.session ?? search;
     await session({
-      target: this.target, key: this.key, definitions: this.tools.definitions,
+      target: this.target, key: this.key, definitions: modelTools(this.tools.registry, historyEnabled(this)),
       prompt: { goal: this.task.goal },
       request: (body, signal) => {
         revise(this);
@@ -146,7 +147,8 @@ export class Optimizer extends Runtime {
     if (!rollback && !this.recovered) {
       // Two full evaluations (candidate + possible restore), two source
       // operations and one independent comparison.
-      requireThat(s.budget.tool_calls - s.used.tool_calls >= (this.checkModes ? 13 : 11), "tool_calls_limit");
+      const reserve = (this.checkModes ? 13 : 11) + (this.round.change.reuse?.candidate_id ? 1 : 0);
+      requireThat(s.budget.tool_calls - s.used.tool_calls >= reserve, "tool_calls_limit");
     }
     const data = rollback
       ? await this.write("source_rollback", { expected_revision_id, target_revision_id: target.revision_id })
@@ -170,6 +172,7 @@ export class Optimizer extends Runtime {
     const s = this.state;
     this.round.decision = "revert";
     this.round.reason = code;
+    if (this.round.change.reuse?.candidate_id) this.round.change.reuse.adoption = "not_adopted";
     if (stop) this.round.stop_after_restore = stop;
     s.phase = "rollback";
     delete s.round_deadline;
@@ -238,11 +241,29 @@ export class Optimizer extends Runtime {
           s.best = structuredClone(v);
           s.phase = "round";
         } else {
-          s.phase = "compare";
+          s.phase = this.round.change.reuse?.candidate_id ? "candidate_feedback" : "compare";
         }
       }
     }
     if (kind === "candidate") this.round.candidate = structuredClone(v);
+  }
+
+  async confirmRetest() {
+    const { current } = this.state;
+    const reuse = this.round.change.reuse;
+    requireThat(historyEnabled(this) && this.tools.registry.has("recipe_feedback")
+      && !this.disabled?.has("recipe_feedback"), "unavailable");
+    requireThat(current.check.passed && current.check.timing_id === current.bench.evidence_id
+      && current.check.mode === "normal", "unverified_timing");
+    const evidence_ids = [current.bench.evidence_id, current.check.evidence_id];
+    this.round.feedback = { outcome: "pending", evidence_ids };
+    const receipt = await this.write("recipe_feedback", {
+      skill_id: reuse.skill_id, version: reuse.version, evidence_ids,
+    });
+    requireThat(receipt.candidate_id === reuse.candidate_id && receipt.adoption_allowed === true
+      && receipt.submitted === true, "unverified_retest");
+    this.round.feedback.outcome = "confirmed_retest";
+    this.state.phase = "compare";
   }
 
   async compare() {
@@ -271,6 +292,7 @@ export class Optimizer extends Runtime {
         if (!better) return this.reject("no_benefit");
       }
       this.round.decision = "keep";
+      if (this.round.change.reuse?.candidate_id) this.round.change.reuse.adoption = "retested_candidate";
       this.round.reason = "candidate_retained";
       s.best = structuredClone(s.current);
       s.no_gain = 0;
@@ -287,9 +309,20 @@ export class Optimizer extends Runtime {
     if (!s.pending && ["round", "search", "apply"].includes(s.phase)) revise(this);
     if (s.phase === "round") return this.startRound();
     if (s.phase === "search") return this.search();
+    if (s.phase === "apply" && !s.pending && !(await revalidate(this))) {
+      // A revoked or changed grant cancels only the unsubmitted proposal.
+      resetWindow(s);
+      s.privateState.noHistory = true;
+      delete s.privateState.proposal;
+      delete this.round.change;
+      s.phase = "search";
+      this.save();
+      return;
+    }
     try {
       if (s.phase === "apply" || s.phase === "rollback") await this.changeSource(s.phase === "rollback");
       else if (s.phase === "compare") await this.compare();
+      else if (s.phase === "candidate_feedback") await this.confirmRetest();
       else if (s.phase === "profile") await this.evaluate("current", "profile");
       else {
         const [kind, stage] = s.phase.split("_");
