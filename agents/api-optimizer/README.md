@@ -1,0 +1,72 @@
+# API 源码优化 Agent
+
+负责 [#20](https://github.com/auince/myinfra/issues/20) 的 API 入口。原生 Codex 直接接同一台 myInfra MCP 服务。两端的权限、Git 版本管理、实际进程证明和裁判都由服务端控制。
+
+## 离线复跑
+
+使用 Node 24、npm、OpenSSL。在本目录安装私有依赖。测试只用合成凭证、回环地址和临时目录。
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+npm test
+node --test test/cli.test.js
+node --test test/skills.test.js
+```
+
+`test/fixture.js` 定义脚本响应和小型演练数据。CLI 测试实际启动本地 HTTPS Responses 端点、Pi 会话和独立 stdio MCP 子进程。首轮撤回重验，次轮保留。另一次限窗后强退进程并恢复。协议替身只返回模拟版本、构建、剖析、计时、检查和经验回执。没有执行框架、GPU 或外部验收。
+
+## 接入
+
+可信控制器准备下列任务 JSON。指令按仓库根、子模块、具体任务排列。只传已授权的短文本。省略 `instructions`、`plan`、`skills`、`context_bytes` 和 `tool_output_bytes` 时使用默认值。服务启动参数只来自可信部署配置，使用绝对路径，服务预先绑定同一任务、运行和尝试。
+
+```json
+{
+  "task_id": "t20", "run_id": "run1", "attempt_id": "try1", "workload_id": "pilot-infer",
+  "goal": "保持确定性输出，降低解码延迟",
+  "instructions": ["保持精度和数据顺序", "优先复用已有快速路径"],
+  "plan": ["按热点查找代码", "设计最小改动并验证"],
+  "skills": ["allocation-reuse"],
+  "context_bytes": 96000, "tool_output_bytes": 12000,
+  "budget": {
+    "rounds": 4, "no_gain": 2, "model_calls": 28, "tool_calls": 100,
+    "tokens": 300000, "wall_ms": 3600000, "timeout_ms": 300000, "output_tokens": 4096
+  },
+  "mcp": { "command": "/trusted/bin/myinfra-mcp", "args": ["--config", "/trusted/attempt.json"] }
+}
+```
+
+沿用 #2 的显式路由。仅指定 `--model` 时只取 `OPENAI_API_KEY`，走 OpenAI Responses。使用 `--api-config FILE` 或 `--api-config -` 时只取 `MYINFRA_API_KEY`。模型可用 `--model` 覆盖。禁止重定向、凭证明文、隐式账户回退和 SDK 自动重试。
+
+```toml
+model_provider = "custom"
+model = "approved-model"
+service_tier = "fast"
+[model_providers.custom]
+wire_api = "responses"
+base_url = "https://example.invalid/v1"
+```
+
+同一次尝试始终使用同一本地独占状态目录、任务文件和路由。命令中的文件名供部署替换。查询和停止无需提供凭证。
+
+```sh
+node cli.js run --state .state --task task.local.json --api-config provider.local.toml --events
+node cli.js status --state .state
+node cli.js steer --state .state --change change.local.json
+node cli.js stop --state .state
+node cli.js resume --state .state --task task.local.json --api-config provider.local.toml
+```
+
+- `steer` 接收 JSON，例如 `{"goal":"优先降低延迟","plan":["保留精度","调查访存"],"note":"不要改采样顺序"}`。新指令在下次模型请求或提交前生效，旧提案失效。已经发出的写操作先对账或校验。需要改变负载、权限或预算时另开尝试。
+- `--events` 将阶段事件写入标准错误。标准输出、`status`、`FINAL.json` 和 `WORK_LOG.md` 只给出筛选后的记录。程序接口见 `src/index.js`，可注入 `emit`、`signal`、`session`、`send` 和 `tools`。进程退出码 0 仅表示可以读取结果，须检查状态与原因。
+- 控制器在状态目录的 `api-optimizer` 子目录加 SQLite 写锁并原子更新检查点。并发启动返回 `busy`，重复 `run` 只重读。显式 `resume` 支持取消、进程中断和退避后的可重试失败。未知模型提交停在 `reconciliation_required`。未知写操作只在任务状态中找到同请求号、同工具的成功回执，且现场快照吻合时继续。可选映射为 `progress.receipts[request_id] = {request_id, tool, result}`，缺失时停止。不保证外部请求恰好一次。
+- 私有检查点和纠正队列可能含受限源码片段、相对文件名、待提交补丁、选择的经验正文和纠正文本。严禁发布。无需持久化完整提示或原始会话。控制端过滤常见敏感内容，服务端仍须限定可读源码、阻断训练数据和秘密，并隔离构建及真实执行。
+- 每轮最多 30 分钟。可选顶层 `allocation` 形如 `{"cards":2,"card_seconds":3600}`，按整段占用折算为更短的墙钟上限。令牌按输入字节与输出上限预留，收到用量后校正。外部作业的实际卡时、终止与计费依赖站点。取消、超时或失联可能留下待核实版本，检查 `current`、`best`、`pending` 和每轮起点后再处置。
+
+## 候选与验收
+
+1. `task_status` 校验身份，`source_status` 固定跨仓库快照。原始版本先构建、核验、检查和计时。此后每轮剖析当前最佳或它的已验证恢复版本，始终用原始计时证据作比较基准。
+2. 模型按剖析和源码选择下一步。一个假设对应一份已读文件的 Git diff。控制器补入预期版本和请求号，再通过 `source_apply` 修改。版本必须更新且只有目标仓库发生变化。
+3. 每次修改重新 `env_build`、`env_verify`、`check_run`、`bench_run`、`compare_runs`。检查必须有证据号和明确通过信号，例如 `summary.passed=true`。指标摘要支持 `latency_ms`、`throughput`、`speedup` 等，剖析可带 `summary.hotspots=[{name,percent}]`。后续保留还需可比较的最佳成绩。拒绝或结论待定时回到本轮起点，核对树、重建并重验。失败和无收益均入记录。
+4. `keep` 只保留候选。共用 v1 未提供外部终审和真实流程验收回执，所以 `accepted=false`，`final_review` 与 `real_path` 均为 `pending`。不得据此发布实测增益。
+
+更多接入约束、经验工具和实现依据见[能力对照](CAPABILITIES.md)。
