@@ -1,0 +1,75 @@
+# 框架源码版本
+
+`agent_framework.source_revisions` 在每次尝试的私有目录保存 Git 对象、只读源码副本和跨仓库版本清单。API 优化 Agent 和原生 Codex 通过同一个工具服务使用它。工具发现、调用方审计、构建证明和性能裁决由上层负责。
+
+## 本地复跑
+
+在项目根目录用 Python 3.11 和系统 Git 运行。需要支持 `flock`、原子重命名和文件权限的本地文件系统。模块只依赖标准库。
+
+```sh
+python3.11 -m unittest discover -s tests -p 'test_source_revisions*.py' -v
+python3.11 -m unittest discover -s tests -v
+python3.11 -c 'from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))'
+```
+
+`tests/test_source_revisions.py` 自动创建临时 Git 仓库。两个示例包各含一个输出数字的 Python 文件。下表是 `test_multirepo_history_checkout_and_new_process_reads` 在独立 Python 进程中检查的值。
+
+| 步骤 | 操作 | 示例 vllm | 示例 torch |
+| --- | --- | ---: | ---: |
+| 0 | 记录两个指定提交 | 0 | 0 |
+| 1 | 修改 vllm | 1 | 0 |
+| 2 | 修改 torch | 1 | 2 |
+| 3 | 恢复步骤 1 | 1 | 0 |
+| 4 | 恢复步骤 0 | 0 | 0 |
+| 5 | 恢复步骤 2 | 1 | 2 |
+
+测试逐步核对父提交、树、保留引用、旧目录和原仓库指纹。另有并发读写、子模块、越界、钩子、脏目录、部分写入、提交后进程退出和跨仓库发布中断用例。示例没有安装或编译真实框架，没有运行模型、GPU 负载或正式裁判。
+
+## 服务接入
+
+只允许可信服务构造上下文。传入尝试独占的绝对路径和本地非裸 Git 仓库根目录。每个仓库都需要完整小写提交 ID，支持 SHA-1 和 SHA-256。可配置 `source_roots` 收窄到指定源码目录，建议生产站点明确列出允许目录。
+
+```python
+from agent_framework.source_revisions import create_backend
+
+def bind(task_id, run_id, attempt_id, state_dir, local_repo, pinned_commit):
+    context = {
+        "task_id": task_id, "run_id": run_id, "attempt_id": attempt_id,
+        "state_dir": state_dir,
+        "repos": {"torch": {"path": local_repo, "commit": pinned_commit,
+                            "source_roots": ["torch", "aten", "c10"]}},
+    }
+    source = create_backend(context)
+    return source.call, {**context, "resolve_revision": source.resolve_revision}
+```
+
+首次调用在锁内初始化，随后可在原仓库离线时重开同一配置。任务、轮次、尝试、基点或源码范围有变化时应另开状态目录。原仓库可有脏文件、已暂存修改或移动中的分支。模块只读取固定提交对象，建立私有浅仓库。仓库内 Git 链接按记录的提交递归导入已初始化的本地子模块。缺失对象、未初始化的子模块、越界或悬空的符号链接会阻断导入。不会拉取远程内容、执行钩子、调用过滤器或展开 Git LFS 指针。
+
+`call(tool_name: str, arguments: dict) -> dict` 返回 `{"ok": true, "data": {...}}` 或 `{"ok": false, "error": {"code": "...", "message": "...", "retryable": false}}`。配置无效时工厂抛出脱敏的 `SourceError`。上层应将未配置的能力报告为 `unavailable`。
+
+| 操作 | 参数与返回 |
+| --- | --- |
+| `source_status` | 无参数。返回当前 `revision_id`、`repos`、操作、请求、父版本及回退目标。每个仓库含 `repo_id`、`commit`、`tree`、`submodules`。 |
+| `source_list` | `repo_id, revision_id, path?`。从固定树列出允许的 `entries`，每项含 `name, path, type`。省略目录表示根目录，最多 2048 项。 |
+| `source_read` | `repo_id, revision_id, path, start_line?, max_lines?`。从第 1 行开始，默认 200 行，最多 1000 行和 64 KiB。返回 `content`、起止行、总行数和 `next_line`。 |
+| `source_apply` | `request_id, repo_id, expected_revision_id, patch`。接受带 `a/`、`b/` 前缀的 Git unified diff，新增和删除可用 `/dev/null`。一次操作在指定仓库产生一个提交。 |
+| `source_rollback` | `request_id, expected_revision_id, target_revision_id`。目标必须是本次尝试的历史快照。所有仓库都基于当前提交新增一个恢复提交，指向目标树，保留之前的提交。 |
+
+两个写操作都返回发布后的版本信息。同一尝试中请求号在两个写操作间共享，限 1 至 128 个 ASCII 字符，须以字母或数字开头，可含 `_.:-`。同号同意图返回首次成功的快照，即使当前版本已推进。冲突返回 `request_conflict`。旧版本竞争失败返回 `revision_conflict`。需要新意图时先读取当前版本并使用新请求号。
+
+读写只允许 `policy.py` 中列出的 UTF-8 源码类型和安全相对路径。默认在仓库内按扩展名和保护规则筛选。隐藏文件、Git 元数据、裁判、基准、测试、数据、符号链接和子模块内容不向 Agent 开放。每个文件最多 2 MiB，补丁最多 256 KiB 和 32 个文件。先用私有临时索引应用补丁，再比较实际树变化与声明的路径。模式变化、二进制内容、改名和复制指令会被拒绝。可信仓库和目录范围必须由站点审核，文件名规则无法识别任意嵌在源码中的敏感内容。
+
+## 构建与恢复
+
+仅向可信构建端注入 `resolve_revision(revision_id: str) -> dict`。它逐文件核对内容、模式和目录清单，返回该版本的状态，并在每个仓库项附加绝对路径 `path`。异常时抛出 `SourceError`，构建端应停止使用该版本。禁止将此方法注册为客户端工具或向客户端返回路径。
+
+每个新提交有独立的只读目录，保留可执行位，无 `.git`、共享硬链接和移动 HEAD。历史版本一直可解析。构建层应将已验证目录只读挂载到隔离层或复制到独立构建目录，所有缓存、安装和编译输出写到其他位置。文件权限无法阻止同一系统用户主动改权限，源码服务的私有状态须与不可信进程隔离。重复解析会发现篡改，已运行的进程仍须由运行层重新加载和验证。
+
+`state_dir/revisions/store/manifest.json` 保存绑定摘要、尝试身份、请求摘要和版本历史。每个版本的 SHA-256 覆盖尝试绑定、随机命名空间、父版本、操作和所有仓库的固定标识。清单校验用于发现损坏，写权限由可信服务独占。保留的 Git 提交可在私有 `git/<repo_id>` 仓库的 `refs/myinfra/<commit>` 下检查。完整检出按新提交占用磁盘空间，容量和保留期由站点管理。
+
+1. 在尝试锁内登记请求摘要和提交时间，核对预期版本以及所有当前目录。新文件先写到私有 `stage`，生成提交后按 Git 树复核。
+2. 在 `pending` 写入前中断，公开版本保持原值。下一次调用清理未发布目录。以同一请求和补丁重试可重建相同提交。新版本已经推进时需重新确认意图。
+3. 在 `pending` 写入后中断，下一次调用先继续未完成的目录移动和 Git 引用登记，再通过原子替换清单一次发布整组版本。恢复无法完成时阻断访问。排除存储故障后以同一配置和请求重试，避免重复提交。
+4. 若遇到 `dirty_workspace` 或清单损坏，应停止该尝试并从可信备份恢复受影响的状态。不要清除历史、手工推进版本或将临时目录交给构建层。测试覆盖进程中断和注入的 I/O 失败，未验证掉电后的磁盘持久性。
+
+构建、数值或性能失败后，控制端保留失败记录并显式调用 `source_rollback`。源码服务不替裁判选择目标，也不会删除失败候选。
