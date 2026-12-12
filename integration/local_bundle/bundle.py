@@ -68,6 +68,7 @@ VARIANTS = {
     "grant-select": ("host", "wiring", "selection"),
     "profile-search": ("host", "wiring", "search"),
     "edit-rollback": ("host", "wiring", "search", "rollback"),
+    "edit-rollback-confirmed": ("host", "wiring", "search", "rollback", "confirmed"),
 }
 # Exact files required only by the independently approved comparison commits.
 EXTRA_FILES = {
@@ -86,6 +87,10 @@ EXTRA_FILES = {
                             "agent_framework/optimizer_tools/receipts.py"),
     },
     "rollback": {"agent_tools": ("agent_framework/integration/agent_tools/README.md", ROLLBACK_TEST)},
+    "confirmed": {
+        "api_agent": ("agents/api-optimizer/src/loop.js", "agents/api-optimizer/src/runtime.js"),
+        "agent_tools": ("agent_framework/integration/agent_tools/__init__.py", ROLLBACK_TEST),
+    },
 }
 SEARCH_SOURCES = {
     "registry": "base", "inference": "vllm", "training": "grpo", "timing": "bench",
@@ -151,8 +156,8 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
         raise BundleError("versions.json does not match the approved module scopes")
     if variant not in VARIANTS:
         raise BundleError("unknown comparison")
-    if require_rollback_test and variant != "edit-rollback":
-        raise BundleError("--require-rollback-test requires --variant edit-rollback")
+    if require_rollback_test and "rollback" not in VARIANTS[variant]:
+        raise BundleError("--require-rollback-test requires --variant edit-rollback or edit-rollback-confirmed")
     comparisons = versions.pop("comparisons")
     for group in VARIANTS[variant]:
         if group not in comparisons or group not in EXTRA_FILES:
@@ -169,6 +174,16 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
                 if require_rollback_test:
                     raise BundleError(f"edit-rollback unavailable: missing required test {ROLLBACK_TEST}")
                 versions["pending_tests"] = [ROLLBACK_TEST]
+        if group == "confirmed":
+            # A host-reader update alone cannot supply the new pin and receipt assertions.
+            for name, sha in pins.items():
+                previous = modules[name]
+                require_commit(repo, name, previous)
+                require_commit(repo, name, sha, previous)
+                changed = git(repo, "diff-tree", "--no-renames", "--name-only", "-r", "-z", previous, sha)
+                missing = set(EXTRA_FILES[group][name]) - set(changed.decode().split("\0"))
+                if missing:
+                    raise BundleError(f"{variant} requires updated {name} files: {sorted(missing)}")
         modules.update(pins)
     versions["variant"] = variant
     if "search" in VARIANTS[variant]:
@@ -447,7 +462,7 @@ def main():
                         help="select one locked composition (default: primary)")
     parser.add_argument("--check", action="store_true", help="run Python tests, A0 and skills audit")
     parser.add_argument("--require-rollback-test", action="store_true",
-                        help="reject a compatibility-only edit-rollback export")
+                        help="require the dedicated test in either rollback variant")
     for name in ADAPTERS:
         parser.add_argument("--" + name.replace("_", "-"), metavar="SHA",
                             help="assert that the pinned adapter has this exact SHA")

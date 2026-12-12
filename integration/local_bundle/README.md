@@ -87,12 +87,13 @@ python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --varian
 | `grant-select` | 在 grant-count 基础上应用 `comparisons.selection` 的 #37 选读增量，结果单列 | 206 |
 | `profile-search` | 在 grant-count 基础上仅用 `comparisons.search` 替换 #34 和 #42，保留计数版 #37 和 #31 方法选读版 | 207 |
 | `edit-rollback` | 在 profile-search 基础上仅用 `comparisons.rollback` 替换 #42，包含错误候选与丢回执回退专测 | 208 |
+| `edit-rollback-confirmed` | 仅在 edit-rollback 上应用 `comparisons.confirmed` 锁定的 #31 和 #42，核对有效否定回执和轮数上限 | 208 |
 | `host` | 使用 `comparisons.host` 的 #31 方法选读和 #34 宿主授权版本，经验仍为主版本 | 205 |
 | `host-selection` | 在 host 基础上应用 `comparisons.selection` 的 #37 选读增量，单列且不计入主结果 | 206 |
 
 `host` 和 `host-selection` 保留旧接线负例。预检应报告 API 和共用工具来源不符，后者另有经验来源不符。主组合不用对照版本的 Git 对象。不得跳过来源校验、替换期望摘要或将单独的宿主测试当成接线通过。
 
-`--check` 只为两个 grant 组合、profile-search 和 edit-rollback 的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
+`--check` 只为两个 grant 组合、profile-search 和两个回退组合的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
 
 ```sh
 MYINFRA_AGENT_TOOLS_PROFILE=profile-search python3.11 -B -m agent_framework.integration.agent_tools
@@ -115,6 +116,17 @@ MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback "$PY" -B -m tests.test_integration_age
 ```
 
 核对 `runs` 中的脚本应答与工具调用、`history` 中的提交和父链、`jobs` 中的构建与进程输出、`stale` 中的旧证据拒绝。脚本仅请求读卡、读源码和修改。按实际调用核对控制器是否发起一次回退。预期输出固定为 [2,3]，候选输出 [5,3]。恢复必须形成新提交并重建、重验，重启查账不应重复写入。分开记录请求结果 `invalid_receipt`、轮次拒绝 `incorrect` 和会话预算停点 `no_gain`。未比较性能。脚本应答、合成内核轨迹和微型 CPU 进程均不能签发正式结论。
+
+### edit-rollback-confirmed 的两例复验
+
+此组要求 API 的循环和请求结算代码、接线的指纹与回退断言同时更新。原 `edit-rollback` 的锁、证据和停止原因保留。两组使用独立目录，不复用账本。在项目根严格导出，然后在装有离线依赖的副本根执行第二条命令。也可设 `VARIANT=edit-rollback-confirmed` 直接运行下方客户端脚本，自动完成这两步。
+
+```sh
+python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant edit-rollback-confirmed --require-rollback-test
+MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback-confirmed "$PY" -B -m tests.test_integration_agent_tools_rollback
+```
+
+核对正常与两次写回执丢失后的恢复。两例中请求按候选子进程的证据号结算为 `confirmed`，快检记录 `mode=quick`、`passed=false`、`timing_id=null`。错误候选不计时、不比较，控制器以 `revert / incorrect` 回退。恢复原树后新提交重建、复验，`no_gain=0`，会话停在 `rounds_limit`。重复恢复时工具和脚本模型都不能新增调用。该演练只使用回环应答、合成轨迹及本地微型 CPU 包。
 
 ## 验证与缺口
 
@@ -158,7 +170,7 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
 - Node 测试单独统计。使用 Node 24，在独立临时副本的 `agents/api-optimizer` 下，以空用户及全局配置、独占的公开缓存副本运行 `npm ci --offline --ignore-scripts --no-audit --no-fund --no-update-notifier`，再运行 `node --test test/*.test.js`。不得在组合根安装依赖。
 - 本地回环、CPU 合成数据和配置预览只核查对应模块。共用服务与经验候选的复测授权回执、两端实际调用顺序、真实框架与 GPU 效果、独立终审都需另行验证。
 
-## 带离线客户端依赖的完整复验
+## 带离线客户端依赖的复验
 
 `--check` 使用最小 PATH 和无安装产物的快照，客户端用例会跳过。要核对完整组合，请在项目根设置 `PY` 为装好 MCP 2.3.0 的独立 Python 3.11 绝对路径，`NODE` 和 `NPM_CLI` 分别指向核实过的 Node 24 可执行文件和 npm 11 的 npm-cli.js，`CACHE` 指向核过当前锁文件地址和完整性的公开 npm 离线缓存。所有安装均在独立副本中进行。
 
@@ -166,10 +178,14 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
 (
   set -eu
   variant=${VARIANT:-primary}
-  root=$("$PY" -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant "$variant")
   set --
   case "$variant" in
-    grant-count|grant-select|profile-search|edit-rollback) set -- "MYINFRA_AGENT_TOOLS_PROFILE=$variant" ;;
+    edit-rollback|edit-rollback-confirmed) set -- --require-rollback-test ;;
+  esac
+  root=$("$PY" -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant "$variant" "$@")
+  set --
+  case "$variant" in
+    grant-count|grant-select|profile-search|edit-rollback|edit-rollback-confirmed) set -- "MYINFRA_AGENT_TOOLS_PROFILE=$variant" ;;
   esac
   work=$(mktemp -d /tmp/myinfra-clients.XXXXXXXX)
   cp -R "$root" "$work/src"
@@ -183,6 +199,15 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
     "$NODE" "$NPM_CLI" ci --offline --cache="$work/cache" --ignore-scripts \
     --no-audit --no-fund --no-update-notifier --logs-max=0
   cd "$work/src"
+  if [ "$variant" = edit-rollback-confirmed ]; then
+    env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL='' \
+      PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 "$@" "$PY" -B \
+      -m tests.test_integration_agent_tools_rollback > "$work/rollback.json"
+    git diff --exit-code HEAD
+    echo "回退两例记录保存在 $work/rollback.json"
+    exit 0
+  fi
   if [ "$variant" = profile-search ] || [ "$variant" = edit-rollback ]; then
     env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
       GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL='' \

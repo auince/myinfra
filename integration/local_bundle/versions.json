@@ -34,6 +34,10 @@
     },
     "rollback": {
       "agent_tools": "38926cc996e579e3240b943cffa709a56894d132"
+    },
+    "confirmed": {
+      "api_agent": "accf9e4a057ecc1725f3ed81b52e9dccb37b0358",
+      "agent_tools": "f6effd72666ec4832b419eb5083155458ba72561"
     }
   },
   "pending": [],

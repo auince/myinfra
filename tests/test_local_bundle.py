@@ -190,6 +190,9 @@ class LocalBundleTest(unittest.TestCase):
                     parent = lock["comparisons"][source][name]
                 if group == "rollback":
                     parent = lock["comparisons"]["search"][name]
+                if group == "confirmed":
+                    source = "rollback" if name == "agent_tools" else "host"
+                    parent = lock["comparisons"][source][name]
                 lock["comparisons"][group][name] = self.commit(
                     parent, {file: group.encode() for file in paths})
         return lock
@@ -300,12 +303,41 @@ class LocalBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(bundle.BundleError, "requires --variant edit-rollback"):
             bundle.read_versions(self.repo, entry, {}, "profile-search", require_rollback_test=True)
 
+    def test_confirmed_requires_both_increments_and_preserves_rollback(self):
+        lock = self.comparison_fixture()
+        path = "integration/local_bundle/versions.json"
+        pins = lock["comparisons"]["confirmed"]
+        entry = self.commit(self.entry, {path: bundle.encode(lock)})
+        old = bundle.read_versions(self.repo, entry, {}, "edit-rollback", require_rollback_test=True)
+        variant = "edit-rollback-confirmed"
+        current = bundle.read_versions(self.repo, entry, {}, variant, require_rollback_test=True)
+        self.assertEqual(set(pins), {"api_agent", "agent_tools"})
+        self.assertEqual(current["modules"], {**old["modules"], **pins})
+        self.assertEqual(bundle.plan(self.repo, current)[1][bundle.ROLLBACK_TEST], "agent_tools")
+        with self.assertRaisesRegex(bundle.BundleError, "cannot replace a locked commit"):
+            bundle.read_versions(self.repo, entry, {"agent_tools": old["modules"]["agent_tools"]}, variant)
+        for name in pins:
+            previous = old["modules"][name]
+            with self.subTest(name=name), patch.dict(pins, {name: previous}):
+                mixed = self.commit(entry, {path: bundle.encode(lock)})
+                with self.assertRaisesRegex(bundle.BundleError, "requires updated " + name):
+                    bundle.read_versions(self.repo, mixed, {}, variant)
+        host_only = self.commit(old["modules"]["agent_tools"], {
+            "agent_framework/integration/agent_tools/local.py": b"host reader"})
+        pins["agent_tools"] = host_only
+        partial = self.commit(entry, {path: bundle.encode(lock)})
+        with self.assertRaisesRegex(bundle.BundleError, bundle.ROLLBACK_TEST):
+            bundle.read_versions(self.repo, partial, {}, variant)
+        self.assertEqual(bundle.read_versions(self.repo, partial, {}, "edit-rollback")["modules"],
+                         old["modules"])
+
     def test_profile_is_confined_to_the_requested_check(self):
         key = "MYINFRA_AGENT_TOOLS_PROFILE"
         with patch.dict(os.environ, {key: "untrusted"}):
             for name in bundle.VARIANTS:
                 env = bundle.check_environment(self.repo, name)
-                enabled = name in ("grant-count", "grant-select", "profile-search", "edit-rollback")
+                enabled = name in ("grant-count", "grant-select", "profile-search", "edit-rollback",
+                                   "edit-rollback-confirmed")
                 self.assertEqual(env.get(key), name if enabled else None)
                 self.assertEqual(os.environ[key], "untrusted")
                 self.assertNotIn(key, bundle.OFFLINE)
