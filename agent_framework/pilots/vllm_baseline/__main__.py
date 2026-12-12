@@ -16,11 +16,13 @@ async def run(args):
     plan, frozen = load(args.input), load(args.prepared)
     require(canonical_digest(prepare(plan)) == canonical_digest(frozen), "frozen workload")
     if plan["mode"] == "demo":
-        require(all(x is None for x in (args.target, args.attestation, args.model_dir)),
+        require(all(x is None for x in (args.target, args.attestation, args.model_dir,
+                                        args.task_id, args.source_proof)),
                 "service options in demo")
         service = Demo()
     else:
-        service = bind_service(frozen, args.target, args.attestation, args.model_dir)
+        service = bind_service(frozen, args.target, args.attestation, args.model_dir,
+                               task_id=args.task_id, source_proof=args.source_proof)
     cancel = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -49,6 +51,8 @@ def main():
             cmd.add_argument("--target", help="explicit http://127.0.0.1:PORT for service mode")
             cmd.add_argument("--attestation", type=Path)
             cmd.add_argument("--model-dir", type=Path)
+            cmd.add_argument("--task-id", help="site task owning the service")
+            cmd.add_argument("--source-proof", type=Path, help="in-process vLLM and PyTorch receipt")
     args = parser.parse_args()
     try:
         if args.action == "example":

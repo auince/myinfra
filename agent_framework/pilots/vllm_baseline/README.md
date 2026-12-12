@@ -21,7 +21,8 @@ python3.11 -B -S -W error -m unittest discover -s tests -p test_vllm_baseline.py
 
 根据 [SOP §3](../../../docs/01_TOP_TO_BOTTOM_OPTIMIZATION_PLAN.md) 与 [交接手册](../../../docs/03_AGENT_HANDOFF_PACK.md)，首轮先做低并发单卡 greedy 双录。每档并发、到达率、缓存条件或轨迹均单独准备。用 `example` 查看字段结构，站点必须独立提供真实输入，不能复用演示摘要。
 
-- `mode=service`。模型与分词器固定为 Qwen3-4B。服务构建对应 `sites/l40-frp.json` 的 vLLM 完整提交、0.32.0 和 torch 2.13.0+cu129。权重、主路径与 KV 均为 BF16，禁量化，TP/PP/DP 均为 1。站点从实载构建清单、环境清单及约束文件填入三个 SHA-256。设备仅限站点文件中授权的物理 GPU 0，`deployment.device` 须提供 `index`、`uuid`、`protected=false`、`pci_bus_id`、`numa_node`、`memory_mib`。先按 UUID 复核 PCI 与 NUMA。站点快照仅描述本次授权范围。
+- `mode=service`。模型与分词器固定为 Qwen3-4B。**vLLM 和 PyTorch 均须从本地源码构建安装**，对应 `sites/l40-frp.json` 的 vLLM 完整提交、0.32.0 和 torch 2.13.0+cu129。服务输入在演示字段之外增加 `deployment.torch_commit`（40 位小写十六进制）、`vllm_source_sha256`、`torch_source_sha256`、`torch_build_sha256`。原 `build_sha256` 对应 vLLM 实载构建。以上值及环境和约束文件摘要均由站点提供。
+- 权重、主路径与 KV 均为 BF16，禁量化，TP/PP/DP 均为 1。设备仅限站点文件中授权的物理 GPU 0，`deployment.device` 须提供 `index`、`uuid`、`protected=false`、`pci_bus_id`、`numa_node`、`memory_mib`。先按 UUID 复核 PCI 与 NUMA。站点快照仅描述本次授权范围。
 - 通过下方 `snapshot` 从只读模型目录计算权重和分词器的内容版本。按文件名到 SHA-256 的映射取 #3 `canonical_digest`。权重含配置、可选生成配置、safetensors 与分片索引，分词器含 tokenizer.json、tokenizer_config.json 及存在的词表和特殊词元文件。运行前重算。分词在准备输入前完成，使用同一分词器且不再插入特殊 token。
 - `target_batch_size` 是批准的单卡目标负载，独立于客户端在途上限 `concurrency`。每条请求包含按序的 `arrival_ms`（首条为 0）、私有 `prompt_ids`、`input_tokens`、`output_tokens` 与 `seed`。重复输入按序号区分，前缀复用由实际 ID 序列冻结。输入加输出不得超过 `max_model_len`。固定 greedy、单序列、忽略 EOS、严格输出长度。服务操作者应核对这些条件与代表性请求的差异。
 - 只采已预热的编译缓存。前缀缓存 `disabled` 需要服务关闭缓存。`isolated` 要求站点确认支持并启用 `cache_salt`，一录共用一个随机运行 ID 作为盐，保留录内复用、隔离两录。独立冷启动、跨版本失效和正式 REAL_PATH 留给站点流程。
@@ -36,10 +37,18 @@ python3.11 -B -m agent_framework.pilots.vllm_baseline snapshot --model-dir "$MOD
 python3.11 -B -m agent_framework.pilots.vllm_baseline prepare --input "$PRIVATE" --output "$FROZEN"
 # SiteRunner 核准部署并提供独立记录后执行
 python3.11 -B -m agent_framework.pilots.vllm_baseline run --input "$PRIVATE" --prepared "$FROZEN" \
-  --output "$NEW" --target "$TARGET" --attestation "$SITE_RECORD" --model-dir "$MODEL_DIR"
+  --output "$NEW" --target "$TARGET" --attestation "$SITE_RECORD" --model-dir "$MODEL_DIR" \
+  --task-id "$TASK_ID" --source-proof "$SOURCE_PROOF"
 ```
 
-站点记录是严格 JSON 对象。字段 `target` 为目标 URL，`deployment` 为站点实际核对的完整部署对象，`workload_sha256` 为准备命令输出，另需 `exclusive=true`、`bwrap=true`、`worker_start="spawn"`。客户端核对该记录及资产摘要，每录用 `/version` 和 `/v1/models` 核对版本、唯一模型别名及上下文上限，再向 `/v1/completions` 提交 token ID。HTTP 无法证明实际加载的构建、BF16、GPU 隔离或租约，记录的真实性与有效期由站点负责。当前没有对接自动签发。服务不支持 `return_token_ids`、最终 usage 或流式完成标记时应保留失败记录并复查版本。
+### 同任务、同服务进程的源码证明
+
+`binding.py` 只接收两份受信 JSON。源码安装、实际导入路径、扩展和进程归属由公共源码环境模块及 SiteRunner 验证。两份文件均需只读挂载，进程退出或端口转移时由站点撤销。离线回放和重算不导入 vLLM、torch 或 GPU 库。
+
+1. 站点记录 `SITE_RECORD` 含四个身份字段 `task_id`（须匹配本次站点任务 `TASK_ID`）、`target`（目标 URL）、`workload_sha256`（准备命令输出）、`service_process_sha256`（站点绑定启动实例的摘要，须区别 PID 复用）。其余字段是实测 `deployment`、`exclusive=true`、`bwrap=true`、`worker_start="spawn"` 及对下项投影取 #3 `canonical_digest` 的 `source_proof_sha256`。
+2. `SOURCE_PROOF` 由公共模块从实际服务进程的证据导出，顶层仅含原始证据引用 `evidence_sha256` 和 `packages`。后者的 `vllm`、`torch` 两项各含相同四个身份字段，以及 `install_mode="local_source"`、`loaded=true`、`version`、`commit`、`source_sha256`、`build_sha256`。逐项匹配冻结输入。原始证据留存站点，工件记录任务摘要、实例和两份记录摘要、原始证据引用、两库提交与构建。
+
+客户端在运行前、每录预检和完成后复核绑定。缺证、跨任务、来自另一进程或内容改变都会阻断采集或标记阻塞。每录还用 `/version` 和 `/v1/models` 核对版本、唯一模型别名及上下文上限，再向 `/v1/completions` 提交 token ID。HTTP 无法证明进程归属、BF16、GPU 隔离或租约，证据真实性与有效期由站点负责。当前未对接自动签发，手填 JSON 不能证明实机环境。服务不支持 `return_token_ids`、最终 usage 或流式完成标记时应保留失败记录并复查版本。
 
 ## 时间与计数
 

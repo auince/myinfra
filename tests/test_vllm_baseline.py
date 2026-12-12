@@ -37,6 +37,36 @@ def usage(count):
     return {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": count}}
 
 
+def deployment_fixture(root):
+    """Synthetic metadata only. No network, package import or hardware claim."""
+    write(root / "config.json", {"model_type": "qwen3", "vocab_size": 151936,
+                                 "torch_dtype": "bfloat16"})
+    for name in ("model.safetensors", "tokenizer.json", "tokenizer_config.json"):
+        (root / name).write_bytes(b"fixture")
+    plan = example()
+    plan["mode"] = "service"
+    dep = plan["deployment"]
+    dep.update(snapshot(root), torch_commit="1" * 40, vllm_source_sha256="2" * 64,
+               torch_source_sha256="3" * 64, torch_build_sha256="4" * 64, device={
+                   "index": 0, "uuid": SITE["gpu_uuid"], "protected": False,
+                   "pci_bus_id": "0000:01:00.0", "numa_node": 3, "memory_mib": 46068,
+               })
+    identity = {"target": "http://127.0.0.1:8100", "task_id": "test-task",
+                "workload_sha256": prepare(plan)["workload_sha256"], "service_process_sha256": "5" * 64}
+    loaded = dict(identity, install_mode="local_source", loaded=True)
+    proof = {"evidence_sha256": "6" * 64, "packages": {
+        "vllm": dict(loaded, version=VERSION, commit=dep["vllm_commit"], source_sha256="2" * 64,
+                     build_sha256=dep["build_sha256"]),
+        "torch": dict(loaded, version=dep["torch"], commit="1" * 40, source_sha256="3" * 64,
+                      build_sha256="4" * 64),
+    }}
+    record = dict(identity, deployment=dep, exclusive=True, bwrap=True, worker_start="spawn",
+                  source_proof_sha256=canonical_digest(proof))
+    write(root / "proof.json", proof)
+    write(root / "site.json", record)
+    return plan, record, proof
+
+
 class Scripted(Demo):
     def __init__(self, *events):
         self.events = events
@@ -102,28 +132,16 @@ class FreezeTest(TestCase):
                 service_port(target)
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write(root / "config.json", {"model_type": "qwen3", "vocab_size": 151936,
-                                         "torch_dtype": "bfloat16"})
-            for name in ("model.safetensors", "tokenizer.json", "tokenizer_config.json"):
-                (root / name).write_bytes(b"fixture")
-            plan = example()
-            plan["mode"] = "service"
-            dep = plan["deployment"]
-            dep.update(snapshot(root), device={
-                "index": 0, "uuid": SITE["gpu_uuid"], "protected": False,
-                "pci_bus_id": "0000:01:00.0", "numa_node": 3, "memory_mib": 46068,
-            })
+            plan, record, _ = deployment_fixture(root)
             frozen = prepare(plan)
-            target = "http://127.0.0.1:8100"
-            record = {"target": target, "deployment": dep, "exclusive": True, "bwrap": True,
-                      "worker_start": "spawn", "workload_sha256": frozen["workload_sha256"]}
+            target = record["target"]
             path = root / "site.json"
-            write(path, record)
-            bound = bind_service(frozen, target, path, root)
-            self.assertEqual(canonical_digest(record), bound.attestation_sha256)
+            options = dict(task_id="test-task", source_proof=root / "proof.json")
+            bound = bind_service(frozen, target, path, root, **options).binding
+            self.assertEqual(canonical_digest(record), bound.evidence["attestation_sha256"])
             self.assertEqual(frozen["workload_sha256"], bound.workload_sha256)
             with self.assertRaises(ValueError):
-                bind_service(frozen, "http://127.0.0.1:8101", path, root)
+                bind_service(frozen, "http://127.0.0.1:8101", path, root, **options)
             for key, value in (("index", 2), ("uuid", "GPU-other"), ("protected", True),
                                ("numa_node", 1), ("pci_bus_id", "unknown")):
                 changed = deepcopy(plan)
@@ -133,8 +151,41 @@ class FreezeTest(TestCase):
             for name in ("model.safetensors", "tokenizer.json"):
                 (root / name).write_bytes(b"tamper")
                 with self.assertRaises(ValueError):
-                    bind_service(frozen, target, path, root)
+                    bind_service(frozen, target, path, root, **options)
                 (root / name).write_bytes(b"fixture")
+
+    def test_requires_both_source_builds_from_this_service(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan, site, proof = deployment_fixture(root)
+            proof_path, site_path = root / "proof.json", root / "site.json"
+
+            def bind(task="test-task", path=proof_path):
+                return bind_service(prepare(plan), site["target"], site_path, root,
+                                    task_id=task, source_proof=path)
+
+            bound = bind().binding
+            bound.check()
+            with self.assertRaises(ValueError):
+                bind(task="other")
+            with self.assertRaises(ValueError):
+                bind(path=None)
+            for name in ("torch", "vllm"):
+                for field, other in (("install_mode", "wheel"), ("loaded", False),
+                                     ("commit", "a" * 40), ("build_sha256", "b" * 64),
+                                     ("source_sha256", "c" * 64), ("service_process_sha256", "d" * 64),
+                                     ("task_id", "other"), ("version", "other")):
+                    changed = deepcopy(proof)
+                    changed["packages"][name][field] = other
+                    proof_path.write_text(json.dumps(changed))
+                    site_path.write_text(json.dumps(dict(site, source_proof_sha256=canonical_digest(changed))))
+                    with self.subTest(name=name, field=field), self.assertRaises(ValueError):
+                        bind()
+            with self.assertRaises(ValueError):
+                bound.check()  # rotation invalidates a previously accepted process
+            del plan["deployment"]["torch_commit"]
+            with self.assertRaises(ValueError):
+                prepare(plan)
 
     def test_cli_no_site_or_gpu_packages(self):
         with TemporaryDirectory() as tmp:
@@ -303,6 +354,8 @@ class ReplayTest(IsolatedAsyncioTestCase):
                 self.assertEqual(run["judge"]["verdict"], "pending")
                 self.assertIsNone(run["inference"]["slo_passed"])
                 self.assertEqual(run["provenance"]["gpu_uuids"], [])
+                self.assertIsNone(run["provenance"]["source_binding"])
+                self.assertEqual(run["provenance"]["build_ids"], [])
                 spec = db.get_workload_spec(run["workload_ref"])
                 self.assertEqual(canonical_digest(spec), frozen["workload_sha256"])
                 for ref in run["evidence_refs"]:
@@ -322,6 +375,9 @@ class ReplayTest(IsolatedAsyncioTestCase):
                         })
                         self.assertEqual(metrics | {"greedy_exact_match_rate": 1}, run["inference"])
             trace = spec["task_profile"]["inputs"]["trace"]
+            windows[1]["source_binding"] = {"service_process_sha256": "0" * 64}
+            self.assertFalse(compare_outputs(windows, trace)["complete"])
+            windows[1]["source_binding"] = None
             windows[1]["requests"][2]["output_sha256"] = "0" * 64
             self.assertEqual(compare_outputs(windows, trace)["different_ordinals"], [2])
             windows[1]["requests"][1]["request_sha256"] = "0" * 64
@@ -379,6 +435,22 @@ class ReplayTest(IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await record_pair(plan, frozen, Path(tmp) / "out", Demo(), asyncio.Event())
             check.assert_not_called()
+
+    async def test_stale_service_proof_stops_before_http(self):
+        with TemporaryDirectory() as tmp, patch("asyncio.open_connection") as connect:
+            root = Path(tmp)
+            plan, site, proof = deployment_fixture(root)
+            frozen = prepare(plan)
+            service = bind_service(frozen, site["target"], root / "site.json", root,
+                                   task_id=site["task_id"], source_proof=root / "proof.json")
+            proof["packages"]["torch"]["loaded"] = False
+            (root / "proof.json").write_text(json.dumps(proof))
+            with self.assertRaises(ValueError):
+                await record_pair(plan, frozen, root / "out", service, asyncio.Event())
+            with self.assertRaises(ValueError):
+                await service.check()
+            connect.assert_not_called()
+            self.assertFalse((root / "out").exists())
 
     async def test_loopback_transport_matches_scripted_source(self):
         # No model is loaded. HTTP chunks split JSON and contain multiple SSE events.

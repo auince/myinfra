@@ -8,7 +8,7 @@ import subprocess
 from uuid import uuid4
 
 from agent_framework.core import ArtifactRegistry
-from agent_framework.schemas import canonical_digest, validate_sha256
+from agent_framework.schemas import canonical_digest
 from .freeze import prepare, require, write
 from .metrics import compare_outputs, summarize, timing_input
 from .replay import replay
@@ -36,11 +36,16 @@ def _result(frozen, experiment, index, raw, metrics, pair, evidence, client):
     spec = frozen["workload"]
     dep = spec["task_profile"]["deployment"]
     demo = frozen["mode"] == "demo"
+    commits = {"myinfra": client["commit"]}
+    builds = []
+    if not demo:
+        commits.update(vllm=dep["vllm_commit"], torch=dep["torch_commit"])
+        builds = [dep["build_sha256"], dep["torch_build_sha256"]]
     metrics = {**metrics, "greedy_exact_match_rate": pair["greedy_exact_match_rate"]}
     status = "pending"
     if raw["problem"] == "cancelled":
         status = "cancelled"
-    elif raw["problem"] == "service_preflight":
+    elif raw["problem"]:
         status = "blocked"
     elif not pair["complete"]:
         status = "failed_retryable"
@@ -51,9 +56,8 @@ def _result(frozen, experiment, index, raw, metrics, pair, evidence, client):
         "workload_ref": f"{spec['workload_id']}@{spec['revision']}",
         "experiment_id": experiment, "run_id": raw["run_id"], "engine_refs": spec["engine_refs"],
         "provenance": {
-            "mode": frozen["mode"], "git_commits": {"myinfra": client["commit"],
-                                                   "vllm": dep["vllm_commit"]},
-            "collector_versions": client, "build_ids": [dep["build_sha256"]],
+            "mode": frozen["mode"], "source_binding": raw["source_binding"],
+            "git_commits": commits, "build_ids": builds, "collector_versions": client,
             "gpu_uuids": [] if demo or raw["start_ns"] is None else [dep["device"]["uuid"]],
             "env_manifest": "sha256:" + dep["env_manifest_sha256"],
             "constraints_file": "sha256:" + dep["constraints_sha256"],
@@ -75,9 +79,10 @@ def _result(frozen, experiment, index, raw, metrics, pair, evidence, client):
 async def record_pair(plan, frozen, output, service, cancel):
     require(canonical_digest(prepare(plan)) == canonical_digest(frozen), "frozen workload")
     require(service.mode == frozen["mode"], "source mode")
+    binding = service.binding
     if service.mode == "service":
-        require(service.workload_sha256 == frozen["workload_sha256"], "service binding")
-        validate_sha256(service.attestation_sha256)
+        require(binding and binding.workload_sha256 == frozen["workload_sha256"], "service binding")
+        binding.check()
     client = collector()
     output.mkdir(mode=0o700)  # refuse reuse, including a shared or official ledger
     registry = ArtifactRegistry(output)
@@ -89,7 +94,13 @@ async def record_pair(plan, frozen, output, service, cancel):
     for repeat in (1, 2):
         run_id = f"{experiment}-{repeat}"
         raw = await replay(plan, service, run_id, cancel)
-        raw.update(workload_sha256=receipt["digest"], mode=frozen["mode"])
+        if binding and not raw["problem"]:
+            try:
+                binding.check()
+            except (ValueError, OSError):
+                raw["problem"] = "source_binding_changed"
+        raw.update(workload_sha256=receipt["digest"], mode=frozen["mode"],
+                   source_binding=binding.evidence if binding else None)
         metrics = summarize(raw)
         raw["timing_input"] = timing_input(raw, metrics)
         windows.append(raw)
@@ -103,9 +114,10 @@ async def record_pair(plan, frozen, output, service, cancel):
                '--input "$PRIVATE" --prepared "$FROZEN" --output "$NEW"')
     if service.mode == "service":
         command += ' --target "$TARGET" --attestation "$SITE_RECORD" --model-dir "$MODEL_DIR"'
+        command += ' --task-id "$TASK_ID" --source-proof "$SOURCE_PROOF"'
     manifest = {
         "experiment_id": experiment, "frozen": frozen, "collector": client,
-        "attestation_sha256": service.attestation_sha256, "replay": command, "pair": pair,
+        "source_binding": binding.evidence if binding else None, "replay": command, "pair": pair,
         "windows": refs,
     }
     common = _artifact(registry, "manifest", manifest)
