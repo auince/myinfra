@@ -71,7 +71,7 @@ _PINS = {
 
 # Choose a whole reviewed set. Never select a version from observed file contents.
 PROFILE_ENV = "MYINFRA_AGENT_TOOLS_PROFILE"
-PROFILES = ("legacy", "grant-count", "grant-select")
+PROFILES = ("legacy", "grant-count", "grant-select", "profile-search")
 _GRANT = {
     "mcp_service": (
         "43083a9da5613f6d097fda298c9da35b917eb251", _PINS["mcp_service"][1],
@@ -82,6 +82,10 @@ _GRANT = {
         "94b323113731a778513005e65842490dffb6f1dac79b0ed3e74cd97265ed5ccb",
     ),
 }
+_SEARCH_SERVICE = (
+    "e692e967067c8bac3e9e65853064983779482ecb", _PINS["mcp_service"][1],
+    "0f42d12818e364e31a9672a5a74298ebb712675c2c928b2d76544c40d4f8df47",
+)
 _SELECT = (
     "36f44e828ee669437bc906fd5aa09020d5522583", _PINS["experience"][1],
     "d79aefd1e1348f42cd68f5de997525ca367b66fa8564660bad6fef8c4c399976",
@@ -101,6 +105,8 @@ def _pins(profile):
     pins = {**_PINS, **_GRANT}
     if profile == "grant-select":
         pins["experience"] = _SELECT
+    if profile == "profile-search":
+        pins["mcp_service"] = _SEARCH_SERVICE
     return pins
 
 

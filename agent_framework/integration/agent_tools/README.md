@@ -17,8 +17,9 @@ CLI 只检查组合目录，未启用传输或执行。顶层 `ok=false` 和 `er
 | --- | --- | --- | --- |
 | `grant-count` | `91a2ed33dc001dce8931d1dfabd1b3b21aa072b4` | `43083a9da5613f6d097fda298c9da35b917eb251` | `549e298d224aee63f23b0eb4c0b7d97a24c0fe70` |
 | `grant-select` | 同上 | 同上 | `36f44e828ee669437bc906fd5aa09020d5522583` |
+| `profile-search` | `91a2ed33dc001dce8931d1dfabd1b3b21aa072b4` | `e692e967067c8bac3e9e65853064983779482ecb` | `549e298d224aee63f23b0eb4c0b7d97a24c0fe70` |
 
-在选定的组合根执行。第二组将环境值替换为 `grant-select`，并放入对应的 `tests/test_experience_selection.py`。两组还需下文列出的原作者测试样例。使用同一进程环境选择预检和测试，单次预检也可指定 `--profile`。禁用真实执行的退出码仍为 2，须另外确认每项 files 都是 match。缺少模块导致的跳过不能计为联调通过。
+在选定的组合根执行。第二组将环境值替换为 `grant-select`，并放入对应的 `tests/test_experience_selection.py`。分析到搜索选择 `profile-search`，从计数组只变更服务及其专测。三组还需下文列出的原作者测试样例。使用同一进程环境选择预检和测试，单次预检也可指定 `--profile`。禁用真实执行的退出码仍为 2，须另外确认每项 files 都是 match。缺少模块导致的跳过不能计为联调通过。
 
 ```sh
 export MYINFRA_AGENT_TOOLS_PROFILE=grant-count
@@ -33,7 +34,7 @@ python3.11 -B -m tests.test_integration_agent_tools_host
 
 ### 新版受信宿主和方法索引
 
-两组另需 #34 的 `tests/test_optimizer_tools_host.py` 与 #44 的 `tests/test_source_runtime.py`，须从固定对象核对测试文件来源。宿主专测只用这两份文件中的微型包、预审启动器和进程入口。API 的 Tools 和读取 Codex 配置的协议探针分别启动同一定义的 stdio 服务。先发端交替，另一端重放同一请求号。逐项比较工具清单、状态、回执和错误。每批关闭两个服务，避免把一个进程内的撤权当成跨进程操作。重连须由宿主重新授予权限。
+三组另需 #34 的 `tests/test_optimizer_tools_host.py` 与 #44 的 `tests/test_source_runtime.py`，须从固定对象核对测试文件来源。宿主专测只用这两份文件中的微型包、预审启动器和进程入口。API 的 Tools 和读取 Codex 配置的协议探针分别启动同一定义的 stdio 服务。先发端交替，另一端重放同一请求号。逐项比较工具清单、状态、回执和错误。每批关闭两个服务，避免把一个进程内的撤权当成跨进程操作。重连须由宿主重新授予权限。
 
 - `Service` 与 `serve(..., runtime_grant=...)` 只接受宿主持有的 `RuntimeGrant`。普通配置和自报 JSON 均为 missing_policy。错尝试为 denied。改动或恢复产生新提交，原授权为 unreviewed，即使恢复后文件树与初版相同。宿主核对原始 Git 对象、父提交和预先确定的树后才换发许可。
 - 三步真实构建输出为 1 → 7 → 1。每步核对独立活进程、任务身份、版本、构建和 proof_id，关闭后不能再次取证。报告只留进程记录的摘要。每个授权单独撤回，撤权或无授权重连均不得借用旧构建、验证或 request_status 回执。撤权不负责终止已启动的作业。
