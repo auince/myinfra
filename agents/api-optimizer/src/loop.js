@@ -1,4 +1,4 @@
-import { digest, checkChange, checkPatch, Fault, id, metrics, relative, requireThat,
+import { digest, checkChange, checkPatch, Fault, id, metrics, relative, requireThat, sourceFile,
   safeText, snapshot } from "./policy.js";
 import { observation } from "./mcp.js";
 import { search } from "./pi.js";
@@ -97,7 +97,7 @@ export class Optimizer extends Runtime {
       id(args.skill_id);
     } else {
       requireThat(["source_list", "source_read"].includes(name)
-        && (args.path === undefined ? name === "source_list" : relative(args.path))
+        && (name === "source_read" ? sourceFile(args.path) : args.path === undefined || relative(args.path))
         && (args.start_line ?? 1) >= 1 && (args.max_lines ?? 1) >= 1 && (args.max_lines ?? 1) <= 200,
       "invalid_source_request");
     }
@@ -180,13 +180,13 @@ export class Optimizer extends Runtime {
     const args = { revision_id, build_id };
     if (stage === "build") {
       const data = await this.write("env_build", { revision_id });
-      requireThat(data.revision_id === revision_id, "receipt_mismatch");
+      requireThat(data.revision_id === revision_id && data.pending !== true, "receipt_mismatch");
       v.build_id = id(data.build_id);
       s.phase = kind + "_verify";
     } else if (stage === "verify") {
       const data = await this.write("env_verify", args);
       assertBinding(data, args);
-      requireThat(data.verified === true, "verify_failed");
+      requireThat(data.verified === true && data.pending !== true, "verify_failed");
       v.proof_id = id(data.proof_id);
       s.phase = kind + "_check";
     } else {
@@ -279,7 +279,7 @@ export class Optimizer extends Runtime {
       // A transport loss or an unconfirmed source mutation must not be
       // interpreted as a rejection. Reconcile before doing any more work.
       if (!(error instanceof Fault) || ["cancelled", "wall_limit", "write_timeout", "unknown_write",
-        "timeout", "request_conflict", "revision_conflict", "reconcile"].includes(error.code)) throw error;
+        "timeout", "request_conflict", "revision_conflict", "identity_mismatch", "reconcile"].includes(error.code)) throw error;
       if (s.pending && !["source_apply", "source_rollback"].includes(s.pending.name)) {
         this.settle(s.pending, "invalid_receipt");
       }

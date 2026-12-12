@@ -96,7 +96,7 @@ export function project(loop, body) {
     requireThat(input[i].type === "function_call" && input[i + 1].type === "function_call_output"
       && input[i].call_id === input[i + 1].call_id, "invalid_transcript");
   }
-  const limit = Math.min(loop.task.context_bytes ?? 96000,
+  const limit = Math.min((loop.task.context_bytes ?? 96000) - 32,
     s.budget.tokens - s.used.tokens - Math.min(s.budget.output_tokens, 512) - 512);
   const render = () => {
     const user = { role: "user", content: JSON.stringify(facts(loop)) };
@@ -116,7 +116,7 @@ export function project(loop, body) {
       request = render();
     } while (size(request) > limit && p.pairs.length > 1);
   }
-  requireThat(size(request) <= limit, limit < (loop.task.context_bytes ?? 96000)
+  requireThat(size(request) <= limit, limit < (loop.task.context_bytes ?? 96000) - 32
     ? "tokens_limit" : "context_limit");
   return request;
 }

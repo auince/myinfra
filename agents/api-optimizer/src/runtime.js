@@ -15,9 +15,14 @@ export function toolError(error) {
 export function initial(task, target) {
   const { task_id, run_id, attempt_id, workload_id, budget } = task;
   const now = Date.now();
+  // Conservative reservation bound only. The site must independently enforce
+  // allocation and termination, including jobs that outlive this process.
+  const cardMs = task.allocation
+    ? Math.floor(1000 * task.allocation.card_seconds / task.allocation.cards) : Infinity;
   return {
     version: 1, task_id, run_id, attempt_id, workload_id, budget,
-    goal_digest: digest(task.goal), started_at: now, deadline: now + budget.wall_ms,
+    goal_digest: digest(task.goal), started_at: now, deadline: now + Math.min(budget.wall_ms, cardMs),
+    allocation: task.allocation ?? null,
     status: "running", phase: "initial", reason: null,
     final_review: "pending", real_path: "pending", accepted: false,
     used: { model_calls: 0, tool_calls: 0, tokens: 0 }, no_gain: 0,
@@ -106,6 +111,12 @@ export class Runtime {
     const s = this.state;
     const task = await this.read("task_status");
     requireThat(["task_id", "run_id", "attempt_id"].every(k => task[k] === s[k]), "identity_mismatch");
+    if (record(task.capabilities) && !s.pending && !s.current) {
+      for (const name of ["source_apply", "source_rollback", "env_build", "env_verify",
+        "profile_run", "check_run", "bench_run", "compare_runs"]) {
+        requireThat(task.capabilities[name] !== false, "unavailable");
+      }
+    }
     const live = snapshot(await this.read("source_status"));
     if (task.revision_id) requireThat(live.revision_id === task.revision_id, "revision_conflict");
     if (s.pending) {

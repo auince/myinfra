@@ -51,6 +51,7 @@ function same(a, b) {
 
 export async function readSkill(loop, skill_id) {
   const p = loop.state.privateState;
+  if (!loop.matched) await recall(loop, loop.round);
   const item = p.skillIndex.find(item => item.skill_id === skill_id);
   if (!item) return { unavailable: true };
   const data = await readOptional(loop, "skills_read", { skill_id }, 11);

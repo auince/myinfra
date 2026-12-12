@@ -17,7 +17,7 @@ const exposed = {
 const descriptions = {
   source_list: "List this revision's sources. Omit path for root.",
   source_read: "Read a relative source file. Lines start at 1. Read at most 200 lines.",
-  source_apply: "Propose one change to previously read files. Include a hypothesis and a complete Git unified diff.",
+  source_apply: "Propose one change to previously read files. Include method, hypothesis and a complete Git unified diff.",
 };
 
 export function modelTools(registry) {
@@ -48,7 +48,7 @@ export function modelTools(registry) {
           fit: { type: "string", minLength: 5, maxLength: 200 },
         }, required: ["skill_id", "version", "fit"], additionalProperties: false };
       }
-      required.push("hypothesis");
+      required.push("hypothesis", "method");
     }
     return { name, description: descriptions[name],
       parameters: { type: "object", properties, required, additionalProperties: false } };

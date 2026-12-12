@@ -42,6 +42,7 @@ const validate = new Ajv().compile(fields({
   skills: { type: "array", items: token, uniqueItems: true, maxItems: 4 },
   context_bytes: { type: "integer", minimum: 7000, maximum: 120000 },
   tool_output_bytes: { type: "integer", minimum: 512, maximum: 24000 },
+  allocation: fields({ cards: int(1024), card_seconds: int(604800000) }),
   budget: fields({
     rounds: int(100), no_gain: int(100), model_calls: int(1000), tool_calls: int(5000),
     tokens: int(100000000), wall_ms: int(604800000), timeout_ms: int(86400000),
@@ -98,6 +99,10 @@ export function relative(path) {
     && path.split("/").every(part => /^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$/.test(part))
     && !/(?:^|\/)(?:secrets?|credentials?|private|datasets?|training_data|passwords?)(?:\.|\/|$)/i.test(path)
     && !/\.(?:jsonl?|csv|parquet|pem|key|env|bin|pt|safetensors|log|db|sqlite)$/i.test(path);
+}
+
+export function sourceFile(path) {
+  return relative(path) && /(?:\.(?:pyi?|c|cc|cpp|cxx|cu|cuh|h|hh|hpp|hxx|hip|rs|cmake|pxd|pyx)|(?:^|\/)CMakeLists\.txt)$/i.test(path);
 }
 
 export function checkPatch({ repo_id, patch }, reads, key) {
