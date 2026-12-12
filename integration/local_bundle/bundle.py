@@ -55,7 +55,8 @@ SCOPES = {
                      "tests/test_integration_measurements.py"),
     "agent_tools": ("agent_framework/integration/agent_tools/",
                     "tests/test_integration_agent_tools.py", "tests/test_integration_agent_tools_mcp.py",
-                    "tests/test_integration_agent_tools_source.py"),
+                    "tests/test_integration_agent_tools_source.py",
+                    "tests/test_integration_agent_tools_knowledge.py"),
 }
 ADAPTERS = ("measurements", "agent_tools")
 INDEPENDENT = ("numerics", "task_isolation", "profile", "api_agent")

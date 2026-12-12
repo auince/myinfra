@@ -63,11 +63,11 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 | #38 外部核验 | 外部候选核验包、合成样例及专测 | 11 |
 | #39 训练 | GRPO 基线及其测试 | 11 |
 | #40 离线测量 | 测量适配及其测试 | 7 |
-| #42 Agent 接线 | 隔离预检与三份专项测试 | 8 |
+| #42 Agent 接线 | 隔离预检与四份专项测试 | 9 |
 | #43 源码版本 | 本地 Git 版本后端及专测 | 7 |
 | #44 源码运行环境 | 构建、进程与来源核验及四份专测 | 13 |
 
-本组共 201 个文件。清单中的 `null` 必须与 `pending` 逐项一致。缺项会输出到标准错误，不能从其他版本补齐。更新时先核准完整提交和累计差异，在新入口提交中同步更新锁和缺项，再从空目录复跑。两个适配参数只核对已锁定的版本，不能代替审批。测量适配要求推理、训练和公共计时同时有固定版本。构建联测要求源码版本、推理和训练同时锁定。
+本组共 202 个文件。清单中的 `null` 必须与 `pending` 逐项一致。缺项会输出到标准错误，不能从其他版本补齐。更新时先核准完整提交和累计差异，在新入口提交中同步更新锁和缺项，再从空目录复跑。两个适配参数只核对已锁定的版本，不能代替审批。测量适配要求推理、训练和公共计时同时有固定版本。构建联测要求源码版本、推理和训练同时锁定。
 
 #25、#27、#29、#31 的 `independent_base` 必须是各自与登记提交的唯一共同祖先。其他模块须从登记提交分出。逐模块对照固定起点和完整树，拒绝改写、删除、越界、链接与路径争用。新建的临时 Git 仓库逐项核对模式和 blob，生成无父提交的本地快照。来源以清单为准，入口和自检留在控制端。仅在两个试点均获批准时，为消费者保留这两个提交及其树，不带父历史。
 
@@ -106,9 +106,44 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
 
 - 运行环境自测仅用本地微型包。正式构建仍需受信宿主注入获批策略，不能从客户端 JSON 或组合清单获得执行权限。
 - 外部核验要求同时锁定数值、计时和共用工具。合成正例仅能得到 `offline_verified`，生产状态仍为 `blocked`。
-- 接线预检按自身声明的来源核对，可能与本轮清单不同。若返回 `unavailable`，保留阻断和各组件的核验状态，不以文件存在或其他模块单测代替。
+- 接线预检分别检查 12 项来源。逐项比对 `modules` 中的 `pin` 与清单并检查 `files`。全部匹配时，预检仍会因缺少受信宿主策略等条件返回 `unavailable`，退出 2。检查 `blocked` 与各项 `missing`，不能把来源匹配当成授权。
 - 离线测量只使用合成输入及临时账本。退出 0 表示完成采集、登记和回读，须另外检查每项状态与 `formal`。
 - 九组数值命令见数值包说明。退出 3 时按 JSON 区分缺证、未定与错误，均不能算通过。
 - 用已核实 `mcp==2.3.0` 和 `ClientSession` 的隔离环境解释器启动入口，避免协议测试因依赖缺失而跳过。可用核对过的离线 wheel 和哈希清单在专用环境中执行 `pip install --no-index --require-hashes`。入口不向调用方提供任意命令。
 - Node 测试单独统计。使用 Node 24，在独立临时副本的 `agents/api-optimizer` 下，以空用户及全局配置、独占的公开缓存副本运行 `npm ci --offline --ignore-scripts --no-audit --no-fund --no-update-notifier`，再运行 `node --test test/*.test.js`。不得在组合根安装依赖。
 - 本地回环、CPU 合成数据和配置预览只核查对应模块。共用服务与经验候选的复测授权回执、两端实际调用顺序、真实框架与 GPU 效果、独立终审都需另行验证。
+
+## 带离线客户端依赖的完整复验
+
+`--check` 使用最小 PATH 和无安装产物的快照，客户端用例会跳过。要核对完整组合，请在项目根设置 `PY` 为装好 MCP 2.3.0 的独立 Python 3.11 绝对路径，`NODE` 和 `NPM_CLI` 分别指向核实过的 Node 24 可执行文件和 npm 11 的 npm-cli.js，`CACHE` 指向核过当前锁文件地址和完整性的公开 npm 离线缓存。所有安装均在独立副本中进行。
+
+```sh
+(
+  set -eu
+  root=$("$PY" -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY")
+  work=$(mktemp -d /tmp/myinfra-clients.XXXXXXXX)
+  cp -R "$root" "$work/src"
+  cp -R "$CACHE" "$work/cache"
+  mkdir "$work/home" "$work/tmp" "$work/bin"
+  ln -s "$NODE" "$work/bin/node"
+  touch "$work/user-empty" "$work/global-empty"
+  cd "$work/src/agents/api-optimizer"
+  env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
+    NPM_CONFIG_USERCONFIG="$work/user-empty" NPM_CONFIG_GLOBALCONFIG="$work/global-empty" \
+    "$NODE" "$NPM_CLI" ci --offline --cache="$work/cache" --ignore-scripts \
+    --no-audit --no-fund --no-update-notifier --logs-max=0
+  cd "$work/src"
+  env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL='' \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 "$PY" -B -c '
+import unittest
+suite = unittest.defaultTestLoader.discover("tests")
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+if not result.wasSuccessful() or not result.testsRun or result.skipped:
+    raise SystemExit("Incomplete client regression")
+'
+  git diff --exit-code HEAD
+)
+```
+
+主组合的接线专项用 `"$PY" -B -m unittest discover -s tests -p "test_integration_agent_tools*.py" -v` 在上述副本与相同环境执行。核对全部 27 项已实际运行。测试使用本地微型源码、脚本模型、协议客户端和合成测量，仍需分别记录正式缺口。
