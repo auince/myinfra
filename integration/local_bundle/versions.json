@@ -7,7 +7,7 @@
     "numerics": "025952379273e6c8fcadb5db0eec0a250cb3144f",
     "external": "058ca17ba2f685eae876f57ac98c4dc385fd7a26",
     "source_revisions": "de13841e588669063b11e88c3c9d13e541e0463f",
-    "source_runtime": null,
+    "source_runtime": "a0a557c54d9c4b172f7aadc3f0f4091e1a38396a",
     "optimizer_tools": "107c2a08d1892e54a4814f2780bb020a2f63bec3",
     "api_agent": "9b95026a486bf46cccbebb0ba13890420d0c9d21",
     "measurements": "6f5816051335bf081a65deae969121c5c983a04d",
@@ -17,8 +17,6 @@
     "experience": "549e298d224aee63f23b0eb4c0b7d97a24c0fe70"
   },
   "instructions": "integration/local_bundle/README.md",
-  "pending": [
-    "source_runtime"
-  ],
+  "pending": [],
   "independent_base": "d9ab712725d5dc1f01f2356edf0af6b4baea1c4d"
 }

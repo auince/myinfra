@@ -158,6 +158,14 @@ class LocalBundleTest(unittest.TestCase):
         sha = self.commit(self.entry, {path: bundle.encode(lock)})
         with self.assertRaisesRegex(bundle.BundleError, "external requires.*optimizer_tools"):
             bundle.read_versions(self.repo, sha, {})
+        for name in ("source_revisions", "vllm", "grpo"):
+            with self.subTest(name=name):
+                lock = deepcopy(self.lock)
+                lock["modules"][name] = lock["modules"]["measurements"] = None
+                lock["pending"] = [name, "measurements"]
+                sha = self.commit(self.entry, {path: bundle.encode(lock)})
+                with self.assertRaisesRegex(bundle.BundleError, f"source_runtime requires.*{name}"):
+                    bundle.read_versions(self.repo, sha, {})
 
     def test_all_modules_required_and_pins_cannot_be_replaced(self):
         expected = {name: self.commits[name] for name in bundle.ADAPTERS}
@@ -177,6 +185,10 @@ class LocalBundleTest(unittest.TestCase):
             ("api_agent", {"agents/api-optimizer/src/node_modules/x": b""}, "forbidden"),
             ("api_agent", {"agents/another/cli.js": b""}, "outside approved scope"),
             ("source_runtime", {"tests/test_source_runtime_adapters.py": None}, "missing required"),
+            ("source_runtime", {"tests/test_source_runtime_git.py": None}, "missing required"),
+            ("source_runtime", {"tests/test_source_runtime_submodules.py": None}, "missing required"),
+            ("source_runtime", {"agent_framework/source_runtime/snapshot.py": None},
+             "missing module file"),
             ("optimizer_tools", {"agent_framework/optimizer_tools/requirements.txt": None},
              "missing module file"),
             ("optimizer_tools", {"tests/test_optimizer_tools_retest.py": None}, "missing required"),

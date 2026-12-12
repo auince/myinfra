@@ -44,7 +44,8 @@ SCOPES = {
                  "tests/test_external_review.py"),
     "source_revisions": ("agent_framework/source_revisions/", "tests/test_source_revisions.py"),
     "source_runtime": ("agent_framework/source_runtime/", "tests/test_source_runtime.py",
-                       "tests/test_source_runtime_adapters.py"),
+                       "tests/test_source_runtime_adapters.py", "tests/test_source_runtime_git.py",
+                       "tests/test_source_runtime_submodules.py"),
     "optimizer_tools": ("agent_framework/optimizer_tools/", "tests/test_optimizer_tools.py",
                         "tests/test_optimizer_tools_stdio.py", "tests/test_optimizer_tools_retest.py"),
     "api_agent": tuple("agents/api-optimizer/" + name for name in (
@@ -61,13 +62,14 @@ INDEPENDENT = ("numerics", "task_isolation", "profile", "api_agent")
 DEPENDENCIES = {
     "measurements": ("vllm", "grpo", "bench"),
     "external": ("bench", "numerics", "optimizer_tools"),
+    "source_runtime": ("source_revisions", "vllm", "grpo"),
 }
 REQUIRED = {
     "numerics": ("__init__.py", "__main__.py", "adapter.py"),
     "experience": ("__init__.py", "candidate.py"),
     "external": ("__init__.py", "__main__.py", "review.py"),
     "source_revisions": ("__init__.py",),
-    "source_runtime": ("__init__.py",),
+    "source_runtime": ("__init__.py", "adapters.py", "build.py", "snapshot.py"),
     "optimizer_tools": ("__main__.py", "requirements.txt", "retest.py"),
     "measurements": ("__main__.py",),
     "agent_tools": ("__main__.py", "local.py"),
