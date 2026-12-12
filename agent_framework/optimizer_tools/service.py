@@ -1,0 +1,226 @@
+"""Synchronous, transport-independent dispatch for a single trusted attempt."""
+
+from contextvars import ContextVar
+from copy import deepcopy
+from importlib import import_module
+import json
+from threading import Event
+
+from agent_framework.schemas.contracts import canonical_digest
+
+from .config import load
+from .evaluation import Adapters, compare, measure
+from .journal import Journal
+from .receipts import failure, project, success
+from .registry import TOOLS
+
+
+_stop = ContextVar("optimizer_stop", default=None)
+
+
+def cancelled():
+    token = _stop.get()
+    return token is not None and token.is_set()
+
+
+class Service:
+    def __init__(self, path, *, adapters=None):
+        self.problem = "Untrusted or invalid local configuration."
+        self.adapters = adapters or Adapters()
+        self.backends = {}
+        self.missing = {}
+        try:
+            self.config = load(path)
+            self.journal = Journal(self.config)
+            self.problem = "Attempt directory unavailable or bound to another configuration."
+            with self.journal.session() as db:
+                self.journal.bind(db, self.config)
+                self._compose()
+                self.problem = None
+        except Exception:
+            # No config diagnostics, import paths or backend exceptions on the wire.
+            return
+
+    def _compose(self):
+        enabled = {TOOLS[k].backend for k in self.config["allow_tools"]}
+        context = {**self.journal.identity, "state_dir": self.config["state_dir"],
+                   "cancelled": cancelled}
+        if "source" in enabled and self.config["repos"]:
+            self._install("source", "agent_framework.source_revisions",
+                          {**context, "repos": deepcopy(self.config["repos"])})
+        else:
+            self.missing["source"] = "Source access or trusted repositories not configured."
+        resolve = getattr(self.backends.get("source"), "resolve_revision", None)
+        if "runtime" in enabled and callable(resolve) and "source_status" in self.config["allow_tools"]:
+            self._install("runtime", "agent_framework.source_runtime",
+                          {**context, "runtime": deepcopy(self.config["runtime"]),
+                           "resolve_revision": resolve})
+        else:
+            self.missing["runtime"] = "Current source snapshot resolver not configured."
+        for name in ("skills", "kernel", "measurement", "judge"):
+            backend = getattr(self.adapters, name)
+            if name in enabled and callable(getattr(backend, "call", None)):
+                self.backends[name] = backend
+            else:
+                self.missing[name] = f"Trusted {name} backend not installed."
+
+    def _install(self, kind, module, context):
+        try:
+            backend = import_module(module).create_backend(context)
+            if not callable(backend.call):
+                raise ValueError
+            self.backends[kind] = backend
+        except ModuleNotFoundError:
+            self.missing[kind] = f"Required {kind} module or dependency not installed."
+        except Exception:
+            self.missing[kind] = f"Trusted {kind} backend could not initialize."
+
+    def reason(self, name):
+        if self.problem:
+            return self.problem
+        if name != "task_status" and name not in self.config["allow_tools"]:
+            return "Operation disabled by task policy."
+        kind = TOOLS[name].backend
+        if kind in self.missing:
+            return self.missing[kind]
+        if TOOLS[name].writes and "source_status" not in self.config["allow_tools"]:
+            return "Current source status required."
+        if kind == "measurement" and (not self.config["workload_ids"] or
+                                      not callable(getattr(self.adapters.inspector, "authorize", None)) or
+                                      not callable(getattr(self.adapters.inspector, "inspect", None))):
+            return "Trusted isolation and independent process verification required."
+        return None
+
+    def call(self, name: str, arguments: dict, stop: Event | None = None) -> dict:
+        if self.problem:
+            return failure("unavailable", self.problem)
+        token = _stop.set(stop)
+        try:
+            with self.journal.session() as db:
+                return self._call(db, name, arguments)
+        except TimeoutError:
+            return failure("busy")
+        except Exception:
+            return failure("backend_error")
+        finally:
+            _stop.reset(token)
+
+    def _call(self, db, name, args):
+        def record(result, phase="rejected", key=None):
+            with db:
+                self.journal.event(db, name if name in TOOLS else "unknown", phase, key, result)
+            return result
+
+        if name not in TOOLS:
+            return record(failure("unavailable", "Unknown tool."))
+        spec = TOOLS[name]
+        if not spec.valid(args):
+            return record(failure("invalid_arguments"))
+        reason = self.reason(name)
+        if reason:
+            return record(failure("unavailable", reason))
+        if ("repo_id" in args and args["repo_id"] not in self.config["repos"]
+                or "workload_id" in args and args["workload_id"] not in self.config["workload_ids"]):
+            return record(failure("unavailable", "Identifier not granted to this attempt."))
+
+        key = None
+        if "request_id" in args:
+            key = canonical_digest({"request_id": args["request_id"]})
+            row = db.execute("SELECT * FROM requests WHERE key=?", (key,)).fetchone()
+            if name == "request_status":
+                if not row or row["tool"] not in self.config["allow_tools"]:
+                    return record(failure("not_found"))
+                if not row["result"]:
+                    return record(failure("interrupted"))
+                return record(success(tool=row["tool"], receipt=json.loads(row["result"])), "recovered", key)
+            if name == "check_run":
+                args = {"mode": "normal", **args}
+            intent = canonical_digest({"tool": name, "arguments": args})
+            if row:
+                if row["intent"] != intent:
+                    return record(failure("conflict"), key=key)
+                if not row["result"]:
+                    return record(failure("interrupted"), key=key)
+                return record(json.loads(row["result"]), "replayed", key)
+            if db.execute("SELECT 1 FROM requests WHERE result IS NULL").fetchone():
+                return record(failure("interrupted"), key=key)
+            self.journal.claim(db, name, key, intent)
+        try:
+            result = failure("cancelled") if cancelled() else self._dispatch(db, name, args)
+        except Exception:
+            result = failure("backend_error")
+        self.journal.finish(db, name, args, key, result)
+        return result
+
+    def _invoke(self, name, args):
+        backend = self.backends[TOOLS[name].backend]
+        return project(name, args, backend.call(name, args.copy()), self.config["repos"])
+
+    def _snapshot(self):
+        result = self._invoke("source_status", {})
+        if not result["ok"]:
+            raise ValueError
+        snapshot = result["data"]
+        snapshot["repos"].sort(key=lambda r: r["repo_id"])
+        return snapshot
+
+    def _status(self, db):
+        capabilities = {k: {"available": reason is None, "reason": reason}
+                        for k in TOOLS for reason in [self.reason(k)]}
+        snapshot = {}
+        if capabilities["source_status"]["available"]:
+            try:
+                snapshot = self._snapshot()
+            except Exception:
+                capabilities["source_status"] = {"available": False, "reason": "Snapshot unavailable."}
+        progress = self.journal.progress(db)
+        build = db.execute("SELECT * FROM build").fetchone()
+        if build and build["snapshot"] == canonical_digest(snapshot):
+            progress.update(build_id=build["artifact"], verified=bool(build["proof"]))
+        return success(**self.journal.identity, revision_id=snapshot.get("revision_id"),
+                       repos=snapshot.get("repos", []), capabilities=capabilities, progress=progress)
+
+    def _dispatch(self, db, name, args):
+        if name == "task_status":
+            return self._status(db)
+        spec = TOOLS[name]
+        if not spec.writes:
+            return self._invoke(name, args)
+
+        snapshot = self._snapshot()
+        if args.get("expected_revision_id", args.get("revision_id", snapshot["revision_id"])) != snapshot["revision_id"]:
+            return failure("stale_revision")
+        if cancelled():
+            return failure("cancelled")
+        if spec.backend == "source":
+            result = self._invoke(name, args)
+            if result["ok"]:
+                result["data"]["repos"].sort(key=lambda r: r["repo_id"])
+                if result["data"] != self._snapshot() or result["data"]["revision_id"] == snapshot["revision_id"]:
+                    return failure("backend_error")
+            return result
+        build = db.execute("SELECT * FROM build").fetchone()
+        if name != "env_build" and (not build or build["snapshot"] != canonical_digest(snapshot)
+                                    or args.get("build_id", build["artifact"]) != build["artifact"]
+                                    or (name != "env_verify" and not build["proof"])):
+            return failure("unverified_build")
+        if spec.backend == "measurement":
+            result = measure(db, self.adapters, self.journal.identity, snapshot, build, name,
+                             args, self.config["repos"], cancelled)
+        elif spec.backend == "judge":
+            result = compare(db, self.adapters.judge, args, build)
+        else:
+            if spec.backend == "kernel":
+                profile = db.execute(
+                    "SELECT 1 FROM evidence WHERE id=? AND tool='profile_run' "
+                    "AND revision=? AND artifact=? AND proof=?",
+                    (args["evidence_id"], build["revision"], build["artifact"], build["proof"]),
+                ).fetchone()
+                if not profile:
+                    return failure("invalid_evidence")
+            result = self._invoke(name, args)
+        if result["ok"]:
+            if self._snapshot() != snapshot:
+                return failure("stale_revision")
+            result["data"]["snapshot"] = snapshot
+        return result

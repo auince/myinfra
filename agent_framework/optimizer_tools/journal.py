@@ -43,7 +43,7 @@ class Journal:
 
     def bind(self, db, config):
         # Authorization is rechecked on replay. It may be narrower on reconnect.
-        binding = canonical_digest({k: config[k] for k in (*IDENTITY, "repos", "runtime")})
+        binding = canonical_digest({k: config[k] for k in (*IDENTITY, "repos", "runtime", "workload_ids")})
         db.executescript("""
             CREATE TABLE IF NOT EXISTS owner (
                 id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT, identity TEXT);
@@ -53,9 +53,12 @@ class Journal:
                 seq INTEGER PRIMARY KEY, at TEXT, caller TEXT, tool TEXT,
                 request_digest TEXT, phase TEXT, code TEXT);
             CREATE TABLE IF NOT EXISTS build (
-                id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT, artifact TEXT, proof TEXT);
+                id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT, snapshot TEXT, artifact TEXT, proof TEXT);
             CREATE TABLE IF NOT EXISTS evidence (
-                id TEXT PRIMARY KEY, tool TEXT, workload TEXT, revision TEXT);
+                id TEXT PRIMARY KEY, tool TEXT, workload TEXT, revision TEXT,
+                artifact TEXT, proof TEXT, mode TEXT, timing TEXT);
+            CREATE TABLE IF NOT EXISTS reference (
+                workload TEXT PRIMARY KEY, original TEXT, best TEXT);
         """)
         with db:
             db.execute("INSERT OR IGNORE INTO owner VALUES (1, ?, ?)",
@@ -84,13 +87,20 @@ class Journal:
             if result["ok"]:
                 data = result["data"]
                 if name == "env_build":
-                    db.execute("INSERT INTO build VALUES (1, ?, ?, NULL)",
-                               (data["revision_id"], data["build_id"]))
+                    db.execute("INSERT INTO build VALUES (1, ?, ?, ?, NULL)",
+                               (data["revision_id"], canonical_digest(data["snapshot"]), data["build_id"]))
                 elif name == "env_verify":
                     db.execute("UPDATE build SET proof=?", (data["proof_id"],))
+                elif name == "compare_runs" and data["decision"] == "keep":
+                    db.execute("UPDATE reference SET best=? WHERE original=?",
+                               (args["candidate_id"], args["baseline_id"]))
                 elif "evidence_id" in data:
-                    db.execute("INSERT INTO evidence VALUES (?, ?, ?, ?)",
-                               (data["evidence_id"], name, args["workload_id"], args["revision_id"]))
+                    db.execute("INSERT INTO evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                               (data["evidence_id"], name, args["workload_id"], args["revision_id"],
+                                args["build_id"], data["proof_id"], args.get("mode"), data.get("timing_id")))
+                    if name == "bench_run":
+                        db.execute("INSERT OR IGNORE INTO reference VALUES (?, ?, NULL)",
+                                   (args["workload_id"], data["evidence_id"]))
             if key:
                 db.execute("UPDATE requests SET result=? WHERE key=?", (json.dumps(result), key))
             self.event(db, name, "finished", key, result)
@@ -100,7 +110,10 @@ class Journal:
         count, pending = db.execute("SELECT count(*), count(*) - count(result) FROM requests").fetchone()
         last = db.execute("SELECT tool, phase, code FROM events WHERE request_digest IS NOT NULL "
                           "ORDER BY seq DESC LIMIT 1").fetchone()
-        return {"requests": count, "unresolved": pending, "last_write": dict(last) if last else None}
+        references = {r["workload"]: {"baseline_id": r["original"], "best_id": r["best"]}
+                      for r in db.execute("SELECT * FROM reference")}
+        return {"requests": count, "unresolved": pending, "last_write": dict(last) if last else None,
+                "references": references}
 
 
 def read_events(state_dir, after=0, limit=100):
