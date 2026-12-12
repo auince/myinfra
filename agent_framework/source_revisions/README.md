@@ -7,6 +7,7 @@
 在项目根目录用 Python 3.11 和系统 Git 运行。需要支持 `flock`、原子重命名和文件权限的本地文件系统。模块只依赖标准库。
 
 ```sh
+python3.11 -m unittest discover -s tests -p 'test_source_revisions*.py' -k submodule -k gitlink -v
 python3.11 -m unittest discover -s tests -p 'test_source_revisions*.py' -v
 python3.11 -m unittest discover -s tests -v
 python3.11 -c 'from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))'
@@ -43,13 +44,13 @@ def bind(task_id, run_id, attempt_id, state_dir, local_repo, pinned_commit):
     return source.call, {**context, "resolve_revision": source.resolve_revision}
 ```
 
-首次调用在锁内初始化，随后可在原仓库离线时重开同一配置。任务、轮次、尝试、基点或源码范围有变化时应另开状态目录。原仓库可有脏文件、已暂存修改或移动中的分支。模块只读取固定提交对象，建立私有浅仓库。仓库内 Git 链接按记录的提交递归导入已初始化的本地子模块。缺失对象、未初始化的子模块、越界或悬空的符号链接会阻断导入。不会拉取远程内容、执行钩子、调用过滤器或展开 Git LFS 指针。
+首次调用在锁内初始化，随后可在原仓库离线时重开同一配置。任务、轮次、尝试、基点或源码范围有变化时应另开状态目录。顶层原仓库可有脏文件、已暂存修改或移动中的分支。模块从固定提交对象建立私有浅仓库。缺失对象、未初始化的子模块、越界或悬空的符号链接会阻断导入。不会拉取远程内容、执行钩子、调用过滤器或展开 Git LFS 指针。
 
 `call(tool_name: str, arguments: dict) -> dict` 返回 `{"ok": true, "data": {...}}` 或 `{"ok": false, "error": {"code": "...", "message": "...", "retryable": false}}`。配置无效时工厂抛出脱敏的 `SourceError`。上层应将未配置的能力报告为 `unavailable`。
 
 | 操作 | 参数与返回 |
 | --- | --- |
-| `source_status` | 无参数。返回当前 `revision_id`、`repos`、操作、请求、父版本及回退目标。每个仓库含 `repo_id`、`commit`、`tree`、`submodules`。 |
+| `source_status` | 无参数。返回当前 `revision_id`、`repos`、操作、请求、父版本及回退目标。每个仓库只含 `repo_id`、`commit`、`tree`。 |
 | `source_list` | `repo_id, revision_id, path?`。从固定树列出允许的 `entries`，每项含 `name, path, type`。省略目录表示根目录，最多 2048 项。 |
 | `source_read` | `repo_id, revision_id, path, start_line?, max_lines?`。从第 1 行开始，默认 200 行，最多 1000 行和 64 KiB。返回 `content`、起止行、总行数和 `next_line`。 |
 | `source_apply` | `request_id, repo_id, expected_revision_id, patch`。接受带 `a/`、`b/` 前缀的 Git unified diff，新增和删除可用 `/dev/null`。一次操作在指定仓库产生一个提交。 |
@@ -58,6 +59,26 @@ def bind(task_id, run_id, attempt_id, state_dir, local_repo, pinned_commit):
 两个写操作都返回发布后的版本信息。同一尝试中请求号在两个写操作间共享，限 1 至 128 个 ASCII 字符，须以字母或数字开头，可含 `_.:-`。同号同意图返回首次成功的快照，即使当前版本已推进。冲突返回 `request_conflict`。旧版本竞争失败返回 `revision_conflict`。需要新意图时先读取当前版本并使用新请求号。
 
 读写只允许 `policy.py` 中列出的 UTF-8 源码类型和安全相对路径。默认在仓库内按扩展名和保护规则筛选。隐藏文件、Git 元数据、裁判、基准、测试、数据、符号链接和子模块内容不向 Agent 开放。每个文件最多 2 MiB，补丁最多 256 KiB 和 32 个文件。先用私有临时索引应用补丁，再比较实际树变化与声明的路径。模式变化、二进制内容、改名和复制指令会被拒绝。可信仓库和目录范围必须由站点审核，文件名规则无法识别任意嵌在源码中的敏感内容。
+
+## 只读子模块
+
+首次导入按父树中的 `160000` gitlink 枚举子模块，最多嵌套 12 层。每个子模块都须已在本地初始化，支持内嵌 Git 目录和指向仓库内部或公共 Git 目录下 `modules/` 的 gitfile。子模块 HEAD 必须等于父树指定的提交。索引、工作文件、执行位和符号链接须与锁定树一致。额外文件（含已忽略文件）、缺失内容或需要工作区转换的内容会阻断导入。服务不替用户切换 HEAD 或清理原目录。
+
+每次 `resolve_revision(revision_id)` 都从私有 Git 对象重新检查提交、根树和各级 gitlink，核对展开的只读内容。复用可信接口的 `repos[].submodules`，按相对顶层仓库的 POSIX 路径排序并扁平列出，无子模块返回空列表。以下为省略哈希和本地路径的单仓库示意。
+
+```json
+{
+  "repo_id": "torch", "commit": "<顶层提交>", "tree": "<顶层根树>", "path": "<只读目录>",
+  "submodules": [
+    {"path": "vendor/lib", "commit": "<子提交>", "tree": "<子根树>"},
+    {"path": "vendor/lib/deps/core", "commit": "<孙提交>", "tree": "<孙根树>"}
+  ]
+}
+```
+
+每项 `commit` 和 `tree` 均为完整对象 ID。构建端可用 `tree` 复核相应子树，按 `160000` 和 `commit` 核对父树。绑定来源仅限可信解析器。客户端参数、仓库配置里的同名字段和 `.gitmodules` 声明无法增加或修改绑定。公开工具不返回绑定或检出路径。子模块内文件不可经工具读写。
+
+`test_nested_submodules_reverified_in_fresh_process_after_changes_and_recovery` 在双仓库六步演练中加入两级子模块，移走原仓库后用六个新进程分别解析快照。另有测试移走私有子模块对象包，确认即使导出内容完整，解析也会被阻断。测试范围止于源码版本接口，构建端须另行联调。
 
 ## 构建与恢复
 
