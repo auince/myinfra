@@ -1,106 +1,105 @@
-"""Multi-seed short-trajectory freezing, paired comparison, and LOO calibration gate."""
+"""Paired trajectory evidence. Keep the original TOST diagnostic separate from SOP gates."""
 
-import json
+from copy import deepcopy
 import math
-import re
 from pathlib import Path
-from typing import Any
+import re
+import statistics
 
 from .stats import paired_ttest, tost
+from .validation import (
+    array, canonical, digest, identifier, integer, loads, mapping, metadata, number,
+    precision, read, require, unique, write,
+)
 
 
-_DELTA_FLOOR = 1e-12
+_DELTA_FLOOR = 1e-12  # Historical TOST only. Never widen a 3-sigma or registered delta gate.
 
 
-def _read_json_or_dict(path_or_dict: str | Path | dict[str, Any]) -> dict[str, Any]:
-    if isinstance(path_or_dict, dict):
-        return dict(path_or_dict)
-    if isinstance(path_or_dict, Path):
-        return json.loads(path_or_dict.read_text(encoding="utf-8"))
-    if isinstance(path_or_dict, str):
-        candidate = Path(path_or_dict)
-        if candidate.exists():
-            return json.loads(candidate.read_text(encoding="utf-8"))
-        return json.loads(path_or_dict)
-    raise TypeError(f"Expected Path, JSON str, or dict, got {type(path_or_dict).__name__}")
+def _read_spec(source):
+    if isinstance(source, dict):
+        spec = deepcopy(source)
+    elif isinstance(source, str) and source.lstrip().startswith("{"):
+        spec = loads(source)
+    else:
+        spec = read(source)
+    mapping(spec, "trajectory spec")
+    require(set(spec) <= {"case_id", "cases", "seeds", "endpoints", "steps", "metric",
+                          "rule", "target", "deltas", "initial_seeds", "control_lr_factor"},
+            "Unknown spec field")
+    require(("endpoints" in spec) != ("steps" in spec), "Specify either endpoints or steps")
+    require("case_id" not in spec or "cases" not in spec, "Conflicting case selectors")
+    if "case_id" in spec:
+        identifier(spec["case_id"], "case_id")
+    if "cases" in spec:
+        unique(spec["cases"], identifier, "case")
+    if "seeds" in spec:
+        unique(spec["seeds"], integer, "seed")
+    if "rule" in spec:
+        require(spec["rule"] in ("paired_3sigma", "paired_delta"), "Unknown trajectory rule")
+        require("seeds" in spec and ("cases" in spec or "case_id" in spec),
+                "Register case and seed identities before comparison")
+        if spec["rule"] == "paired_delta":
+            require(len(spec["seeds"]) == 6, "Expanded delta needs six registered paired seeds")
+            initial = unique(spec.get("initial_seeds"), integer, "initial seed")
+            require(len(initial) == 3 and set(initial) <= set(spec["seeds"]),
+                    "The six paired seeds must include the three initial seeds")
+            mapping(spec.get("deltas"), "registered deltas")
+        else:
+            require(len(spec["seeds"]) >= 3, "Need at least three registered seeds")
+    require(not {"deltas", "initial_seeds"}.intersection(spec) or spec.get("rule") == "paired_delta",
+            "Unexpected expansion parameters")
+    if "control_lr_factor" in spec:
+        factor = number(spec["control_lr_factor"], "control_lr_factor")
+        require(factor > 0 and factor != 1, "Invalid control multiplier")
+    return spec
 
 
-def load_trajectory_dir(root: str | Path) -> dict[tuple[str, int], dict[str, Any]]:
-    """Load all numerics-trajectory@1 manifests from root, keyed by (case_id, seed)."""
-    root_path = Path(root)
-    if not root_path.is_dir():
-        raise ValueError(f"Trajectory directory does not exist: {root_path}")
-
-    records: dict[tuple[str, int], dict[str, Any]] = {}
-    for path in sorted(root_path.rglob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Invalid JSON in trajectory directory {path}: {exc}") from exc
-        if not isinstance(data, dict) or data.get("schema") != "numerics-trajectory@1":
-            continue
-        case_id = str(data.get("case_id", "default"))
-        if "seed" not in data:
-            raise ValueError(f"Trajectory manifest missing 'seed': {path}")
-        seed = int(data["seed"])
-        key = (case_id, seed)
-        if key in records:
-            raise ValueError(f"Duplicate trajectory for case_id={case_id!r}, seed={seed} at {path}")
-        records[key] = data
-
-    if not records:
-        raise ValueError(f"No numerics-trajectory@1 manifests found in {root_path}")
+def _index(documents):
+    records = {}
+    for doc in documents:
+        mapping(doc, "trajectory")
+        require(doc.get("schema") == "numerics-trajectory@1", "Unexpected trajectory schema")
+        require(set(doc) <= {"case_id", "seed", "steps", "endpoints", "schema", "metadata",
+                             "run_id"}, "Unknown trajectory fields")
+        key = (identifier(doc.get("case_id"), "case_id"), integer(doc.get("seed"), "seed"))
+        require(key not in records, f"Duplicate trajectory {key}")
+        if "run_id" in doc:
+            identifier(doc["run_id"], "run_id")
+        if "metadata" in doc:
+            metadata(doc["metadata"])
+        require("steps" in doc or "endpoints" in doc, "Empty trajectory")
+        if "endpoints" in doc:
+            for name, value in mapping(doc["endpoints"], "endpoints").items():
+                number(value, identifier(name, "endpoint"))
+        if "steps" in doc:
+            steps = array(doc["steps"], "steps")
+            explicit = "step" in mapping(steps[0], "step")
+            last = -1
+            for row in steps:
+                mapping(row, "step")
+                require(("step" in row) == explicit, "Mixed positional and explicit steps")
+                if explicit:
+                    step = integer(row["step"], "step")
+                    require(step > last, "Duplicate, negative or out-of-order step")
+                    last = step
+                require(row.keys() - {"step"}, "No step metrics")
+                for metric in row.keys() - {"step"}:
+                    number(row[metric], identifier(metric, "metric"))
+        records[key] = doc
+    require(records, "No trajectory manifests")
     return records
 
 
-def _normalize_spec(
-    spec_path_or_dict: str | Path | dict[str, Any],
-    available_cases: list[str],
-) -> tuple[str | None, dict[str, dict[str, Any]]]:
-    spec = _read_json_or_dict(spec_path_or_dict)
-    case_filter = spec.get("case_id")
-    if case_filter is not None:
-        case_filter = str(case_filter)
-    elif len(available_cases) == 1:
-        case_filter = available_cases[0]
-
-    endpoints_raw = spec.get("endpoints")
-    endpoints: dict[str, dict[str, Any]] = {}
-
-    if isinstance(endpoints_raw, dict):
-        for name, cfg in endpoints_raw.items():
-            if isinstance(cfg, dict):
-                endpoints[str(name)] = dict(cfg)
-            else:
-                endpoints[str(name)] = {"kind": "step", "step": int(cfg), "metric": "loss"}
-    elif isinstance(endpoints_raw, list):
-        for item in endpoints_raw:
-            if isinstance(item, str):
-                endpoints[item] = _infer_endpoint_cfg(item)
-            elif isinstance(item, dict) and "name" in item:
-                cfg = dict(item)
-                name = str(cfg.pop("name"))
-                endpoints[name] = cfg
-            else:
-                raise ValueError(f"Invalid endpoint entry in spec: {item!r}")
-    elif "steps" in spec:
-        metric = str(spec.get("metric", "loss"))
-        for step_idx in spec["steps"]:
-            idx = int(step_idx)
-            name = f"step_{idx}_{metric}" if idx >= 0 else f"final_{metric}"
-            endpoints[name] = {"kind": "step", "step": idx, "metric": metric}
-    else:
-        endpoints["final_loss"] = {"kind": "auto", "metric": "loss"}
-
-    if not endpoints:
-        raise ValueError("Trajectory spec resolved to zero endpoints")
-    return case_filter, endpoints
+def load_trajectory_dir(root: str | Path) -> dict:
+    """Read a dedicated directory of numerics-trajectory@1 JSON files."""
+    return _index(read(path) for path in sorted(Path(root).rglob("*.json")))
 
 
-def _infer_endpoint_cfg(name: str) -> dict[str, Any]:
+def _infer_endpoint_cfg(name):
     match = re.fullmatch(r"step_(-?\d+)_(\w+)", name)
     if match:
-        return {"kind": "step", "step": int(match.group(1)), "metric": match.group(2)}
+        return {"kind": "step", "step": int(match[1]), "metric": match[2]}
     if name == "final_loss":
         return {"kind": "auto", "metric": "loss"}
     if name == "mean_loss":
@@ -108,339 +107,302 @@ def _infer_endpoint_cfg(name: str) -> dict[str, Any]:
     return {"kind": "endpoint", "key": name}
 
 
-def _extract_step_value(steps: list[dict[str, Any]], step_sel: int, metric: str) -> float:
-    if not steps:
-        raise ValueError("Trajectory has no steps")
-    if step_sel < 0:
-        entry = steps[step_sel]
-    else:
-        matches = [entry for entry in steps if entry.get("step") == step_sel]
-        if matches:
-            entry = matches[0]
-        elif step_sel < len(steps):
-            entry = steps[step_sel]
-        else:
-            raise ValueError(f"Step {step_sel} not found in trajectory")
-    if metric not in entry:
-        raise ValueError(f"Metric {metric!r} missing from step {entry!r}")
-    return float(entry[metric])
+def _endpoints(spec):
+    result = {}
 
-
-def _extract_endpoint(record: dict[str, Any], name: str, cfg: dict[str, Any]) -> float:
-    kind = cfg.get("kind")
-    metric = str(cfg.get("metric", "loss"))
-    endpoints_map = record.get("endpoints") or {}
-    steps = record.get("steps") or []
-
-    if kind is None:
+    def add(name, cfg):
+        identifier(name, "endpoint")
+        require(name not in result, f"Duplicate endpoint {name}")
+        if type(cfg) is int:
+            cfg = {"step": cfg}
+        mapping(cfg, "endpoint definition")
+        kind = cfg.get("kind", "step" if "step" in cfg else "endpoint" if "key" in cfg else "auto")
+        allowed = {"step": {"step", "metric"}, "endpoint": {"key"}, "auto": {"metric"},
+                   "mean_last_n": {"n", "metric"}, "mean": {"metric"}, "min": {"metric"},
+                   "max": {"metric"}}
+        require(isinstance(kind, str) and kind in allowed and cfg.keys() - {"kind"} <= allowed[kind],
+                f"Invalid endpoint definition: {name}")
         if "step" in cfg:
-            kind = "step"
-        elif "key" in cfg:
-            kind = "endpoint"
+            integer(cfg["step"], "step")
+        if "n" in cfg:
+            require(integer(cfg["n"], "n") > 0, "Invalid tail length")
+        for field in {"key", "metric"} & cfg.keys():
+            identifier(cfg[field], field)
+        result[name] = {"kind": kind, **cfg}
+
+    if "steps" in spec:
+        metric = identifier(spec.get("metric", "loss"), "metric")
+        for i in unique(spec["steps"], integer, "step"):
+            add(f"step_{i}_{metric}" if i >= 0 else f"final_{metric}", {"step": i, "metric": metric})
+    else:
+        require("metric" not in spec, "Unexpected metric")
+        entries = spec["endpoints"]
+        if isinstance(entries, dict):
+            for name, cfg in mapping(entries, "endpoints").items():
+                add(name, cfg)
         else:
-            kind = "auto"
+            for item in array(entries, "endpoints"):
+                if isinstance(item, str):
+                    add(item, _infer_endpoint_cfg(item))
+                else:
+                    cfg = dict(mapping(item, "endpoint"))
+                    add(cfg.pop("name", None), cfg)
+    return result
 
-    if kind == "auto":
-        if name in endpoints_map:
-            return float(endpoints_map[name])
-        return _extract_step_value(steps, -1, metric)
-    if kind == "endpoint":
-        key = str(cfg.get("key", name))
-        if key not in endpoints_map:
-            raise ValueError(f"Endpoint {key!r} not found in trajectory manifest")
-        return float(endpoints_map[key])
-    if kind == "step":
-        return _extract_step_value(steps, int(cfg.get("step", -1)), metric)
+
+def _extract_endpoint(record, name, cfg):
+    kind = cfg["kind"]
+    metric = cfg.get("metric", "loss")
+    endpoints = record.get("endpoints", {})
+    steps = record.get("steps", [])
+    if kind == "endpoint" or (kind == "auto" and name in endpoints):
+        key = cfg.get("key", name)
+        require(key in endpoints, f"Missing endpoint {key}")
+        return number(endpoints[key], key)
+    require(steps, "Trajectory has no steps")
+    if kind in ("auto", "step"):
+        index = cfg.get("step", -1)
+        if index >= 0 and "step" in steps[0]:
+            steps = [row for row in steps if row["step"] == index]
+            require(len(steps) == 1, f"Missing step {index}")
+            index = 0
+        require(-len(steps) <= index < len(steps), f"Step {index} out of range")
+        return number(steps[index].get(metric), metric)
     if kind == "mean_last_n":
-        n = int(cfg.get("n", 1))
-        if n <= 0 or len(steps) < n:
-            raise ValueError(f"Cannot take mean_last_n={n} over {len(steps)} steps")
-        vals = [float(s[metric]) for s in steps[-n:]]
-        return math.fsum(vals) / len(vals)
-    if kind == "mean":
-        if not steps:
-            raise ValueError("Trajectory has no steps")
-        vals = [float(s[metric]) for s in steps]
-        return math.fsum(vals) / len(vals)
-    if kind == "min":
-        if not steps:
-            raise ValueError("Trajectory has no steps")
-        return min(float(s[metric]) for s in steps)
-    if kind == "max":
-        if not steps:
-            raise ValueError("Trajectory has no steps")
-        return max(float(s[metric]) for s in steps)
-    raise ValueError(f"Unknown trajectory endpoint kind: {kind!r}")
+        n = cfg.get("n", 1)
+        require(n <= len(steps), "Not enough steps")
+        steps = steps[-n:]
+    values = [number(row.get(metric), metric) for row in steps]
+    return {"min": min, "max": max}.get(kind, statistics.fmean)(values)
 
 
-def _select_case_records(
-    records: dict[tuple[str, int], dict[str, Any]],
-    case_filter: str | None,
-) -> dict[tuple[str, int], dict[str, Any]]:
-    if case_filter is None:
-        return dict(records)
-    filtered = {k: v for k, v in records.items() if k[0] == case_filter}
-    if not filtered:
-        raise ValueError(f"No trajectory manifests match case_id={case_filter!r}")
-    return filtered
+def _select(records, spec):
+    if "case_id" in spec and "rule" not in spec:
+        records = {key: rec for key, rec in records.items() if key[0] == spec["case_id"]}
+    cases = {spec["case_id"]} if "case_id" in spec else set(spec.get("cases", [c for c, _ in records]))
+    seeds = set(spec.get("seeds", [seed for _, seed in records]))
+    require(cases and len(seeds) >= 2, "Need at least two seeds per case")
+    require(set(records) == {(case, seed) for case in cases for seed in seeds},
+            "Incomplete or unexpected case/seed grid")
+    if "rule" in spec:
+        for rec in records.values():
+            require("metadata" in rec and "run_id" in rec, "Missing trajectory identity or metadata")
+            precision(rec["metadata"], "training")
+        for case in cases:
+            expected = _layout(records[case, min(seeds)])
+            require(all(_layout(records[case, s]) == expected for s in seeds),
+                    "Step or endpoint layout differs across seeds")
+    return records
 
 
-def _freeze_records(
-    records: dict[tuple[str, int], dict[str, Any]],
-    case_filter: str | None,
-    endpoints_spec: dict[str, dict[str, Any]],
-    k: float,
-    seed_subset: list[int] | None = None,
-) -> dict[str, Any]:
-    kf = float(k)
-    if not math.isfinite(kf) or kf <= 0.0:
-        raise ValueError(f"k must be finite and > 0, got {k!r}")
+def _independent(records, used):
+    ids = {doc["run_id"] for doc in records.values() if "run_id" in doc}
+    require(not ids.intersection(used), "Reused run_id across arms")
+    used.update(ids)
 
-    selected = _select_case_records(records, case_filter)
-    by_case: dict[str, dict[int, dict[str, Any]]] = {}
-    for (cid, seed), rec in selected.items():
-        if seed_subset is not None and seed not in seed_subset:
-            continue
-        by_case.setdefault(cid, {})[seed] = rec
 
-    if not by_case:
-        raise ValueError("No matching trajectory records selected to freeze")
+def _layout(rec):
+    return (sorted(rec.get("endpoints", {})),
+            [(row.get("step"), sorted(row)) for row in rec.get("steps", [])])
 
-    multi_case = len(by_case) > 1
-    frozen_endpoints: dict[str, dict[str, Any]] = {}
-    all_seeds_set: set[int] = set()
 
-    for cid in sorted(by_case):
-        seed_map = by_case[cid]
-        seeds = sorted(seed_map)
-        if len(seeds) < 2:
-            raise ValueError(f"Need at least 2 seeds to freeze sigma for case {cid!r}, got {len(seeds)}")
-        all_seeds_set.update(seeds)
-        for ep_name, ep_cfg in endpoints_spec.items():
-            full_name = f"{cid}:{ep_name}" if multi_case else ep_name
-            ref_by_seed: dict[str, float] = {}
-            vals: list[float] = []
-            for seed in seeds:
-                val = _extract_endpoint(seed_map[seed], ep_name, ep_cfg)
-                if not math.isfinite(val):
-                    raise ValueError(f"Non-finite reference value for {full_name} seed={seed}: {val}")
-                ref_by_seed[str(seed)] = val
-                vals.append(val)
-            mean = math.fsum(vals) / len(vals)
-            ss = math.fsum((v - mean) ** 2 for v in vals)
-            sigma = math.sqrt(ss / (len(vals) - 1))
-            raw_delta = kf * sigma
-            delta = max(raw_delta, _DELTA_FLOOR)
-            frozen_endpoints[full_name] = {
-                "case_id": cid,
-                "endpoint": ep_name,
-                "config": ep_cfg,
-                "seeds": seeds,
-                "ref_by_seed": ref_by_seed,
-                "mean": mean,
-                "sigma": sigma,
-                "k": kf,
-                "raw_delta": raw_delta,
-                "delta": delta,
+def _pair(reference, other, factor=None):
+    require(reference.keys() == other.keys(), "Mismatched case/seed grid")
+    changed = []
+    for key, ref in reference.items():
+        rec = other[key]
+        require(_layout(ref) == _layout(rec), f"Step or endpoint mismatch at {key}")
+        expected = ref.get("metadata")
+        if factor is not None:
+            expected = deepcopy(mapping(expected, "control metadata"))
+            lr = number(expected["config"].get("lr"), "lr")
+            require(lr > 0, "Invalid reference lr")
+            expected["config"]["lr"] = lr * factor
+        if canonical(rec.get("metadata")) != canonical(expected):
+            changed.append(list(key))
+    return changed
+
+
+def _freeze_records(records, spec, k, repeat_ids):
+    k = number(k, "k")
+    require(k > 0, "Expected positive k")
+    cases = sorted({case for case, _ in records})
+    seeds = sorted({seed for _, seed in records})
+    definitions = _endpoints(spec)
+    endpoints = {}
+    for case in cases:
+        for name, cfg in definitions.items():
+            full_name = f"{case}:{name}" if len(cases) > 1 else name
+            require(full_name not in endpoints, "Ambiguous case and endpoint")
+            by_seed = {str(s): _extract_endpoint(records[case, s], name, cfg) for s in seeds}
+            sigma = statistics.stdev(by_seed.values())
+            raw_delta = number(k * sigma, "TOST margin")
+            gate = None
+            if spec.get("rule") == "paired_3sigma":
+                gate = number(3 * sigma, "3 sigma")
+            if spec.get("rule") == "paired_delta":
+                gate = number(spec["deltas"].get(full_name), "delta")
+                require(gate >= 0, "Negative delta")
+            endpoints[full_name] = {
+                "case_id": case, "endpoint": name, "config": cfg, "seeds": seeds,
+                "ref_by_seed": by_seed, "mean": statistics.fmean(by_seed.values()),
+                "sigma": sigma, "k": k, "raw_delta": raw_delta,
+                "delta": max(raw_delta, _DELTA_FLOOR), "gate": gate,
             }
-
-    return {
-        "schema": "numerics-trajectory-frozen@1",
-        "case_filter": case_filter,
-        "k": kf,
-        "seeds": sorted(all_seeds_set),
-        "endpoints_spec": endpoints_spec,
-        "endpoints": frozen_endpoints,
+    if "deltas" in spec:
+        require(spec["deltas"].keys() == endpoints.keys(), "Delta coverage mismatch")
+    if "target" in spec:
+        require(identifier(spec["target"], "target") in endpoints, "Unknown control target")
+    frozen = {
+        "schema": "numerics-trajectory-frozen@1", "case_filter": spec.get("case_id"),
+        "k": k, "seeds": seeds, "endpoints_spec": definitions, "endpoints": endpoints,
+        "spec": spec, "reference": [records[key] for key in sorted(records)],
+        "repeat_ids": repeat_ids,
     }
+    return {**frozen, "sha256": digest(frozen)}
 
 
-def traj_freeze(
-    ref_dir: str | Path,
-    spec_path_or_dict: str | Path | dict[str, Any],
-    out_path: str | Path,
-    *,
-    k: float = 2.0,
-) -> dict[str, Any]:
-    """Freeze reference multi-seed endpoint statistics (mean, sigma, delta = k * sigma)."""
-    records = load_trajectory_dir(ref_dir)
-    cases = sorted({cid for cid, _ in records})
-    case_filter, endpoints_spec = _normalize_spec(spec_path_or_dict, cases)
-    frozen = _freeze_records(records, case_filter, endpoints_spec, k)
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(frozen, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+def _reference(ref_dir, spec, repeat_dir):
+    ref = _select(load_trajectory_dir(ref_dir), spec)
+    used = set()
+    _independent(ref, used)
+    if repeat_dir is None:
+        require("rule" not in spec, "Registered comparisons require independent repeat")
+        return ref, [], []
+    repeat = _select(load_trajectory_dir(repeat_dir), spec)
+    require(Path(ref_dir).resolve() != Path(repeat_dir).resolve(), "Repeat reuses reference")
+    _independent(repeat, used)
+    changed = _pair(ref, repeat)
+    for key, rec in ref.items():
+        if any(canonical(rec.get(field)) != canonical(repeat[key].get(field))
+               for field in ("steps", "endpoints")) and list(key) not in changed:
+            changed.append(list(key))
+    ids = sorted({doc["run_id"] for doc in repeat.values() if "run_id" in doc})
+    return ref, ids, changed
+
+
+def traj_freeze(ref_dir, spec_path_or_dict, out_path=None, *, k=2.0, repeat_dir=None):
+    """Freeze registered paired bounds and the original independent TOST diagnostics."""
+    spec = _read_spec(spec_path_or_dict)
+    ref, repeat_ids, changed = _reference(ref_dir, spec, repeat_dir)
+    frozen = _freeze_records(ref, spec, k, repeat_ids)
+    if changed:
+        return {"status": "INCORRECT", "reason": "reference_replay_mismatch", "changed": changed}
+    if out_path is not None:
+        write(out_path, frozen)
     return frozen
 
 
-def _compare_records_against_frozen(
-    cand_records: dict[tuple[str, int], dict[str, Any]],
-    frozen: dict[str, Any],
-    *,
-    alpha: float = 0.05,
-    final: bool = False,
-) -> dict[str, Any]:
-    if frozen.get("schema") != "numerics-trajectory-frozen@1":
-        raise ValueError(f"Unexpected frozen trajectory schema: {frozen.get('schema')!r}")
-
-    endpoint_results: dict[str, dict[str, Any]] = {}
-    any_deviates = False
-    any_unclear = False
-
+def _compare_records_against_frozen(records, frozen, *, alpha, final=False):
+    results = {}
     for full_name, ep in frozen["endpoints"].items():
-        cid = str(ep["case_id"])
-        ep_name = str(ep["endpoint"])
-        ep_cfg = ep["config"]
-        seeds = [int(s) for s in ep["seeds"]]
-        ref_by_seed = ep["ref_by_seed"]
-        delta = float(ep["delta"])
-
-        diffs: list[float] = []
-        cand_vals: dict[str, float] = {}
-        nonfinite = False
-        for seed in seeds:
-            key = (cid, seed)
-            if key not in cand_records:
-                raise ValueError(f"Candidate missing trajectory for case_id={cid!r}, seed={seed}")
-            c_val = _extract_endpoint(cand_records[key], ep_name, ep_cfg)
-            cand_vals[str(seed)] = c_val
-            if not math.isfinite(c_val):
-                nonfinite = True
-            else:
-                diffs.append(c_val - float(ref_by_seed[str(seed)]))
-
-        if nonfinite:
-            any_deviates = True
-            endpoint_results[full_name] = {
-                "verdict": "deviates",
-                "reason": "nonfinite_candidate",
-                "delta": delta,
-                "sigma": ep["sigma"],
-                "cand_by_seed": cand_vals,
-            }
-            continue
-
+        diffs = []
+        for seed in ep["seeds"]:
+            record = records[ep["case_id"], seed]
+            value = _extract_endpoint(record, ep["endpoint"], ep["config"])
+            diffs.append(value - ep["ref_by_seed"][str(seed)])
         tt = paired_ttest(diffs)
-        ts = tost(diffs, delta, alpha=alpha)
-        if ts["verdict"] == "equivalent":
-            ep_verdict = "within"
-        elif ts["verdict"] in ("different", "suspicious"):
-            ep_verdict = "deviates"
-            any_deviates = True
-        else:
-            ep_verdict = "unclear"
-            any_unclear = True
-
-        endpoint_results[full_name] = {
-            "verdict": ep_verdict,
-            "tost_verdict": ts["verdict"],
-            "mean_diff": ts["mean"],
-            "sd_diff": ts["sd"],
-            "se_diff": tt["se"],
-            "t": tt["t"],
-            "p_value": tt["p_value"],
-            "p_lower": ts["p_lower"],
-            "p_upper": ts["p_upper"],
-            "ci_low": ts["ci_low"],
-            "ci_high": ts["ci_high"],
-            "delta": delta,
-            "sigma": ep["sigma"],
-            "diffs": diffs,
+        ts = tost(diffs, ep["delta"], alpha=alpha)
+        gate = ep["gate"]
+        verdict = "unclear" if gate is None else (
+            "within" if all(abs(diff) <= gate for diff in diffs) else "deviates"
+        )
+        results[full_name] = {
+            "verdict": verdict, "tost_verdict": ts["verdict"], "gate": gate,
+            "mean_diff": ts["mean"], "sd_diff": ts["sd"], "se_diff": tt["se"],
+            "t": tt["t"], "t_reason": tt["t_reason"], "p_value": tt["p_value"],
+            "p_lower": ts["p_lower"], "p_upper": ts["p_upper"],
+            "ci_low": ts["ci_low"], "ci_high": ts["ci_high"],
+            "delta": ep["delta"], "sigma": ep["sigma"], "diffs": diffs,
         }
-
-    if any_deviates:
-        overall = "different"
-    elif any_unclear:
-        overall = "different" if final else "inconclusive"
-    else:
-        overall = "equivalent"
-
+    verdicts = {ep["verdict"] for ep in mapping(results, "endpoints").values()}
+    overall = "different" if "deviates" in verdicts else (
+        "inconclusive" if "unclear" in verdicts else "equivalent"
+    )
+    observations = [doc for (_, seed), doc in sorted(records.items()) if seed in frozen["seeds"]]
     return {
-        "schema": "numerics-trajectory-compare@1",
-        "verdict": overall,
-        "final": bool(final),
-        "alpha": float(alpha),
-        "seeds": frozen["seeds"],
-        "endpoints": endpoint_results,
+        "schema": "numerics-trajectory-compare@1", "verdict": overall,
+        "run_ids": sorted({doc["run_id"] for doc in observations if "run_id" in doc}),
+        "observation_sha256": digest(observations),
+        "reason": "unregistered_pairing_rule" if overall == "inconclusive" else None,
+        "rule": frozen["spec"].get("rule"), "final_requested": final, "alpha": alpha,
+        "seeds": frozen["seeds"], "endpoints": results, "frozen_sha256": frozen["sha256"],
     }
 
 
-def traj_compare(
-    cand_dir: str | Path,
-    frozen_path: str | Path,
-    *,
-    alpha: float = 0.05,
-    final: bool = False,
-) -> dict[str, Any]:
-    """Compare candidate multi-seed trajectories against frozen reference statistics."""
-    frozen = json.loads(Path(frozen_path).read_text(encoding="utf-8"))
-    cand_records = load_trajectory_dir(cand_dir)
-    return _compare_records_against_frozen(cand_records, frozen, alpha=alpha, final=final)
+def traj_compare(cand_dir, frozen_path, *, alpha=0.05, final=False):
+    """Reconstruct frozen statistics before comparing exactly paired records."""
+    require(type(final) is bool, "Expected boolean final")
+    frozen = mapping(read(frozen_path), "frozen")
+    mapping(frozen.get("endpoints"), "frozen endpoints")
+    spec = _read_spec(mapping(frozen.get("spec"), "frozen spec"))
+    ref = _select(_index(array(frozen.get("reference"), "reference")), spec)
+    repeat_ids = frozen.get("repeat_ids")
+    require(isinstance(repeat_ids, list), "Missing repeat identities")
+    if "rule" in spec:
+        unique(repeat_ids, identifier, "repeat run_id")
+    rebuilt = _freeze_records(ref, spec, frozen.get("k"), repeat_ids)
+    require(canonical(frozen) == canonical(rebuilt), "Inconsistent frozen trajectory")
+    candidate = _select(load_trajectory_dir(cand_dir), spec)
+    used = set(repeat_ids)
+    _independent(ref, used)
+    _independent(candidate, used)
+    changed = _pair(ref, candidate)
+    report = _compare_records_against_frozen(candidate, frozen, alpha=alpha, final=final)
+    if changed:
+        report.update(verdict="different", reason="exact_metadata_mismatch", changed=changed)
+    return report
 
 
-def traj_loo(
-    ref_dir: str | Path,
-    variant_dirs: list[str | Path],
-    control_dirs: list[str | Path],
-    spec_path_or_dict: str | Path | dict[str, Any],
-    *,
-    k: float = 2.0,
-    alpha: float = 0.05,
-) -> dict[str, Any]:
-    """Leave-one-seed-out calibration gate across legitimate variants and negative controls."""
-    ref_records = load_trajectory_dir(ref_dir)
-    cases = sorted({cid for cid, _ in ref_records})
-    case_filter, endpoints_spec = _normalize_spec(spec_path_or_dict, cases)
-    selected_ref = _select_case_records(ref_records, case_filter)
-    ref_seeds = sorted({seed for _, seed in selected_ref})
-    if len(ref_seeds) < 3:
-        raise ValueError(f"traj_loo requires at least 3 reference seeds, got {len(ref_seeds)}")
+def traj_loo(ref_dir, variant_dirs, control_dirs, spec_path_or_dict, *,
+             k=2.0, alpha=0.05, repeat_dir=None):
+    """SOP leave-one-seed-out subsets. Invalid arms never count as detected controls."""
+    spec = _read_spec(spec_path_or_dict)
+    require(spec.get("rule") != "paired_delta", "LOO calibration requires 3-sigma subsets")
+    ref, repeat_ids, changed = _reference(ref_dir, spec, repeat_dir)
+    seeds = sorted({seed for _, seed in ref})
+    require(len(seeds) >= 3, "Need at least three seeds for LOO")
+    used = set(repeat_ids)
+    _independent(ref, used)
+    paths = {Path(ref_dir).resolve()}
+    if repeat_dir is not None:
+        paths.add(Path(repeat_dir).resolve())
+    arms = {}
+    for role, directories in (("variants", variant_dirs), ("controls", control_dirs)):
+        arms[role] = []
+        for directory in array(directories, role):
+            path = Path(directory).resolve()
+            require(path not in paths, "Reused trajectory directory")
+            paths.add(path)
+            records = _select(load_trajectory_dir(directory), spec)
+            _independent(records, used)
+            factor = spec.get("control_lr_factor") if role == "controls" else None
+            require(not _pair(ref, records, factor), f"Invalid {role} metadata")
+            arms[role].append((str(directory), records))
 
-    loaded_variants = [(str(v), load_trajectory_dir(v)) for v in variant_dirs]
-    loaded_controls = [(str(c), load_trajectory_dir(c)) for c in control_dirs]
-
-    folds: list[dict[str, Any]] = []
-    all_passed = True
-
-    for held_seed in ref_seeds:
-        train_seeds = [s for s in ref_seeds if s != held_seed]
-        frozen_fold = _freeze_records(
-            selected_ref, case_filter, endpoints_spec, k, seed_subset=train_seeds
-        )
-        variant_checks = []
-        for label, v_recs in loaded_variants:
-            res = _compare_records_against_frozen(v_recs, frozen_fold, alpha=alpha, final=False)
-            ok = res["verdict"] == "equivalent"
-            if not ok:
-                all_passed = False
-            variant_checks.append({"dir": label, "verdict": res["verdict"], "passed": ok})
-
-        control_checks = []
-        for label, c_recs in loaded_controls:
-            res = _compare_records_against_frozen(c_recs, frozen_fold, alpha=alpha, final=False)
-            ok = res["verdict"] == "different"
-            if not ok:
-                all_passed = False
-            control_checks.append({"dir": label, "verdict": res["verdict"], "passed": ok})
-
-        fold_passed = all(x["passed"] for x in variant_checks) and all(
-            x["passed"] for x in control_checks
-        )
-        folds.append(
-            {
-                "held_out_seed": held_seed,
-                "train_seeds": train_seeds,
-                "passed": fold_passed,
-                "variants": variant_checks,
-                "controls": control_checks,
-            }
-        )
-
+    folds = []
+    for held in seeds:
+        subset = {key: doc for key, doc in ref.items() if key[1] != held}
+        frozen = _freeze_records(subset, spec, k, repeat_ids)
+        require("target" in spec or len(frozen["endpoints"]) == 1, "Specify the control target")
+        target = spec.get("target", next(iter(frozen["endpoints"])))
+        fold = {"held_out_seed": held, "train_seeds": frozen["seeds"], "passed": True}
+        for role, group in arms.items():
+            fold[role] = []
+            for label, records in group:
+                report = _compare_records_against_frozen(records, frozen, alpha=alpha)
+                ok = (report["verdict"] == "equivalent" if role == "variants"
+                      else report["endpoints"][target]["verdict"] == "deviates")
+                fold[role].append({"dir": label, "passed": ok, **report})
+                fold["passed"] &= ok
+        folds.append(fold)
+    if changed:
+        return {"status": "INCORRECT", "passed": False, "reason": "reference_replay_mismatch",
+                "changed": changed, "folds": []}
+    passed = all(fold["passed"] for fold in folds)
+    status = "PASS" if passed else ("INCORRECT" if "rule" in spec else "inconclusive")
     return {
-        "schema": "numerics-trajectory-loo@1",
-        "passed": all_passed,
-        "status": "PASS" if all_passed else "INCORRECT",
-        "k": float(k),
-        "alpha": float(alpha),
-        "ref_seeds": ref_seeds,
-        "folds": folds,
+        "schema": "numerics-trajectory-loo@1", "passed": passed, "status": status,
+        "rule": spec.get("rule"), "k": k, "alpha": alpha, "ref_seeds": seeds, "folds": folds,
+        "reason": None if "rule" in spec else "unregistered_pairing_rule",
     }

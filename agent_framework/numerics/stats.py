@@ -3,6 +3,8 @@
 import math
 from typing import Iterable
 
+from .validation import number, require
+
 
 _FPMIN = 1e-300
 _EPS = 3e-14
@@ -10,14 +12,15 @@ _MAXIT = 500
 
 
 def _validate_positive(name: str, value: float) -> float:
-    val = float(value)
+    val = number(value, name)
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be finite and > 0, got {value!r}")
     return val
 
 
 def _validate_diffs(diffs: Iterable[float]) -> list[float]:
-    xs = [float(x) for x in diffs]
+    require(not isinstance(diffs, (str, bytes, dict)), "Expected paired differences")
+    xs = [number(x, "diff") for x in diffs]
     if len(xs) < 2:
         raise ValueError(f"Expected at least 2 paired differences, got {len(xs)}")
     if any(not math.isfinite(x) for x in xs):
@@ -27,10 +30,15 @@ def _validate_diffs(diffs: Iterable[float]) -> list[float]:
 
 def _sample_stats(xs: list[float]) -> tuple[int, float, float, float]:
     n = len(xs)
+    if min(xs) == max(xs):
+        # Even fsum([0.1] * 3) / 3 can differ by one ulp from every observation.
+        return n, xs[0], 0.0, 0.0
     mean = math.fsum(xs) / n
     ss = math.fsum((x - mean) ** 2 for x in xs)
     sd = math.sqrt(ss / (n - 1))
     se = sd / math.sqrt(n)
+    require(all(math.isfinite(x) for x in (mean, sd, se)), "Sample statistics overflow")
+    require(se > 0, "Sample variance underflow")
     return n, mean, sd, se
 
 
@@ -162,27 +170,30 @@ def t_ppf(p: float, df: float) -> float:
     return 0.5 * (lo + hi)
 
 
-def paired_ttest(diffs: Iterable[float]) -> dict[str, float | int]:
+def paired_ttest(diffs: Iterable[float]) -> dict[str, float | int | str | None]:
     """Two-sided paired t-test on paired differences (cand - ref)."""
     xs = _validate_diffs(diffs)
     n, mean, sd, se = _sample_stats(xs)
     df = n - 1
+    reason = None
     if se == 0.0:
-        if mean == 0.0:
-            t_stat = 0.0
-            p_val = 1.0
-        else:
-            t_stat = math.inf if mean > 0.0 else -math.inf
-            p_val = 0.0
+        # The t ratio is undefined. Preserve the existing limiting p-value convention.
+        t_stat = None
+        reason = "zero_variance"
+        p_val = 1.0 if mean == 0.0 else 0.0
     else:
         t_stat = mean / se
         p_val = max(0.0, min(1.0, 2.0 * (1.0 - t_cdf(abs(t_stat), df))))
+        if not math.isfinite(t_stat):
+            t_stat = None
+            reason = "ratio_overflow"
     return {
         "n": n,
         "mean": mean,
         "sd": sd,
         "se": se,
         "t": t_stat,
+        "t_reason": reason,
         "p_value": p_val,
     }
 
@@ -196,7 +207,8 @@ def tost(
     """Two one-sided tests (TOST) for equivalence within (-delta, +delta)."""
     xs = _validate_diffs(diffs)
     delta_f = _validate_positive("delta", delta)
-    alpha_f = float(alpha)
+    require(higher_is_better is None or type(higher_is_better) is bool, "Invalid direction")
+    alpha_f = number(alpha, "alpha")
     if not math.isfinite(alpha_f) or not (0.0 < alpha_f < 0.5):
         raise ValueError(f"alpha must be in (0, 0.5), got {alpha!r}")
 
@@ -216,6 +228,7 @@ def tost(
         ci_low = mean - t_crit * se
         ci_high = mean + t_crit * se
 
+    require(math.isfinite(ci_low) and math.isfinite(ci_high), "TOST interval overflow")
     if p_lower < alpha_f and p_upper < alpha_f:
         verdict = "equivalent"
     else:
@@ -249,7 +262,8 @@ def paired_noninferiority_ci95(
 ) -> dict[str, float | int | bool | str]:
     """One-sided 95% paired CI non-inferiority test against degradation margin delta_pp."""
     xs = _validate_diffs(diffs)
-    margin = float(delta_pp)
+    require(type(higher_is_better) is bool, "Invalid direction")
+    margin = number(delta_pp, "delta_pp")
     if not math.isfinite(margin) or margin < 0.0:
         raise ValueError(f"delta_pp must be finite and >= 0, got {delta_pp!r}")
 
@@ -274,6 +288,7 @@ def paired_noninferiority_ci95(
             p_value = max(0.0, min(1.0, t_cdf((mean - margin) / se, df)))
         bound_type = "upper"
 
+    require(math.isfinite(ci_bound), "Confidence bound overflow")
     return {
         "n": n,
         "mean": mean,
