@@ -7,12 +7,14 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from agent_framework.integration.agent_tools import SEARCH_PROFILES
 from agent_framework.integration.agent_tools.local import read_local_process
 from agent_framework.schemas import canonical_digest
 from tests.test_integration_agent_tools_knowledge import native_probe
 from tests.test_integration_agent_tools_mcp import (
-    HAS_CLIENT, PINS, PROFILE, ROOT, launch, run_node,
+    HAS_CLIENT, MODULES, PINS, PROFILE, ROOT, launch, run_node,
 )
 from tests.test_integration_agent_tools_source import check_public, git
 
@@ -223,6 +225,77 @@ class HostTests(unittest.TestCase):
         self.assertEqual(git(origin, "status", "--porcelain"), b"")
         for name in ("revision_id", "commit", "build_id", "proof_id", "process_sha256"):
             self.assertEqual(len({entry[name] for entry in self.report["steps"]}), 3)
+
+
+class TimeHostTests(unittest.TestCase):
+    def test_no_reader_or_prior_authorization(self):
+        from agent_framework.integration.agent_tools.inspector import HostInspector
+
+        reader = HostInspector()
+        self.assertFalse(reader.ready)
+        self.assertFalse(reader.authorize({}))
+        self.assertIsNone(reader.inspect("unknown"))
+
+    @unittest.skipUnless(PINS and PROFILE in SEARCH_PROFILES and MODULES["measurements"]["files"] == "match",
+                         "Requires pinned timing host, source, runtime and measurement modules")
+    def test_real_dispatch_blocks_before_measurement(self):
+        from agent_framework import source_runtime
+        from agent_framework.integration import measurements
+        from agent_framework.integration.agent_tools.inspector import create_time_host
+        from agent_framework.optimizer_tools.host import RuntimeGrant
+        from tests.test_integration_agent_tools_mcp import setup_attempt
+        from tests.test_integration_agent_tools_search import TREE
+
+        with TemporaryDirectory() as tmp:
+            path, config, trees = setup_attempt(Path(tmp).resolve())
+            self.assertEqual(trees[0], TREE)
+            commit = config["repos"]["micro"]["commit"]
+            policy = source_runtime.TrustedLocal(
+                projects={"micro": source_runtime.Project("micro", "1.0", native=("micro._value",))},
+                reviewed=({"micro": commit},), exported_trees={commit: TREE})
+            scope = {k: config[k] for k in ("task_id", "run_id", "attempt_id")}
+            grant = RuntimeGrant(**scope, state_dir=config["state_dir"], policy=policy)
+            backend = measurements.create_backend(config)
+            missing = create_time_host(path, runtime_grant=grant, measurement=backend)
+            self.assertFalse(missing.call("task_status", {})["data"]["capabilities"]["bench_run"]["available"])
+
+            # Negative-only probes. Never supply a site approval, registration or successful check.
+            approvals, unexpected = [], []
+
+            def denied(expected):
+                approvals.append(expected)
+                return None
+
+            def unreachable(*args):
+                unexpected.append(True)
+                return False
+
+            host = create_time_host(path, runtime_grant=grant, measurement=backend,
+                                    read_approval=denied, read_record=unreachable,
+                                    validate_launch=unreachable, validate_observation=unreachable)
+            snapshot = host.call("source_status", {})["data"]
+            built = host.call("env_build", dict(request_id="build", revision_id=snapshot["revision_id"]))["data"]
+            self.assertEqual(built.pop("snapshot"), snapshot)
+            verified = host.call("env_verify", dict(request_id="verify", **built))["data"]
+            args = dict(request_id="measure", workload_id="local", **built)
+            self.assertEqual(host.call("bench_run", dict(args, approved=True))["error"]["code"],
+                             "invalid_arguments")
+            self.assertFalse(approvals)
+            with patch.object(backend, "call", wraps=backend.call) as measured:
+                refused = host.call("bench_run", args)
+                self.assertEqual(refused["error"]["code"], "unavailable")
+                self.assertEqual(host.call("bench_run", args), refused)
+                status = host.call("request_status", {"request_id": args["request_id"]})
+                self.assertEqual(status["data"]["receipt"], refused)
+                measured.assert_not_called()
+            self.assertEqual(approvals, [{**scope, **args, **snapshot, "proof_id": verified["proof_id"],
+                                          "operation": "time", "final": False, "baseline_id": None,
+                                          "timing_id": None}])
+            self.assertIsNone(host.adapters.inspector.inspect("unknown"))
+            self.assertFalse(unexpected)
+            grant.revoke()
+            self.assertFalse(host.call("bench_run", dict(args, request_id="after"))["ok"])
+            self.assertEqual(len(approvals), 1)
 
 
 if __name__ == "__main__":

@@ -77,9 +77,10 @@ def read_local_process(service, job, *, verify_request_id, slot, binding_sha256,
             raise ValueError
         from agent_framework.optimizer_tools.service import Service
         from agent_framework.schemas import canonical_digest
-        from agent_framework.source_runtime.backend import Job
+        from agent_framework.source_runtime.backend import Backend, Job
 
-        if (type(service) is not Service or type(job) is not Job
+        if (not isinstance(service, Service) or type(service.backends.get("runtime")) is not Backend
+                or type(job) is not Job
                 or type(slot) is not str or type(binding_sha256) is not str
                 or (target is not None and type(target) is not str)):
             raise ValueError

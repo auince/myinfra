@@ -133,6 +133,30 @@ observation = read_local_process(
 - #34 的独立测量路径仍经 evaluation.measure。服务用 authorize(expected) 预审三元组、请求、负载、操作、快照、构建、proof、baseline_id、timing_id、适用的 mode 和 final=false。测量后以返回的 evidence_id 从独立 inspector.inspect 取回同一组字段及 registered=true、process_verified=true。检查器必须自行核实进程树和加载证据。协议没有约定 evidence_id 等于本地进程摘要，也没有提供把本地观察导入独立账本的接口。环境自检、历史回执、单个 PID 或客户端自报无法填补这一缺口。
 - 本地宿主专测没有接独立检查器、站点隔离与实际作业登记，bench_run 不可用。#44 仅覆盖其本地子进程，不能证明外部推理服务、训练和生成各角色的真实部署、执行和生命周期。需站点受信读端从实际任务与负载独立解析对应作业记录，并在 #34 原接口提供核验结果。试点消费映射由 #40 负责。此入口不授予执行权或生成通过结论。
 
+### 私有计时审批与独立回查
+
+在上述新版组合中运行 `python3.11 -B -m unittest -v tests.test_integration_agent_tools_host.TimeHostTests`。仅覆盖缺件和拒绝。原有 `local.read_local_process` 仍只给出本机观察。以下是宿主内的组装接口，不能由工具参数或 JSON 指定读端。依赖未到时保留空值，原服务阻断计时。
+
+```python
+from agent_framework.integration import measurements
+from agent_framework.integration.agent_tools.inspector import create_time_host
+from agent_framework.optimizer_tools.__main__ import make_server
+
+host = create_time_host(
+    config, runtime_grant=runtime_grant, measurement=measurement,
+    read_approval=read_approval, read_record=read_record,
+    validate_launch=getattr(measurements, "validate_launch", None),
+    validate_observation=getattr(measurements, "validate_observation", None),
+)
+server = make_server(host)
+```
+
+- 仅在受信宿主为单次尝试构造实例。复用 #34 的 Service、注册表、授权策略、分发锁及 evaluation.measure。本入口只对接 bench_run，其他测量能力仍关闭。受信端须提前冻结计划和访问范围。measurement 来自获准的宿主组合，不能把现场审批放入工具调用。
+- #34 在启动前调用 `HostInspector.authorize(expected)`。time 的 expected 含 task_id、run_id、attempt_id、request_id、operation=time、workload_id、revision_id、排序后的 repos、build_id、proof_id、baseline_id、timing_id=null、final=false。没有 mode、slot 或 workload_sha256。宿主的 `read_approval(expected)` 必须回查该请求在执行前已经获得、当前仍有效的原始批准。站点负责实际权限、隔离、预算和可信来源。#40 的 `validate_launch(expected, approval)` 只核字段，须严格返回 True。服务仅向测量端传 request_id、revision_id、build_id、workload_id。读端缺失、拒绝、异常或核对不通过均不得启动。
+- 测量完成后，#34 取有限摘要和 evidence_id。宿主的 `read_record(evidence_id)` 从独立登记方回查原件，不能使用调用方回执。#34 的 _attested 要求同一 expected、evidence_id、registered=true、process_verified=true。接线重新读取原授权，比对授权摘要，再交 #40 的 `validate_observation(expected, approval, record)` 核对负载、角色、槽位、进程、加载文件和窗口。两份原字典均不补字段。构建描述、源码、轮包、导入文件、原生映射分别核摘要。站点读端需独立保证记录真实、当前有效且可追溯。任一条件缺失时 inspect 返回 None。
+- 固定 #34 的 _recovery_error 默认不重查成功计时。上述私有入口在原分发锁内扩展同一钩子。重放成功的 bench_run 或 request_status 时须为当前构建代次与负载的最新有效计时，按号复读登记和授权，核原请求、原记录与回执摘要。撤权、换绑、失效或缺少本进程持有的事前关联均拒绝。服务重启不能用结果倒推授权。失败记录仍按原服务幂等查询。不能将原服务的普通 serve 直接当作带此重查逻辑的接线。
+- 当前 source-runtime-live/v1 仅 checks_only。没有批准原件、独立读端、工作负载到计划摘要的可信映射、完整进程记录或计时单位。推理需关联同一服务、全部 worker 及每个请求从计划到达到流结束的窗口。训练需独立 trainer 和 rollout、步骤、评估、保存及从任务启动到末次存盘的窗口。固定 #40 未提供上述核对函数。未核实成功测量、重放成功证据、正式登记或终审。服务版本变化需重新核对内部钩子与字段。
+
 ## 原固定版本和责任边界
 
 | 组件 | 固定提交或缺口 | 对接要求 |
