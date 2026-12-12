@@ -12,8 +12,8 @@ from agent_framework.schemas import canonical_digest
 
 
 # Git archives have no HEAD. Pin the actual collector sources, never the surrounding repo.
-VLLM_COMMIT = "b2f78060ace165bfcdbfba270d521f82067e313f"
-VLLM_PY_DIGEST = "2858160fde68e36d1cbdcfb1f51122e69f45280388a930067fd7ccb02e694ff3"
+VLLM_COMMIT = "f675c8f7261d65e78415652f4b11dde81cbe2775"
+VLLM_PY_DIGEST = "745aacd8aee4c533117440ef407505024512e4f504d07b8705eee7b07dd9630e"
 
 
 def _collector():

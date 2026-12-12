@@ -77,6 +77,11 @@ class IntegrationTests(LocalCase):
             self.assertIn("entry_sha256", check["missing"])
             self.assertNotIn("quantized", run)
             if item["kind"] == "inference":
+                collector = doc["provenance"]["collector_versions"]
+                self.assertEqual(collector["commit"], "f675c8f7261d65e78415652f4b11dde81cbe2775")
+                self.assertEqual(collector["source_sha256"], pilots.VLLM_PY_DIGEST)
+                self.assertEqual(collector["origin"], "pinned_archive")
+                self.assertEqual(run["declared"]["git_commits"]["myinfra"], collector["commit"])
                 self.assertEqual(item["metrics"]["output_tokens"], 6)
                 self.assertEqual(item["request_counts"]["offered_requests"], 3)
                 self.assertIsNone(run["source_binding"])
@@ -102,6 +107,26 @@ class IntegrationTests(LocalCase):
         comparison = db.compare_runs(sync["run_id"], asynchronous["run_id"])
         self.assertFalse(comparison["comparable"])
         self.assertIsNone(comparison["training"]["effective_completion_tok_s"]["speedup"])
+
+    def test_reject_changed_collector_before_replay(self):
+        original = Path.read_bytes
+        target = Path(freeze.__file__)
+
+        def changed(path):
+            data = original(path)
+            return data + b"\n# changed\n" if path == target else data
+
+        with (patch.object(Path, "read_bytes", changed),
+              patch.object(pilots.replay, "replay", side_effect=AssertionError) as replay,
+              self.assertRaisesRegex(ValueError, "pinned delivery")):
+            self.infer()
+        replay.assert_not_called()
+
+    def test_reject_previous_collector_digest(self):
+        previous = "2858160fde68e36d1cbdcfb1f51122e69f45280388a930067fd7ccb02e694ff3"
+        with (patch.object(pilots, "canonical_digest", return_value=previous),
+              self.assertRaisesRegex(ValueError, "pinned delivery")):
+            pilots._collector()
 
     def test_no_overwrite_or_shared_state(self):
         out = self.root / "a"

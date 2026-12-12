@@ -4,33 +4,42 @@
 
 ## 复跑
 
-在包含固定版本的临时组合根运行。仅登记基点加本目录时缺少试点和计时模块，CLI 退出 2，自测在未组合的基点跳过。
+在包含本次修复的 #40 检出根使用 Bash 或 zsh。登记基点 #32、计时 #35、推理 #36 和训练 #39 均固定到已发布的完整提交。单独检出 #40 时没有三项独立依赖，CLI 退出 2，接线测试跳过。若依赖的 Git 对象位于单独的本地仓库，可将 `MEASUREMENTS_DEPS` 指向该仓库。以下命令只读导出各模块的指定文件，在临时目录运行。
 
 ```sh
+set -euo pipefail
+base=335c3c950b5f92c923050accd22797047a03a585
+inf=f675c8f7261d65e78415652f4b11dde81cbe2775
+train=9087b44783f4892103d2f54206bee4063aec04ca
+bench=464fb9cc2fe70f9bc1f9daa0b2ba70a2b4ff9f40
+deps=${MEASUREMENTS_DEPS:-.}
+own=$(git rev-parse HEAD)
+root=$(mktemp -d)
+git archive "$base" | tar -xf - -C "$root"
+git -C "$deps" archive "$inf" agent_framework/pilots/vllm_baseline tests/test_vllm_baseline.py | tar -xf - -C "$root"
+git -C "$deps" archive "$train" agent_framework/pilots/grpo_baseline tests/test_grpo_baseline.py | tar -xf - -C "$root"
+git -C "$deps" archive "$bench" agent_framework/bench/{gate0.py,timing.py,telemetry.py,README.md} tests/test_bench_{timing,telemetry}.py | tar -xf - -C "$root"
+git archive "$own" agent_framework/integration/measurements tests/test_integration_measurements.py | tar -xf - -C "$root"
+cd "$root"
 python3.11 -B -m agent_framework.integration.measurements
 out=$(mktemp -d)
 python3.11 -B -m agent_framework.integration.measurements --output "$out/demo" > "$out/result.json"
 python3.11 -B -m unittest discover -s tests -p test_integration_measurements.py -v
 ```
 
-登记基点为 #32 的干净提交。推理、训练和计时的三个固定版本仅供已有这些对象的本地副本离线核对。本分支不包含这三项依赖，单独检出时不能运行组合演示。待各模块在干净基线上交付后，仍需重新核对版本和源码摘要。
-
-在本次集成提交所在项目根手工复现时，先执行以下命令。只导出基点和各自新增文件，不需要临时 Git 仓库。
+在上述组合根可独立复算推理包摘要。与 #36 的 `archive.collector` 一致，仅取包目录直接包含的 Python 文件，以文件名为键，文件原始字节的 SHA-256 为值。此次 `freeze.py` 改由站点配置提供服务挂载目录，因此整包摘要变化。适配器只接受此固定版本。该检查不证明真实作业加载了哪个构建。
 
 ```sh
-set -euo pipefail
-base=335c3c950b5f92c923050accd22797047a03a585
-inf=b2f78060ace165bfcdbfba270d521f82067e313f
-train=d14482db4fb81a6e438e95d3cb7bc2b91653f7ad
-bench=7ab42b7675b8411aea51d5c0ac24e3fb62767aaa
-own=$(git rev-parse HEAD)
-root=$(mktemp -d)
-git archive "$base" | tar -xf - -C "$root"
-git archive "$inf" agent_framework/pilots/vllm_baseline tests/test_vllm_baseline.py | tar -xf - -C "$root"
-git archive "$train" agent_framework/pilots/grpo_baseline tests/test_grpo_baseline.py | tar -xf - -C "$root"
-git archive "$bench" agent_framework/bench/{gate0.py,timing.py,telemetry.py,README.md} tests/test_bench_{timing,telemetry}.py | tar -xf - -C "$root"
-git archive "$own" agent_framework/integration/measurements tests/test_integration_measurements.py | tar -xf - -C "$root"
-cd "$root"
+python3.11 -B - <<'PYTHON'
+from hashlib import sha256
+from pathlib import Path
+from agent_framework.schemas import canonical_digest
+
+package = Path("agent_framework/pilots/vllm_baseline")
+digest = canonical_digest({p.name: sha256(p.read_bytes()).hexdigest() for p in package.glob("*.py")})
+assert digest == "745aacd8aee4c533117440ef407505024512e4f504d07b8705eee7b07dd9630e"
+print(digest)
+PYTHON
 ```
 
 默认在临时库重开核对后清理，返回 `retained=false`。保留时指定一个不存在的目录，已有目录拒绝覆盖。每次新建独立 `task_id` 和账本，GRPO 样例本身会重复使用固定的逻辑运行名。JSON 的 `runs[]` 按推理两录、sync、async、centered 排列。每项含 B0 的 `run_id`、结果摘要 `digest`、工件 `evidence_id` 与 `sha256`，以及输入、窗口、单位和判定。回读示例沿用上面的 `out`。
