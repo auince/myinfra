@@ -180,7 +180,29 @@ summary { cursor: pointer; }
   display: grid; place-items: center; flex: 0 0 20px; height: 20px;
   border: 1px solid var(--color-control); border-radius: var(--radius-control); color: var(--color-accent);
 }
-.task-identifier, .task-count { padding-inline-start: 28px; }
+.task-count { padding-inline-start: 28px; }
+.group-table > tbody > tr > .id-cell .cell-value { width: 0; min-width: 100%; }
+.group-table > tbody > tr > .id-cell .run-link { max-width: 100%; }
+.compact-id, .group-table > tbody > tr > .id-cell .attempt-label {
+  display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.task-identifier { display: flex; align-items: baseline; gap: var(--space-xs); margin-block: var(--space-sm); }
+.task-identifier > strong { white-space: nowrap; }
+.identifier { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-xs); }
+.task-identifier .identifier { min-width: 0; }
+.identifier > .measured { min-width: 0; max-width: 100%; white-space: pre-wrap; user-select: all; }
+.identifier + .identifier { margin-block-start: var(--space-xs); }
+.identifier [role="status"] { grid-column: 1 / -1; }
+.identifier [role="status"]:empty { display: none; }
+.identifier .copy-id { padding-inline: var(--space-xs); font-weight: 500; }
+@media (width > 60rem) {
+  .group-table .task-cell { width: 18%; }
+  .group-table .model-cell, .round-table .model-cell { width: 9%; }
+  .round-table .id-cell { width: 22%; }
+}
+@media (width > 70rem) {
+  .group-table .task-cell { width: 22%; }
+}
 .records .expand-row > td { padding: 0; }
 .rounds { padding: var(--space-sm) var(--space-md) var(--space-md);
   border-inline-start: 2px solid var(--color-accent); background: var(--color-paper-2); }
@@ -302,6 +324,7 @@ summary { cursor: pointer; }
   .charts { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 40rem) {
+  .task-identifier { display: grid; gap: var(--space-2xs); }
   :root { --gutter: 16px; --text-display: 1.75rem; }
   .mast-inner { flex-wrap: wrap; gap: 0 var(--space-sm); padding-block: var(--space-xs); }
   .mast-name { padding-inline-start: var(--space-xs); }

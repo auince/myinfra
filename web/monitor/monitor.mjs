@@ -1,6 +1,6 @@
 import { createClient, createLedger, groupKey, MonitorError, sameOrigin } from './data.mjs';
 import {
-  el, button, link, JOB, FRESH, filterForm, runTable, panelMessage, skeleton,
+  el, button, link, JOB, FRESH, filterForm, runTable, taskIdentifier, panelMessage, skeleton,
   detailHeader, inference, eventTable,
 } from './view.mjs';
 import { training } from './charts.mjs';
@@ -213,7 +213,8 @@ function openRounds(session, container, row, options) {
   const paging = el('nav', { class: 'paging', 'aria-label': '任务轮次分页' });
   container.replaceChildren(el('div', { class: 'section-heading' }, el('h3', {}, '全部轮次'),
     el('span', { class: 'muted', id: 'round-count' }, `共 ${row.runCount ?? 1} 轮`)),
-    el('p', { class: 'round-note muted' }, '按更新时间倒序，含未匹配轮次。'), body, paging);
+    el('p', { class: 'round-note muted' }, '按更新时间倒序，含未匹配轮次。'),
+    ...(row.taskId ? [taskIdentifier(row.taskId)] : []), body, paging);
   const query = { taskId: row.taskId, cursor: route.roundsCursor, sort: defaultSort };
   const trail = cursorTrail(JSON.stringify([route.source, route.empty, 'rounds', row.taskId, route.sort]));
   const current = () => session.alive && container.isConnected;

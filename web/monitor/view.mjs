@@ -142,6 +142,35 @@ function reportedSpeedup(row) {
   return [el('strong', { class: 'measured' }, `${row.speedup}×`), el('small', {}, label, ' / ', scopeTitle(row.speedupScope))];
 }
 
+function copyIdentifier(label, value, text) {
+  const copy = button('复制', { class: 'control copy-id', 'aria-label': `复制${label}`, 'aria-description': value });
+  const status = el('small', { role: 'status' });
+  copy.addEventListener('click', async () => {
+    copy.closest('.rounds').querySelectorAll('.identifier [role="status"]').forEach((note) => { note.textContent = ''; });
+    window.getSelection()?.selectAllChildren(text);
+    try {
+      await navigator.clipboard.writeText(value);
+      status.textContent = `已复制${label}`;
+    } catch {
+      status.textContent = '请手动复制所选编号';
+    }
+  });
+  return el('div', { class: 'identifier' }, text, copy, status);
+}
+
+export function taskIdentifier(taskId) {
+  return el('div', { class: 'task-identifier' }, el('strong', {}, '任务 ID'),
+    copyIdentifier('任务 ID', taskId, el('span', { class: 'measured' }, taskId)));
+}
+
+function runIdentifier(row, { detailHref, grouped, rounds }) {
+  const label = grouped ? el('span', { class: 'compact-id' }, row.runId) : row.runId;
+  const run = link(label, detailHref(row), { class: 'run-link measured', 'data-run-id': row.runId });
+  const attempt = el('small', { class: 'measured attempt-label' }, row.attemptId);
+  return rounds ? [copyIdentifier('运行 ID', row.runId, run), copyIdentifier('尝试 ID', row.attemptId, attempt)]
+    : [run, attempt];
+}
+
 export function runTable(rows, { sort, detailHref, sortHref, grouped, expandedKey, toggleTask, rounds }) {
   const timeHeader = {
     title: '最近更新', className: 'time-cell', sort: sort === 'updated_at' ? 'ascending' : 'descending',
@@ -169,16 +198,14 @@ export function runTable(rows, { sort, detailHref, sortHref, grouped, expandedKe
       const isExpanded = key === expandedKey;
       const toggle = button([
         el('span', { 'aria-hidden': 'true', class: 'toggle-symbol' }, isExpanded ? '−' : '+'),
-        el('span', {}, task),
+        el('span', { class: row.taskName ? null : 'compact-id' }, task),
       ], { class: 'task-toggle', 'data-task-key': key, 'aria-expanded': String(isExpanded),
+        'aria-description': row.taskId && row.taskId !== task ? `任务 ID ${row.taskId}` : null,
         'aria-controls': isExpanded ? 'task-rounds' : null });
       toggle.addEventListener('click', () => toggleTask(key));
-      return [toggle, el('small', { class: 'task-count' }, `${row.runCount ?? 1} 轮`),
-        row.taskName && row.taskId && row.taskName !== row.taskId
-          ? el('small', { class: 'task-identifier measured' }, row.taskId) : null];
+      return [toggle, el('small', { class: 'task-count' }, `${row.runCount ?? 1} 轮`)];
     })()] : []),
-    [link(row.runId, detailHref(row), { class: 'run-link measured', 'data-run-id': row.runId }),
-      el('small', { class: 'measured attempt-label' }, row.attemptId)],
+    runIdentifier(row, { detailHref, grouped, rounds }),
     [el('strong', {}, printed(row.model, '未提供模型')), el('small', {}, TYPE[row.type])],
     [badge(row.status, JOB, JOB_TONE), row.rawStatus && el('small', {}, row.rawStatus),
       row.status !== 'succeeded' && row.failureReason && el('small', {}, row.failureReason)],
