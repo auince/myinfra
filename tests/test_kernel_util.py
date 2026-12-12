@@ -218,3 +218,44 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(backend.call("kernel_util_analyze", args)["error"]["code"], "invalid_evidence")
         mapping.clear()
         self.assertEqual(backend.call("kernel_util_analyze", args)["error"]["code"], "invalid_evidence")
+
+    def test_chains_keep_grid_identity_and_require_names(self):
+        events = [event(k, i * 5, 5, 142 if i < 3 else 150)
+                  for i, k in enumerate("ABCABC")]
+        self.assertFalse(kernel.analyze_trace(self.trace(events))["chains"])
+        events = [event(k, i * 5, 5, 142) for i, k in enumerate("AB AB A")]
+        self.assertFalse(kernel.analyze_trace(self.trace(events))["chains"])
+
+    def test_chain_threshold_uses_unrounded_time(self):
+        events = [event(k, i * 5, 5, 142) for i, k in enumerate("ABCABC")]
+        for duration, veto in ((570.1, None), (570, True)):
+            path = self.trace(events + [event("D", 30, duration, 142)])
+            report = kernel.analyze_trace(path, sm_count=142)
+            self.assertEqual(report["chains"][0]["grids"], [[142, 1, 1]] * 3)
+            self.assertIs(report["plateau_veto"]["vetoed"], veto)
+
+    def test_cli_output_aliases_cannot_overwrite_even_a_bad_export(self):
+        db = self.export([])
+        before = db.read_bytes()
+        symlink = self.root / "link"
+        symlink.symlink_to(db)
+        hardlink = self.root / "hard"
+        hardlink.hardlink_to(db)
+        for target in (db, symlink, hardlink):
+            for flag in ("--json", "--out"):
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(kernel.main([str(db), flag, str(target)]), 2)
+                self.assertIn("Unverified", stderr.getvalue())
+                self.assertEqual(db.read_bytes(), before)
+
+    def test_device_metadata_and_explicit_overrides(self):
+        path = self.trace([event(grid=71)])
+        trace = json.loads(path.read_text())
+        trace["deviceProperties"] = [{"id": 0, "name": "L40", "multiProcessorCount": 142}]
+        path.write_text(json.dumps(trace))
+        inferred = kernel.analyze_trace(path)
+        self.assertEqual(inferred["device"]["peak_bw_gbs"], 864)
+        self.assertEqual(inferred["kernels"][0]["sm_coverage"], 0.5)
+        override = kernel.analyze_trace(path, sm_count=71, peak_bw_gbs=432)
+        self.assertEqual(override["device"]["peak_bw_gbs"], 432)
+        self.assertEqual(override["kernels"][0]["sm_coverage"], 1)

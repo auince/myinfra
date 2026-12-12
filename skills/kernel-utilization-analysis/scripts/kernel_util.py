@@ -242,7 +242,7 @@ def _load_kineto_trace(
         dur_us = float(dur)
         events.append(
             KernelEvent(
-                name=str(ev.get("name") or "<unknown>"),
+                name=_label(ev.get("name")) or "<unknown>",
                 start_us=start_us,
                 end_us=start_us + dur_us,
                 dur_us=dur_us,
@@ -391,7 +391,7 @@ def _load_nsys_sqlite(path: Path, *, device: Optional[int]) -> tuple[list[Kernel
             if ev_dev is None or ev_dev < 0:
                 missing_device += 1
                 continue
-            name = demangled_name or short_name or mangled_name or direct_name or "<unknown>"
+            name = _label(demangled_name or short_name or mangled_name or direct_name) or "<unknown>"
             grid = _grid([gx, 1 if gy is None else gy, 1 if gz is None else gz])
             blocks = math.prod(grid) if grid else None
 
@@ -508,7 +508,10 @@ def _compute_gpu_busy_us(events: list[KernelEvent]) -> float:
     return total
 
 
-def _primitive_period(seq: tuple[str, ...]) -> tuple[str, ...]:
+Pattern = tuple[tuple[str, tuple[int, ...]], ...]
+
+
+def _primitive_period(seq: Pattern) -> Pattern:
     n = len(seq)
     for period in range(1, n + 1):
         if n % period == 0 and seq == seq[:period] * (n // period):
@@ -516,7 +519,7 @@ def _primitive_period(seq: tuple[str, ...]) -> tuple[str, ...]:
     return seq
 
 
-def _is_cyclic_rotation(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
+def _is_cyclic_rotation(a: Pattern, b: Pattern) -> bool:
     if len(a) != len(b):
         return False
     doubled = b + b
@@ -524,7 +527,7 @@ def _is_cyclic_rotation(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
     return any(doubled[i : i + n] == a for i in range(n))
 
 
-def _is_strict_subsequence(small: tuple[str, ...], big: tuple[str, ...]) -> bool:
+def _is_strict_subsequence(small: Pattern, big: Pattern) -> bool:
     if len(small) >= len(big):
         return False
     n = len(small)
@@ -553,7 +556,7 @@ def mine_chains(
 
     by_stream: dict[tuple[int | None, str], list[KernelEvent]] = {}
     for ev in events:
-        if ev.stream:
+        if ev.stream != "":
             by_stream.setdefault((ev.device_id, ev.stream), []).append(ev)
 
     runs: list[list[KernelEvent]] = []
@@ -561,7 +564,7 @@ def mine_chains(
         ordered = sorted(stream_events, key=lambda e: (e.start_us, e.end_us))
         current: list[KernelEvent] = []
         for ev in ordered:
-            if ev.dur_us > chain_kernel_us:
+            if ev.dur_us > chain_kernel_us or ev.name == "<unknown>":
                 if len(current) >= min_chain:
                     runs.append(current)
                 current = []
@@ -577,7 +580,7 @@ def mine_chains(
         if len(current) >= min_chain:
             runs.append(current)
 
-    occ_by_pattern: dict[tuple[str, ...], list[tuple[int, int, int, float, str]]] = {}
+    occ_by_pattern: dict[Pattern, list[tuple[int, int, int, float, str]]] = {}
     for run_idx, run in enumerate(runs):
         prefix = [0.0]
         for ev in run:
@@ -586,7 +589,7 @@ def mine_chains(
         for length in range(min_chain, max_len + 1):
             for start_idx in range(0, len(run) - length + 1):
                 end_idx = start_idx + length
-                pattern = tuple(ev.name for ev in run[start_idx:end_idx])
+                pattern = tuple((ev.name, ev.grid or ()) for ev in run[start_idx:end_idx])
                 dur = prefix[end_idx] - prefix[start_idx]
                 occ_by_pattern.setdefault(pattern, []).append(
                     (run_idx, start_idx, end_idx, dur, run[start_idx].stream)
@@ -618,7 +621,7 @@ def mine_chains(
 
     candidates.sort(
         key=lambda item: (
-            -round(item["total_us"], 6),
+            -item["total_us"],
             -item["occurrences"],
             len(item["pattern"]),
             item["pattern"],
@@ -652,19 +655,20 @@ def mine_chains(
         pct_total = (100.0 * total_us / total_kernel_us) if total_kernel_us > 0 else 0.0
         formatted.append(
             {
-                "kernels": list(item["pattern"]),
+                "kernels": [name for name, _ in item["pattern"]],
+                "grids": [list(grid) if grid else None for _, grid in item["pattern"]],
                 "length": len(item["pattern"]),
                 "occurrences": occurrences,
                 "total_us": round(total_us, 3),
                 "mean_us": round(total_us / occurrences, 3),
-                "pct_total": round(pct_total, 2),
+                "pct_total": pct_total,
                 "streams": streams,
             }
         )
 
     covered_us = sum(runs[run_idx][pos].dur_us for run_idx, pos in covered_positions)
     covered_pct = (100.0 * covered_us / total_kernel_us) if total_kernel_us > 0 else 0.0
-    return formatted, round(covered_pct, 2)
+    return formatted, covered_pct
 
 
 def compute_plateau_veto(
@@ -700,7 +704,7 @@ def compute_plateau_veto(
 
     if under_filled_time_pct >= 15.0:
         reasons.append(
-            f"under-filled kernels (SM coverage < 50%) consume {under_filled_time_pct:.1f}% (>= 15.0%) of kernel time"
+            f"under-filled kernels (estimated SM coverage < 50%) consume {under_filled_time_pct:.1f}% (>= 15.0%) of kernel time"
         )
 
     major_chains = [c for c in chains if c["pct_total"] >= 5.0]
@@ -721,7 +725,8 @@ def compute_plateau_veto(
         "short_time_pct": round(short_time_pct, 2),
         "unknown_coverage_time_pct": round(unknown_pct, 2),
         "short_major_classes": short_major_classes,
-        "under_filled_time_pct": round(under_filled_time_pct, 2) if unknown_pct < 100 else None,
+        "under_filled_time_pct": (round(under_filled_time_pct, 2)
+                                  if any(k["sm_coverage"] is not None for k in kernel_classes) else None),
         "top_chains_count": top_chains_count,
         "top_chains_time_pct": chains_time_pct,
         "reasons": reasons or ["attempt_history_unverified"],
@@ -1014,7 +1019,8 @@ class KernelBackend:
             return {"ok": False, "error": {"code": "invalid_arguments"}}
         try:
             options = self.resolve_profile(arguments["evidence_id"])
-            if not options or type(options.get("device")) is not int:
+            if (not isinstance(options, dict) or type(options.get("device")) is not int
+                    or not options.get("trace_path")):
                 return {"ok": False, "error": {"code": "invalid_evidence"}}
             report = analyze_trace(**options)
         except Exception:
@@ -1028,6 +1034,8 @@ class KernelBackend:
                         "unknown_coverage_time_pct", "top_chains_count", "top_chains_time_pct")
                         if veto[k] is not None})
         summary.update({f"missing_{k}_calls": v for k, v in report["hierarchy"]["missing_calls"].items()})
+        summary["excluded_missing_device"] = report["window"]["excluded_missing_device"]
+        summary["grid_coverage_estimated"] = True
         summary["plateau_unverified"] = True
         summary["has_trace_warning"] = veto["vetoed"] is True
         return {"ok": True, "data": {"summary": summary}}
@@ -1165,6 +1173,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    # Check aliases before attempting any output, including failure reports.
+    protected = [Path(p) for p in (args.trace, args.bytes_model) if p]
+    for output in (args.out, args.json):
+        if not output:
+            continue
+        target = Path(output)
+        if any(target.resolve() == p.resolve()
+               or (target.exists() and p.exists() and target.samefile(p)) for p in protected):
+            sys.stderr.write("Unverified: report paths must be distinct from inputs and each other.\n")
+            return 2
+        protected.append(target)
     report = analyze_trace(
         args.trace,
         device=args.device,

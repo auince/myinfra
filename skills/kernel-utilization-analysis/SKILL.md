@@ -36,8 +36,8 @@ python3.11 skills/kernel-utilization-analysis/scripts/kernel_util.py trace.json.
   estimates cannot establish measured SM occupancy or memory traffic.
 - Inspect repeated contiguous launches within a stream. Defaults allow
   durations up to 20 µs, gaps up to 10 µs and lengths 3 through 16.
-  Chains rank by cumulative duration. The combined share counts each event
-  once. Limits affect display only. Zero shows all and the chain limit
+  Match names and grid shapes in order. Chains rank by cumulative duration.
+  The combined share counts each event once. Compare unrounded shares. Limits affect display only. Zero shows all and the chain limit
   defaults to the class limit.
 
 Exit 2 and `unverified` indicate unusable evidence. Exit 0 means a diagnostic

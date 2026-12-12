@@ -18,9 +18,9 @@
       "scripts": [
         "kernel-utilization-analysis/scripts/kernel_util.py"
       ],
-      "sha256": "9a921ea466bea31d9c3dfbfc616b8f46f7d2cfadacbcd50baf89ccfd2b644e66",
+      "sha256": "44a1d56631a09c1eac5f6e2a7aa3b0c9b41cc02593c69a3a5f87fa29b28b3038",
       "script_sha256": {
-        "kernel-utilization-analysis/scripts/kernel_util.py": "08927ff5d55eedc67ccb5b82e5ba28f36597b1c3d3ff59acbc13f47f0b8fee9b"
+        "kernel-utilization-analysis/scripts/kernel_util.py": "db27fddcf8b7d80ef0b6a2ee09faafc63d9413bcb4b753b7c47e83e2ab602e36"
       }
     },
     {
