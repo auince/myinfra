@@ -69,6 +69,7 @@ VARIANTS = {
     "profile-search": ("host", "wiring", "search"),
     "edit-rollback": ("host", "wiring", "search", "rollback"),
     "edit-rollback-confirmed": ("host", "wiring", "search", "rollback", "confirmed"),
+    "time-inspector": ("host", "wiring", "search", "rollback", "confirmed", "inspector"),
 }
 # Exact files required only by the independently approved comparison commits.
 EXTRA_FILES = {
@@ -90,6 +91,14 @@ EXTRA_FILES = {
     "confirmed": {
         "api_agent": ("agents/api-optimizer/src/loop.js", "agents/api-optimizer/src/runtime.js"),
         "agent_tools": ("agent_framework/integration/agent_tools/__init__.py", ROLLBACK_TEST),
+    },
+    "inspector": {
+        "measurements": ("agent_framework/integration/measurements/__init__.py",
+                         "agent_framework/integration/measurements/validation.py",
+                         "tests/test_integration_measurements.py"),
+        "agent_tools": ("agent_framework/integration/agent_tools/__init__.py",
+                        "agent_framework/integration/agent_tools/inspector.py",
+                        "tests/test_integration_agent_tools_host.py"),
     },
 }
 SEARCH_SOURCES = {
@@ -174,14 +183,16 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
                 if require_rollback_test:
                     raise BundleError(f"edit-rollback unavailable: missing required test {ROLLBACK_TEST}")
                 versions["pending_tests"] = [ROLLBACK_TEST]
-        if group == "confirmed":
-            # A host-reader update alone cannot supply the new pin and receipt assertions.
+        if group in ("confirmed", "inspector"):
+            # Each side of a paired upgrade must include the reviewed source and test changes.
             for name, sha in pins.items():
                 previous = modules[name]
                 require_commit(repo, name, previous)
                 require_commit(repo, name, sha, previous)
-                changed = git(repo, "diff-tree", "--no-renames", "--name-only", "-r", "-z", previous, sha)
-                missing = set(EXTRA_FILES[group][name]) - set(changed.decode().split("\0"))
+                # Compare immutable trees directly. diff-tree may consult the working index.
+                before, after = tree(repo, previous), tree(repo, sha)
+                missing = {path for path in EXTRA_FILES[group][name]
+                           if path not in after or after[path] == before.get(path)}
                 if missing:
                     raise BundleError(f"{variant} requires updated {name} files: {sorted(missing)}")
         modules.update(pins)
@@ -417,9 +428,11 @@ def check_search_sources(report, versions):
 def check(root, versions):
     head = git(root, "rev-parse", "HEAD")
     env = check_environment(root, versions["variant"])
+    inspector = versions["variant"] == "time-inspector"
+    python = [sys.executable, "-B"] + (["-S"] if inspector else [])
     if "search" in VARIANTS[versions["variant"]]:
         result = subprocess.run(
-            [sys.executable, "-B", "-m", "agent_framework.integration.agent_tools"],
+            [*python, "-m", "agent_framework.integration.agent_tools"],
             cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
         )
         with (root.parent / "preflight.json").open("xb") as output:
@@ -431,7 +444,10 @@ def check(root, versions):
         "unittest": ["-m", "unittest", "discover", "-s", "tests", "-v"],
         "a0": ["-c", "from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))"],
     }
-    if versions["modules"]["profile"]:
+    if inspector:
+        # The pinned entry runs only the refusal case and exits nonzero on a skip.
+        checks = {"time-inspector": ["-m", "tests.test_integration_agent_tools_host"]}
+    elif versions["modules"]["profile"]:
         checks["skills"] = [
             "-S", "-c", "from agent_framework.skills_loader import audit_skills_no_leakage; "
             "print(audit_skills_no_leakage('skills', strict=True))",
@@ -440,7 +456,7 @@ def check(root, versions):
     for name, args in checks.items():
         log = root.parent / f"{name}.log"
         with log.open("xb") as output:
-            result = subprocess.run([sys.executable, "-B", *args], cwd=root, env=env,
+            result = subprocess.run([*python, *args], cwd=root, env=env,
                                     stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         print(f"{name} exit={result.returncode} {log}", file=sys.stderr)
         if name == "unittest":
@@ -460,9 +476,10 @@ def main():
     parser.add_argument("--entry", required=True, help="approved full commit of this exporter")
     parser.add_argument("--variant", choices=VARIANTS, default="primary",
                         help="select one locked composition (default: primary)")
-    parser.add_argument("--check", action="store_true", help="run Python tests, A0 and skills audit")
+    parser.add_argument("--check", action="store_true",
+                        help="run the host refusal check only for time-inspector, otherwise tests and audits")
     parser.add_argument("--require-rollback-test", action="store_true",
-                        help="require the dedicated test in either rollback variant")
+                        help="require the dedicated rollback test file in rollback-derived exports")
     for name in ADAPTERS:
         parser.add_argument("--" + name.replace("_", "-"), metavar="SHA",
                             help="assert that the pinned adapter has this exact SHA")

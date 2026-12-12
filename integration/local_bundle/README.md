@@ -30,7 +30,8 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 | --- | --- |
 | `manifest.json` | `versions` 锁定入口、基点、模块和缺项。`files` 逐路径列出归属、Git 模式、blob 和 SHA-256。`inventory_sha256` 对排序后的文件清单取摘要。`local_snapshot` 记录独立快照提交及 tree |
 | `state/` | 本次回归专用的 HOME 和 TMPDIR，子进程使用最小环境，不继承用户凭证或外部 Python 搜索路径 |
-| `unittest.log`、`a0.log` | `--check` 分别执行 Python 3.11 的 `-B -m unittest discover -s tests -v` 和 `agent_framework.site.verify(PACKAGE)`。任一失败、快照提交变化或工作树变脏均返回非零。另查日志中的跳过项，退出 0 不能证明所有依赖都已实测 |
+| `unittest.log`、`a0.log` | 除 time-inspector 外，`--check` 分别执行 Python 3.11 的 `-B -m unittest discover -s tests -v` 和 `agent_framework.site.verify(PACKAGE)`。任一失败、快照提交变化或工作树变脏均返回非零。另查日志中的跳过项，退出 0 不能证明所有依赖都已实测 |
+| `preflight.json`、`time-inspector.log` | time-inspector 专项的来源预检和缺批准时的拒绝记录 |
 
 在入口所在项目根可单独验证导出器，再对比两次导出的完整清单。自检只用临时 Git 数据，不依赖试点提交已在 CI 内。
 
@@ -88,12 +89,13 @@ python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --varian
 | `profile-search` | 在 grant-count 基础上仅用 `comparisons.search` 替换 #34 和 #42，保留计数版 #37 和 #31 方法选读版 | 207 |
 | `edit-rollback` | 在 profile-search 基础上仅用 `comparisons.rollback` 替换 #42，包含错误候选与丢回执回退专测 | 208 |
 | `edit-rollback-confirmed` | 仅在 edit-rollback 上应用 `comparisons.confirmed` 锁定的 #31 和 #42，核对有效否定回执和轮数上限 | 208 |
+| `time-inspector` | 仅在 edit-rollback-confirmed 上应用 `comparisons.inspector` 锁定的 #40 和 #42，增加 validation.py 和 inspector.py | 210 |
 | `host` | 使用 `comparisons.host` 的 #31 方法选读和 #34 宿主授权版本，经验仍为主版本 | 205 |
 | `host-selection` | 在 host 基础上应用 `comparisons.selection` 的 #37 选读增量，单列且不计入主结果 | 206 |
 
 `host` 和 `host-selection` 保留旧接线负例。预检应报告 API 和共用工具来源不符，后者另有经验来源不符。主组合不用对照版本的 Git 对象。不得跳过来源校验、替换期望摘要或将单独的宿主测试当成接线通过。
 
-`--check` 只为两个 grant 组合、profile-search 和两个回退组合的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
+`--check` 只为两个 grant 组合、profile-search、两个回退组合和 time-inspector 的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
 
 ```sh
 MYINFRA_AGENT_TOOLS_PROFILE=profile-search python3.11 -B -m agent_framework.integration.agent_tools
@@ -128,9 +130,26 @@ MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback-confirmed "$PY" -B -m tests.test_integ
 
 核对正常与两次写回执丢失后的恢复。两例中请求按候选子进程的证据号结算为 `confirmed`，快检记录 `mode=quick`、`passed=false`、`timing_id=null`。错误候选不计时、不比较，控制器以 `revert / incorrect` 回退。恢复原树后新提交重建、复验，`no_gain=0`，会话停在 `rounds_limit`。重复恢复时工具和脚本模型都不能新增调用。该演练只使用回环应答、合成轨迹及本地微型 CPU 包。
 
+### time-inspector 的缺批准拒绝专项
+
+需 Python 3.11 及开发头文件、自带离线打包组件、Git 和 C 编译器。使用含批准对象的本地项目和同版入口。此组的 `--check` 只运行 12 项来源预检和一个宿主拒绝用例，无需 Node 或 MCP 客户端依赖，不运行控制器、完整套件或正式作业。
+
+```sh
+(
+  set -eu
+  root=$(python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" \
+    --variant time-inspector --check)
+  cat "$root/../preflight.json" "$root/../time-inspector.log"
+)
+```
+
+来源预检应退出 2 并返回 `unavailable`，入口同时要求全部提交和文件指纹匹配。随后以隔离环境执行 `MYINFRA_AGENT_TOOLS_PROFILE=time-inspector python3.11 -B -S -m tests.test_integration_agent_tools_host`，跳过或失败均返回非零。
+
+专项仅构建并验证已审查的微型 CPU 包。审批读取一次，原件缺失使授权在两项核对函数之前返回 false。计时调用、按号读证和登记行数均为零。重放、查询原回执及重开服务仍拒绝。另将缺失原件直接交两项核对函数，均应返回 false。正向授权、实际测量、成功证据复查与正式终审均未验证。
+
 ## 验证与缺口
 
-普通用户核验期间临时移除组合根、Python 包与测试目录的写权限，退出时恢复，防止子进程缓存污染源码。仍检查忽略文件。`--check` 还会调用方法库自身的严格完整性检查，见 `skills.log`。在组合根复跑专项检查可用以下命令。
+普通用户核验期间临时移除组合根、Python 包与测试目录的写权限，退出时恢复，防止子进程缓存污染源码。仍检查忽略文件。除 time-inspector 专项外，`--check` 还会调用方法库自身的严格完整性检查，见 `skills.log`。在组合根复跑专项检查可用以下命令。
 
 ```sh
 python3.11 -B -m agent_framework.integration.measurements
@@ -178,6 +197,10 @@ if not result.wasSuccessful() or result.testsRun != 3 or result.skipped:
 (
   set -eu
   variant=${VARIANT:-primary}
+  if [ "$variant" = time-inspector ]; then
+    echo "请使用上方 time-inspector 的独立命令" >&2
+    exit 2
+  fi
   set --
   case "$variant" in
     edit-rollback|edit-rollback-confirmed) set -- --require-rollback-test ;;

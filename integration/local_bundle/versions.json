@@ -38,6 +38,10 @@
     "confirmed": {
       "api_agent": "accf9e4a057ecc1725f3ed81b52e9dccb37b0358",
       "agent_tools": "f6effd72666ec4832b419eb5083155458ba72561"
+    },
+    "inspector": {
+      "measurements": "f56672ac867d4df4e4ee522e6bd68e77d9bd7867",
+      "agent_tools": "3ddd9f5d4aa125ada7a5b32204aaa9c4dc575eec"
     }
   },
   "pending": [],

@@ -59,6 +59,8 @@ class LocalBundleTest(unittest.TestCase):
         cls.commits = {}
         for name, scope in bundle.SCOPES.items():
             files = {s + "__main__.py" if s.endswith("/") else s: name.encode() for s in scope}
+            if name == "measurements":
+                files[scope[0] + "__init__.py"] = name.encode()
             for required in bundle.REQUIRED.get(name, ()):
                 files[scope[0] + required] = name.encode()
             parent = cls.fork if name in bundle.INDEPENDENT else cls.base
@@ -193,6 +195,8 @@ class LocalBundleTest(unittest.TestCase):
                 if group == "confirmed":
                     source = "rollback" if name == "agent_tools" else "host"
                     parent = lock["comparisons"][source][name]
+                if group == "inspector" and name == "agent_tools":
+                    parent = lock["comparisons"]["confirmed"][name]
                 lock["comparisons"][group][name] = self.commit(
                     parent, {file: group.encode() for file in paths})
         return lock
@@ -331,13 +335,41 @@ class LocalBundleTest(unittest.TestCase):
         self.assertEqual(bundle.read_versions(self.repo, partial, {}, "edit-rollback")["modules"],
                          old["modules"])
 
+    def test_time_inspector_requires_both_pins_and_keeps_previous_files(self):
+        lock = self.comparison_fixture()
+        path = "integration/local_bundle/versions.json"
+        pins = lock["comparisons"]["inspector"]
+        entry = self.commit(self.entry, {path: bundle.encode(lock)})
+        index = self.repo / ".git/index"
+        index.write_bytes(b"not a Git index")
+        previous = bundle.read_versions(self.repo, entry, {}, "edit-rollback-confirmed")
+        current = bundle.read_versions(self.repo, entry, pins, "time-inspector")
+        self.assertEqual(set(pins), {"agent_tools", "measurements"})
+        self.assertEqual(current["modules"], {**previous["modules"], **pins})
+        old = bundle.plan(self.repo, previous)[1]
+        owners = bundle.plan(self.repo, current)[1]
+        self.assertEqual(index.read_bytes(), b"not a Git index")
+        self.assertEqual(owners, {
+            **old,
+            "agent_framework/integration/measurements/validation.py": "measurements",
+            "agent_framework/integration/agent_tools/inspector.py": "agent_tools",
+        })
+        for name in pins:
+            prior = previous["modules"][name]
+            with self.subTest(name=name), self.assertRaisesRegex(bundle.BundleError, "cannot replace"):
+                bundle.read_versions(self.repo, entry, {name: prior}, "time-inspector")
+            with patch.dict(pins, {name: prior}):
+                mixed = self.commit(entry, {path: bundle.encode(lock)})
+                with self.assertRaisesRegex(bundle.BundleError, "requires updated " + name):
+                    bundle.read_versions(self.repo, mixed, {}, "time-inspector")
+
     def test_profile_is_confined_to_the_requested_check(self):
         key = "MYINFRA_AGENT_TOOLS_PROFILE"
         with patch.dict(os.environ, {key: "untrusted"}):
             for name in bundle.VARIANTS:
                 env = bundle.check_environment(self.repo, name)
                 enabled = name in ("grant-count", "grant-select", "profile-search", "edit-rollback",
-                                   "edit-rollback-confirmed")
+                                   "edit-rollback-confirmed", "time-inspector")
                 self.assertEqual(env.get(key), name if enabled else None)
                 self.assertEqual(os.environ[key], "untrusted")
                 self.assertNotIn(key, bundle.OFFLINE)
