@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { optimize, status, stop } from "../src/index.js";
-import { apply, fixture, read } from "./fixture.js";
+import { optimize, status, stop, steer } from "../src/index.js";
+import { Fault } from "../src/policy.js";
+import { apply, fixture, read, response } from "./fixture.js";
 
 test("profile best across rounds but never replace the frozen reference", async t => {
   const changed = "def hot(): return 1+2";
@@ -190,4 +191,70 @@ test("ambiguous model timeout is never automatically recharged", async t => {
   assert.deepEqual(await optimize({ ...f.options, mode: "resume" }), state);
   assert.equal(requests, 1);
   assert.equal(f.requests.length, 0);
+});
+
+test("a correction during proposal invalidates it before commit without rerunning the read", async t => {
+  const f = fixture(t, {}, [read, apply(), apply("def hot(): return 3")]);
+  const send = f.options.send;
+  const result = await optimize({ ...f.options, send: async (...args) => {
+    if (f.requests.length === 1) steer(f.root, { note: "Use constant folding" });
+    return send(...args);
+  } });
+  assert.equal(result.guidance_revision, 1);
+  assert.match(f.requests[2].input[0].content, /Use constant folding/);
+  assert.equal(f.tools().calls.filter(c => c.name === "source_read").length, 1);
+  assert.equal(f.tools().revision, 1);
+  assert.match(f.tools().contents[1], /return 3/);
+});
+
+test("a known rate limit needs explicit resume after backoff", async t => {
+  const f = fixture(t);
+  let count = 0;
+  const refused = await optimize({ ...f.options, send: async () => {
+    count++;
+    throw new Fault("rate_limited", true);
+  } });
+  assert.equal(refused.status, "failed_retryable");
+  assert.equal(count, 1);
+  const options = { ...f.options, mode: "resume" };
+  assert.deepEqual(await optimize(options), refused);
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, refused.retry_after - Date.now() + 10)));
+  const recovered = await optimize(options);
+  assert.equal(recovered.best.revision_id, "r1");
+  assert.equal(recovered.used.model_calls, 3);
+  assert.equal(f.tools().calls.filter(c => c.name === "profile_run").length, 1);
+});
+
+test("duplicate call id cannot be re-bound to a new action", async t => {
+  const f = fixture(t);
+  let n = 0;
+  const outcome = await optimize({ ...f.options, send: async () => response(n++ ? apply() : read, 1) });
+  assert.equal(outcome.reason, "duplicate_call");
+  assert.equal(f.tools().revision, 0);
+});
+
+test("cap the reservation by cards and wall time before any paid operation", async t => {
+  const f = fixture(t);
+  f.task.allocation = { cards: 8, card_seconds: 1 };
+  f.task.budget.wall_ms = 1;
+  const result = await optimize(f.options);
+  assert.equal(result.reason, "wall_limit");
+  assert.equal(result.used.model_calls, 0);
+  assert.equal(result.deadline - result.started_at, 1);
+});
+
+test("malformed parallel actions never dispatch, even when one is allowed", async t => {
+  const f = fixture(t);
+  const reply = response(read, 1);
+  reply.output.push(response(apply(), 2).output[0]);
+  assert.equal((await optimize({ ...f.options, send: async () => reply })).reason, "invalid_action");
+  assert.equal(f.tools().calls.at(-1).name, "profile_run");
+});
+
+test("tool-provided private identifiers are blocked before publication", async t => {
+  const f = fixture(t, { identity: { revision_id: "r0", note: "synthetic-key-0001" } });
+  const result = await optimize(f.options);
+  assert.equal(result.reason, "invalid_receipt");
+  assert.equal(result.used.model_calls, 0);
+  assert.doesNotMatch(JSON.stringify(result), /synthetic-key/);
 });
