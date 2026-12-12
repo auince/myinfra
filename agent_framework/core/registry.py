@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -107,6 +108,8 @@ def _compare_section(
     base_section: dict[str, Any] | None,
     cand_section: dict[str, Any] | None,
     metric_specs: tuple[tuple[str, bool | None], ...],
+    *,
+    comparable: bool,
 ) -> dict[str, dict[str, Any]] | None:
     if base_section is None and cand_section is None:
         return None
@@ -118,9 +121,87 @@ def _compare_section(
         c_val = cand_map.get(metric)
         if b_val is not None or c_val is not None:
             compared[metric] = _compare_metric(
-                b_val, c_val, higher_is_better=higher_is_better
+                b_val, c_val, higher_is_better=higher_is_better if comparable else None
             )
+            if not comparable:
+                compared[metric]["delta"] = None
     return compared
+
+
+def _primary(spec: dict) -> tuple[str, bool | None]:
+    metric = spec["primary_metric"]
+    known = dict(_INFERENCE_METRICS if spec["kind"] == "inference" else _TRAINING_METRICS)
+    if isinstance(metric, str):
+        return metric, known.get(metric)
+    if metric["name"] in known and known[metric["name"]] != metric["higher_is_better"]:
+        raise ContractError("primary metric direction conflicts with a built-in metric")
+    return metric["name"], metric["higher_is_better"]
+
+
+def _validate_bindings(doc: dict, spec: dict | None, site: dict | None) -> None:
+    """Bind measurements to the frozen recipe, not to a mutable candidate checkout."""
+    provenance = doc["provenance"]
+    devices = provenance["gpu_uuids"]
+    if site is not None and not set(devices) <= {d["uuid"] for d in site["devices"]}:
+        raise ContractError("gpu_uuids are not in the registered site")
+    if spec is None:
+        if "workload_sha256" in provenance:
+            raise ContractError("workload_sha256 requires a registered workload")
+        return
+    if spec["site_ref"] != doc["site_ref"]:
+        raise ContractError("site_ref does not match the registered workload")
+    if doc["status"] != "succeeded":
+        return
+    if "task_profile" in spec or "workload_sha256" in provenance:
+        if provenance.get("workload_sha256") != canonical_digest(spec):
+            raise ContractError("workload_sha256 does not match the frozen WorkloadSpec")
+        if site is None:
+            raise ContractError("specialized runs require a registered site")
+    if doc["engine_refs"] != spec["engine_refs"]:
+        raise ContractError("engine_refs differ from the registered workload")
+    if len(devices) != spec["target_world_size"]:
+        raise ContractError("GPU count differs from target_world_size")
+    for key in ("timing_boundary", "target_world_size", "global_batch_size", "per_rank_batch",
+                "train_token_budget", "steps"):
+        if spec.get(key) is not None and doc["workload"].get(key) != spec[key]:
+            raise ContractError(f"workload.{key} differs from the registered workload")
+    section = doc[spec["kind"]] or {}
+    metric, _ = _primary(spec)
+    value = section.get(metric)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ContractError(f"expected a nonnegative primary metric {spec['kind']}.{metric}")
+
+
+def _comparison_reasons(baseline: dict, candidate: dict) -> list[str]:
+    reasons = []
+    for role, result in (("baseline", baseline), ("candidate", candidate)):
+        judge = result["judge"]
+        if result["status"] != "succeeded":
+            reasons.append(f"{role}.status={result['status']}")
+        if judge["verdict"] != "PASS":
+            reasons.append(f"{role}.verdict={judge['verdict']}")
+        if (judge.get("window_spread_pct") or 0) > 10:
+            reasons.append(f"{role}.window_spread_pct>10")
+        if (result["inference"] or {}).get("slo_passed") is False:
+            reasons.append(f"{role}.slo_failed")
+        if result["stability"].get("oom_hang_nan"):
+            reasons.append(f"{role}.unstable")
+    for key in ("site_ref", "workload_ref", "engine_refs"):
+        if baseline[key] != candidate[key]:
+            reasons.append(f"{key} mismatch")
+    if any(bool(baseline[k]) != bool(candidate[k]) for k in ("training", "inference")):
+        reasons.append("kind mismatch")
+    for section, keys in (
+        ("workload", ("timing_boundary", "target_world_size", "global_batch_size",
+                      "per_rank_batch", "steps", "train_token_budget", "cache_state")),
+        ("provenance", ("gpu_uuids", "workload_sha256", "compile_cache_state",
+                        "dataset_hash", "seeds", "env_manifest", "constraints_file")),
+        ("judge", ("evaluator_sha256", "final_mode")),
+    ):
+        for key in keys:
+            if baseline[section].get(key) != candidate[section].get(key):
+                reasons.append(f"{section}.{key} mismatch")
+    return reasons
 
 
 class ArtifactRegistry:
@@ -251,6 +332,7 @@ class ArtifactRegistry:
         self, doc: dict[str, Any], *, require_site: bool = False
     ) -> dict[str, str]:
         validate_workload_spec(doc)
+        _primary(doc)
         workload_ref = f"{doc['workload_id']}@{doc['revision']}"
         digest = canonical_digest(doc)
         payload = _canonical_json(doc)
@@ -316,25 +398,17 @@ class ArtifactRegistry:
         payload = _canonical_json(doc)
         recorded_at = _timestamp()
 
-        with self.connect() as db:
-            if require_refs:
-                site_row = db.execute(
-                    "SELECT 1 FROM site_profiles WHERE site_ref = ?",
-                    (doc["site_ref"],),
-                ).fetchone()
-                if site_row is None:
-                    raise ContractError(
-                        f"Referenced site_ref {doc['site_ref']!r} is not registered"
-                    )
-                workload_row = db.execute(
-                    "SELECT 1 FROM workload_specs WHERE workload_ref = ?",
-                    (doc["workload_ref"],),
-                ).fetchone()
-                if workload_row is None:
-                    raise ContractError(
-                        f"Referenced workload_ref {doc['workload_ref']!r} is not registered"
-                    )
+        spec = self.get_workload_spec(doc["workload_ref"])
+        site = self.get_site_profile(doc["site_ref"])
+        if require_refs and (spec is None or site is None):
+            raise ContractError("Both site_ref and workload_ref must be registered")
+        if spec is not None and kind is not None and spec["kind"] != kind:
+            raise ContractError("kind does not match registered WorkloadSpec")
+        _validate_bindings(doc, spec, site)
+        if require_refs:
+            self._check_evidence(doc)
 
+        with self.connect() as db:
             existing = db.execute(
                 "SELECT digest, recorded_at FROM benchmark_results WHERE run_id = ?",
                 (run_id,),
@@ -444,11 +518,11 @@ class ArtifactRegistry:
         _validate_json_tree(meta, "metadata")
 
         if isinstance(source, (bytes, bytearray)):
-            data = bytes(source)
+            stream = io.BytesIO(source)
         elif isinstance(source, Path):
             if not source.is_file():
                 raise FileNotFoundError(f"Artifact source file not found: {source}")
-            data = source.read_bytes()
+            stream = source.open("rb")
             if filename is None:
                 filename = source.name
         else:
@@ -456,29 +530,25 @@ class ArtifactRegistry:
                 f"source: expected bytes or pathlib.Path, got {type(source).__name__}"
             )
 
-        sha256 = hashlib.sha256(data).hexdigest()
-        size_bytes = len(data)
-        blob_relpath = str(Path("blobs") / sha256[:2] / sha256)
-        blob_path = self.root_dir / blob_relpath
-        blob_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if not (
-            blob_path.is_file()
-            and _sha256_file(blob_path) == (sha256, size_bytes)
-        ):
-            fd, tmp_name = tempfile.mkstemp(
-                dir=blob_path.parent, prefix=f".{sha256[:8]}."
-            )
+        # Hash exactly the bytes being staged, including for multi-GB profiler traces.
+        with stream:
+            hasher = hashlib.sha256()
+            size_bytes = 0
+            fd, tmp_name = tempfile.mkstemp(dir=self.blobs_dir, prefix=".upload.")
             try:
                 with os.fdopen(fd, "wb") as handle:
-                    handle.write(data)
-                os.replace(tmp_name, blob_path)
-            except BaseException:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
+                    while chunk := stream.read(1024 * 1024):
+                        hasher.update(chunk)
+                        size_bytes += len(chunk)
+                        handle.write(chunk)
+                sha256 = hasher.hexdigest()
+                blob_relpath = str(Path("blobs") / sha256[:2] / sha256)
+                blob_path = self.root_dir / blob_relpath
+                blob_path.parent.mkdir(parents=True, exist_ok=True)
+                if not blob_path.is_file() or _sha256_file(blob_path) != (sha256, size_bytes):
+                    os.replace(tmp_name, blob_path)
+            finally:
+                Path(tmp_name).unlink(missing_ok=True)
 
         artifact_id = str(uuid4())
         created_at = _timestamp()
@@ -557,6 +627,20 @@ class ArtifactRegistry:
         actual_sha256, actual_size = _sha256_file(blob_path)
         return actual_size == row["size_bytes"] and actual_sha256 == row["sha256"]
 
+    def _check_evidence(self, doc: dict) -> None:
+        for ref in doc["evidence_refs"]:
+            # Legacy strings are external references. Only registry IDs are local.
+            if not isinstance(ref, dict) or "artifact_id" not in ref:
+                continue
+            artifact = self.get_artifact(ref["artifact_id"])
+            if artifact is None or not self.verify_artifact(ref["artifact_id"]):
+                raise ContractError("missing or corrupt evidence artifact")
+            if artifact["run_id"] not in (None, doc["run_id"]):
+                raise ContractError("evidence artifact belongs to a different run")
+            for key in ("sha256", "size_bytes", "path", "rel_path", "run_id"):
+                if key in ref and ref[key] != artifact[key]:
+                    raise ContractError(f"evidence artifact {key} mismatch")
+
     def compare_runs(
         self, baseline_run_id: str, candidate_run_id: str
     ) -> dict[str, Any]:
@@ -567,7 +651,24 @@ class ArtifactRegistry:
         if candidate is None:
             raise ValueError(f"Unknown candidate_run_id: {candidate_run_id!r}")
 
+        reasons = _comparison_reasons(baseline, candidate)
+        metrics = {"inference": dict(_INFERENCE_METRICS), "training": dict(_TRAINING_METRICS)}
+        for role, result in (("baseline", baseline), ("candidate", candidate)):
+            # Read old rows for diagnosis, but recheck them before crediting any speedup.
+            spec = self.get_workload_spec(result["workload_ref"])
+            try:
+                validate_benchmark_result(result)
+                _validate_bindings(result, spec, self.get_site_profile(result["site_ref"]))
+                self._check_evidence(result)
+            except ContractError as error:
+                reasons.append(f"{role}: {error}")
+                continue
+            if spec is not None:
+                name, direction = _primary(spec)
+                metrics[spec["kind"]][name] = direction
         return {
+            "comparable": not reasons,
+            "reasons": reasons,
             "baseline_run_id": baseline_run_id,
             "candidate_run_id": candidate_run_id,
             "site_ref": {
@@ -599,12 +700,14 @@ class ArtifactRegistry:
             "inference": _compare_section(
                 baseline.get("inference"),
                 candidate.get("inference"),
-                _INFERENCE_METRICS,
+                tuple(metrics["inference"].items()),
+                comparable=not reasons,
             ),
             "training": _compare_section(
                 baseline.get("training"),
                 candidate.get("training"),
-                _TRAINING_METRICS,
+                tuple(metrics["training"].items()),
+                comparable=not reasons,
             ),
         }
 

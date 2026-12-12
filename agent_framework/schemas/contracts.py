@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 import hashlib
 import json
 import math
@@ -202,6 +203,9 @@ def validate_site_profile(doc: dict[str, Any]) -> dict[str, Any]:
         dev = _require_mapping(device, field=f"site_profile.devices[{idx}]")
         _require_int(dev, "index", minimum=0, prefix=f"site_profile.devices[{idx}]")
         _require_non_empty_str(dev, "uuid", prefix=f"site_profile.devices[{idx}]")
+    for key in ("uuid", "index"):
+        if len({device[key] for device in devices}) != len(devices):
+            raise ContractError(f"site_profile.devices: duplicate {key}")
 
     _require_list(profile, "protected_resources", prefix="site_profile")
 
@@ -261,6 +265,14 @@ def validate_workload_spec(doc: dict[str, Any]) -> dict[str, Any]:
 
     _require_str_dict(spec, "engine_refs", prefix="workload_spec")
     _require_non_empty_str(spec, "model_ref", prefix="workload_spec")
+    if "task_profile" in spec:
+        prefix = "workload_spec.task_profile"
+        profile = _require_mapping(spec["task_profile"], field=prefix)
+        _require_non_empty_str(profile, "task", prefix=prefix)
+        _require_non_empty_str(profile, "model_source", prefix=prefix)
+        validate_sha256(profile.get("weights_sha256"), field=f"{prefix}.weights_sha256")
+        if not _require_mapping(profile.get("inputs"), field=f"{prefix}.inputs"):
+            raise ContractError(f"{prefix}.inputs: empty input signature")
     _require_non_empty_str(spec, "replay_ref", prefix="workload_spec")
     _require_non_empty_str(spec, "precision_policy", prefix="workload_spec")
 
@@ -289,8 +301,9 @@ def validate_workload_spec(doc: dict[str, Any]) -> dict[str, Any]:
         if not primary_metric.strip():
             raise ContractError("workload_spec.primary_metric: cannot be blank")
     elif isinstance(primary_metric, dict):
-        if not primary_metric:
-            raise ContractError("workload_spec.primary_metric: cannot be empty dict")
+        _require_non_empty_str(primary_metric, "name", prefix="workload_spec.primary_metric")
+        if not isinstance(primary_metric.get("higher_is_better"), bool):
+            raise ContractError("workload_spec.primary_metric.higher_is_better: expected bool")
     else:
         raise ContractError(
             "workload_spec.primary_metric: expected non-empty string or dict, "
@@ -315,6 +328,10 @@ def _validate_provenance(provenance: dict[str, Any]) -> None:
                 f"benchmark_result.provenance.gpu_uuids[{idx}]: "
                 f"expected non-empty string, got {uuid!r}"
             )
+    if len(set(gpu_uuids)) != len(gpu_uuids):
+        raise ContractError("benchmark_result.provenance.gpu_uuids: duplicate UUID")
+    if "workload_sha256" in provenance:
+        validate_sha256(provenance["workload_sha256"], field="provenance.workload_sha256")
 
     _require_non_empty_str(
         provenance, "env_manifest", prefix="benchmark_result.provenance"
@@ -371,36 +388,33 @@ def _validate_workload_section(workload: dict[str, Any]) -> None:
         )
 
 
-def _validate_inference_section(
-    inference: dict[str, Any], *, check_conservation: bool
-) -> None:
-    count_fields = (
-        "offered_requests",
-        "successful_requests",
-        "failed_requests",
-        "timed_out_requests",
-        "zero_token_requests",
-    )
-    for key in count_fields:
-        if inference.get(key) is not None:
-            _check_int(
-                inference[key],
-                minimum=0,
-                field=f"benchmark_result.inference.{key}",
-            )
+@cache
+def _metric_rules(section: str) -> dict:
+    return load_schema("benchmark_result_v2")["properties"][section]["properties"]
 
-    if inference.get("logprob_cos_sim_min") is not None:
-        cos_sim = validate_finite_number(
-            inference["logprob_cos_sim_min"],
-            field="benchmark_result.inference.logprob_cos_sim_min",
-        )
-        if not (-1.0 <= float(cos_sim) <= 1.0):
-            raise ContractError(
-                "benchmark_result.inference.logprob_cos_sim_min: "
-                f"must be in [-1.0, 1.0], got {cos_sim!r}"
-            )
 
-    if check_conservation and inference.get("offered_requests") is not None:
+def _validate_metrics(section: str, values: dict[str, Any]) -> None:
+    """Read scalar types and bounds from the same schema as external readers."""
+    for name, rule in _metric_rules(section).items():
+        value = values.get(name)
+        if value is None:
+            continue
+        field = f"benchmark_result.{section}.{name}"
+        types = rule["type"]
+        if "boolean" in types and not isinstance(value, bool):
+            raise ContractError(f"{field}: expected boolean")
+        if "integer" in types:
+            _check_int(value, minimum=rule["minimum"], field=field)
+        elif "number" in types:
+            validate_finite_number(value, field=field)
+            if ("minimum" in rule and value < rule["minimum"]) or (
+                "maximum" in rule and value > rule["maximum"]
+            ):
+                raise ContractError(f"{field}: outside schema bounds")
+
+
+def _validate_request_counts(inference: dict[str, Any], succeeded: bool) -> None:
+    if inference.get("offered_requests") is not None:
         offered = inference["offered_requests"]
         parts = []
         for key in ("successful_requests", "failed_requests", "timed_out_requests"):
@@ -417,6 +431,12 @@ def _validate_inference_section(
                 f"offered_requests ({offered}) != successful_requests ({parts[0]}) "
                 f"+ failed_requests ({parts[1]}) + timed_out_requests ({parts[2]})"
             )
+        if (inference.get("zero_token_requests") or 0) > offered:
+            raise ContractError("inference.zero_token_requests exceeds offered_requests")
+    elif succeeded and any(inference.get(k) is not None for k in (
+        "successful_requests", "failed_requests", "timed_out_requests", "zero_token_requests"
+    )):
+        raise ContractError("inference.offered_requests is missing")
 
 
 def _validate_judge_section(judge: dict[str, Any]) -> None:
@@ -552,20 +572,28 @@ def validate_benchmark_result(
             f"benchmark_result.status: expected one of {RESULT_STATUSES}, got {status!r}"
         )
 
-    inference = result["inference"]
-    if inference is not None:
-        has_request_counts = any(
-            inference.get(key) is not None
-            for key in (
-                "offered_requests",
-                "successful_requests",
-                "failed_requests",
-                "timed_out_requests",
-            )
-        )
-        _validate_inference_section(
-            inference,
-            check_conservation=(kind == "inference" or has_request_counts),
-        )
+    succeeded = status == "succeeded"
+    verdict = judge["verdict"]
+    if succeeded:
+        if verdict in ("ERROR", "INVALID") or judge["invalid_run_signatures_hit"]:
+            raise ContractError("succeeded conflicts with a rejected or invalid run")
+        if not provenance["gpu_uuids"]:
+            raise ContractError("succeeded requires device UUIDs")
+        world_size = workload.get("target_world_size")
+        if world_size is not None and len(provenance["gpu_uuids"]) != world_size:
+            raise ContractError("succeeded requires one GPU UUID per target device")
+        applicable = (kind,) if kind else WORKLOAD_KINDS
+        if not any(
+            type(value) in (int, float)
+            for name in applicable for value in (result[name] or {}).values()
+        ):
+            raise ContractError("succeeded requires metrics for its workload kind")
+    elif verdict == "PASS":
+        raise ContractError(f"status {status!r} conflicts with PASS")
+    for section in ("training", "inference", "weight_sync", "stability"):
+        if result[section] is not None:
+            _validate_metrics(section, result[section])
+    if result["inference"] is not None:
+        _validate_request_counts(result["inference"], succeeded)
 
     return result

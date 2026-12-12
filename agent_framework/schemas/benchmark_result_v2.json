@@ -95,6 +95,11 @@
         "workload_snapshot": {
           "type": ["string", "object", "null"]
         },
+        "workload_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "description": "Canonical WorkloadSpec hash, mandatory for successful task_profile runs."
+        },
         "dataset_hash": {
           "type": ["string", "null"]
         },
@@ -106,6 +111,7 @@
         },
         "gpu_uuids": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
             "type": "string",
             "minLength": 1
@@ -306,5 +312,21 @@
       ]
     }
   },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "succeeded"}}},
+      "then": {
+        "properties": {
+          "provenance": {"properties": {"gpu_uuids": {"minItems": 1}}},
+          "judge": {"properties": {"verdict": {"not": {"enum": ["INVALID", "ERROR"]}}}}
+        },
+        "anyOf": [
+          {"properties": {"training": {"type": "object", "minProperties": 1}}},
+          {"properties": {"inference": {"type": "object", "minProperties": 1}}}
+        ]
+      },
+      "else": {"properties": {"judge": {"properties": {"verdict": {"not": {"const": "PASS"}}}}}}
+    }
+  ],
   "additionalProperties": true
 }
