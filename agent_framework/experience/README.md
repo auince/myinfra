@@ -1,0 +1,155 @@
+# 本地经验 Skill 演练
+
+本模块为 #22 提供隔离的经验后端。只依赖标准库和现有 `agent_framework.schemas`。
+默认关闭，只有受信服务明确指定演练库、身份、范围和授权才会打开。没有正式配方写入、
+站点覆盖标签、外部共享、生产学习或实机通过的出口。
+
+## 复跑
+
+在仓库根目录使用 Python 3.11。
+
+```sh
+python3.11 -B -m unittest discover -s tests -p 'test_experience*.py' -v
+PYTHONPATH=. python3.11 -B tests/test_experience_replay.py --demo
+python3.11 -B -m unittest discover -s tests -v
+python3.11 -B -c 'from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))'
+```
+
+`--demo` 成功时输出 JSON。每个阶段用新的 Python 进程和尝试目录，失败时进程返回非零。
+A 在合成整数序列上分别尝试去重和分组，记录错误与正确结果。B 在另一份输入上读索引和卡片，
+按失败信号跳过去重，再实测并反馈。C 只在库的副本上更换框架版本。禁用组与 B 使用相同输入、
+顺序和两轮预算，独立目录中没有历史。随后注入错误输出，验证冻结，再独立复测、修订两次、
+归档、恢复并回退到第 2 版。原第 1 版保持冻结。
+
+本地 CPU 样例以排序分组为独立正确性对照，基线和候选分别计三次取中位数。
+样例合格条件为正确且计算耗时低于原始基线。总耗时包括索引、工具、校验和记账。
+这是固定搜索顺序的合成演练，不能外推实际模型学习、正式 B0 增益或 GPU 性能。
+`model_usage`、`gpu_usage`、`framework_performance` 为 `null`，表示未测。
+单元测试还会注入固定耗时和反例来验证拒绝路径。
+
+## 与共用服务接线
+
+服务保留唯一的发现与分发表。下面是受信服务侧示例。两个目录由调用服务在临时根下
+预先创建，权限仅给服务账户。跨任务复用同一项目目录，每次尝试换独占的状态目录。
+服务负责从本尝试的记录返回公开证据，不能提供其他任务的记录或可任意查文件的函数。
+
+```python
+from agent_framework.experience import create_backend
+
+def attach(project, state, resolve_evidence, cancelled, expires_at):
+    return create_backend({
+        "task_id": "task-B", "run_id": "run-B", "attempt_id": "try-B",
+        "state_dir": str(state), "cancelled": cancelled,
+        "resolve_evidence": resolve_evidence,
+        "allow_tools": ["recipe_match", "skills_read", "recipe_register", "recipe_feedback"],
+        "experience": {
+            "mode": "rehearsal", "project_dir": str(project), "project_id": "local",
+            "scope": "group1", "policy_revision": "r1", "expires_at": expires_at,
+            "history": True, "learning": True, "blind": False, "cold_start": False,
+            "methods": ["group", "deduplicate", "batch", "reuse"],
+            "profile": {
+                "task": "count", "goal": "lower_latency", "site_ref": "local@1",
+                "engine_refs": {"execution": "toy@1"}, "dependencies": "stdlib-v1",
+                "hardware": "cpu", "topology": "single", "precision": "int",
+                "shape": [8192], "cache_state": "warm", "timing_boundary": "compute_only",
+                "bottleneck": "repeated_scans",
+            },
+        },
+    })
+
+def read_selected(backend, skill_id):
+    result = backend.call("recipe_match", {"query": skill_id, "limit": 1})
+    if result["ok"] and result["data"]["items"]:
+        return backend.call("skills_read", {"skill_id": skill_id})
+    return result
+```
+
+| 工具 | 仅允许的参数 | 成功时 data |
+| --- | --- | --- |
+| `recipe_match` | 可选 `query` 和整数 `limit`，1 到 100 | `items` 含 `skill_id, version, description, reason, source, method, label` |
+| `skills_read` | `skill_id` | 同一身份和版本的虚拟 `SKILL.md` 正文 `content`，可选 `candidate` |
+| `recipe_register` | `request_id, evidence_ids, lesson` | 方法 ID、版本、证据摘要、演练标签和冻结状态 |
+| `recipe_feedback` | `request_id, skill_id, version, evidence_ids` | 同上，具体改法另附本次采纳判定 |
+
+返回 `{"ok":true,"data":{...}}` 或 `{"ok":false,"error":{"code":"...","message":"...","retryable":false}}`。
+`unavailable` 表示授权、证据或业务不可用。`invalid_arguments` 表示参数不符合约定。
+`conflict` 表示请求或修订冲突。`cancelled` 会中止事务。`rematch` 要求重新检索。
+`allow_tools` 也可放在 `experience` 下，两处同时存在时取交集。缺授权不开放。
+`expires_at` 是 Unix 秒，`grant_ttl_s` 是单次索引的有效秒数，默认 300。
+
+服务在规划和出现新瓶颈时发起匹配。所有条件精确匹配，不能用 query 改条件。
+显式点名使用完整 `exp-` ID，也支持前置美元符号。描述匹配只缩小候选集。
+内置方法另走既有索引、授权和目录。共用服务对同名项须展示来源并按唯一 ID 分发，
+不能用名字猜测来源，也不能在经验读取拒绝后换来源重试。没有新增工具注册表。
+最近一次成功匹配替换本实例的索引。重启、撤权、更换条件或版本、过期和归档后恢复都需重查。
+服务须为新身份或政策创建新实例并递增 `policy_revision`，不得向盲测挂载库、历史会话、
+旧源码、工具缓存或其他作业的状态目录。盲测、冷启动或禁用历史、学习时四个调用和维护都关闭。
+
+## 证据适配与本轮标签
+
+协议未指定 `resolve_evidence` 的公共字典结构。这里定义只供演练的最小投影，例子见
+`tests/test_experience_replay.py` 的 `evidence`、`_trial`。上游没有此投影时拒绝，不能靠模型补字段。
+ID 使用短 ASCII 标识。每次提交一个实际尝试 ID，可再给一条独立判定 ID，顺序无关。
+每条都必须属于当前任务、运行和尝试。未提供独立判定时仅保留待验证假设。
+所有摘要由项目的 `canonical_digest` 产生，站点和引擎标识沿用 `validate_ref`。
+
+- 共同字段为 `task_id, run_id, attempt_id, evidence_id, kind, authorized, observed_at, expires_at, simulated`。
+  时间为 Unix 秒。授权必须为真，过期、未来、字段缺失、多出或类型错误均拒绝。
+- `kind="trial"` 还需 `profile_sha256, workload_sha256, revision_id, build_id, baseline_run_id,
+  candidate_run_id, baseline_ns, candidate_ns, method, attempted, reuse`。条件摘要覆盖完整 profile，
+  工作量摘要绑定本次输入。原版和候选运行 ID 必须不同。方法属于获准操作集合。
+  登记时 `reuse=None`。反馈时填读到的 `skill_id, version` 字典，记录时间不早于本会话阅读。
+- `kind="review"` 还需 `trial_sha256, independent, correct, comparable, decision`。摘要覆盖完整 trial，
+  判定只能是 `keep, revert, pending` 之一。独立判定和计时必须一致。
+- `supported` 仅代表演练中有独立正确性、可比且更快的证据。`no_gain` 表示正确但无收益，
+  `incorrect` 表示错误，即使更快也不采用。`pending` 和 `simulated` 不能作为支持或反证。
+- `lesson` 仅作短草稿，最长 240 字符。拒绝明显指令和路径，只留摘要。方法、标题、
+  失败提示和步骤来自有限的受信结构化词表，不插入草稿、外部日志、提示词或任意可执行文本。
+  证据、使用记录和条件保留可核对的摘要，不能由本接口回查原始记录。
+
+## 具体改法与复测
+
+普通摘要默认不带代码。唯一可展示的改法为已审定的合成计数表达式。
+来源 trial 需包含 `share_code=True` 和对应 `edit_sha256`，由独立复核覆盖。
+接收方须有明确的 `allow_code=True`、`purpose="development"` 及受信
+`current={"revision_id": ..., "build_id": ..., "workload_sha256": ...}`。
+这些字段都在 `experience` 配置内。条件、软件版本、方法版本和来源须全部匹配。
+候选包含变更前后的表达式、脱敏环境、来源摘要和绑定本次身份与目标的 `candidate_id`。
+`skills_read` 的候选总是 `adoption_allowed=False`。服务不得直接应用候选。
+
+仅在本任务的隔离副本中复测。新 trial 的 `reuse` 还须包含该 `candidate_id`，
+并记录实测 `edit_sha256`、`share_code=False` 以及与 current 一致的三个标识。
+`recipe_feedback` 只有在独立复测支持时才返回 `adoption_allowed=True`。
+缺失该字段、失败、未复测或错绑都不得采纳。复用成功回执时重查授权、有效索引与当前证据。
+服务应在实际使用时重查，不得缓存此布尔值作为后续任务的凭据。
+本模块不应用补丁，不签发正式结果。真实构建证明、隔离执行和独立裁判仍由上游提供。
+
+## 持久化与撤回
+
+项目 SQLite 只存演练版本、脱敏事实与事件。尝试私有的 `experience/receipts.sqlite3`
+存请求与意图摘要和回执。两库用同一 SQLite 回滚日志事务提交。要求本地受信目录、
+支持原子提交的文件系统，禁止其他写入者或别名目录。重放相同意图不会重复记账，
+同一请求号的不同意图冲突。同一方法的不同证据归并，允许稍后补充同一 trial 的复核。
+`viewed`、`attempted`、`independent_review` 分开记录，互不替代。
+
+受信维护进程另设 `curate=True`，并授予查询、读取和登记权限。
+仅在本地 Python 中使用 `agent_framework.experience.curation.audit(context, skill_id)`
+读取脱敏修订和事件。用其 `epoch` 调用
+`maintain(context, skill_id, expected_epoch, action, **options)`，旧 epoch 冲突。
+`revise` 需 `evidence_ids` 和新的独立复测。条件变化不能沿用旧结论。
+`archive` 和 `restore` 只切换归档状态。`rollback` 需指定旧版字符串 `target`，
+拒绝冻结、过期、不匹配及未复核的目标。反证保留并冻结相同条件下的冲突版本。
+恢复不解冻，维护操作均不注册为工具。撤掉演练配置即可停止服务，保留库供审计。
+
+## #22 和 B0 边界
+
+本起点只有 `docs/02_MULTI_AGENT_COLLAB_GUIDE.md` 第 2.5 节的配方字段要求，
+没有可调用的正式 OptimizationRecipe 登记器或 B0 实机账本。
+
+| 项目契约 | 本模块与待接内容 |
+| --- | --- |
+| `recipe_id/revision`、正反证据 | 演练 `skill_id/version`、证据摘要和修订事件，待正式登记器映射 |
+| SiteProfile、WorkloadSpec、引擎和计时 | 精确条件与工作量摘要。硬件标签仅供筛选，未经站点实测不打覆盖标签 |
+| BenchmarkResult v2.0、比较、回滚 | 仅消费公开投影。上游应沿用 `ArtifactRegistry` 严格登记和 `compare_runs` 核验，不从工具自报重建结果 |
+| 消融、真实开关和补丁、波动、能耗、卡时、N0–N5、真实执行与回滚证明 | 本轮未验，不能用合成计数样例填补 |
+| 正式 `report.render`、防泄题审计、共用服务、真实 Agent 与 CI | 由对应模块接线，当前只测试注入的替身 |
