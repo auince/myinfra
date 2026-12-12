@@ -10,7 +10,6 @@ import anyio
 from mcp import stdio_server, types
 from mcp.server import Server
 
-from .registry import TOOLS
 from .service import Service
 
 
@@ -23,7 +22,7 @@ def make_server(service):
                                                         idempotent_hint=True,
                                                         destructive_hint=spec.writes),
                        meta={"myinfra.dev/capability": name, "myinfra.dev/operation": spec.operation})
-            for name, spec in TOOLS.items()
+            for name, spec in service.tools.items()
         ])
 
     async def call_tool(ctx, params):
@@ -47,10 +46,11 @@ def make_server(service):
     return Server("myinfra", version="1", on_list_tools=list_tools, on_call_tool=call_tool)
 
 
-async def serve(config, *, runtime_grant=None, adapters=None):
+async def serve(config, *, runtime_grant=None, adapters=None, tree_grant=None):
     # Protect protocol stdout even during optional backend imports.
     async with stdio_server() as streams:
-        server = make_server(Service(config, runtime_grant=runtime_grant, adapters=adapters))
+        server = make_server(Service(config, runtime_grant=runtime_grant, adapters=adapters,
+                                     tree_grant=tree_grant))
         await server.run(*streams, server.create_initialization_options())
 
 

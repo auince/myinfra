@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import stat
 
-from .registry import TOOLS, valid_id
+from .registry import TOOLS, TREE_NAMES, valid_id
 
 
 IDENTITY = ("task_id", "run_id", "attempt_id")
@@ -64,7 +64,7 @@ def load(path):
         raise ValueError
     allow = config["allow_tools"]
     workloads = config.setdefault("workload_ids", [])
-    if (type(allow) is not list or not set(allow) <= TOOLS.keys()
+    if (type(allow) is not list or not set(allow) <= (TOOLS.keys() | set(TREE_NAMES))
             or type(workloads) is not list or not all(map(valid_id, workloads))
             or type(config.setdefault("runtime", {})) is not dict):
         raise ValueError

@@ -1,2 +1,4 @@
 # Same official Python SDK as A0. Only needed by the stdio adapter and its tests.
 mcp==2.3.0
+# Already required by the SDK. The optional tree adapter validates both directions.
+jsonschema>=4.20.0

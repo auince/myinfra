@@ -17,7 +17,8 @@ from .host import REASONS, RuntimeAccess
 from .journal import AdmissionCancelled, Journal
 from .knowledge import PREFIX, Experience
 from .receipts import failure, project, success
-from .registry import TOOLS
+from .registry import TOOLS, TREE_NAMES, valid_id
+from .tree import TREE_TOOLS, TreeAccess
 
 
 _stop = ContextVar("optimizer_stop", default=None)
@@ -29,10 +30,12 @@ def cancelled():
 
 
 class Service:
-    def __init__(self, path, *, adapters=None, runtime_grant=None):
+    def __init__(self, path, *, adapters=None, runtime_grant=None, tree_grant=None):
         self.problem = "Untrusted or invalid local configuration."
         self.adapters = adapters or Adapters()
         self.runtime = RuntimeAccess(runtime_grant)
+        self.tools = dict(TOOLS)
+        self.tree = None
         self.backends = {}
         self.missing = {}
         try:
@@ -42,13 +45,17 @@ class Service:
             with self.journal.session() as db:
                 self.journal.bind(db, self.config)
                 self._compose()
+                tree = TreeAccess.bind(tree_grant, self.config)
+                if tree and self.journal.bind_tree(db, tree.grant.tree_id):
+                    self.tree = tree
+                    self.tools.update(TREE_TOOLS)
                 self.problem = None
         except Exception:
             # No config diagnostics, import paths or backend exceptions on the wire.
             return
 
     def _compose(self):
-        enabled = {TOOLS[k].backend for k in self.config["allow_tools"]}
+        enabled = {TOOLS[k].backend for k in self.config["allow_tools"] if k in TOOLS}
         context = {**self.journal.identity, "state_dir": self.config["state_dir"],
                    "cancelled": cancelled}
         if "source" in enabled and self.config["repos"]:
@@ -100,6 +107,10 @@ class Service:
             return self.problem
         if name != "task_status" and name not in self.config["allow_tools"]:
             return "Operation disabled by task policy."
+        if name in TREE_NAMES:
+            if not self.tree or not self.tree.permitted(name):
+                return "Missing tree binding or operation grant."
+            return None
         kind = TOOLS[name].backend
         if kind == "runtime":
             snapshot = {}
@@ -137,6 +148,8 @@ class Service:
             return failure("unavailable", self.problem)
         token = _stop.set(stop)
         try:
+            if name in TREE_NAMES:
+                return self._tree_call(name, arguments)
             # Match and read update a session grant. They must not race each other.
             read_only = name in TOOLS and not TOOLS[name].writes and name not in ("recipe_match", "skills_read")
             with self.journal.session(read_only=read_only, stop=stop) as db:
@@ -152,6 +165,19 @@ class Service:
             return failure("backend_error")
         finally:
             _stop.reset(token)
+
+    def _tree_call(self, name, args):
+        if self.reason(name):
+            result = failure("unavailable")
+            self.journal.tree_event(name, "rejected", None, result)
+            return result
+        key = None
+        if isinstance(args, dict) and valid_id(args.get("request_id")):
+            key = canonical_digest({"actor": self.tree.actor, "request_id": args["request_id"]})
+        self.journal.tree_event(name, "started", key)
+        result = self.tree.call(name, args, cancelled)
+        self.journal.tree_event(name, "finished", key, result)
+        return result
 
     def _call(self, db, name, args):
         def record(result, phase="rejected", key=None):
@@ -284,7 +310,7 @@ class Service:
             except Exception:
                 pass
         runtime = self.runtime.capability(snapshot)
-        for name, spec in TOOLS.items():
+        for name, spec in self.tools.items():
             if spec.backend == "runtime":
                 capabilities[name] = (runtime if name in self.config["allow_tools"] else
                                       dict(state="disabled", available=False, reason=REASONS["disabled"]))

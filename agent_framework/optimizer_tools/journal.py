@@ -98,6 +98,19 @@ class Journal:
         db.execute("INSERT INTO events VALUES (NULL, ?, ?, ?, ?, ?, ?)",
                    (timestamp(), self.caller, name, key, phase, code))
 
+    def bind_tree(self, db, tree_id):
+        # An attempt cannot be repointed to a different tree on reconnect.
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS tree_owner (id INTEGER PRIMARY KEY CHECK(id=1), tree TEXT)")
+            db.execute("INSERT OR IGNORE INTO tree_owner VALUES (1, ?)", (tree_id,))
+            return db.execute("SELECT tree FROM tree_owner WHERE id=1").fetchone()[0] == tree_id
+
+    def tree_event(self, name, phase, key, result=None):
+        # The scheduler owns durable intents, receipts and event cursors.
+        # Local metadata only. Never hold dispatch.lock across a scheduler call.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self.event(db, name, phase, key, result)
+
     def rejected(self, name, result):
         # Admission can fail while a different process holds dispatch.lock.
         # Append an audit row without waiting on the backend.

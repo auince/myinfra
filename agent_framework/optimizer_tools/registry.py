@@ -4,6 +4,12 @@ from dataclasses import dataclass
 import re
 
 
+# Recognize trusted allow-list entries even on a legacy installation. The
+# optional descriptors are added to a service instance only after host binding.
+TREE_NAMES = ("tree_status", "tree_propose", "tree_claim_analysis",
+              "tree_submit_analysis", "tree_control")
+
+
 MESSAGES = {
     "invalid_arguments": "Check the tool schema, identifiers and relative paths.",
     "unavailable": "Operation unavailable for this attempt.",
@@ -72,6 +78,16 @@ def _valid_patch(patch):
     return True
 
 
+def receipt_schema(data, codes=MESSAGES):
+    error = {"type": "object", "required": ["code", "message", "retryable"],
+             "properties": {"code": {"enum": list(codes)}, "message": {"type": "string"},
+                            "retryable": {"type": "boolean"}}}
+    return {"type": "object", "oneOf": [
+        {"properties": {"ok": {"const": True}, "data": data}, "required": ["ok", "data"]},
+        {"properties": {"ok": {"const": False}, "error": error}, "required": ["ok", "error"]},
+    ]}
+
+
 @dataclass(frozen=True)
 class Tool:
     backend: str
@@ -90,13 +106,7 @@ class Tool:
     def output_schema(self):
         data = {"type": "object", "required": list(self.outputs),
                 "properties": {k: OUTPUT_TYPES.get(k, ID) for k in self.outputs + self.optional_outputs}}
-        error = {"type": "object", "required": ["code", "message", "retryable"],
-                 "properties": {"code": {"enum": list(MESSAGES)}, "message": {"type": "string"},
-                                "retryable": {"type": "boolean"}}}
-        return {"type": "object", "oneOf": [
-            {"properties": {"ok": {"const": True}, "data": data}, "required": ["ok", "data"]},
-            {"properties": {"ok": {"const": False}, "error": error}, "required": ["ok", "error"]},
-        ]}
+        return receipt_schema(data)
 
     @property
     def schema(self):

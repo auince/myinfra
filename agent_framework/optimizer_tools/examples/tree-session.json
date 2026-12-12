@@ -1,0 +1,39 @@
+{
+  "tree_status": {"cursor": 0, "wait_ms": 0},
+  "tree_propose": {
+    "request_id": "batch-1",
+    "parent_node_id": "root",
+    "parent_revision_id": "r0",
+    "proposals": [
+      {
+        "proposal_id": "A", "hypothesis": "Small tiles reduce cache misses.",
+        "change": {"kind": "config", "key": "tile", "value": 16},
+        "expected": "Reduce misses", "risk": "More launches",
+        "validation": "Compare correctness and time against the original.", "priority": 80
+      },
+      {
+        "proposal_id": "B", "hypothesis": "Larger tiles improve throughput.",
+        "change": {"kind": "config", "key": "tile", "value": 32},
+        "expected": "Raise throughput", "risk": "Register pressure",
+        "validation": "Check output and compare timing.", "priority": 70
+      }
+    ]
+  },
+  "tree_claim_analysis": {"request_id": "claim-1"},
+  "tree_submit_analysis": {
+    "request_id": "submit-1", "analysis_id": "analysis-A", "node_id": "node-A",
+    "result_digest": "28f9044cd25451827b202d983f7d4d2632eb609c90c4b8c4dc513540790d9c45",
+    "analysis": {
+      "findings": "The synthetic A trial suggests inspecting larger tiles.",
+      "evidence_ids": ["trial-A"], "decision": "explore", "next_steps": "Test the next authorized size."
+    },
+    "proposals": [{
+      "proposal_id": "A1", "parent_node_id": "node-A", "parent_revision_id": "rA",
+      "hypothesis": "Larger blocks might reduce overhead.",
+      "change": {"kind": "config", "key": "tile", "value": 64},
+      "expected": "Fewer launches", "risk": "Register pressure",
+      "validation": "Repeat the check and compare to A and the original.", "priority": 85
+    }]
+  },
+  "tree_control": {"request_id": "stop-1", "action": "stop"}
+}
