@@ -14,12 +14,12 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, data TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS proposals (node TEXT PRIMARY KEY, data TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS intents (proposal TEXT PRIMARY KEY, fingerprint TEXT, node TEXT)",
+    "CREATE INDEX IF NOT EXISTS by_change ON intents(fingerprint)",
     "CREATE TABLE IF NOT EXISTS requests (actor TEXT, id TEXT, fingerprint TEXT, response TEXT,"
     " PRIMARY KEY(actor, id))",
     "CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, payload TEXT, receipt TEXT)",
     "CREATE TABLE IF NOT EXISTS evidence (id TEXT PRIMARY KEY, node TEXT)",
 )
-
 
 
 def uid(prefix):
@@ -116,6 +116,11 @@ class Ledger:
             node["execution_state" if hold["kind"] == "run" else "analysis_state"] = "unknown"
             self.emit("unknown", node)
 
+    def gpu_exhausted(self):
+        # Outstanding holds can still refund unused time. Only settled spending is final.
+        cheapest = min(map(len, self.plan["resources"])) * self.plan["run_seconds"]
+        return self.limits["gpu_seconds"] - self.data["gpu_used"] < cheapest
+
     def advance(self):
         """Reap expired leases without assuming an external operation did not happen."""
         if self.data["state"] in ("completed", "exhausted"):
@@ -126,8 +131,7 @@ class Ledger:
                 self.unknown(key)
         if self.data["state"] == "stopped" and not late:
             return
-        gpu_empty = (self.limits["gpu_seconds"] - self.data["gpu_used"]
-                     < min(map(len, self.plan["resources"])) * self.plan["run_seconds"])
+        gpu_empty = self.gpu_exhausted()
         model_empty = self.limits["model_calls"] <= self.data["model_used"]
         for node in self.nodes.values():
             if (late or gpu_empty) and node["execution_state"] == "queued":
@@ -146,7 +150,7 @@ class Ledger:
         if self.holds or any(n["execution_state"] == "queued" or n["analysis_state"] == "pending"
                              for n in self.nodes.values()):
             return
-        if late or len(self.nodes) > 1:
+        if late or len(self.nodes) > 1 or self.data["limited"]:
             self.data["state"] = "exhausted" if late or self.data["limited"] else "completed"
             self.emit(self.data["state"])
 
@@ -199,8 +203,14 @@ class Ledger:
                                         (fingerprint,)).fetchone()
             if duplicate:
                 reply.update(status="duplicate", node_id=duplicate[0])
-            elif len(self.nodes) > self.limits["nodes"] or base["depth"] >= self.limits["depth"]:
-                reply["reason"] = "node_limit" if len(self.nodes) > self.limits["nodes"] else "depth_limit"
+            elif (len(self.nodes) > self.limits["nodes"] or base["depth"] >= self.limits["depth"]
+                  or self.gpu_exhausted()):
+                if len(self.nodes) > self.limits["nodes"]:
+                    reply["reason"] = "node_limit"
+                elif base["depth"] >= self.limits["depth"]:
+                    reply["reason"] = "depth_limit"
+                else:
+                    reply["reason"] = "gpu_limit"
                 self.data["limited"] = True
                 self.emit("limited", base)
                 continue
@@ -245,7 +255,7 @@ class Ledger:
         node.update(execution_state="running", attempt_id=attempt)
         self.emit("started", node)
         job = {k: node[k] for k in ("node_id", "parent_node_id", "parent_revision_id", "run_id", "attempt_id")}
-        job.update(self.identity, resources=resources, expires_at=until, proposal=self.proposal(node["node_id"]))
+        job.update(self.identity, resources=list(resources), expires_at=until, proposal=self.proposal(node["node_id"]))
         self.db.execute("INSERT INTO work VALUES (?,?,NULL)", (attempt, encode(job)))
         return job
 
@@ -305,6 +315,7 @@ class Ledger:
         self.data["gpu_used"] += cost
         job = self.payload(key)
         job["result"] = result
+        job["gpu_seconds"] = cost
         self.db.execute("UPDATE work SET payload=? WHERE id=?", (encode(job), key))
         self.close_hold(key, outcome)
         node.update(projection, revision_id=result["revision_id"], score=result["score"],
@@ -378,6 +389,8 @@ class Ledger:
             return response
         if tool == "tree_control":
             data = self.control(args["action"])
+        elif tool == "tree_claim_analysis" and self.data["state"] in ("completed", "exhausted"):
+            data = {"claim": None}
         else:
             require(self.data["state"] == "running", "stopped")
             if tool == "tree_propose":

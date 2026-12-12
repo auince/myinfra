@@ -145,6 +145,9 @@ class Tree:
             hold = ledger.holds.get(key)
             return not hold or hold["unknown"]
 
-    def _unknown(self, key):
+    def _unknown(self, key, *, revoke=False):
         with self._transaction() as ledger:
+            if revoke and key in ledger.holds:
+                ledger.holds[key]["revoked"] = True
+                ledger.changed = True
             ledger.unknown(key)

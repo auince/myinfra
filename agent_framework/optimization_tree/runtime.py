@@ -1,6 +1,7 @@
 """Cooperative host lifecycle. No callbacks run under a database transaction."""
 
 from contextlib import contextmanager, ExitStack
+import json
 from pathlib import Path
 import threading
 import time
@@ -11,13 +12,16 @@ from .ledger import submission, uid
 
 def site_lease(state_dir, allowed_devices):
     """Share the site's <GPU UUID>.lock files, including the frozen A0 lock."""
-    from agent_framework.site import exclusive
+    from agent_framework.site import PROFILE, exclusive
 
     root = Path(state_dir)
     allowed = frozenset(allowed_devices)
     require(root.is_dir() and allowed)
     for device in allowed:
         identifier(device)
+    profile = json.loads(PROFILE.read_text())
+    if profile["gpu_uuid"] in allowed:
+        require(root.samefile(profile["state_dir"]), "unavailable")
 
     @contextmanager
     def acquire(job):
@@ -55,7 +59,7 @@ class Runtime:
             self._halt.clear()
             budget = self.tree.budget
             kinds = ["run"] * budget.parallel
-            if self.analyze:
+            if self.analyze is not None:
                 kinds.extend(["analysis"] * budget.analyses)
             for kind in kinds:
                 thread = threading.Thread(target=self._loop, args=(kind,), name=f"tree-{kind}")
@@ -76,6 +80,8 @@ class Runtime:
             generation = self.tree._generation
             try:
                 with self.tree._transaction() as ledger:
+                    if self._halt.is_set() or ledger.data["state"] in ("completed", "exhausted"):
+                        return
                     job = (ledger.take_run() if kind == "run"
                            else ledger.take_analysis(self._actor.actor_id))
                 if job:
@@ -98,6 +104,8 @@ class Runtime:
                 if cancelled():
                     raise TreeError("stopped")
                 response = self.analyze(job, cancelled)
+                if self._halt.is_set():
+                    raise TreeError("stopped")
                 self._actor.call("tree_submit_analysis", submission(job, response))
             else:
                 with self.lease(job) as acquired:
@@ -113,4 +121,4 @@ class Runtime:
         except Exception as error:
             # No speculative retry after a crash, bad receipt, expired lease or failed release.
             self.errors.append((key, error.code if isinstance(error, TreeError) else type(error).__name__))
-            self.tree._unknown(key)
+            self.tree._unknown(key, revoke=self._halt.is_set())

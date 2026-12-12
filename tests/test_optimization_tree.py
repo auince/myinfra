@@ -472,3 +472,25 @@ class OptimizationTreeTest(unittest.TestCase):
         self.assertEqual(len(next_page["nodes"]), 3)
         with self.assertRaisesRegex(TreeError, "invalid_arguments"):
             self.status(cursor=104)
+
+    def test_no_capacity_is_terminal_empty_claim_and_no_phantom_queue(self):
+        self.open(budget=replace(self.options["budget"], gpu_seconds=5))
+        self.assertEqual(self.batch(proposal("A"))[0]["reason"], "gpu_limit")
+        self.assertEqual(self.status()["state"], "exhausted")
+        self.assertEqual(len(self.status()["nodes"]), 1)
+        self.assertIsNone(self.claim())
+
+    def test_patch_visibility_and_post_completion_replay(self):
+        self.open()
+        patch = {"kind": "patch", "repo_id": "torch", "patch": "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"}
+        self.batch(dict(proposal("A"), change=patch))
+        job = self.take()
+        self.assertEqual(job["proposal"]["change"], patch)
+        self.seal(job, result())
+        c = self.claim()
+        self.assertEqual(c["context"]["proposal"]["change"], patch)
+        args = answer(c)
+        response = self.call("tree_submit_analysis", args)
+        self.assertIsNone(self.claim("after"))
+        self.assertEqual(self.call("tree_submit_analysis", args), response)
+        self.assertNotIn("patch", json.dumps(self.status()))
