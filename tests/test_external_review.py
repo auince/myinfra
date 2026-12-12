@@ -294,6 +294,35 @@ class TestReview(unittest.TestCase):
         self.run_case(Case(c.root, sequence=2), "INVALID")
         self.assertEqual(self.replay.call_count, 2)
 
+    def test_reacceptance_needs_owner_log_new_run_and_same_candidate(self):
+        old = self.case()
+        previous = old.seal()
+        original = (old.root / "assignment.json").read_bytes()
+        for mode in ("same", "wrong_authority", "relax", "different", "no_prior"):
+            c = self.case(previous=old, sequence=int(mode == "different"))
+            if mode == "wrong_authority":
+                c.docs["change"]["producer"] = "optimizer"
+            if mode == "relax":
+                c.payload("change")["action"] = "relax"
+            review = ExternalReview(c.root, c.seal().pin,
+                                    previous=None if mode == "no_prior" else previous)
+            result = review.submit(c.request)
+            self.assertEqual(result["status"] == "offline_verified", mode == "same", result)
+        self.assertEqual((old.root / "assignment.json").read_bytes(), original)
+        self.assertFalse((old.root / "runs").exists())
+        self.replay.assert_called_once()
+
+    def test_rejected_reference_tampering_and_stale_replay_code(self):
+        c = self.case()
+        with patch("agent_framework.harness.external.handoff.verifier_sha256", return_value="0" * 64):
+            self.run_case(c, "blocked")
+        self.replay.assert_not_called()
+        c = self.case()
+        review = c.seal()
+        self.assertEqual(review.submit(c.request)["status"], "offline_verified")
+        (c.root / "evidence" / c.scope["best"]["build_sha256"]).write_bytes(b"other")
+        self.assertEqual(review.result(c.request["request_id"])["status"], "INVALID")
+
 
 class TestFixedDependencies(unittest.TestCase):
     def test_cli_without_substitutions(self):

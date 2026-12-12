@@ -12,9 +12,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--private", type=Path, required=True)
     parser.add_argument("--assignment-sha256", required=True)
+    parser.add_argument("--previous", nargs=2, metavar=("PRIVATE", "SHA256"),
+                        help="require owner-approved reacceptance against the prior archive")
     parser.add_argument("--result", help="read an existing result by request ID")
     args = parser.parse_args()
-    review = ExternalReview(args.private, args.assignment_sha256)
+    previous = ExternalReview(*args.previous) if args.previous else None
+    review = ExternalReview(args.private, args.assignment_sha256, previous=previous)
     if args.result is not None:
         result = review.result(args.result)
     else:

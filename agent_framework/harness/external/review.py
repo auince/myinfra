@@ -33,10 +33,38 @@ def _guard(action):
         return outcome("ERROR", "review_failed")
 
 
-def _evaluate(archive, request):
+def _revision(archive, previous):
+    """Only replay the same candidate under an approved, non-relaxing revision."""
+    require(previous is not None, "prior_required", "blocked")
+    old = previous._pinned()
+    before, after = old.scope, archive.scope
+    old.recheck()
+    require(before["task_id"] == after["task_id"] and before["run_id"] != after["run_id"]
+            and before["request_id"] != after["request_id"]
+            and before["judge_sha256"] != after["judge_sha256"]
+            and before["producers"]["owner"] == after["producers"]["owner"], "revision_identity")
+    for role in ("candidate", "original"):
+        for key in ("repos", "config_sha256", "source_sha256", "build_sha256"):
+            require(before[role][key] == after[role][key], "revision_candidate")
+            if key.endswith("_sha256"):
+                old.blob(before[role][key])
+    for filename in ("harness/contract.json", "ws/numerics/calibration.json"):
+        require(read(old.root / filename) == read(archive.root / filename), "rule_change", "blocked")
+    journal = read(archive.root / "ws/task/judge_changes.md")
+    approval = archive.record("change", "owner")
+    require(before["judge_sha256"].encode() in journal and approval == dict(
+        previous_assignment=previous.pin, previous_judge_sha256=before["judge_sha256"],
+        judge_sha256=after["judge_sha256"], journal_sha256=sha256(journal).hexdigest(),
+        action="non_relaxing_revision"), "revision_approval", "blocked")
+    old.recheck()
+
+
+def _evaluate(archive, request, previous):
     unchanged(archive.root, archive.scope["judge_sha256"])
     rules = decode(read(archive.root / "harness" / "contract.json"))
     validate_handoff(archive, request, rules)
+    if previous is not None or "change" in archive.pins:
+        _revision(archive, previous)
     processes = accept(archive, rules)
     real_path(archive, rules, processes)
     return outcome("offline_verified", "synthetic_replay_only")
@@ -97,9 +125,15 @@ def _verify_saved(archive, folder, receipt):
 class ExternalReview:
     """Construct only outside the optimizer process. Pin is out of band, not read from ws."""
 
-    def __init__(self, root, assignment_sha256):
+    def __init__(self, root, assignment_sha256, *, previous=None):
         self.root = Path(root)
         self.pin = assignment_sha256
+        self.previous = previous
+
+    def _pinned(self):
+        archive = Archive(self.root)
+        require(sha256(archive.raw).hexdigest() == digest(self.pin), "untrusted_assignment")
+        return archive
 
     def submit(self, request):
         return _guard(lambda: self._access(candidate_request(request)["request_id"], request))
@@ -112,8 +146,7 @@ class ExternalReview:
         lock = os.open(self.root, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX if request else fcntl.LOCK_SH)
-            archive = Archive(self.root)
-            require(sha256(archive.raw).hexdigest() == digest(self.pin), "untrusted_assignment")
+            archive = self._pinned()
             scope = archive.scope
             require(request_id == scope["request_id"], "unknown_request")
             folder = _output(self.root, request is not None)
@@ -131,7 +164,7 @@ class ExternalReview:
                         and first["request"]["latest_check_ref"] != request["latest_check_ref"]
                         and first["candidate_timing"] != scope["candidate"]["timing_id"],
                         "repair_denied")
-            result = _guard(lambda: _evaluate(archive, request))
+            result = _guard(lambda: _evaluate(archive, request, self.previous))
             archive.recheck()
             if result["reason"] == "path_failed" and not history:
                 result["repair"] = True

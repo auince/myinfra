@@ -72,7 +72,7 @@ def timing_example(kind, workload, live):
 
 class Case:
     def __init__(self, root, kind="training", *, live=False, tier="N0", sequence=0,
-                 speedup=1.25, bias=0, session="optimizer"):
+                 speedup=1.25, bias=0, session="optimizer", previous=None):
         self.root = root
         self.pins = {}
         self.docs = {}
@@ -82,10 +82,14 @@ class Case:
                      "harness/real_path.sh", "ws/bench/fixture", "ws/task/judge_changes.md"):
             (root / path).write_text("synthetic only, inert\n")
         identity = dict(task_id="trial", run_id="run-1", attempt_id="attempt-1")
+        if previous:
+            identity.update(run_id="run-2", attempt_id="attempt-2")
+            journal = ("Recheck after harness revision from " + previous.scope["judge_sha256"]).encode()
+            (root / "ws/task/judge_changes.md").write_bytes(journal)
         if live:
             frozen, sample, report = numerical_example(kind, identity["run_id"], bias)
         else:
-            frozen, sample, report = (dict(fake=True), dict(run_id="run-1", kind=kind), simulated_report())
+            frozen, sample, report = (dict(fake=True), dict(run_id=identity["run_id"], kind=kind), simulated_report())
         (root / "ws/numerics/calibration.json").write_bytes(encode(frozen))
         spec = dict(site_ref="fixture@1", workload_id="example", revision="1", kind=kind,
                     engine_refs={"execution": "cpu@1"}, model_ref="fixture@1",
@@ -103,13 +107,19 @@ class Case:
         judge = sha256(frozen_files).hexdigest()
         roles = "controller inspector timing numerics auditor owner judge real_path".split()
         original, best, candidate = (self.version(i) for i in (0, 1, 2 + sequence))
-        self.request = dict(request_id=f"submit-{sequence}", tree=candidate["revision_id"],
+        self.request = dict(request_id="recheck" if previous else f"submit-{sequence}",
+                            tree=candidate["revision_id"],
                             config=candidate["config_sha256"], latest_check_ref=f"ev-normal-{sequence}")
         (root / "ws/FINAL.json").write_bytes(encode(self.request))
         self.scope = dict(identity, session_id=session, request_id=self.request["request_id"],
                           latest_check_ref=self.request["latest_check_ref"], judge_sha256=judge,
                           producers={k: "external-" + k for k in roles}, original=original,
                           best=best, candidate=candidate)
+        if previous:
+            self.add("change", "owner", dict(
+                previous_assignment=sha256((previous.root / "assignment.json").read_bytes()).hexdigest(),
+                previous_judge_sha256=previous.scope["judge_sha256"], judge_sha256=judge,
+                journal_sha256=sha256(journal).hexdigest(), action="non_relaxing_revision"))
         refs = dict(baseline_id=original["timing_id"], best_id=best["timing_id"])
         self.add("task_status", "controller", dict(
             identity, revision_id=candidate["revision_id"], repos=candidate["repos"],
