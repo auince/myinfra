@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -188,6 +189,8 @@ class LocalBundleTest(unittest.TestCase):
                     self.commits[name], {file: group.encode() for file in paths})
         commit = self.commit(self.entry, {path: bundle.encode(lock)})
         for variant, changed in (
+            ("grant-count", {"api_agent", "optimizer_tools", "agent_tools"}),
+            ("grant-select", {"api_agent", "optimizer_tools", "agent_tools", "experience"}),
             ("host-selection", {"api_agent", "optimizer_tools", "experience"}),
             ("host", {"api_agent", "optimizer_tools"}),
             ("primary", set()),
@@ -200,7 +203,9 @@ class LocalBundleTest(unittest.TestCase):
                 _, owners = bundle.plan(self.repo, versions)
                 self.assertEqual("tests/test_optimizer_tools_host.py" in owners, bool(changed))
                 self.assertEqual("tests/test_experience_selection.py" in owners,
-                                 variant == "host-selection")
+                                 "experience" in changed)
+                self.assertEqual(owners.get("agent_framework/integration/agent_tools/__init__.py"),
+                                 "agent_tools" if "agent_tools" in changed else None)
         self.assertEqual(bundle.read_versions(self.repo, commit, {})["modules"], self.commits)
         with self.assertRaisesRegex(bundle.BundleError, "unknown comparison"):
             bundle.read_versions(self.repo, commit, {}, "latest")
@@ -214,6 +219,15 @@ class LocalBundleTest(unittest.TestCase):
         commit = self.commit(self.entry, {path: bundle.encode(lock)})
         with self.assertRaisesRegex(bundle.BundleError, "unexpected comparison modules"):
             bundle.read_versions(self.repo, commit, {}, "host")
+
+    def test_profile_is_confined_to_the_requested_check(self):
+        key = "MYINFRA_AGENT_TOOLS_PROFILE"
+        with patch.dict(os.environ, {key: "untrusted"}):
+            for name in ("grant-count", "primary", "grant-select", "host", "host-selection"):
+                env = bundle.check_environment(self.repo, name)
+                self.assertEqual(env.get(key), name if name.startswith("grant-") else None)
+                self.assertEqual(os.environ[key], "untrusted")
+                self.assertNotIn(key, bundle.OFFLINE)
 
     def test_missing_dependencies_and_out_of_scope_changes(self):
         for name, changes, error in (

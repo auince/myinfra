@@ -59,7 +59,13 @@ SCOPES = {
                     "tests/test_integration_agent_tools_knowledge.py"),
 }
 ADAPTERS = ("measurements", "agent_tools")
-VARIANTS = {"primary": (), "host": ("host",), "host-selection": ("host", "selection")}
+VARIANTS = {
+    "primary": (),
+    "host": ("host",),
+    "host-selection": ("host", "selection"),
+    "grant-count": ("host", "wiring"),
+    "grant-select": ("host", "wiring", "selection"),
+}
 # Exact files required only by the independently approved comparison commits.
 EXTRA_FILES = {
     "host": {
@@ -68,6 +74,7 @@ EXTRA_FILES = {
                             "tests/test_optimizer_tools_host.py"),
     },
     "selection": {"experience": ("tests/test_experience_selection.py",)},
+    "wiring": {"agent_tools": ("agent_framework/integration/agent_tools/__init__.py",)},
 }
 INDEPENDENT = ("numerics", "task_isolation", "profile", "api_agent")
 DEPENDENCIES = {
@@ -332,11 +339,18 @@ def protected_source(root):
         yield
 
 
-def check(root, versions):
-    head = git(root, "rev-parse", "HEAD")
+def check_environment(root, variant):
     state = str(root.parent / "state")
     env = {**OFFLINE, "HOME": state, "TMPDIR": state,
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
+    if "wiring" in VARIANTS[variant]:
+        env["MYINFRA_AGENT_TOOLS_PROFILE"] = variant
+    return env
+
+
+def check(root, versions):
+    head = git(root, "rev-parse", "HEAD")
+    env = check_environment(root, versions["variant"])
     checks = {
         "unittest": ["-m", "unittest", "discover", "-s", "tests", "-v"],
         "a0": ["-c", "from agent_framework.site import PACKAGE, verify; print(verify(PACKAGE))"],
