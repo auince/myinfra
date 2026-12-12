@@ -2,6 +2,8 @@
 
 负责 [#20](https://github.com/auince/myinfra/issues/20) 的 API 入口。原生 Codex 直接接同一台 myInfra MCP 服务。两端的权限、Git 版本管理、实际进程证明和裁判都由服务端控制。
 
+以下为默认单线模式。需要一次提出多个优化点、在不同分支并行分析时，使用[树模式](TREE.md)。同一个 CLI 根据可信任务中的 `tree` 字段选择流程。
+
 ## 离线复跑
 
 使用 Node 24、npm、OpenSSL。在本目录安装私有依赖。测试只用合成凭证、回环地址和临时目录。

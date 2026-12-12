@@ -69,13 +69,19 @@ export class Runtime {
     return { signal: AbortSignal.any(signals), timeout, maxTotalTimeout: timeout };
   }
 
-  reserve(name, tracked) {
+  reserve(name, tracked, branch) {
     this.guard();
     const s = this.state;
     const kind = name === "responses" ? "model_calls" : "tool_calls";
     requireThat(s.used[kind] < s.budget[kind], kind + "_limit");
     s.used[kind]++;
     const entry = { name, request_id: randomUUID(), round: s.rounds.length, outcome: "sent" };
+    if (branch) {
+      requireThat(!branch.model, "unknown_model");
+      branch.model = entry.request_id;
+      entry.node_id = branch.node_id;
+      s.tree.contexts.at(-1).request_id = entry.request_id;
+    }
     s.requests.push(entry);
     if (tracked) {
       requireThat(!s.pending, "reconcile");
@@ -200,16 +206,19 @@ export class Runtime {
     this.save();
   }
 
-  async request(body, signal) {
+  async request(body, signal, branch) {
     const s = this.state;
     // Reserve input bytes plus framing and the maximum generated tokens. The
     // provider's token accounting wins when present, otherwise keep the reserve.
     const input = Buffer.byteLength(JSON.stringify(body)) + 512;
-    const output = Math.min(s.budget.output_tokens, s.budget.tokens - s.used.tokens - input);
+    const output = Math.min(body.max_output_tokens ?? s.budget.output_tokens,
+      s.budget.output_tokens, s.budget.tokens - s.used.tokens - input);
     requireThat(output >= 16 && input + output <= 128000, "tokens_limit");
     requireThat(!JSON.stringify(body).includes(this.key), "unsafe_context");
     const options = this.options(signal);
-    const entry = this.reserve("responses", true);
+    // Concurrent analyses share the same synchronous reservation and journal.
+    // Keep each paid marker until its validated action is checkpointed.
+    const entry = this.reserve("responses", !branch, branch);
     s.used.tokens += input + output;
     entry.reserved_tokens = input + output;
     this.save();
@@ -220,6 +229,7 @@ export class Runtime {
     } catch (error) {
       if (error instanceof Fault && ["rate_limited", "provider_rejected"].includes(error.code)) {
         this.settle(entry, error.code);
+        if (branch) delete branch.model;
         throw error;
       }
       this.guard();

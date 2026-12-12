@@ -27,9 +27,12 @@ export function report(state) {
 function workLog(state) {
   const lines = ["# API 优化记录", "", "外部终审及真实流程验证均待验。", "",
     "原始计时证据 " + (state.original?.bench?.evidence_id ?? "待测"), ""];
+  if (state.tree) {
+    lines.push("优化树", "", "~~~json", JSON.stringify(report(state).tree, null, 2), "~~~", "");
+  }
   for (const round of state.rounds) {
     lines.push("## 第 " + round.number + " 轮", "",
-      "剖析版本 " + round.start.revision_id, "",
+      state.tree ? "分支 " + round.node_id : "剖析版本 " + round.start.revision_id, "",
       "~~~json", JSON.stringify(round, null, 2), "~~~", "");
   }
   return lines.join("\n");

@@ -41,6 +41,12 @@ const validate = new Ajv().compile(fields({
   instructions: { type: "array", items: short, maxItems: 6 },
   plan: planSchema,
   skills: { type: "array", items: token, uniqueItems: true, maxItems: 4 },
+  tree: fields({ tree_id: { type: "string", pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,159}$" },
+    analysis_concurrency: int(8), acceptance: { ...planSchema, maxItems: 1 },
+    configs: { type: "object", maxProperties: 32, propertyNames: token,
+      additionalProperties: { type: "array", minItems: 1, maxItems: 32,
+        items: { anyOf: [token, { type: "integer" }, { type: "boolean" }] } } },
+    repos: { type: "array", items: token, uniqueItems: true, maxItems: 32 } }, ["tree_id", "acceptance"]),
   experience: fields({ purpose: { enum: ["development", "blind"] }, allow_code: { type: "boolean" },
     profile_sha256: sha, workload_sha256: sha }, ["purpose"]),
   context_bytes: { type: "integer", minimum: 7000, maximum: 120000 },
@@ -70,8 +76,11 @@ export function validateTask(task, key) {
   }
   requireThat(validate(task) && isAbsolute(task.mcp.command)
     && safeText(task.goal, key) && task.goal.trim()
-    && [...task.instructions ?? [], ...task.plan ?? [], ...task.skills ?? []]
+    && [...task.instructions ?? [], ...task.plan ?? [], ...task.skills ?? [],
+      ...task.tree?.acceptance ?? [], ...task.tree?.repos ?? []]
       .every(s => safeText(s, key) && s.trim())
+    && (!task.tree || (safeText(task.tree.tree_id, key)
+      && safeText(JSON.stringify(task.tree.configs ?? {}), key)))
     && !(key && JSON.stringify(task).includes(key))
     && [task.task_id, task.run_id, task.attempt_id, task.workload_id].every(validId)
     && ![task.mcp.command, ...task.mcp.args].some(arg => arg.includes("\0")

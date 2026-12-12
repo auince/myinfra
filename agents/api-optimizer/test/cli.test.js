@@ -197,3 +197,53 @@ test("two compactions, correction, hard process exit and resume without replayin
   }
   assert.doesNotMatch(JSON.stringify(after), /def hot|memory traffic|bounded|Preserve deterministic/);
 });
+
+test("tree CLI sends isolated Pi requests and submits A1 while B is still running", async t => {
+  const { decide, useTree, proposal } = await import("./tree-fixture.js");
+  const { digest } = await import("../src/policy.js");
+  const requests = new Map();
+  const both = Promise.withResolvers();
+  const f = await cliFixture(t, async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    const facts = JSON.parse(body.input[0].content);
+    const id = facts.current.node_id;
+    requests.set(id, { body, facts, raw });
+    const index = requests.size;
+    const action = decide(facts);
+    if (id === "root") action[1].proposals.push(proposal("D", 16), proposal("R", 64));
+    if (id === "B" || id === "A1") {
+      if (requests.has("B") && requests.has("A1")) both.resolve();
+      await both.promise;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(response(action, index)));
+  }, f => { useTree(f); f.configure({ empty: true }); });
+  const result = JSON.parse((await f.run()).stdout);
+  assert.equal(result.reason, "tree_completed");
+  assert.deepEqual(result.rounds[0].items.map(i => i.status), ["queued", "queued", "duplicate", "rejected"]);
+  assert.equal(result.rounds[0].items.at(-1).reason, "capacity");
+  assert.equal(result.used.model_calls, 4);
+  const { overlap, calls } = f.tools();
+  assert.equal(overlap, true);
+  const submissions = calls.filter(c => c.name === "tree_submit_analysis");
+  assert.equal(submissions.length, 3);
+  const a = submissions[0].args;
+  assert.deepEqual(a.analysis.evidence_ids, ["ev-A"]);
+  assert.deepEqual(a.proposals[0], { ...proposal("A1", 64), parent_node_id: "A", parent_revision_id: "rA" });
+  assert.equal(requests.get("A").facts.current.result_digest, a.result_digest);
+  assert.equal(requests.get("A1").facts.ancestors.at(-1).advice.findings, a.analysis.findings);
+  assert.equal(requests.get("A1").facts.ancestors.at(-1).revision_id, "rA");
+  assert.equal(requests.get("A1").facts.original.revision_id, "r0");
+  assert.deepEqual(requests.get("B").facts.base, { node_id: "root", revision_id: "r0" });
+  assert.doesNotMatch(requests.get("B").raw, /Measured small tile|ev-A|isolated-result-A/);
+  for (const [id, { body, raw }] of requests) {
+    assert.doesNotMatch(raw, /tree_control|canary|task-20|run-1|try-1/);
+    if (id !== "B") assert.doesNotMatch(raw, /sibling-B-private|ev-B|isolated-result-B/);
+    assert.equal(result.tree.contexts.find(c => c.node_id === id).input_digest, digest(body.input));
+    assert.deepEqual(body.tools.map(t => t.name), [id === "root" ? "tree_propose" : "tree_submit_analysis"]);
+  }
+  assert.equal(JSON.parse((await f.run("resume")).stdout).used.model_calls, 4);
+  assert.equal(f.tools().calls.length, calls.length);
+});

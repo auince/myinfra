@@ -7,6 +7,9 @@ const required = new Set(["task_status", "source_status", "source_list", "source
   "source_apply", "source_rollback", "env_build", "env_verify", "profile_run",
   "check_run", "bench_run", "compare_runs"]);
 const optional = new Set(["request_status", "recipe_match", "skills_list", "skills_read", "recipe_register", "recipe_feedback"]);
+const treeRequired = new Set(["task_status", "tree_status", "tree_propose", "tree_claim_analysis",
+  "tree_submit_analysis", "tree_control"]);
+const treeOptional = new Set(["request_status", "source_list", "source_read"]);
 
 // These are controller permissions. The actual input schemas come from tools/list.
 const exposed = {
@@ -84,7 +87,9 @@ export class Tools {
   client = new Client({ name: "myinfra-api", version: "1.0.0" });
   registry = new Map();
 
-  async open({ command, args }, options) {
+  async open({ command, args }, options, tree = false) {
+    const mandatory = tree ? treeRequired : required;
+    const extra = tree ? treeOptional : optional;
     // The SDK otherwise merges login variables into env even with an empty object.
     this.transport = new StdioClientTransport({
       command, args, cwd: "/", stderr: "ignore", maxBufferSize: 1048576,
@@ -99,15 +104,15 @@ export class Tools {
       requireThat(++pages <= 16, "incompatible_schema");
       const result = await this.client.listTools({ cursor }, options());
       for (const { name, inputSchema } of result.tools) {
-        if (!required.has(name) && !optional.has(name)) continue;
+        if (!mandatory.has(name) && !extra.has(name)) continue;
         requireThat(!this.registry.has(name), "incompatible_schema");
         const { $schema, ...schema } = inputSchema;
         this.registry.set(name, { schema, validate: ajv.compile(schema) });
       }
       cursor = result.nextCursor;
     } while (cursor);
-    requireThat([...required].every(name => this.registry.has(name)), "unavailable");
-    this.definitions = modelTools(this.registry);
+    requireThat([...mandatory].every(name => this.registry.has(name)), "unavailable");
+    if (!tree) this.definitions = modelTools(this.registry);
   }
 
   validate(name, args) {

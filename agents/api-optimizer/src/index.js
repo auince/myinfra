@@ -3,6 +3,7 @@ import { Journal, report } from "./journal.js";
 import { resetWindow } from "./context.js";
 import { recall } from "./skills.js";
 import { Optimizer } from "./loop.js";
+import { runTree } from "./tree.js";
 import { initial } from "./runtime.js";
 import { credential } from "./responses.js";
 import { digest, Fault, requireThat, validateTask } from "./policy.js";
@@ -71,7 +72,17 @@ export async function optimize({ mode = "run", task, target, stateDir, emit, sig
       if (journal.stopping()) controller.abort();
     }, 50);
     const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    const loop = new Optimizer({ task, target, key, tools, journal, state, signal: combined, send, session });
+    const options = { task, target, key, tools, journal, state, signal: combined, send, session };
+    if (task.tree) {
+      try {
+        await runTree(options, mode);
+      } finally {
+        clearInterval(timer);
+        await tools.close();
+      }
+      return report(state);
+    }
+    const loop = new Optimizer(options);
     try {
       try {
         await loop.connect();
