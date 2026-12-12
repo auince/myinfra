@@ -66,6 +66,7 @@ VARIANTS = {
     "grant-count": ("host", "wiring"),
     "grant-select": ("host", "wiring", "selection"),
     "profile-search": ("host", "wiring", "search"),
+    "edit-rollback": ("host", "wiring", "search", "rollback"),
 }
 # Exact files required only by the independently approved comparison commits.
 EXTRA_FILES = {
@@ -150,15 +151,24 @@ def read_versions(repo, entry, expected, variant="primary"):
         raise BundleError("unknown comparison")
     comparisons = versions.pop("comparisons")
     for group in VARIANTS[variant]:
+        if group not in comparisons or group not in EXTRA_FILES:
+            raise BundleError(f"{variant} unavailable: missing approved {group} commit or required files")
         pins = comparisons[group]
-        if set(pins) != set(EXTRA_FILES[group]):
+        if not isinstance(pins, dict) or set(pins) != set(EXTRA_FILES[group]):
             raise BundleError(f"{group}: unexpected comparison modules")
+        if group == "rollback":
+            previous = modules["agent_tools"]
+            if not previous or set(pins) != {"agent_tools"} or pins["agent_tools"] == previous:
+                raise BundleError("edit-rollback requires new agent_tools beyond profile-search")
+            if not EXTRA_FILES[group]["agent_tools"]:
+                raise BundleError("edit-rollback requires dedicated tests")
+            require_commit(repo, "edit-rollback agent_tools", pins["agent_tools"], previous)
         modules.update(pins)
     versions["variant"] = variant
-    if variant == "profile-search":
+    if "search" in VARIANTS[variant]:
         for key in ("agent_tools", *SEARCH_SOURCES.values()):
             if key != "base" and modules[key] is None:
-                raise BundleError(f"profile-search requires pinned module: {key}")
+                raise BundleError(f"{variant} requires pinned module: {key}")
     if sorted(versions["pending"]) != sorted(k for k, v in modules.items() if v is None):
         raise BundleError("pending list must identify exactly the unpinned modules")
     for name, dependencies in DEPENDENCIES.items():
@@ -368,23 +378,25 @@ def check_environment(root, variant):
 
 def check_search_sources(report, versions):
     """The blocked offline preflight can still verify all locked file sources."""
-    if (not isinstance(report, dict) or report.get("profile") != "profile-search"
+    variant = versions["variant"]
+    if (not isinstance(report, dict) or report.get("profile") != variant
             or report.get("ok") is not False or not isinstance(report.get("error"), dict)
             or report["error"].get("code") != "unavailable"):
-        raise BundleError("expected a blocked profile-search preflight")
+        raise BundleError(f"expected a blocked {variant} preflight")
     observed = report.get("modules")
     if not isinstance(observed, dict) or set(observed) != set(SEARCH_SOURCES):
-        raise BundleError("unexpected profile-search sources")
+        raise BundleError(f"unexpected {variant} sources")
     pins = {**versions["modules"], "base": versions["base"]}
     for name, module in SEARCH_SOURCES.items():
-        if observed[name]["pin"] != pins[module] or observed[name]["files"] != "match":
-            raise BundleError(f"profile-search source mismatch: {name}")
+        item = observed[name]
+        if not isinstance(item, dict) or item.get("pin") != pins[module] or item.get("files") != "match":
+            raise BundleError(f"{variant} source mismatch: {name}")
 
 
 def check(root, versions):
     head = git(root, "rev-parse", "HEAD")
     env = check_environment(root, versions["variant"])
-    if versions["variant"] == "profile-search":
+    if "search" in VARIANTS[versions["variant"]]:
         result = subprocess.run(
             [sys.executable, "-B", "-m", "agent_framework.integration.agent_tools"],
             cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
@@ -392,7 +404,7 @@ def check(root, versions):
         with (root.parent / "preflight.json").open("xb") as output:
             output.write(result.stdout)
         if result.returncode != 2 or result.stderr:
-            raise BundleError(f"unexpected profile-search preflight exit {result.returncode}")
+            raise BundleError(f"unexpected {versions['variant']} preflight exit {result.returncode}")
         check_search_sources(json.loads(result.stdout), versions)
     checks = {
         "unittest": ["-m", "unittest", "discover", "-s", "tests", "-v"],

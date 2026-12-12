@@ -99,6 +99,16 @@ MYINFRA_AGENT_TOOLS_PROFILE=profile-search python3.11 -B -m agent_framework.inte
 
 在 profile-search 根执行上面的预检，预期退出 2。`--check` 在组合根旁保存 `preflight.json`。它要求预检明确返回 `unavailable`，且 12 个来源的完整提交与当前清单一致、文件全部为 `match`。任一来源缺失或不符都会使检查失败。缺少受信宿主、实际测量与独立核验仍会阻断正式运行。
 
+### edit-rollback 的版本要求
+
+此选择需要 #42 在 profile-search 基础上交付新的固定接线和回退专测。当前清单没有该增量，下列命令应在导出前退出 2，不写组合根。传入旧接线 SHA、设置环境变量或指定分支都不能补齐缺项。
+
+```sh
+python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --variant edit-rollback
+```
+
+收到已核准提交后，仅在 `comparisons.rollback` 锁定新的 `agent_tools`，同时把审核过的专测加入对应的必需文件列表。其余版本沿用 profile-search。预检需核对所选组名与全部 12 项来源。旧组在读取方法后停止，不能证明修改、检错或回退。复验时需区分控制器触发的恢复与测试清理，逐步核实原版、错误候选和恢复版的提交、构建、进程输出及回执。
+
 ## 验证与缺口
 
 普通用户核验期间临时移除组合根、Python 包与测试目录的写权限，退出时恢复，防止子进程缓存污染源码。仍检查忽略文件。`--check` 还会调用方法库自身的严格完整性检查，见 `skills.log`。在组合根复跑专项检查可用以下命令。

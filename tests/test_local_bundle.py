@@ -180,8 +180,7 @@ class LocalBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(bundle.BundleError, "agent_tools: expected a full"):
             bundle.plan(self.repo, versions)
 
-    def test_comparisons_are_explicit_and_do_not_change_primary(self):
-        path = "integration/local_bundle/versions.json"
+    def comparison_fixture(self):
         lock = deepcopy(self.lock)
         for group, modules in bundle.EXTRA_FILES.items():
             for name, paths in modules.items():
@@ -189,8 +188,15 @@ class LocalBundleTest(unittest.TestCase):
                 if group == "search":
                     source = "wiring" if name == "agent_tools" else "host"
                     parent = lock["comparisons"][source][name]
+                if group == "rollback":
+                    parent = lock["comparisons"]["search"][name]
                 lock["comparisons"][group][name] = self.commit(
                     parent, {file: group.encode() for file in paths})
+        return lock
+
+    def test_comparisons_are_explicit_and_do_not_change_primary(self):
+        path = "integration/local_bundle/versions.json"
+        lock = self.comparison_fixture()
         commit = self.commit(self.entry, {path: bundle.encode(lock)})
         for variant, changed in (
             ("profile-search", {"api_agent", "optimizer_tools", "agent_tools"}),
@@ -239,23 +245,65 @@ class LocalBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(bundle.BundleError, "unexpected comparison modules"):
             bundle.read_versions(self.repo, commit, {}, "host")
 
+    def test_edit_rollback_cannot_reuse_search_or_omit_its_tests(self):
+        # Only inert markers in this test's temporary object store.
+        path = "integration/local_bundle/versions.json"
+        lock = self.comparison_fixture()
+        groups = lock["comparisons"]
+        groups.pop("rollback", None)
+        previous = groups["search"]["agent_tools"]
+
+        def select(expected=None):
+            entry = self.commit(self.entry, {path: bundle.encode(lock)})
+            return bundle.read_versions(self.repo, entry, expected or {}, "edit-rollback")
+
+        with self.assertRaisesRegex(bundle.BundleError, "edit-rollback unavailable"):
+            select({"agent_tools": previous})
+        marker = "tests/test_fixture_only.py"
+        with patch.dict(bundle.EXTRA_FILES, rollback={"agent_tools": (marker,)}):
+            for bad in (previous, self.commits["agent_tools"], "HEAD", None):
+                groups["rollback"] = {"agent_tools": bad}
+                with self.subTest(bad=bad), self.assertRaises(bundle.BundleError):
+                    select()
+            changed = self.commit(previous, {"tests/test_integration_agent_tools.py": b"new"})
+            groups["rollback"] = {"agent_tools": changed}
+            with self.assertRaisesRegex(bundle.BundleError, "missing required paths.*" + marker):
+                bundle.plan(self.repo, select())
+            approved = self.commit(previous, {marker: b"fixture"})
+            groups["rollback"] = {"agent_tools": approved}
+            with self.assertRaisesRegex(bundle.BundleError, "cannot replace a locked commit"):
+                select({"agent_tools": previous})
+            versions = select({"agent_tools": approved})
+            search = bundle.read_versions(self.repo, versions["entry"], {}, "profile-search")
+            self.assertEqual(versions["modules"], {**search["modules"], "agent_tools": approved})
+            self.assertEqual(bundle.plan(self.repo, versions)[1][marker], "agent_tools")
+            self.assertNotIn(marker, bundle.plan(self.repo, search)[1])
+            groups["rollback"]["optimizer_tools"] = self.commits["optimizer_tools"]
+            with self.assertRaisesRegex(bundle.BundleError, "unexpected comparison"):
+                select()
+
     def test_profile_is_confined_to_the_requested_check(self):
         key = "MYINFRA_AGENT_TOOLS_PROFILE"
         with patch.dict(os.environ, {key: "untrusted"}):
-            for name in ("grant-count", "primary", "grant-select", "profile-search", "host", "host-selection"):
+            for name in bundle.VARIANTS:
                 env = bundle.check_environment(self.repo, name)
-                enabled = name in ("grant-count", "grant-select", "profile-search")
+                enabled = name in ("grant-count", "grant-select", "profile-search", "edit-rollback")
                 self.assertEqual(env.get(key), name if enabled else None)
                 self.assertEqual(os.environ[key], "untrusted")
                 self.assertNotIn(key, bundle.OFFLINE)
 
     def test_profile_search_checks_pin_and_file_status_independently(self):
+        self.versions["variant"] = "profile-search"
         pins = {**self.commits, "base": self.base}
         report = {"profile": "profile-search", "ok": False, "error": {"code": "unavailable"},
                   "modules": {k: {"pin": pins[name], "files": "match"}
                               for k, name in bundle.SEARCH_SOURCES.items()}}
         self.assertEqual(len(report["modules"]), 12)
         bundle.check_search_sources(report, self.versions)
+        rollback = {**self.versions, "variant": "edit-rollback"}
+        with self.assertRaisesRegex(bundle.BundleError, "blocked edit-rollback"):
+            bundle.check_search_sources(report, rollback)
+        bundle.check_search_sources({**report, "profile": "edit-rollback"}, rollback)
         for field, value in (("profile", "grant-count"), ("ok", True), ("error", None)):
             with self.assertRaisesRegex(bundle.BundleError, "blocked profile-search"):
                 bundle.check_search_sources({**report, field: value}, self.versions)
