@@ -18,7 +18,7 @@ from agent_framework.source_runtime.snapshot import snapshot
 from test_source_runtime import PEP517, build_verify, context, fixture, git, process
 
 
-SOURCE_REVISION = "b929be3cf92f56c7c7ace7e2276291f68ad7e37f"
+SOURCE_REVISION = "039258517832fce8ff1ad61fc93a5d20c9cdae7b"
 OUTER = "vendor/calc"
 INNER = OUTER + "/vendor/calc"
 
@@ -196,6 +196,36 @@ class SubmoduleTest(unittest.TestCase):
             _install(self.policy.projects["tiny"], self._snapshot()["tiny"], self.export,
                      self.tmp / "stage", self.tmp / "build", change_after_build, {})
 
+    def test_pinned_resolver_plain_and_single_gitlink(self):
+        ordinary, single = self.tmp / "plain", self.tmp / "single"
+        fixture(ordinary, "plain")
+        fixture(single)
+        _add(single, self.tmp / "leaf")
+        (single / "init.py").write_text("def exercise(): return NUMBER\n")
+        (single / "backend.py").write_text(PEP517.replace(
+            'Path("init.py").read_bytes()',
+            f'Path("init.py").read_text().replace("NUMBER", Path("{OUTER}/number").read_text()).encode()'))
+        repos = {}
+        pins = {}
+        for key, repo in (("plain", ordinary), ("tiny", single)):
+            _save(repo)
+            commit = git(repo, "rev-parse", "HEAD")
+            repos[key] = {"commit": commit, "path": str(repo)}
+            pins[commit] = git(repo, "rev-parse", "HEAD^{tree}")
+        with patch.dict(sys.modules):
+            source = _source_backend(self.tmp)({**self.ctx, "repos": repos})
+            revision = source.call("source_status", {})["data"]["revision_id"]
+            resolved = source.resolve_revision(revision)["repos"]
+            self.assertEqual([item["submodules"] for item in resolved],
+                             [[], [_binding(single / OUTER, OUTER)]])
+            policy = replace(self.policy, projects={name: Project(name, "1.0") for name in repos},
+                             reviewed=({k: v["commit"] for k, v in repos.items()},), exported_trees=pins)
+            backend = create_backend({**self.ctx, "resolve_revision": source.resolve_revision,
+                                      "runtime": {"policy": policy}})
+            with process(backend, build_verify(backend, revision)) as job:
+                self.assertEqual(job.run(), 13)
+                self.assertEqual(set(job.evidence()["packages"]), set(repos))
+
     def test_pinned_resolver_build_edit_rollback(self):
         with patch.dict(sys.modules):
             factory = _source_backend(self.tmp)
@@ -224,6 +254,8 @@ class SubmoduleTest(unittest.TestCase):
             # Review only this fixture's known top-level commits and corresponding Git trees.
             records = (baseline, changed, restored)
             infos = [record["repos"][0] for record in records]
+            for item in infos:
+                self.assertEqual(set(item), {"repo_id", "commit", "tree"})
             self.assertEqual(infos[0]["tree"], infos[2]["tree"])
             self.assertEqual(len({item["commit"] for item in infos}), 3)
             policy = replace(self.policy, reviewed=tuple({"tiny": item["commit"]} for item in infos),
@@ -253,6 +285,16 @@ class SubmoduleTest(unittest.TestCase):
             self.assertEqual(result["error"]["code"], "unavailable")
             self.assertNotIn("vendor", json.dumps(result))
 
+            def missing_binding(revision):
+                doc = source.resolve_revision(revision)
+                doc["repos"][0]["submodules"].pop()
+                return doc
+
+            missing = create_backend({**self.ctx, "resolve_revision": missing_binding,
+                                      "runtime": {"policy": policy}})
+            result = missing.call("env_build", {"request_id": "missing-link", "revision_id": first})
+            self.assertEqual(result["error"]["code"], "unavailable")
+
             # Mutate only the disposable resolver's private fixture, then restore it.
             number = Path(resolved["path"]) / INNER / "number"
             number.chmod(0o644)
@@ -263,4 +305,19 @@ class SubmoduleTest(unittest.TestCase):
             number.chmod(0o644)
             number.write_text("13")
             number.chmod(0o444)
+            # A pristine export alone must not validate a fresh or previously published build.
+            private = source.store.repo("tiny")
+            self.assertTrue(private.resolve().is_relative_to(self.tmp))
+            leaf = self.links[-1]["commit"]
+            index = next(path for path in (private / "objects/pack").glob("*.idx")
+                         if leaf in git(private, "verify-pack", "-v", str(path)))
+            pack = index.with_suffix(".pack")
+            index.rename(self.tmp / index.name)
+            pack.rename(self.tmp / pack.name)
+            self.assertEqual(number.read_text(), "13")
+            for request in ("missing-object", "b" + first):
+                result = backend.call("env_build", {"request_id": request, "revision_id": first})
+                self.assertEqual(result["error"]["code"], "unavailable")
+            (self.tmp / pack.name).rename(pack)
+            (self.tmp / index.name).rename(index)
             self.assertIn(build_verify(backend, first)["build_id"], builds)
