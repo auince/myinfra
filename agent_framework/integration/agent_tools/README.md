@@ -46,6 +46,38 @@ python3.11 -B -m tests.test_integration_agent_tools_host
 
 设置 `MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback`，沿用 #41 的 `5297571bd4146066ad0000355a9c0115aded82e8` 按 `profile-search` 导出的全部业务模块与专测。仅在独立副本叠加本分支的接线和同名前缀测试。两组核对相同的 12 项文件指纹并复用下述分析专测。场景名只选择演练，不能改变宿主授权或正式测量条件。
 
+在含上述固定对象的项目根执行。将 `WIRE` 设为交付记录中的完整接线提交。导出器生成的原始快照保留不动，以下命令在新建的独立副本运行。提前在独立环境中准备下文所述的 Python、MCP 和 Node，`NPM_CLI` 指向已审核的 npm-cli.js，`CACHE` 指向经过核实的纯公开包缓存副本。仅使用匹配的固定锁文件和隔离空配置。
+
+```sh
+set -eu
+ENTRY=5297571bd4146066ad0000355a9c0115aded82e8
+test "${#WIRE}" = 40
+test "$(git rev-parse --verify "$WIRE^{commit}")" = "$WIRE"
+work=$(mktemp -d)
+git cat-file blob "$ENTRY:integration/local_bundle/bundle.py" > "$work/bundle.py"
+src=$(python3.11 -I -S -B "$work/bundle.py" --entry "$ENTRY" --variant profile-search)
+test "$(git -C "$src" rev-parse HEAD)" = 10c4bab01f18bdbbcc895f8c01a6f67fa7ea8702
+mkdir "$work/run" "$work/home"
+git -C "$src" archive HEAD > "$work/source.tar"
+tar xf "$work/source.tar" -C "$work/run"
+git archive "$WIRE" agent_framework/integration/agent_tools 'tests/test_integration_agent_tools*.py' > "$work/wiring.tar"
+tar xf "$work/wiring.tar" -C "$work/run"
+cd "$work/run"
+touch "$work/user" "$work/global"
+(cd agents/api-optimizer && env -i HOME="$work/home" PATH="$PATH" NPM_CONFIG_USERCONFIG="$work/user" NPM_CONFIG_GLOBALCONFIG="$work/global" node "$NPM_CLI" ci --offline --cache="$CACHE" --ignore-scripts --no-audit --no-fund --no-update-notifier --logs-max=0)
+export MYINFRA_AGENT_TOOLS_PROFILE=edit-rollback
+python3.11 -B -m agent_framework.integration.agent_tools || test $? = 2
+python3.11 -B -m unittest -v tests.test_integration_agent_tools_rollback
+python3.11 -B -m tests.test_integration_agent_tools_rollback
+```
+
+最后一条仅在两种情形都完成时输出脱敏 JSON。缺少依赖、跳过或失败返回 unavailable 与退出码 2。预检仍须逐一核对 12 项指纹。各次尝试使用新状态目录，Git 初始提交与两种树是固定的，运行生成的提交和证据标识会不同。
+
+1. 实际 #31 控制器和 Pi 会话通过真实 #34 stdio 服务做原版快检、计时、普通检查和分析。沿用下述合成分析输入。控制器的 send 测试入口只向本机回环脚本索取三个固定动作，依次读方法、读源码、提出候选。脚本只提供一次修改，没有回退或通过指令。
+2. 宿主先检查旧许可已失效，撤销许可，再通过无构建权限的服务读取 #43 历史。逐项核对保留对象的原始提交字节、父链、预审树、只读导出和代码。只为当前已复核的提交重新创建 RuntimeGrant。独立期望始终为 [2,3]。候选实际运行得到 [5,3]，测试快检返回 passed=false。#31 记录 incorrect 并发起 source_rollback。新提交恢复原树，重新审批、构建、验证并得到 [2,3]。控制器本轮决定 revert，最佳仍为初版。会话因一次无收益预算用尽停在 no_gain。#31 的请求账本另把候选快检标为 invalid_receipt，协议返回成功且 passed=false。需分列请求、轮次和会话状态，不能据此推断速度。
+3. 第二次尝试分别丢弃修改和回退落盘后的回复，在新进程以 resume 接续。另一次负例只在传输中把回退回执的快照替换为旧候选，预期 reconcile，不改账本。真实回执可继续。核对每次只有一个修改和一个回退，八次真实 CPU 子进程，终态再恢复没有新请求。完成后才从控制端复核旧版本、构建、证明和分析回执，不调用写源码工具清理。临时目录自动释放。
+4. 读证与登记沿用内存夹具，独立期望只针对固定微型包。过期和篡改另由分析专测覆盖。没有调用正式比较或终审，未运行原生客户端、真实模型、生产作业或设备负载。
+
 ### 分析到搜索的可移植专测
 
 在上述计数组的独立副本中，使用表中 `profile-search` 对应的整个 #34 服务及其四份专测。保留 #29 的 skills 目录与 `tests/test_kernel_util.py`。使用本模块的微型包，不需要作者的临时演练目录、站点配置或模型。

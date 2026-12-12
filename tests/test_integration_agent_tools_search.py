@@ -16,7 +16,7 @@ from agent_framework.integration.agent_tools import SEARCH_PROFILES
 from agent_framework.schemas import canonical_digest
 from tests.test_integration_agent_tools_knowledge import native_probe
 from tests.test_integration_agent_tools_mcp import (
-    CLIENT_COMMON, HAS_CLIENT, MODULES, PROFILE, ROOT, SDK, injected_service, launch, run_node, setup_attempt,
+    CLIENT_COMMON, HAS_CLIENT, MODULES, PROFILE, ROOT, SDK, approved_service, launch, run_node, setup_attempt,
 )
 from tests.test_integration_agent_tools_source import files
 
@@ -27,7 +27,7 @@ CARD = "tiered-profiling"
 TREE = "8182d880f5a5ab6b9ed85c6cff6bf21db9049862"
 
 
-def rehearsal(root, variant):
+def rehearsal(root, variant, *, review=None, observe=None):
     """Bind the service author's test fixture to live local handles and #29's synthetic trace."""
     from agent_framework.optimizer_tools.evaluation import Adapters
     from agent_framework.optimizer_tools.receipts import failure, success
@@ -35,16 +35,21 @@ def rehearsal(root, variant):
     from tests.test_kernel_util import abc
     from tests.test_optimizer_tools import Fixture
 
-    path, config, trees = setup_attempt(root)
-    if trees[0] != TREE:
-        raise ValueError("Unreviewed exercise")
-    commit = config["repos"]["micro"]["commit"]
+    if review is None:
+        path, config, trees = setup_attempt(root)
+        if trees[0] != TREE:
+            raise ValueError("Unreviewed exercise")
+        commit, tree, step = config["repos"]["micro"]["commit"], TREE, 0
+    else:
+        if PROFILE != "edit-rollback":
+            raise ValueError("Unexpected review")
+        path, config, commit, tree, step = review
     fixture = Fixture()
     receipts = {}
     trace = root / "synthetic.json"
     trace.write_text(json.dumps(abc()))
     checksum = sha256(trace.read_bytes()).digest()
-    module = sha256(files(0)["micro/__init__.py"].encode()).hexdigest()
+    module = sha256(files(step)["micro/__init__.py"].encode()).hexdigest()
     context = SkillContext("cold", "offline", "local", "development")
     skills = SkillsBackend(ROOT / "skills", context, lambda: SkillGrant(context, frozenset({CARD})))
 
@@ -71,7 +76,7 @@ def rehearsal(root, variant):
     def measure(name, args):
         # Fixture.authorize receives the service binding privately. No caller-supplied proof.
         expected = fixture.expected
-        if (expected["repos"] != [dict(repo_id="micro", commit=commit, tree=TREE)]
+        if (expected["repos"] != [dict(repo_id="micro", commit=commit, tree=tree)]
                 or expected["workload_id"] != "local" or expected["final"] is not False
                 or any(expected[k] != config[k] for k in ("task_id", "run_id", "attempt_id"))
                 or any(expected[k] != v for k, v in args.items())):
@@ -88,7 +93,10 @@ def rehearsal(root, variant):
             live = job.evidence()
             modules = live["packages"]["micro"]["modules"]
             native = modules["micro._value"]
-            if (output != {"pid": live["pid"], "output": [2, 3]} or live["pid"] == os.getpid()
+            # The fixed semantic reference is independent of which tree was allowed to run.
+            passed = output == {"pid": live["pid"], "output": [2, 3]}
+            if ((not passed and (review is None or name != "check_run"))
+                    or output["pid"] != live["pid"] or live["pid"] == os.getpid()
                     or live["binding_sha256"] != binding or live["target"] != "local"
                     or live["slot"] != "inference:0" or job.evidence() != live or elapsed <= 0
                     or modules["micro"]["sha256"] != module or not native["native"]
@@ -97,6 +105,8 @@ def rehearsal(root, variant):
                                                            "revision_id", "build_id", "proof_id"))):
                 raise ValueError("Unexpected CPU observation")
             eid = canonical_digest(live)
+            if observe is not None:
+                observe(name, expected, live, output, passed)
         if expected.get("mode") == "normal":
             timed = inspect(expected["timing_id"])
             if not timed or timed["operation"] != "time" or any(
@@ -121,7 +131,7 @@ def rehearsal(root, variant):
             if variant == "empty":
                 summary = {}
         elif name == "check_run":
-            summary.update(passed=True)
+            summary.update(passed=passed)
         elif name == "bench_run":
             summary.update(time_ms=elapsed / 1_000_000)
         else:
@@ -135,7 +145,7 @@ def rehearsal(root, variant):
     adapters = Adapters(measurement=None if variant == "absent" else fixture, inspector=fixture,
                         judge=Mock(call=Mock(side_effect=AssertionError)), skills=skills,
                         kernel=None if variant == "no-kernel" else kernel)
-    service = injected_service(path, config, trees, rehearsal=adapters)
+    service = approved_service(path, config, {commit: tree}, rehearsal=adapters)
     return service, receipts, trace
 
 

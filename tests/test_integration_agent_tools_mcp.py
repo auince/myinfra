@@ -98,15 +98,20 @@ if (probe) {
 """
 
 
-def setup_attempt(root):
+def attempt_config(root, initial):
     from agent_framework.optimizer_tools.registry import TOOLS
 
-    initial, trees = seed(root / "seed")
     # Authorization belongs to the server. No project library, matches or prior state.
     config = dict(task_id="cold", run_id="run", attempt_id="first", state_dir=str(root / "state"),
                   repos={"micro": {"path": str(root / "seed"), "commit": initial}},
                   allow_tools=[k for k, spec in TOOLS.items() if spec.backend != "experience"],
                   workload_ids=["local"])
+    return config
+
+
+def setup_attempt(root):
+    initial, trees = seed(root / "seed")
+    config = attempt_config(root, initial)
     path = root / "attempt.json"
     with path.open("x") as f:
         os.fchmod(f.fileno(), 0o600)
@@ -116,10 +121,6 @@ def setup_attempt(root):
 
 def injected_service(path, config, trees, candidate=None, *, kernel=None, rehearsal=None):
     """Upstream test composition. Measurement, inspector and judge are fixtures."""
-    from agent_framework import source_revisions, source_runtime
-    from agent_framework.optimizer_tools.evaluation import Adapters
-    from tests.test_optimizer_tools import Fixture, fixture_service
-
     initial = config["repos"]["micro"]["commit"]
     approved = {initial: trees[0]}
     if candidate:
@@ -131,6 +132,14 @@ def injected_service(path, config, trees, candidate=None, *, kernel=None, rehear
                 or not raw.startswith(f"tree {trees[1]}\nparent {initial}\n".encode())):
             raise ValueError("Unreviewed candidate")
         approved[candidate] = trees[1]
+    return approved_service(path, config, approved, kernel=kernel, rehearsal=rehearsal)
+
+
+def approved_service(path, config, approved, *, kernel=None, rehearsal=None):
+    from agent_framework import source_revisions, source_runtime
+    from agent_framework.optimizer_tools.evaluation import Adapters
+    from tests.test_optimizer_tools import Fixture, fixture_service
+
     if rehearsal and PROFILE not in SEARCH_PROFILES:
         raise ValueError("Unexpected profile")
     policy = source_runtime.TrustedLocal(
