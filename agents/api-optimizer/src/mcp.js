@@ -1,0 +1,113 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import Ajv from "ajv";
+import { Fault, record, requireThat, relative, safeText } from "./policy.js";
+
+const required = new Set(["task_status", "source_status", "source_list", "source_read",
+  "source_apply", "source_rollback", "env_build", "env_verify", "profile_run",
+  "check_run", "bench_run", "compare_runs"]);
+
+// These are controller permissions. The actual input schemas come from tools/list.
+const exposed = {
+  source_list: ["repo_id", "path"],
+  source_read: ["repo_id", "path", "start_line", "max_lines"],
+  source_apply: ["repo_id", "patch"],
+};
+const descriptions = {
+  source_list: "List this revision's sources. Omit path for root.",
+  source_read: "Read a relative source file. Lines start at 1. Read at most 200 lines.",
+  source_apply: "Propose one change to previously read files. Include a hypothesis and a complete Git unified diff.",
+};
+
+export function modelTools(registry) {
+  const tools = Object.entries(exposed).map(([name, allowed]) => {
+    const schema = registry.get(name).schema;
+    const properties = {};
+    const required = [];
+    for (const field of allowed) {
+      const prop = schema.properties?.[field];
+      if (!prop) continue;
+      // No server prose, dynamic defaults or host-side fields in the model prompt.
+      properties[field] = { type: ["start_line", "max_lines"].includes(field) ? "integer" : "string" };
+      for (const k of ["minLength", "maxLength", "minimum", "maximum"]) {
+        if (Number.isSafeInteger(prop[k])) properties[field][k] = prop[k];
+      }
+      if (schema.required?.includes(field) || ["repo_id", "patch"].includes(field)
+        || (field === "path" && name === "source_read")) required.push(field);
+    }
+    requireThat(properties.repo_id && (name === "source_apply" ? properties.patch : properties.path),
+      "incompatible_schema");
+    if (name === "source_apply") {
+      properties.hypothesis = { type: "string", minLength: 5, maxLength: 500 };
+      required.push("hypothesis");
+    }
+    return { name, description: descriptions[name],
+      parameters: { type: "object", properties, required, additionalProperties: false } };
+  });
+  tools.push({ name: "stop_search", description: "Stop if no further safe improvement is apparent.",
+    parameters: { type: "object", properties: {}, required: [], additionalProperties: false } });
+  return tools;
+}
+
+export function observation(name, data, key) {
+  if (name === "source_read") {
+    requireThat(safeText(data.content, key) && Buffer.byteLength(data.content) <= 24000,
+      "unsafe_source");
+    return { content: data.content };
+  }
+  const entries = data.entries ?? data.files ?? data.paths;
+  requireThat(Array.isArray(entries));
+  return { entries: entries.slice(0, 200).flatMap(entry => {
+    const path = typeof entry === "string" ? entry : entry?.path ?? entry?.name;
+    if (!relative(path) || !safeText(path, key)) return [];
+    return [{ path, directory: entry?.type === "directory" || entry?.type === "dir" }];
+  }) };
+}
+
+export class Tools {
+  client = new Client({ name: "myinfra-api", version: "1.0.0" });
+  registry = new Map();
+
+  async open({ command, args }, options) {
+    // The SDK otherwise merges login variables into env even with an empty object.
+    this.transport = new StdioClientTransport({
+      command, args, cwd: "/", stderr: "ignore", maxBufferSize: 1048576,
+      env: { HOME: "/nonexistent", LOGNAME: "", USER: "", PATH: "/usr/bin:/bin",
+        SHELL: "", TERM: "dumb", PYTHONNOUSERSITE: "1", PYTHONDONTWRITEBYTECODE: "1" },
+    });
+    await this.client.connect(this.transport, options());
+    const ajv = new Ajv({ strict: false, addUsedSchema: false, validateFormats: false });
+    let cursor;
+    let pages = 0;
+    do {
+      requireThat(++pages <= 16, "incompatible_schema");
+      const result = await this.client.listTools({ cursor }, options());
+      for (const { name, inputSchema } of result.tools) {
+        if (!required.has(name)) continue;
+        requireThat(!this.registry.has(name), "incompatible_schema");
+        const { $schema, ...schema } = inputSchema;
+        this.registry.set(name, { schema, validate: ajv.compile(schema) });
+      }
+      cursor = result.nextCursor;
+    } while (cursor);
+    requireThat(this.registry.size === required.size, "unavailable");
+    this.definitions = modelTools(this.registry);
+  }
+
+  validate(name, args) {
+    requireThat(this.registry.get(name)?.validate(args), "incompatible_schema");
+  }
+
+  async call(name, args, options) {
+    this.validate(name, args);
+    const reply = await this.client.callTool({ name, arguments: args }, undefined, options);
+    const body = reply.structuredContent ?? JSON.parse(reply.content[0].text);
+    if (record(body) && body.ok === false && record(body.error)) return body;
+    if (reply.isError || body?.ok !== true || !record(body.data)) throw new Fault("invalid_receipt");
+    return body;
+  }
+
+  async close() {
+    await this.client.close();
+  }
+}
