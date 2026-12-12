@@ -8,6 +8,7 @@ from agent_framework.schemas import canonical_digest, validate_benchmark_result
 
 from .capture import analyze
 from .config import parse_json, preflight, require
+from .provenance import bind_processes
 from .source import encode, read_jsonl
 
 
@@ -33,6 +34,7 @@ def _result(plan, capture, refs):
     spec = plan["spec"]
     hashes = spec["task_profile"]["inputs"]["sha256"]
     head = capture.start
+    proof = bind_processes(plan, head["run_id"], head["attempt_id"], head.get("source_receipts"))
     status = capture.end["status"]
     if status == "succeeded" and capture.incomplete:
         status = "invalid"
@@ -52,6 +54,7 @@ def _result(plan, capture, refs):
             "compile_cache_state": plan["compile_cache_state"], "seeds": spec["seeds"],
             "dataset_hash": hashes["train_file"], "workload_sha256": canonical_digest(spec),
             "workload_snapshot": spec, "binding_sha256": head["binding_sha256"],
+            **({"source_receipts_sha256": proof} if proof is not None else {}),
         },
         "workload": {k: spec[k] for k in ("timing_boundary", "steps", "target_world_size",
                                           "global_batch_size", "per_rank_batch", "train_token_budget")},

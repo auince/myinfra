@@ -17,7 +17,9 @@ from agent_framework.pilots.grpo_baseline.capture import analyze
 from agent_framework.pilots.grpo_baseline.config import METRIC, preflight, same_objective_pair
 from agent_framework.pilots.grpo_baseline.events import project, simulated_r7
 from agent_framework.pilots.grpo_baseline.example import example_rows, fixture
+from agent_framework.pilots.grpo_baseline.provenance import bind_processes
 from agent_framework.pilots.grpo_baseline.source import AttemptWriter, encode, read_jsonl, trl_log
+from agent_framework.schemas import canonical_digest
 
 
 def packed(rows):
@@ -82,6 +84,57 @@ assert not {"trl", "torch", "vllm", "agent_framework.pilots.grpo_baseline.events
         subprocess.run([sys.executable, "-B", "-c", code], check=True)
         with self.assertRaisesRegex(ValueError, "simulated"):
             config.load_trainer_types(self.plan)
+
+    def test_process_receipts_are_checked_before_import_or_writing(self):
+        # A synthetic unit test of the site boundary, never entered into B0.
+        plan = copy.deepcopy(self.plan)
+        plan["data_kind"] = "replay"
+        with self.assertRaisesRegex(ValueError, "source_lock"):
+            config.load_trainer_types(plan, run_id="R", attempt_id="A")
+        inputs = plan["spec"]["task_profile"]["inputs"]
+        plan["git_commits"]["torch"] = "c" * 40
+        packages = {name: {"source_root": f"/fixture/{name}", "commit": plan["git_commits"][name],
+                           "build_sha256": "f" * 64} for name in ("trl", "torch", "vllm")}
+        packages["vllm"]["build_sha256"] = inputs["sha256"]["rollout_build"]
+        slots = {"trainer:0": ["trl", "torch"], "trainer:1": ["trl", "torch"],
+                 "rollout:0": ["trl", "torch", "vllm"]}
+        inputs["source_lock"] = {"frameworks": packages, "processes": slots}
+        receipts = {slot: {"run_id": "R", "attempt_id": "A", "process_id": "mock-" + slot,
+                           "verified": True, "binding_sha256": canonical_digest(plan),
+                           "proof_sha256": "b" * 64, "frameworks": {k: packages[k] for k in names}}
+                    for slot, names in slots.items()}
+        self.assertEqual(bind_processes(plan, "R", "A", receipts), canonical_digest(receipts))
+        with self.assertRaisesRegex(ValueError, "simulated"):
+            bind_processes(self.plan, "R", "A", receipts)
+        for fault in ("missing", "stale", "unverified", "pid", "source_root", "build_sha256",
+                      "commit", "missing_torch", "proof"):
+            wrong = copy.deepcopy(receipts)
+            worker = wrong["rollout:0"]
+            if fault == "missing":
+                del wrong["rollout:0"]
+            elif fault == "stale":
+                worker["attempt_id"] = "other"
+            elif fault == "unverified":
+                worker["verified"] = False
+            elif fault == "pid":
+                worker["process_id"] = wrong["trainer:0"]["process_id"]
+            elif fault == "missing_torch":
+                del worker["frameworks"]["torch"]
+            elif fault == "proof":
+                del worker["proof_sha256"]
+            else:
+                worker["frameworks"]["vllm"][fault] = "changed"
+            with self.subTest(fault=fault), patch("importlib.import_module") as loader:
+                with self.assertRaises(ValueError):
+                    config.load_trainer_types(plan, run_id="R", attempt_id="A", receipts=wrong)
+                loader.assert_not_called()
+                stream = io.BytesIO()
+                with self.assertRaises(ValueError):
+                    AttemptWriter(stream, plan, "R", "A", receipts=wrong)
+                self.assertEqual(stream.getvalue(), b"")
+        stream = io.BytesIO()
+        AttemptWriter(stream, plan, "R", "A", receipts=receipts)
+        self.assertEqual(next(read_jsonl(stream.getvalue()))["source_receipts"], receipts)
 
     def test_trl_log_projection_and_conflict(self):
         expected = analyze(self.plan, copy.deepcopy(self.rows))

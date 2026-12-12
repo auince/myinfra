@@ -228,6 +228,12 @@ def preflight(config, arm):
                "rollout_build": "sha256:" + hashes["rollout_build"]}
     inputs = {"params": params, "sha256": hashes, "data_kind": kind,
               "token_scope": "unique_completion_positions_in_loss_over_dp_dedup_tp_pp"}
+    if not simulated:
+        from .provenance import validate_lock
+        lock = deepcopy(config.get("source_lock"))
+        validate_lock(lock, commits, hashes["rollout_build"], params["trainer_dp_size"])
+        commits["torch"] = lock["frameworks"]["torch"]["commit"]
+        inputs["source_lock"] = lock
     spec = {
         "kind": "training", "site_ref": f"{site['site_id']}@{site['revision']}",
         "workload_id": "pilot-trl-grpo" + ("-centered" if centered else ""),
@@ -258,11 +264,13 @@ def same_objective_pair(sync, candidate):
             == canonical_digest(candidate))
 
 
-def load_trainer_types(plan):
+def load_trainer_types(plan, *, run_id=None, attempt_id=None, receipts=None):
     """Explicit site-only import. The capture and replay paths never call this."""
     require(plan["data_kind"] == "replay", "simulated plans cannot load TRL")
     from importlib import import_module
+    from .provenance import bind_processes
 
+    bind_processes(plan, label(run_id, "run_id"), label(attempt_id, "attempt_id"), receipts)
     name = plan["trainer"]
     require(name in ("GRPOTrainer", "AsyncGRPOTrainer"), "unexpected trainer")
     module = import_module("trl")

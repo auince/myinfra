@@ -7,6 +7,7 @@ import time
 from agent_framework.schemas import canonical_digest
 
 from .config import integer, label, parse_json, require
+from .provenance import bind_processes
 
 
 def encode(doc):
@@ -49,11 +50,13 @@ def trl_log(global_step, logs, *, phase, **measurements):
 class AttemptWriter:
     """Attach to a site trainer at job start, each update, eval and durable save."""
 
-    def __init__(self, stream, plan, run_id, attempt_id, *, resumed_from=None):
+    def __init__(self, stream, plan, run_id, attempt_id, *, resumed_from=None, receipts=None):
+        bind_processes(plan, run_id, attempt_id, receipts)
         self.stream = stream
         self._emit(kind="start", run_id=label(run_id, "run_id"),
                    attempt_id=label(attempt_id, "attempt_id"),
-                   binding_sha256=canonical_digest(plan), resumed_from=resumed_from)
+                   binding_sha256=canonical_digest(plan), resumed_from=resumed_from,
+                   source_receipts=receipts)
 
     def _emit(self, **row):
         row["monotonic_ns"] = time.monotonic_ns()

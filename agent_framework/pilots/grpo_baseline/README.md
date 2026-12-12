@@ -38,6 +38,14 @@ python3.11 -B -m unittest discover -s tests -p test_grpo_baseline.py -v
 - `params` 显式给出步数、保存间隔、有效 token 预算、每卡批量、训练 DP 数、训练与数据种子、G、采样参数、最大 completion 长度、采样 logprob 数、裁剪范围、KL 系数、优化器、学习率及调度、注意力和更新模式。固定纯 BF16、无量化、`device_map=None`、`loss_type=grpo`、最终保存。True 臂要求 `num_sampler_logprobs >= 1`。20 步冒烟、120 步每臂、3 步每 2 步保存的恢复演练分别登记。
 - 冻结 rollout 每行包含 `prompt_id, group_id, completion_id, policy_version, completion_ids, behavior_logprobs, candidates, mask, reward, advantage`。按位置给出采中 token 与行为 logprob、候选 `[{id, logprob}]` 和 0/1 掩码。每组 G 条、同 prompt 和版本。原始 prompt 由站点在冻结数据中按 ID 解析。此数值对照批单独归档，不参与在线训练计数。
 
+## 本地源码证明接点
+
+站点要求使用本地源码安装的 TRL、PyTorch 和适用的 vLLM。包版本与 Git HEAD 仅作静态预检。由共用源码环境模块核实各进程实际加载的源码、扩展和构建，GRPO 接收其归一化结果。以下是本模块边界，不约束共用模块的内部格式。
+
+1. 站点配置提供 `source_lock.frameworks`，按 `trl,torch,vllm` 分列 `source_root` 绝对路径、`commit` 完整提交和 `build_sha256`。vLLM 与 `paths.rollout_build` 内容摘要一致。`source_lock.processes` 把每个 `trainer:<槽位>`、`rollout:<槽位>` 映射到其框架名列表。各槽位均登记 TRL、PyTorch，生成子进程及使用 vLLM 的训练进程另登记 vLLM。此清单进入冻结负载。
+2. 站点在真实进程启动后、放行训练前收齐各槽位的 `receipts`。每项含 `verified=true, proof_sha256, process_id, run_id, attempt_id, binding_sha256, frameworks`，最后一项是实际进程使用的框架身份映射。由共用模块保证覆盖真实进程树及证明真实性。GRPO 核对期望槽位、唯一进程 ID、当前尝试、计划摘要和逐框架身份。缺证、不符、跨尝试复用都会阻止显式类型加载及开始记录。未确认环境时保持阻塞。
+3. 归档的 start 保留回执，B0 provenance 绑定回执摘要。回放只复核封存数据，不要求加载框架。未带站点回执的历史日志可单独交给 `read_jsonl` 和 `analyze` 解析，不提升为已验证基线。模拟路径不得携带站点回执。正式裁判仍独立于此接点。
+
 ## 记录与复用接口
 
 `source.AttemptWriter` 写入新建二进制 JSONL。每行含 UTC Z 时间及本尝试单调纳秒。站点可直接调用下面的钩子，或按相同协议提供封存日志。训练器需要每更新一步提供原始训练 loss 和学习率，评估单独送入。多步均值、累计 `num_tokens`、生成长度和 GPU 活跃时间都无法替代实际 token 归属或完整墙钟。
@@ -46,7 +54,7 @@ python3.11 -B -m unittest discover -s tests -p test_grpo_baseline.py -v
 from agent_framework.pilots.grpo_baseline.source import AttemptWriter
 
 # 站点在作业开始时构造，传入预检输出中的 plan 和新开的二进制流。
-writer = AttemptWriter(stream, plan, run_id, attempt_id, resumed_from=resume_or_none)
+writer = AttemptWriter(stream, plan, run_id, attempt_id, resumed_from=resume_or_none, receipts=receipts)
 # 每步由站点聚合各训练 rank 的原始掩码并传入。同一步的评估另记。
 writer.on_log(step, train_logs, phase="train", completions=records,
               policy_version=version_at_consumption, drop_counts_by_reason=drops,
@@ -95,4 +103,4 @@ done
 "$py" -B -m "$m" replay "$JOB/staging" "$B0_RUN_ID" --events "$JOB/$ARM.events.json"
 ```
 
-`preflight async --train-file "$TRAIN_FILE"`（由站点提供训练文件路径） 可单独诊断错误路径和缺包。无配置时保持 blocked，返回码 2。预检仅检查本地静态条件。站点真实入口需在受控的 Python 主程序中显式调用 `config.load_trainer_types(plan)` 或由站点自行载入固定 TRL，核对实际类及目标、生成行为与采集钩子。当前没有启动器、模型下载或站点调度动作。尚待实机 20/120 步、双录、四项非劣、存盘恢复和公共裁判验证。
+`preflight async --train-file "$TRAIN_FILE"`（由站点提供训练文件路径） 可单独诊断错误路径和缺包。无配置时保持 blocked，返回码 2。预检仅检查本地静态条件。站点真实入口需在受控的 Python 主程序中显式调用 `config.load_trainer_types(plan, run_id=run_id, attempt_id=attempt_id, receipts=receipts)` 或由站点自行载入固定 TRL，核对实际类及目标、生成行为与采集钩子。当前没有启动器、模型下载或站点调度动作。尚待实机 20/120 步、双录、四项非劣、存盘恢复和公共裁判验证。
