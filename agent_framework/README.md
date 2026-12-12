@@ -46,8 +46,10 @@ cat "$MYINFRA_PROVIDER_FILE" | .venv/bin/python -m agent_framework.a0 api \
   --ssh "$MYINFRA_A0_SSH" --deployment "$MYINFRA_A0_DEPLOYMENT" --api-config -
 ```
 
-控制器根据 `model_provider` 选择 `model_providers` 下的同名表。该表须指定 HTTPS 的 `base_url` 和 `wire_api = "responses"`。请求会追加 `/responses`，使用顶层 `model` 和可选的 `service_tier`。`--model` 可以覆盖模型名。控制器不会跟随重定向，也不会向模型发送 SSH 参数或本地配置文件。无密钥、模型请求超时或工具请求无效时不会触发 MCP 或自动取消站点作业。显式指定尝试 ID 的调用失败时，请先查状态，确有需要再执行 `cancel`。
+控制器根据 `model_provider` 选择 `model_providers` 下的同名表。该表须指定 HTTPS 的 `base_url` 和 `wire_api = "responses"`。请求会追加 `/responses`，使用顶层 `model` 和可选的 `service_tier`。`--model` 可以覆盖模型名。控制器不会跟随重定向，也不会向模型发送 SSH 参数或本地配置文件。无密钥时停止在模型请求和站点领取之前。模型请求失败或工具请求无效时，已领取的会话不会执行探针。显式取消仍通过 `cancel --job-id` 请求。
 
-取消和探针超时均由站点执行器回收进程组。进程意外中断后，以同一尝试 ID 重连会将原尝试记为可重试故障，确认状态后可以用新的尝试 ID 重跑。回显的 `audit_ref` 指向站点上的日志目录。
+控制器与站点需使用同一版本。控制器在发模型请求前，通过同一条 MCP 连接原子领取尝试 ID。站点先写入账本并持有对应锁，再允许一次模型请求和该会话内的一次探针。匹配的在途重放返回账本的 `running`，`session_ref` 为空。其他驱动无法接管该 ID。对端不支持领取、身份不匹配或状态不可确认时，控制器会中止请求。
+
+取消和探针超时均由站点执行器回收进程组。进程中断且站点锁已释放时，下次查询状态会把遗留的 `running` 记录结算为 `failed_retryable`，已请求取消的记录结算为 `cancelled`。领取后模型请求超时或断连，也保留该 ID 的账本记录。同一 ID 再次运行只读取记录。若本次计费状态不明，请先核对账本和服务商，再决定是否使用新 ID。回显的 `audit_ref` 指向站点上的日志目录。
 
 本地回归测试命令为 `.venv/bin/python -m unittest discover -s tests -v`。

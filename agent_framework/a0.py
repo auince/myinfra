@@ -19,8 +19,10 @@ DEFAULT_PYTHON = "/home/user/miniforge3/envs/myinfra/bin/python"
 
 
 def site_command(args, action, driver=None):
-    command = [args.python, "-B", "-m", "agent_framework.site", action, args.job_id]
-    if driver:
+    api_mcp = action == "mcp" and driver == "api"
+    module = "agent_framework.api_site" if api_mcp or action == "status" else "agent_framework.site"
+    command = [args.python, "-B", "-m", module, action, args.job_id]
+    if driver and not api_mcp:
         command.extend(("--driver", driver))
     remote = f"cd {shlex.quote(args.deployment)} && exec {shlex.join(command)}"
     return [*SSH, "-p", str(args.port), "--", args.ssh, remote]
@@ -31,40 +33,50 @@ def query_site(args, action):
     return json.loads(output)
 
 
+def checked_status(args, driver):
+    result = query_site(args, "status")
+    if result is None:
+        return None
+    if (not isinstance(result, dict) or result.get("job_id") != args.job_id
+            or result.get("driver") != driver):
+        raise RuntimeError("A0 attempt belongs to another invocation")
+    if result.get("status") not in (
+        "running", "succeeded", "failed_retryable", "failed_fatal", "cancelled", "blocked",
+    ):
+        raise RuntimeError("Unrecognized A0 attempt state")
+    return result
+
+
 def execute(args, driver, *, new_attempt=False):
     print(f"A0 attempt {args.job_id}", file=sys.stderr, flush=True)
     command = site_command(args, "mcp", driver)
     if driver == "api":
         target = api.load_target(args.model, args.api_config)
         if not new_attempt:
-            prior = query_site(args, "status")
+            prior = checked_status(args, driver)
             if prior is not None:
-                if prior["job_id"] != args.job_id or prior["driver"] != driver:
-                    raise RuntimeError("A0 attempt belongs to another invocation")
-                if prior["status"] != "running":
-                    # A ledger replay is not evidence of a new Responses call.
-                    return {**prior, "session_ref": None}
-        session = api.validate_call(api.request_call(target))
+                return {**prior, "session_ref": None}
+        request = api.prepare_request(target)
+        session = api.run_attempt(command, args.job_id, request)
     else:
         run_dir = Path(".a0") / args.job_id
         run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        if driver == "api":
-            api.submit(command, args.job_id)
-        else:
+        try:
             session = codex.execute(command, args.job_id, args.cwd, args.codex, run_dir, args.resume)
-    except (Exception, KeyboardInterrupt):
-        # A caller-supplied ID can belong to a concurrent invocation.
-        if new_attempt:
-            try:
-                query_site(args, "cancel")
-            except (ValueError, OSError, subprocess.SubprocessError):
-                pass
-        raise
-    result = query_site(args, "status")
-    if not result or result["job_id"] != args.job_id or result["driver"] != driver:
+        except (Exception, KeyboardInterrupt):
+            if new_attempt:
+                try:
+                    query_site(args, "cancel")
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    pass
+            raise
+
+    result = checked_status(args, driver)
+    if result is None:
+        if driver == "api" and session is None:
+            raise RuntimeError("A0 reservation declined and no trusted status is available")
         raise RuntimeError("No matching trusted site record after the driver completed")
-    if result["status"] == "running":
+    if result["status"] == "running" and (driver != "api" or session is not None):
         raise RuntimeError("Driver exited before the site completed the attempt")
     return {**result, "session_ref": session}
 

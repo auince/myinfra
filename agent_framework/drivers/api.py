@@ -59,7 +59,7 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request_call(target):
+def prepare_request(target):
     key = os.environ.get(target.key_env, "").strip()
     if not key:
         raise RuntimeError(f"{target.key_env} is required on the controller")
@@ -78,9 +78,12 @@ def request_call(target):
     }
     if target.service_tier is not None:
         body["service_tier"] = target.service_tier
-    request = Request(target.endpoint, json.dumps(body).encode(),
-                      headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                      method="POST")
+    return Request(target.endpoint, json.dumps(body).encode(),
+                   headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                   method="POST")
+
+
+def request_call(request):
     try:
         with build_opener(_NoRedirect()).open(request, timeout=45) as response:
             return json.load(response)
@@ -103,7 +106,7 @@ def validate_call(response):
     return response["id"]
 
 
-async def call_site(command, job_id):
+async def call_site(command, job_id, request):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -111,12 +114,29 @@ async def call_site(command, job_id):
     async with stdio_client(params) as (reader, writer):
         async with ClientSession(reader, writer, read_timeout_seconds=145) as client:
             await client.initialize()
-            result = await client.call_tool(TOOL, {})
-            if result.is_error or not result.structured_content:
-                raise RuntimeError("A0 MCP server returned an error")
-            if result.structured_content["job_id"] != job_id:
-                raise RuntimeError("A0 MCP server returned a mismatched attempt")
+            reservation = await client.call_tool("reserve_a0", {})
+            receipt = reservation.structured_content
+            if (reservation.is_error or not isinstance(receipt, dict)
+                    or receipt.get("job_id") != job_id
+                    or not isinstance(receipt.get("accepted"), bool)):
+                raise RuntimeError("A0 MCP server returned an invalid reservation")
+            if not receipt["accepted"]:
+                return None
+
+            try:
+                session_ref = validate_call(request_call(request))
+            except Exception as error:
+                # Let the owning MCP session close before reporting the request failure.
+                request_failure = error
+            else:
+                result = await client.call_tool(TOOL, {})
+                if result.is_error or not result.structured_content:
+                    raise RuntimeError("A0 MCP server returned an error")
+                if result.structured_content["job_id"] != job_id:
+                    raise RuntimeError("A0 MCP server returned a mismatched attempt")
+                return session_ref
+    raise request_failure
 
 
-def submit(command, job_id):
-    asyncio.run(call_site(command, job_id))
+def run_attempt(command, job_id, request):
+    return asyncio.run(call_site(command, job_id, request))
