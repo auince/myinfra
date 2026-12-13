@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { optimize, status, readProposalPlan } from "../src/index.js";
 import { Tools } from "../src/mcp.js";
+import { archiveStatus, interruptedRead } from "../src/received-recovery.js";
 import { itemsFor } from "../src/tree-wire.js";
 import { digest, Fault } from "../src/policy.js";
 import { route } from "../src/responses.js";
@@ -329,4 +330,178 @@ test("private proposal plan ignores rejection, duplication, unsafe and absent la
   const checkpoint = readFileSync(join(f.root, "api-optimizer", "checkpoint.json"), "utf8");
   assert.doesNotMatch(checkpoint + JSON.stringify(f.tools().calls),
     /path-canary|analysis-canary|text-canary|输入整理|调整顺序|减少等待|输出整理|调整粒度|减少重复工作/);
+});
+
+test("unsafe_source yields a fixed error and never grants patch access without another verified read", async t => {
+  for (const retryRead of [false, true]) {
+    const f = setup(t, {}, (body, n) => {
+      if (n === 1 || (n === 2 && retryRead)) return ["source_read", read];
+      const action = scripted(body);
+      if (n === (retryRead ? 3 : 2)) {
+        action[1].proposals = action[1].proposals.slice(0, retryRead ? 2 : 1);
+        action[1].proposals[0].change = { kind: "patch", repo_id: "fixture",
+          patch: "diff --git a/marker.py b/marker.py\n--- a/marker.py\n+++ b/marker.py\n@@ -1 +1 @@\n-x = 'r0'\n+x = 'A'\n" };
+      }
+      return action;
+    });
+    class BlockFirst extends Tools {
+      async call(name, args, options) {
+        const result = await super.call(name, args, options);
+        if (name === "source_read" && !this.blocked) {
+          this.blocked = true;
+          result.data.content = "https://example.invalid/blocked-canary";
+        }
+        return result;
+      }
+    }
+    f.options.tools = new BlockFirst();
+    const result = await f.run();
+    audit(result, f.requests.map(r => r.id));
+    const pair = f.requests[1].body.input;
+    assert.equal(pair.at(-1).call_id, pair.at(-2).call_id);
+    assert.deepEqual(JSON.parse(pair.at(-1).output), { ok: false, error: { code: "unsafe_source" } });
+    assert.doesNotMatch(JSON.stringify([result, f.requests]) + readFileSync(join(f.root, "api-optimizer", "checkpoint.json")),
+      /blocked-canary/);
+    const { calls } = f.tools();
+    const claim = calls.find(c => c.name === "tree_claim_analysis");
+    const submit = calls.find(c => c.name === "tree_propose");
+    assert.equal(submit.args.call_index, retryRead ? 3 : 2);
+    assert.ok(calls.some(c => c.args.continue_id === submit.args.planning_id && c.args.call_index === 2));
+    assert.equal(result.rounds[0].claim_request_id, claim.args.request_id);
+    assert.equal(submit.args.outcome, retryRead ? "proposed" : "invalid");
+    if (retryRead) assert.equal(submit.args.proposals[0].change.kind, "patch");
+    else assert.deepEqual(submit.args.proposals, []);
+  }
+});
+
+test("unsafe_source legacy recovery requires a private charged handshake before any save or reservation", async t => {
+  const f = setup(t, {}, () => ["source_read", read]);
+  class MissingContent extends Tools {
+    async call(name, args, options) {
+      const r = await super.call(name, args, options);
+      if (name === "source_read") delete r.data.content;
+      return r;
+    }
+  }
+  f.options.tools = new MissingContent();
+  const failed = await f.run();
+  assert.equal(failed.reason, "unsafe_source");
+  const file = join(f.root, "api-optimizer", "checkpoint.json");
+  // This fixture uses an injected transport. Build the old post-receipt shape
+  // with synthetic HTTP evidence and an expired lease, on disposable state only.
+  const old = JSON.parse(readFileSync(file));
+  const model = old.requests.find(r => r.name === "responses");
+  model.diagnostic = { http_status: 200, http_kind: "success" };
+  const [job] = old.privateState.tree.jobs;
+  job.expires_at = Date.now() / 1000 - 1;
+  const raw = JSON.stringify(old) + "\n";
+  writeFileSync(file, raw);
+  const checkpoint_sha256 = createHash("sha256").update(raw).digest("hex");
+  const receipt = { version: "api-received-recovery-v1", disposition: "charged", checkpoint_sha256 };
+  const binding = { version: "api-received-archive-v1", planning_id: job.planning_id,
+    checkpoint_sha256, signature: old.privateState.signature };
+  assert.equal(interruptedRead(old), true);
+  for (const mutate of [
+    s => s.privateState.tree.jobs[0].reads[0].ref = digest("other"),
+    s => s.privateState.tree.jobs[0].intent = {},
+    s => s.privateState.tree.jobs[0].pending = {},
+    s => s.privateState.tree.jobs[0].next = { pending: {} },
+    s => s.tree.unsettled[0].reservation.call_index = 2,
+    s => s.tree.contexts[0].request_id = randomUUID(),
+    s => s.requests.find(r => r.name === "responses").outcome = "sent",
+    s => s.requests.push({ name: "tree_propose", outcome: "confirmed" }),
+    s => s.reason = "provider_rejected",
+  ]) {
+    const copy = structuredClone(old);
+    mutate(copy);
+    assert.equal(interruptedRead(copy), false);
+  }
+  const cli = (input, args = []) => {
+    const result = spawnSync(process.execPath, ["src/received-recovery.js", f.root, ...args],
+      { input: JSON.stringify(input), encoding: "utf8", env: { HOME: f.root } });
+    assert.equal(result.status, 0);
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(cli(receipt), { eligible: true });
+  assert.deepEqual(cli(binding, ["--archived"]), { archived: false, before_claim: false });
+  const stages = [];
+  class Host extends Tools {
+    constructor(proof, bad) { super(); this.proof = proof; this.bad = bad; }
+    async call(name, args, options) {
+      if (this.checked) throw new Error("synthetic disconnect after archive");
+      stages.push(name);
+      assert.equal(readFileSync(file, "utf8"), raw);
+      const reply = await super.call(name, args, options);
+      if (name === "task_status") {
+        assert.deepEqual(args, {});
+        if (this.proof) reply.data.received_recovery = this.proof;
+      } else {
+        assert.equal(name, "tree_status");
+        const d = reply.data;
+        d.cursor = d.snapshot_cursor = old.tree.cursor + 4;
+        d.budget.model_calls = old.tree.limits.model_calls;
+        Object.assign(d.loop, { round: 2, phase: "planning_pending", reason: "temporary" });
+        if (this.bad === "repeat") d.received_recovery = receipt;
+        if (this.bad === "unknown") d.loop.unresolved_model_calls = 1;
+        this.checked = true;
+      }
+      return reply;
+    }
+  }
+  for (const [proof, bad] of [
+    [undefined], [{ ...receipt, checkpoint_sha256: digest("other") }], [{ ...receipt, extra: true }],
+    [{ ...receipt, version: "wrong" }], [{ ...receipt, disposition: "active" }],
+    [receipt, "repeat"], [receipt, "unknown"],
+  ]) {
+    f.options.tools = new Host(proof, bad);
+    await assert.rejects(f.run("resume"), { code: "recovery_rejected" });
+    assert.equal(readFileSync(file, "utf8"), raw);
+  }
+  stages.length = 0;
+  f.options.tools = new Host(receipt);
+  const result = await f.run("resume");
+  assert.deepEqual(stages, ["task_status", "tree_status"]);
+  assert.equal(result.status, "failed_retryable");
+  assert.equal(f.requests.length, 1);
+  assert.equal(result.used.tokens, failed.used.tokens);
+  assert.equal(result.deadline, failed.deadline);
+  assert.doesNotMatch(JSON.stringify(result), /received_recovery|checkpoint_sha256/);
+  const saved = JSON.parse(readFileSync(file));
+  assert.deepEqual(saved.privateState.tree.recoveredRead.job, job);
+  assert.deepEqual(cli(binding, ["--archived"]), { archived: true, before_claim: true });
+  assert.deepEqual(cli(receipt), { eligible: false });
+  for (const key of Object.keys(binding)) {
+    assert.deepEqual(archiveStatus(saved, { ...binding, [key]: "other" }), { archived: false, before_claim: false });
+  }
+  saved.requests.push({ name: "tree_claim_analysis", outcome: "sent" });
+  assert.deepEqual(archiveStatus(saved, binding), { archived: true, before_claim: false });
+});
+
+test("unsafe_source recovery never converts a stale sibling or revision read into patch authority", async t => {
+  for (const [node, revision] of [["sibling", "r0"], ["root", "old"]]) {
+    const f = setup(t, {}, body => scripted(body, read));
+    class Interrupt extends Tools {
+      async call(name, args, options) {
+        const reply = await super.call(name, args, options);
+        if (name === "tree_claim_analysis" && args.continue_id) throw new Error("lost continuation");
+        return reply;
+      }
+    }
+    f.options.tools = new Interrupt();
+    const before = await f.run();
+    assert.equal(before.status, "reconciliation_required");
+    const file = join(f.root, "api-optimizer", "checkpoint.json");
+    const state = JSON.parse(readFileSync(file));
+    const [job] = state.privateState.tree.jobs;
+    const [action] = job.reads;
+    assert.ok(action.proof && action.ref);
+    action.proof = digest([job.planning_id, node, revision, action.args.repo_id, action.args.path, action.callId, action.ref]);
+    writeFileSync(file, JSON.stringify(state));
+    delete f.options.tools;
+    const after = await f.run("resume");
+    assert.equal(after.reason, "stale_revision");
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.tools().calls.filter(c => c.name === "source_read").length, 1);
+    assert.ok(!f.tools().calls.some(c => c.name === "tree_propose"));
+  }
 });

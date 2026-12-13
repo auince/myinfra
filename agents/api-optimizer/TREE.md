@@ -11,6 +11,16 @@
 
 专项使用 `node --test test/loop-tree.test.js` 和 `node --test --test-name-pattern="continuous CLI" test/cli.test.js`。后者使用真实 CLI、Pi 和回环 HTTPS 脚本端点，核验实际请求与非根父版绑定。测试 stdio 服务只模拟协议回执。合成宿主联调用 `node test/loop-loopback.js < input.json`，输入含 task、stateDir、mode，选填 read（单一合成文件的 repo_id 和 path）。顶层 drop 可指定 continuation、tree_propose 或 tree_submit_analysis 模拟丢失第一次成功回执，恢复时去掉 drop。输出包含脱敏报告及脚本模型的时间和摘要。该脚本只供四种合成标记的测试环境使用。
 
+### 受限读取与已结首轮的恢复
+
+在持续模式，`source_read` 的同版正文无法通过安全检查时，只向下一次模型请求提供固定错误 `{"ok":false,"error":{"code":"unsafe_source"}}`。它保留调用配对，不含正文、命中细节或可用于修改的读取凭据。读取动作先落盘，授权回执、父节点、修订、仓库、相对路径、调用及内容摘要另行绑定。重开时拒读仍为拒读，旧证据必须重新核对；同路径其他修订不能授权补丁。已拒读的文件只有另一次同版授权读取成功后才能修改。每次模型续调仍须取得新预约。
+
+旧控制器在首次规划收到响应后遇到受限正文，可能在 `pending/unsafe_source` 留下一次已消耗且尚未结算的领取。仅在原宿主独占、已授权、领取过期、原号确认已耗且无可用结果、核心已完成该号单次核销、无其他在途或候选的情况下，才允许可信宿主使用原任务、签名和树运行兼容恢复。该逻辑不核销模型账、不触发退款、不复用旧传输。未过期、存在可恢复意图、未知写、无凭据或不一致均不得放行。
+
+授权域的只读检查使用 `node src/received-recovery.js STATE`，标准输入严格三键 `version=api-received-recovery-v1`、`disposition=charged`、`checkpoint_sha256`（原检查点完整字节含换行的 SHA-256）。输出仅 `eligible` 布尔值。真实恢复由受信宿主在第一次空参 `task_status` 成功回包内一次性注入 `data.received_recovery`，仅当审批、原始字节、原签名、任务身份和同树状态均匹配时，控制器才原子归档。校验前不改检查点，不先重置停止信号。普通任务、模型输入或自行填写三键不能提供权限。
+
+若归档后中断，使用 `node src/received-recovery.js STATE --archived`，输入 `version=api-received-archive-v1`、`planning_id`、`checkpoint_sha256`、`signature`（原任务签名）。输出 `archived` 和 `before_claim`。两项均为真且宿主重新确认原账、原权限及没有新领取时，才可在这一窗口重入原 `resume`，不再颁发凭据。新领取意图落盘后须核对新的在途记录。任何异常按不具备资格处理。不得将私有绑定和检查点公开。专项测试用 `node --test --test-name-pattern=unsafe_source test/loop-tree.test.js`。
+
 ### 私有提案计划
 
 持续模式可在同一次模型回复的每条提案内附 `plan`。模型独立选择 `stage`、`change`、`purpose` 三项精确展示词，分别表示环节、拟改动和目的。词表见 [proposal-plan.js](src/proposal-plan.js)。仅用于描述计划，不限制实际提案。三项必须来自同条提案，不拼接、不提取其他正文。词表放不下时省略说明接口，避免挤掉分支上下文。缺失、越界或含额外字段时不留说明。模型响应中的说明先从参数剥离，不进入 Pi 执行动作、MCP、普通报告或后续模型输入，不另发模型请求。

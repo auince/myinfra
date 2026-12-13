@@ -3,7 +3,8 @@ import { Journal, report } from "./journal.js";
 import { resetWindow } from "./context.js";
 import { recall } from "./skills.js";
 import { Optimizer } from "./loop.js";
-import { runTree } from "./tree.js";
+import { recoverRead, runTree } from "./tree.js";
+import { interruptedRead } from "./received-recovery.js";
 import { initial } from "./runtime.js";
 import { credential, httpDiagnostic } from "./responses.js";
 import { digest, Fault, requireThat, validateTask } from "./policy.js";
@@ -57,6 +58,7 @@ export async function optimize({ mode = "run", task, target, stateDir, emit, sig
   journal.lock();
   try {
     let state = journal.read();
+    let preopened = false;
     if (state) {
       requireThat(state.version === 1 && state.privateState.signature === digest([task, target]),
         "attempt_conflict");
@@ -64,16 +66,19 @@ export async function optimize({ mode = "run", task, target, stateDir, emit, sig
         halt(state, new Fault("unknown_model"));
         journal.save(state);
       }
-      if (mode === "run" || !resumable.has(state.status) || state.retry_after > Date.now()
+      preopened = mode === "resume" && task.tree?.continuous && interruptedRead(state);
+      if (mode === "run" || (!preopened && !resumable.has(state.status)) || state.retry_after > Date.now()
         || state.pending?.name === "responses") {
-        journal.publish(state);
+        if (state.status !== "pending") journal.publish(state);
         return report(state);
       }
     } else requireThat(mode === "run", "not_found");
     const key = credential(target, env);
     validateTask(task, key);
     if (!state) state = initial(task, target);
-    journal.resetStop();
+    if (preopened) {
+      state = await recoverRead({ task, target, key, tools, journal, state, signal: signal ?? new AbortController().signal });
+    } else journal.resetStop();
     state.status = "running";
     state.reason = null;
     delete state.retry_after;
@@ -83,7 +88,7 @@ export async function optimize({ mode = "run", task, target, stateDir, emit, sig
       if (journal.stopping()) controller.abort();
     }, 50);
     const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    const options = { task, target, key, tools, journal, state, signal: combined, send, session };
+    const options = { task, target, key, tools, journal, state, signal: combined, send, session, preopened };
     if (task.tree) {
       try {
         await runTree(options, mode);

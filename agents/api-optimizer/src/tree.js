@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { resultFor, revise } from "./context.js";
 import { failedIntent, hash, reserveNext, selectParent } from "./continuous.js";
+import { archiveRead, matchesReceipt, matchesTree } from "./received-recovery.js";
 import { observation } from "./mcp.js";
 import { search } from "./pi.js";
 import { digest, Fault, record, relative, requireThat, safeText, sourceFile } from "./policy.js";
@@ -20,6 +21,16 @@ function hostUnresolved({ loop }) {
 
 function live(job) {
   requireThat((job.root && !job.kind) || job.expires_at * 1000 > Date.now(), "stale_lease");
+}
+
+function readProof(job, frame, action) {
+  return digest([job.planning_id ?? job.analysis_id, frame.base.node_id, frame.base.revision_id,
+    action.args.repo_id, action.args.path, action.callId, action.ref]);
+}
+
+function verifiedReads(job, frame) {
+  return job.reads.filter(a => a.name === "source_read" && !a.denied && hash(a.ref)
+    && (!job.kind || a.proof === readProof(job, frame, a))).map(a => a.args);
 }
 
 class TreeClient extends Runtime {
@@ -43,6 +54,11 @@ class TreeClient extends Runtime {
 
   async authorize() {
     const data = await this.read("task_status");
+    requireThat(!Object.hasOwn(data, "received_recovery"), "recovery_rejected");
+    this.checkAccess(data);
+  }
+
+  checkAccess(data) {
     requireThat(["task_id", "run_id", "attempt_id"].every(k => data[k] === this.task[k]), "identity_mismatch");
     this.capabilities = data.capabilities;
     requireThat(["tree_status", "tree_propose", "tree_claim_analysis", "tree_submit_analysis"]
@@ -132,7 +148,8 @@ class TreeClient extends Runtime {
         && Object.entries(binding).every(([k, v]) => job[k] === v), "stale_lease");
     } else {
       const key = planning ? "planning_id" : kind ? "analysis_id" : "node_id";
-      requireThat(!this.local.jobs.some(j => j[key] === binding[key])
+      requireThat(!(planning && this.local.recoveredRead?.job.planning_id === binding[key])
+        && !this.local.jobs.some(j => j[key] === binding[key])
         && !this.state.rounds.some(r => r[key] === binding[key]), "duplicate_claim");
       job = { ...binding, kind, root: planning, expires_at, claim_id: request, reads: [],
         ...(kind && { reservations: [{ request_id: request, call_index: 1 }] }) };
@@ -151,15 +168,31 @@ class TreeClient extends Runtime {
         && (args.path === undefined || relative(args.path))), "invalid_source_request");
     live(job);
     const continue_id = job.planning_id ?? job.analysis_id;
+    const denied = () => ({ name, args, callId, output: { ok: false, error: { code: "unsafe_source" } } });
+    if (action.denied) {
+      requireThat(job.kind && name === "source_read" && !action.ref && !action.proof, "invalid_receipt");
+      return denied();
+    }
+    if (action.proof) requireThat(action.proof === readProof(job, frame, action), "stale_revision");
     const { parent_index, ...query } = args;
     const data = await this.read(name, { ...query, revision_id, ...(job.kind && { continue_id }) });
     if (job.kind) requireThat(data.continue_id === continue_id && data.revision_id === revision_id
       && data.repo_id === args.repo_id, "receipt_mismatch");
     requireThat((data.revision_id === undefined || data.revision_id === revision_id)
       && (data.repo_id === undefined || data.repo_id === args.repo_id), "receipt_mismatch");
-    const output = resultFor(this.task, observation(name, data, this.key));
+    let output;
+    try {
+      output = resultFor(this.task, observation(name, data, this.key));
+    } catch (error) {
+      if (!job.kind || name !== "source_read" || typeof data.content !== "string"
+        || !(error instanceof Fault) || error.code !== "unsafe_source" || action.ref) throw error;
+      action.denied = true;
+      this.save();
+      return denied();
+    }
     if (action.ref) requireThat(output.ref === action.ref, "stale_revision");
     action.ref = output.ref;
+    if (job.kind && name === "source_read") action.proof = readProof(job, frame, action);
     this.save();
     return { name, args, callId, output };
   }
@@ -274,7 +307,7 @@ class TreeClient extends Runtime {
                 return { terminate: false, output: pair.output };
               }
               requireThat(name === (job.root ? "tree_propose" : "tree_submit_analysis"), "invalid_action");
-              job.intent = submission(this, job, frame, args, job.reads.filter(r => r.name === "source_read").map(r => r.args));
+              job.intent = submission(this, job, frame, args, verifiedReads(job, frame));
               if (job.kind) stagePlans(this.state, job, batch, name, args, callId);
               delete job.answerPending;
               this.save();
@@ -333,7 +366,7 @@ class TreeClient extends Runtime {
       active.set(job, work);
     };
     try {
-      await this.tools.open(this.task.mcp, () => this.options(), true);
+      if (!this.preopened) await this.tools.open(this.task.mcp, () => this.options(), true);
       await this.authorize();
       revise(this);
       let view = await this.view();
@@ -457,6 +490,45 @@ function unresolvedModel(jobs, requests) {
   }
 }
 
+// No durable mutation until authorization, original bytes and the independent
+// live view all agree. Account for the successful preflight reads at commit.
+export async function recoverRead(options) {
+  const { journal, state } = options;
+  const loop = new TreeClient(options);
+  try {
+    loop.guard();
+    requireThat(state.privateState.tree.jobs[0].expires_at * 1000 <= Date.now()
+      && state.used.tool_calls + 2 <= state.budget.tool_calls && state.used.model_calls < state.budget.model_calls
+      && !journal.changes(state.guidance_revision).length, "recovery_rejected");
+    await loop.tools.open(loop.task.mcp, () => loop.options(), true);
+    const status = await loop.tools.call("task_status", {}, loop.options());
+    requireThat(status.ok === true, "recovery_rejected");
+    loop.checkAccess(loop.checkResult(status.data));
+    const receipt = status.data.received_recovery;
+    requireThat(matchesReceipt(journal.file, state, receipt), "recovery_rejected");
+    const tree = await loop.tools.call("tree_status", { cursor: state.tree.cursor, wait_ms: 0 }, loop.options());
+    requireThat(tree.ok === true && !Object.hasOwn(tree.data, "received_recovery"), "recovery_rejected");
+    const view = snapshot(loop, loop.checkResult(tree.data));
+    requireThat(matchesTree(state, view), "recovery_rejected");
+    loop.guard();
+    const job = loop.local.jobs[0];
+    requireThat(loop.allowed("source_read") && loop.task.tree.repos?.includes(job.reads[0].args.repo_id)
+      && !journal.changes(state.guidance_revision).length && matchesReceipt(journal.file, state, receipt),
+    "recovery_rejected");
+    const copy = structuredClone(state);
+    archiveRead(copy, receipt.checkpoint_sha256);
+    for (const name of ["task_status", "tree_status"]) {
+      copy.requests.push({ name, request_id: randomUUID(), round: 0, outcome: "received" });
+      copy.used.tool_calls++;
+    }
+    Object.assign(copy.tree, { cursor: view.cursor, loop: view.loop, limits: view.limits });
+    return copy;
+  } catch {
+    await loop.tools.close();
+    throw new Fault("recovery_rejected");
+  }
+}
+
 export async function runTree(options, mode) {
   const { state: s, task, journal } = options;
   s.phase = "tree";
@@ -464,6 +536,7 @@ export async function runTree(options, mode) {
   const local = s.privateState.tree ??= { jobs: [], control: {} };
   const loop = new TreeClient(options);
   loop.mode = mode;
+  loop.preopened = options.preopened;
   try {
     const blocked = unresolvedModel(local.jobs, s.requests);
     if (blocked) throw new Fault(blocked);
