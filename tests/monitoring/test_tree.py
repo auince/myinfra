@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote
 
-from agent_framework.monitoring import importer, schema, store, tree
+from agent_framework.monitoring import details, importer, schema, store, tree
 from agent_framework.monitoring.server import MonitoringHTTPServer
 
 
@@ -81,6 +81,183 @@ class TreeTests(unittest.TestCase):
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
         return server.server_port
+
+
+    def import_details(self, packet, task="task-demo", task_source="main-source", tree_id="tree-demo",
+                       detail_source="public-review", kind="simulated"):
+        path = self.folder / "details.json"
+        path.write_text(json.dumps(packet), encoding="utf-8")
+        return details.import_details(self.db, path, kind, task, task_source, tree_id, detail_source)
+
+    def detail_packet(self, **fields):
+        return {
+            "version": details.VERSION, "tree_version": tree.VERSION, "task_id": "task-demo",
+            "tree_id": "tree-demo", "snapshot_cursor": 3, "detail_source": "public-review",
+            "nodes": [{
+                "node_id": "node-a", "revision_id": "rA", "parent_revision_id": "r0",
+                "run_id": "late-run", "attempt_id": "A1", "detail": fields,
+            }],
+        }
+
+    def detail_status(self, **kwargs):
+        value = status(**kwargs)
+        value["nodes"][1].update(execution_state="succeeded", revision_id="rA", score=110,
+                                 run_id="late-run", attempt_id="A1", gain_vs_parent=0)
+        return value
+
+    def test_same_cursor_detail_and_exact_link_arrive_independently(self):
+        ordinary = self.detail_status()
+        ordinary["nodes"][1]["detail"] = {"change_summary": "Untrusted ordinary status field"}
+        self.ingest(ordinary, reviewed=True)
+        port = self.start()
+        route = "/api/v1/tasks/task-demo/optimization-tree"
+        initial = self.http(port, route)[1]["tree"]
+        self.assertIsNone(initial["nodes"][1]["detail"])
+        self.assertEqual((initial["nodes"][1]["run_id"], initial["nodes"][1]["attempt_id"]), (None, None))
+
+        packet = self.detail_packet(
+            optimization_point="合成检查", change_summary="Reviewed CPU example", conclusion="inconclusive",
+            score={"value": 110, "unit": "1"}, measurement={"value": 0, "unit": "ms"},
+            change_vs_parent={"value": 0, "unit": "ratio"}, change_vs_root={"value": -2, "unit": "ms"},
+        )
+        self.assertTrue(self.import_details(packet)["accepted"])
+        self.assertFalse(self.import_details(copy.deepcopy(packet))["accepted"])
+        self.assertFalse(self.ingest(ordinary)["accepted"])
+        with_detail = self.http(port, route)[1]["tree"]
+        shown = with_detail["nodes"][1]
+        self.assertEqual(with_detail["snapshot_cursor"], initial["snapshot_cursor"])
+        self.assertEqual(shown["detail"]["score"], {"value": 110, "unit": "1"})
+        self.assertEqual(shown["detail"]["measurement"], {"value": 0, "unit": "ms"})
+        self.assertEqual(shown["detail"]["change_vs_parent"], {"value": 0, "unit": "ratio"})
+        self.assertEqual(shown["detail"]["change_vs_root"], {"value": -2, "unit": "ms"})
+        self.assertEqual(shown["detail"]["conclusion"], "inconclusive")
+        self.assertIsNone(shown["change_summary"])
+        self.assertIsNone(shown["run_id"])
+        self.assertEqual(self.http(port, route, method="POST")[0], 405)
+        self.assertNotIn("public-review", json.dumps(with_detail))
+        self.seed("late-run", "main-source", "task-demo", attempts=2)
+        with_link = self.http(port, route)[1]["tree"]
+        self.assertEqual(with_link["snapshot_cursor"], initial["snapshot_cursor"])
+        self.assertEqual((with_link["nodes"][1]["run_id"], with_link["nodes"][1]["attempt_id"]), ("late-run", "A1"))
+        self.assertEqual(with_link["nodes"][1]["detail"], shown["detail"])
+        self.assertEqual(self.http(port, "/api/v1/runs/late-run?attempt_id=A1")[1]["selected_attempt_id"], "A1")
+
+        packet["nodes"][0]["detail"]["change_summary"] = "Conflicting note"
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_conflict"):
+            self.import_details(packet)
+        self.assertEqual(self.http(port, route)[1]["tree"], with_link)
+        self.ingest(self.detail_status(snapshot_cursor=4))
+        self.assertIsNone(self.http(port, route)[1]["tree"]["nodes"][1]["detail"])
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_snapshot_mismatch"):
+            self.import_details(packet)
+        packet["snapshot_cursor"] = 4
+        self.assertTrue(self.import_details(packet)["accepted"])
+
+    def test_tree_detail_rejects_wrong_binding_and_version_transactionally(self):
+        self.ingest(self.detail_status())
+        with store.database(self.db) as (db, _):
+            secondary = store.task_fields(db, "other")["task_id"]
+        self.ingest(self.detail_status(), task=secondary, origin="secondary-source")
+        original = self.detail_packet(conclusion="passed")
+        invalid = [
+            ("packet", {"tree_version": "other"}, {}, "unsupported_tree_detail_version"),
+            ("packet", {"version": "other"}, {}, "unsupported_tree_detail_version"),
+            ("packet", {"task_id": "forged"}, {}, "tree_detail_task_mismatch"),
+            ("packet", {"tree_id": "wrong-tree"}, {}, "tree_detail_identity_mismatch"),
+            ("packet", {"tree_id": "wrong-tree"}, {"tree_id": "wrong-tree"}, "tree_detail_identity_mismatch"),
+            ("packet", {"snapshot_cursor": 4}, {}, "tree_detail_snapshot_mismatch"),
+            ("packet", {"detail_source": "main-source"}, {"detail_source": "main-source"}, "tree_detail_source_mismatch"),
+            ("packet", {"detail_source": "untrusted"}, {}, "tree_detail_source_mismatch"),
+            ("packet", {}, {"task": secondary}, "tree_detail_task_mismatch"),
+            ("packet", {}, {"task": "elsewhere"}, "tree_detail_tree_missing"),
+            ("packet", {}, {"kind": "replay"}, "data_kind_mismatch"),
+            ("node", {"node_id": "unknown"}, {}, "tree_detail_node_mismatch"),
+            ("node", {"revision_id": "rB"}, {}, "tree_detail_binding_mismatch"),
+            ("node", {"parent_revision_id": None}, {}, "tree_detail_binding_mismatch"),
+            ("node", {"run_id": "other-attempt"}, {}, "tree_detail_binding_mismatch"),
+            ("node", {"attempt_id": "A2"}, {}, "tree_detail_binding_mismatch"),
+            ("node", {"attempt_id": None}, {}, "tree_detail_binding_mismatch"),
+        ]
+        for scope, changes, args, code in invalid:
+            with self.subTest(scope=scope, changes=changes, args=args):
+                packet = copy.deepcopy(original)
+                target = packet if scope == "packet" else packet["nodes"][0]
+                target.update(changes)
+                with self.assertRaisesRegex(schema.MonitorError, code):
+                    self.import_details(packet, **args)
+        duplicate = copy.deepcopy(original)
+        duplicate["nodes"].extend(original["nodes"])
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_node_mismatch"):
+            self.import_details(duplicate)
+        self.assertIsNone(self.current()["tree"]["nodes"][1]["detail"])
+        self.assertIsNone(self.current(secondary)["tree"]["nodes"][1]["detail"])
+        self.assertTrue(self.import_details(original)["accepted"])
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_source_mismatch"):
+            self.import_details(dict(original, detail_source="other-review"), detail_source="other-review")
+        self.assertIsNone(self.current(secondary)["tree"]["nodes"][1]["detail"])
+
+    def test_public_detail_reasons_rollback_and_field_whitelist(self):
+        snapshot = self.detail_status()
+        snapshot["nodes"][2].update(execution_state="failed", rollback_node_id="root",
+                                    rollback_revision_id="r0", rollback_evidence_ids=["private-evidence-key"],
+                                    failure_reason="Private unreviewed failure text")
+        self.ingest(snapshot)
+        for extras, code in (
+            ({"patch": "private patch"}, "invalid_tree_detail_fields"),
+            ({"measurement": {"value": 2, "unit": "ms", "evidence": "hidden"}}, "invalid_tree_detail_fields"),
+            ({"change_summary": "/private/input"}, "invalid_tree_detail_text"),
+            ({"optimization_point": "Check evidence_sensitive"}, "invalid_tree_detail_text"),
+            ({"change_summary": "Token sk-previewvalue"}, "invalid_tree_detail_text"),
+            ({"change_summary": "config=private"}, "invalid_tree_detail_text"),
+            ({"failure_reason": "timeout"}, "tree_detail_failure_mismatch"),
+            ({"failure_reason": "below_speedup_threshold"}, "invalid_input"),
+            ({"measurement": {"value": True, "unit": "ms"}}, "invalid_input"),
+            ({"measurement": {"value": 0, "unit": "made-up"}}, "invalid_input"),
+            ({"score": {"value": 109, "unit": "1"}}, "tree_detail_score_mismatch"),
+            ({"conclusion": "verified-formal-pass"}, "invalid_input"),
+        ):
+            with self.subTest(extras=extras), self.assertRaisesRegex(schema.MonitorError, code):
+                self.import_details(self.detail_packet(**extras))
+
+        packet = self.detail_packet(optimization_point="Withheld", score={"value": 110},
+                                    change_vs_parent={"value": 0, "unit": None})
+        packet["nodes"].append({
+            "node_id": "node-b", "revision_id": None, "parent_revision_id": "r0", "run_id": None, "attempt_id": None,
+            "detail": {"failure_reason": "timeout", "rollback": {"node_id": "root", "revision_id": "rA"}},
+        })
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_rollback_mismatch"):
+            self.import_details(packet)
+        packet["nodes"][1]["detail"]["rollback"]["revision_id"] = "r0"
+        self.assertTrue(self.import_details(packet)["accepted"])
+        self.assertFalse(self.import_details(dict(packet, nodes=list(reversed(packet["nodes"]))))["accepted"])
+        _, success, failure = self.current()["tree"]["nodes"]
+        self.assertEqual((success["score"], success["score_unit"], success["gain_vs_parent"]), (110, None, 0))
+        self.assertIsNone(success["detail"])
+        self.assertIsNone(failure["failure_reason"])
+        self.assertEqual(failure["detail"]["failure_reason"], "timeout")
+        self.assertEqual(failure["detail"]["rollback"], {"node_id": "root", "revision_id": "r0"})
+        with store.database(self.db) as (db, _):
+            saved = db.execute("SELECT payload FROM monitor_tree_details").fetchone()[0]
+        for marker in ("private-evidence-key", "Private unreviewed failure text", "Withheld",
+                       "private patch", "sk-previewvalue", "public-review"):
+            self.assertNotIn(marker, saved)
+            self.assertNotIn(marker, json.dumps(failure))
+        self.assertNotIn("run_id", saved)
+
+    def test_old_tree_database_reads_without_detail_table_or_writes(self):
+        self.ingest(self.detail_status())
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("DROP TABLE monitor_tree_details")
+            db.commit()
+        before = self.db.read_bytes()
+        older = self.current()["tree"]
+        self.assertEqual(older["nodes"][1]["score"], 110)
+        self.assertEqual(older["nodes"][1]["gain_vs_parent"], 0)
+        self.assertEqual(older["nodes"][1]["score_unit"], None)
+        self.assertIsNone(older["nodes"][1]["detail"])
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertTrue(self.import_details(self.detail_packet(conclusion="failed"))["accepted"])
+        self.assertEqual(self.current()["tree"]["nodes"][1]["detail"]["conclusion"], "failed")
 
     def test_version_uses_whole_tree_not_event_page_or_budget(self):
         first = status()

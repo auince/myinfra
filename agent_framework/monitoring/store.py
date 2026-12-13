@@ -66,6 +66,13 @@ CREATE TABLE IF NOT EXISTS monitor_trees (
     snapshot_cursor INTEGER NOT NULL,
     payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS monitor_tree_details (
+    task_id TEXT PRIMARY KEY REFERENCES monitor_trees(task_id),
+    tree_id TEXT NOT NULL,
+    snapshot_cursor INTEGER NOT NULL,
+    detail_source TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS task_tree_versions (
     revision INTEGER NOT NULL,
     task_id TEXT NOT NULL,
@@ -212,6 +219,32 @@ def save_tree_snapshot(db, task_id, origin, source_task_id, body, *, signature):
             (latest_tree_revision(db) + 1, task_id, updated_at),
         )
     return True
+
+
+def save_tree_details(db, task_id, tree_id, cursor, detail_source, details):
+    prior = db.execute("SELECT * FROM monitor_tree_details WHERE task_id=?", (task_id,)).fetchone()
+    if prior is not None:
+        schema.require(prior["tree_id"] == tree_id, "tree_detail_identity_mismatch")
+        schema.require(prior["detail_source"] == detail_source, "tree_detail_source_mismatch")
+        if prior["snapshot_cursor"] == cursor:
+            schema.require(schema.loads(prior["payload"]) == details, "tree_detail_conflict")
+            return False
+    db.execute(
+        """INSERT INTO monitor_tree_details VALUES (?,?,?,?,?)
+           ON CONFLICT(task_id) DO UPDATE SET snapshot_cursor=excluded.snapshot_cursor,payload=excluded.payload""",
+        (task_id, tree_id, cursor, detail_source, schema.dumps(details)),
+    )
+    return True
+
+
+def tree_details(db, task_id, tree_id, cursor):
+    if not has_table(db, "monitor_tree_details"):
+        return {}
+    row = db.execute(
+        "SELECT payload FROM monitor_tree_details WHERE task_id=? AND tree_id=? AND snapshot_cursor=?",
+        (task_id, tree_id, cursor),
+    ).fetchone()
+    return schema.loads(row["payload"]) if row is not None else {}
 
 
 def tree_time(body):

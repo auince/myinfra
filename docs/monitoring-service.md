@@ -137,6 +137,32 @@ python3.11 -B -m agent_framework.monitoring serve --db "$MONITOR_DB" --port 8765
 
 预算仅发布源端白名单，保留 0 和缺项。模型额度按源端实际传输预约账本展示，机会号和运行轮数各自显示。以 `snapshot_cursor` 更新整树；同版固定第一次墙钟观测，其余公开字段冲突拒绝。节点链接由同源实际运行补齐，可在同一个树版本更新。事件页位置不会改变整树版本。
 
+## 节点的独立公开明细
+
+树 GET 在节点下增加可空的 `detail`。已有树字段照旧，旧数据库读取时无需迁移。先导入原整树，再从经独立审定的脱敏副本导入。公开资格由宿主通过独立信任渠道核实，导入命令中的来源参数只做绑定校验。普通树导入和旧 `--reviewed-text` 不授予权限。
+
+```sh
+python3.11 -B -m agent_framework.monitoring import-tree-details \
+  --db "$MONITOR_DB" --input "$PUBLIC_DETAIL_JSON" --data-kind simulated \
+  --task-id "$PUBLIC_TASK_ID" --task-source "$TREE_SOURCE" --tree-id "$TREE_ID" \
+  --detail-source "$INDEPENDENT_PUBLIC_SOURCE"
+```
+
+输入顶层包含 `version="monitor-tree-detail-v1"`、`tree_version="optimization-tree-v1"`、原始 `task_id`、`tree_id`、`snapshot_cursor`、`detail_source` 和 `nodes`。命令使用任务集合返回的公共 ID；文件使用源树原始任务 ID。节点包含 `node_id`、`revision_id`、`parent_revision_id`、`run_id`、`attempt_id` 和 `detail`。绑定字段必须提供，空值也需与同版源树一致，节点版或父版至少一个有值。运行及尝试跳转仍依赖监控库中已有同任务同源登记。输入只接收以下明细字段。
+
+| 字段 | 内容 |
+| --- | --- |
+| `optimization_point`、`change_summary` | 独立批准的简短单行公开文案。遮蔽占位符留空。 |
+| `conclusion` | `unevaluated`、`passed`、`failed` 或 `inconclusive`，只代表该次评估，响应仍为 `acceptance_eligible=false`。 |
+| `score` | 可选的 `{value,unit}`。数值须等于源树分值，单位须有独立依据。 |
+| `measurement`、`change_vs_parent`、`change_vs_root` | 对应源测量及相对父版、原版的源端变化，均为 `{value,unit}`。保留符号和零；不换算、不反推。 |
+| `failure_reason` | 仅失败节点接受 `进程退出`、`process_exit`、`timeout`、`out_of_memory`、`preempted`、`node_failure`、`invalid_input`。 |
+| `rollback` | `{node_id,revision_id}` 需等于源树已核实的回退目标。 |
+
+数量单位可为 `%`、`1`、`MiB`、`W`、`bytes`、`examples/s`、`images`、`images/s`、`ms`、`ratio`、`requests`、`s`、`samples`、`samples/s`、`steps/s`、`token/s` 或 `°C`。相对变化的 `ratio` 是源端给出的比例量，例如 0.1 表示 +10%。其余单位按源给出的数值显示，例如 `-2 ms`。源未给数值或单位时，该数量留空。旧树的分值和比例保留原义。
+
+同一整树版本可晚到一份明细，内容相同重放幂等，签名相异或绑定不符时报错。新整树到达后，之前版本的明细立即不可见。轮询时使用同一公共任务的整份新响应，以便同游标补全明细和精确运行链接；切换任务或已有更新游标时丢弃迟到请求。输入不接收内部证据、原日志、分析正文、提案、补丁、配置、路径或凭据。
+
 ## 验证
 
 ```sh

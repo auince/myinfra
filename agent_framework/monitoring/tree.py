@@ -174,11 +174,13 @@ def snapshot(value):
 def status_only(body):
     # Old databases can contain reviewed prose from prior versions. Project at
     # read time too, without rewriting their stored snapshots.
-    return dict(body, nodes=[
-        dict(node, proposal_id=None, hypothesis=None, analysis=public_analysis(node.get("analysis")),
-             change_summary=None, failure_reason=None)
-        for node in body["nodes"]
-    ])
+    nodes = []
+    for node in body["nodes"]:
+        node = dict(node, proposal_id=None, hypothesis=None, analysis=public_analysis(node.get("analysis")),
+                    change_summary=None, failure_reason=None)
+        node.pop("detail", None)
+        nodes.append(node)
+    return dict(body, nodes=nodes)
 
 
 def snapshot_signature(body):
@@ -220,7 +222,9 @@ def public_tree(db, task_id):
     if saved is not None:
         saved = status_only(saved)
         links = store.task_attempt_links(db, task_id)
+        details = store.tree_details(db, task_id, saved["tree_id"], saved["snapshot_cursor"])
         for node in saved["nodes"]:
+            node["detail"] = details.get(node["node_id"])
             if (node["run_id"], node["attempt_id"]) not in links:
                 node["run_id"] = node["attempt_id"] = None
     return {
