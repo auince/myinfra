@@ -62,7 +62,8 @@ ADAPTERS = ("measurements", "agent_tools")
 ROLLBACK_TEST = "tests/test_integration_agent_tools_rollback.py"
 LOOP = "continuous-loop"
 PAUSE = "continuous-pause"
-LOOP_GROUPS = {LOOP: "loop", PAUSE: "pause"}
+DIAGNOSTIC = "continuous-diagnostic"
+LOOP_GROUPS = {LOOP: "loop", PAUSE: "pause", DIAGNOSTIC: "diagnostic"}
 LOOP_TEST = "tests/test_integration_agent_tools_loop.py"
 LOOP_SCRIPTS = {"test/fixture.js", "test/loop-script.js", "test/loop-loopback.js"}
 VARIANTS = {
@@ -79,6 +80,7 @@ VARIANTS = {
     LOOP: ("host", "wiring", "search", "rollback", "confirmed", "inspector", "tree", "loop"),
 }
 VARIANTS[PAUSE] = (*VARIANTS[LOOP], "pause")
+VARIANTS[DIAGNOSTIC] = (*VARIANTS[PAUSE], "diagnostic")
 # Exact files required only by the independently approved comparison commits.
 EXTRA_FILES = {
     "host": {
@@ -144,6 +146,13 @@ EXTRA_FILES = {
         "agent_tools": tuple("agent_framework/integration/agent_tools/" + name for name in (
             "__init__.py", "_loop_controller.py", "_loop_host.py", "loop.py",
         )) + (LOOP_TEST,),
+    },
+    "diagnostic": {
+        "api_agent": tuple("agents/api-optimizer/" + name for name in (
+            "cli.js", "src/index.js", "src/responses.js", "src/runtime.js", "src/tree.js",
+        )),
+        "agent_tools": ("agent_framework/integration/agent_tools/__init__.py",
+                        "agent_framework/integration/agent_tools/loop.py", LOOP_TEST),
     },
 }
 SEARCH_SOURCES = {
@@ -227,7 +236,7 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
             raise BundleError(f"{variant} requires three distinct inventory pins")
         versions.update(projection=projection, loop_inventory_sha256=loop_pins)
     elif projection is not None:
-        raise BundleError("--projection requires continuous-loop or continuous-pause")
+        raise BundleError("--projection requires continuous-loop, continuous-pause or continuous-diagnostic")
     if variant == "optimization-tree":
         if not isinstance(digests, dict) or digests.keys() != EXTRA_FILES["tree"].keys():
             raise BundleError("optimization-tree requires all five cumulative file digests")
@@ -247,7 +256,7 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
                 if require_rollback_test:
                     raise BundleError(f"edit-rollback unavailable: missing required test {ROLLBACK_TEST}")
                 versions["pending_tests"] = [ROLLBACK_TEST]
-        if group in ("confirmed", "inspector", "tree", "loop", "pause"):
+        if group in ("confirmed", "inspector", "tree", *LOOP_GROUPS.values()):
             # Check changed files against the preceding composition, or main for the new core.
             for name, sha in pins.items():
                 previous = modules.get(name, versions["independent_base"])

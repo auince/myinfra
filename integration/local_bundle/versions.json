@@ -59,6 +59,10 @@
     "pause": {
       "optimization_tree": "c6ebc708bee22b5b6dd6a2ce4795314723003231",
       "agent_tools": "4b24996b6efa46c6e6a8ff45ef59e8ea9ae4fad3"
+    },
+    "diagnostic": {
+      "api_agent": "d08f08d9113c70fd327a06420d3f2706bbb30fd7",
+      "agent_tools": "fb48da86ce61c5525204e2d01831f6b0cff9c906"
     }
   },
   "pending": [],
@@ -79,5 +83,10 @@
     "all": "08bfbf12955f7d029f2c2de93b752340056de1b09a4885f560771db52d8ac952",
     "runtime": "3bc7f0b3381bff1403edb387aa758783a1c1b218a65a3385a2d039c7d23a8a27",
     "entry": "819d38c6516a125fd06692a1e2c71b1fa682ee6972f2b98d2f416550a5cb8ffa"
+  },
+  "diagnostic_inventory_sha256": {
+    "all": "6a2466b3254dc1293fe541d78091571a2868c4a039c86a04448aa4bb0dd0287e",
+    "runtime": "43c5ad5819f5843c536a0552dc15827fe1821b74c74c387743193fc6858f757a",
+    "entry": "f4fda3a2a8fc3a74617bdbbaa632c1bf9ea6bdb0146181846953725e239ebc04"
   }
 }

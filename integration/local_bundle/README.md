@@ -392,3 +392,39 @@ done
 ```
 
 拒绝及恢复经同版 main、Deployment、优化控制器和 MCP，发送与站点使用测试边界。核对暂停后在途封存、新派发与重新排队、原号请求和树内预算。排空后还要核对控制器原账本。保留未决，禁止重发、补号或推定退款。中断与读取使用隔离 Session，前者检查停止及撤权，后者核对两次补充及父版本读权。这里未验证实际站点、费用或正式终审。需复现部署包时另核同版 runtime 的只读导出、固定解释器与依赖，禁止使用测试包或覆盖正在运行的状态。
+
+## continuous-diagnostic 的独立目录和复验
+
+仅在 continuous-pause 上更新 #31 与 #42。先校验 255 个累计文件，再按各自摘要导出 158 个 runtime 文件和 167 个 entry 文件。两份包各用独立私有父目录，目录内 src 和 node_modules 并列。源码中不允许有遮蔽依赖的 node_modules。此布局只用于本选择。不要修改旧包、原账本或已封存目录。
+
+按本版外部锁分别设置 ENTRY、RUNTIME_SHA256 和 ENTRY_SHA256。下列命令在项目根运行，要求具备已批准的全部本地对象。WORK 为项目外新建的私有临时目录，含前文的空配置、空 home、tmp、已核公开缓存副本 cache 和仅供本次使用的空目录 frozen。解释器、工具和依赖版本沿用上文，Node 固定 24。运行版仅导出只读源码，部署方在另一个全新目录按锁验证 209 个包后再合并封存，另存依赖清单。模型会话、工作目录、站点和授权均由独立部署方管理。
+
+```sh
+set -eu
+umask 077
+R=$(python3.11 -IBS integration/local_bundle/bundle.py --entry "${ENTRY:?}" \
+  --variant continuous-diagnostic --projection runtime \
+  --expect-manifest-sha256 "${RUNTIME_SHA256:?}" --read-only-parent "$WORK/frozen")
+E=$(TMPDIR="$WORK/tmp" python3.11 -IBS integration/local_bundle/bundle.py --entry "$ENTRY" \
+  --variant continuous-diagnostic --projection entry \
+  --expect-manifest-sha256 "${ENTRY_SHA256:?}" --check)
+(
+  cd "$E/agents/api-optimizer"
+  test ! -e "$E/../node_modules"
+  env -i HOME="$WORK/home" TMPDIR="$WORK/tmp" PATH="$BIN:/usr/bin:/bin" \
+    NPM_CONFIG_USERCONFIG="$WORK/empty-user" NPM_CONFIG_GLOBALCONFIG="$WORK/empty-global" \
+    "$NODE" "$NPM_CLI" ci --cache="$WORK/cache" --offline --ignore-scripts \
+    --no-audit --no-fund --no-update-notifier --logs-max=0
+  mv node_modules "$E/../node_modules"
+  cd "$E"
+  for mode in rejected reconnect; do
+    mkdir -m 700 "$WORK/$mode"
+    env -i HOME="$WORK/$mode" TMPDIR="$WORK/$mode" PATH="$BIN:/usr/bin:/bin" \
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL='' \
+      MYINFRA_AGENT_TOOLS_PROFILE=continuous-diagnostic \
+      "$PY" -EsB -m tests.test_integration_agent_tools_loop "--$mode" > "$WORK/$mode.json"
+  done
+)
+```
+
+核对两份包的 13 项来源和宿主依赖。拒绝专项使用真实控制器 CLI、合成传输与测试站点，核对末笔预约在汇总前后均阻断，保留未决，按原号查询。控制器 reconciliation_required 退出 1 和宿主拒绝重开退出 2 分列。断联专项核对原库原号、同意图重放、结清后才新增子节点派发。两项均不推断真实费用、站点或正式取证结果。
