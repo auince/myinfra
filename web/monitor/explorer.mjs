@@ -78,8 +78,9 @@ function inspector(node, label, detailHref, actions) {
     ...(node.parentId || info?.change ? [['实际改动', info?.change]] : []),
     ['结论', info?.conclusion && named(RESULT, info.conclusion)],
     ['节点分值', measurement(info?.score) ?? node.score], ['测量', measurement(info?.measurement)],
-    ['相对父版变化', signedChange(info?.parent)], ['相对原版变化', signedChange(info?.root)],
-    ['对父版增益', node.vsParent != null && gainText(node.vsParent)],
+    ...(node.parentId ? [['相对父版变化', signedChange(info?.parent)]] : []),
+    ['相对原版变化', signedChange(info?.root)],
+    ...(node.parentId ? [['对父版增益', node.vsParent != null && gainText(node.vsParent)]] : []),
     ['对原版增益', node.vsRoot != null && gainText(node.vsRoot)],
     ['采用', named(ADOPTION, node.adoption)], ['分析', named(ANALYSIS, node.analysis)],
     ...(node.execution === 'failed' ? [['失败原因', failure]] : []),
@@ -320,9 +321,6 @@ export function explorer(detailHref, initial, signal, { source, savePosition }) 
     showInfo = same && restore.showInfo;
     collapsed = new Set(same ? restore.collapsed.filter(id => children.has(id)) : []);
     anchors = new Map(same ? restore.anchors.filter(([parent, child]) => nodes.get(child)?.parentId === parent) : []);
-    if (restore && (!same || collapsed.size !== restore.collapsed.length || anchors.size !== restore.anchors.length)) {
-      savePosition(null);
-    }
     summary.replaceChildren(tree.loop ? loopStatus(tree, true) : el('strong', {}, '全树状态 · ' + named(TREE, tree.state)),
       el('span', { class: 'muted' }, '快照 ' + tree.snapshot));
     more.replaceChildren(el('summary', { 'data-control': 'meta' }, tree.loop ? '预算、对账与树编号' : '树编号'),
@@ -333,7 +331,18 @@ export function explorer(detailHref, initial, signal, { source, savePosition }) 
       el('ul', {}, detached.map(n => el('li', {}, n.id ?? missing, ' · ', named(EXECUTION, n.execution)))));
     board.hidden = controls.hidden = !nodes.size;
     if (!nodes.size) summary.append(el('span', {}, '暂无可连接的节点。'));
-    else draw(same ? restore : null);
+    else if (!same) draw(null);
+    else {
+      const lostFocus = restore.anchors.some(([parent, child]) =>
+        restore.focus === 'select-' + child && anchors.get(parent) !== child);
+      draw(lostFocus ? { ...restore, focus: 'select-' + selected } : restore);
+    }
+    // Save the surviving groups and actual fallback focus after drawing.
+    // Losing a sibling anchor does not invalidate the selected lineage.
+    if (restore && !same) savePosition(null);
+    else if (same && (collapsed.size !== restore.collapsed.length || anchors.size !== restore.anchors.length)) {
+      savePosition(remember());
+    }
   }
   return { element, update, remember };
 }

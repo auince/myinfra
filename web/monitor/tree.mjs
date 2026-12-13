@@ -216,7 +216,7 @@ function restoreBranches(root, state) {
 // A panel lives for one expanded task. Only version numbers survive navigation
 // within a data source. An aborted or disconnected panel cannot advance them.
 const versionsByClient = new WeakMap();
-export function treePanel(taskId, signal, returning, detailHref, diagram, denied) {
+export function treePanel(taskId, signal, returning, detailHref, diagram, denied, { floor, saveVersion } = {}) {
   const status = el('div', { class: 'inline-status', role: 'status', hidden: true });
   const body = el('div');
   const element = el('div', { hidden: true }, status, body);
@@ -263,7 +263,12 @@ export function treePanel(taskId, signal, returning, detailHref, diagram, denied
       // A fresh, identity-checked task GET may point at a replacement tree.
       if (!versionsByClient.has(client)) versionsByClient.set(client, new Map());
       const prior = diagram && trusted?.key !== packet.tree?.key ? null : trusted;
-      const next = nextTree(prior, packet.tree, versionsByClient.get(client));
+      const versions = versionsByClient.get(client);
+      if (floor && floor.key === packet.tree?.key) {
+        const known = versions.get(floor.key);
+        if (!known || olderTree(known, floor)) versions.set(floor.key, floor);
+      }
+      const next = nextTree(prior, packet.tree, versions);
       if (expired && prior && packet.tree && olderTree(packet.tree, prior)) return;
       expired = false;
       unsupported = packet.unsupported;
@@ -271,6 +276,7 @@ export function treePanel(taskId, signal, returning, detailHref, diagram, denied
       status.hidden = true;
       element.hidden = !next && !diagram;
       if (diagram && trusted !== next) {
+        if (next) saveVersion(next);
         if (!body.contains(diagram.element)) body.replaceChildren(diagram.element);
         diagram.update(next);
         trusted = next;

@@ -315,7 +315,16 @@ function openTask(session) {
       history.replaceState({ ...history.state, restore: position && { diagram: position } }, '');
     },
   });
-  const branches = treePanel(route.subject, signal, null, detailHref, diagram, session.denied);
+  // A version boundary belongs to this entry even when no node was selected.
+  // Keep it independent of the position and never store response content.
+  const floor = history.state?.treeFloor;
+  const branches = treePanel(route.subject, signal, null, detailHref, diagram, session.denied, {
+    floor: floor?.source === route.source ? floor : null,
+    saveVersion({ key, snapshot, detailRevision }) {
+      const treeFloor = { source: route.source, key, snapshot, detailRevision };
+      history.replaceState({ ...history.state, treeFloor }, '');
+    },
+  });
   session.expire = branches.expire;
   const empty = panelMessage('暂无优化树', '该任务尚无可显示的分支。');
   let last;
@@ -773,7 +782,7 @@ document.addEventListener('click', (event) => {
     restore = { run: anchor.dataset.runId, scroll: window.scrollY, viaRound: Boolean(anchor.closest('[data-round-list]')),
       diagram: active.diagram?.remember() };
   }
-  if (restore) history.replaceState({ restore, from }, '', location.href);
+  if (restore) history.replaceState({ ...history.state, restore, from }, '', location.href);
   history.pushState({ restore, from: anchor.id === 'home' ? null : from }, '', anchor.href);
   mount({ focus: 'title', restore });
 });

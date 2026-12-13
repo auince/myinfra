@@ -179,6 +179,42 @@ try {
   await page.reload();
   await visible(control('select-top'));
   assert.equal(await control('select-top').getAttribute('aria-pressed'), 'true');
+  await control('missing').press('Enter');
+  assert.doesNotMatch(await page.locator('.node-info').innerText(), /相对父版变化|对父版增益/);
+
+  // The focused page anchor is not the selected subtree.
+  taskTree.nodes.push({ node_id: 'outer', parent_node_id: 'top' });
+  taskTree.nodes[1].parent_node_id = 'outer';
+  taskTree.snapshot_cursor++;
+  await page.reload();
+  for (const key of ['select-outer', 'zoom', '下一组group']) await control(key).press('Enter');
+  const anchor = await page.evaluate(() => document.activeElement.closest('.map-cell').dataset.nodeId);
+  assert.match(anchor, /^child-/);
+  taskTree.nodes = taskTree.nodes.filter(node => node.node_id !== anchor);
+  taskTree.snapshot_cursor++;
+  for (let i = 0; i < 2; i++) {
+    await page.reload();
+    await visible(control('select-outer'));
+    assert.equal(await control('select-outer').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('.map-cell').first().getAttribute('data-node-id'), 'outer');
+    assert.ok(await control('select-outer').evaluate(el => document.activeElement === el));
+  }
+
+  // A fresh document must reject a known-stale first response before rendering.
+  const old = taskTree;
+  taskTree = { ...old, detail_revision: 1, nodes: old.nodes.map(n => ({ ...n, detail: null })) };
+  await page.locator('#task-refresh').press('Enter');
+  await page.waitForFunction(() => history.state?.treeFloor?.detailRevision === 1);
+  const current = taskTree;
+  taskTree = old;
+  await page.reload();
+  await visible(page.getByText(/收到过期的优化树/));
+  assert.equal(await page.locator('.map-cell').count(), 0);
+  taskTree = current;
+  await page.getByRole('button', { name: '重试分支' }).click();
+  await visible(control('select-outer'));
+  assert.doesNotMatch(await page.locator('#view').innerText(), /SAMPLE_POINT/);
+  assert.equal(await page.evaluate(() => history.length), entries);
   taskTree = null;
   await page.goBack();
   await visible(subject);
