@@ -136,7 +136,21 @@ def validate_analysis(obj):
     evidence(obj["evidence_ids"])
 
 
-def validate(tool, args, scopes):
+@dataclass(frozen=True)
+class Continuous:
+    api_actor_id: str
+    backoff_seconds: float = 1.0
+
+    def __post_init__(self):
+        identifier(self.api_actor_id)
+        number(self.backoff_seconds, positive=True)
+
+
+def validate_digest(value):
+    require(type(value) is str and re.fullmatch("[0-9a-f]{64}", value))
+
+
+def validate(tool, args, scopes, *, continuous=False):
     require(type(tool) is str and tool in SCOPES and SCOPES[tool] in scopes, "unavailable")
     require(type(args) is dict)
     if tool == "tree_status":
@@ -152,21 +166,42 @@ def validate(tool, args, scopes):
         require(args["action"] in ("stop", "resume"))
         return
     if tool == "tree_claim_analysis":
-        fields(args, {"request_id"})
+        if continuous and "continue_id" in args:
+            fields(args, {"request_id", "continue_id", "call_index"})
+            identifier(args["continue_id"])
+            integer(args["call_index"], 2)
+        else:
+            fields(args, {"request_id"})
         return
+    common = {"request_id", "proposals"}
+    if continuous and "call_index" in args:
+        integer(args["call_index"], 2)
+        common.add("call_index")
     child = tool == "tree_submit_analysis"
     proposals = args.get("proposals")
-    require(type(proposals) is list and (0 if child else 1) <= len(proposals) <= 16)
+    require(type(proposals) is list and len(proposals) <= 16)
+    failure = continuous and args.get("outcome") in ("empty", "invalid", "temporary")
+    require(not failure or not proposals)
     if child:
-        fields(args, {"request_id", "analysis_id", "node_id", "result_digest", "analysis", "proposals"})
+        fields(args, common | {"analysis_id", "node_id", "result_digest",
+                               "outcome" if failure else "analysis"})
         identifier(args["analysis_id"])
         identifier(args["node_id"])
-        require(type(args["result_digest"]) is str and re.fullmatch("[0-9a-f]{64}", args["result_digest"]))
-        validate_analysis(args["analysis"])
-        require(not proposals or args["analysis"]["decision"] != "stop")
+        validate_digest(args["result_digest"])
+        if not failure:
+            validate_analysis(args["analysis"])
+            require(not proposals or args["analysis"]["decision"] != "stop")
         require(not proposals or "propose" in scopes, "unavailable")
     else:
-        fields(args, {"request_id", "proposals"} | PARENT)
+        if continuous:
+            require("planning_id" in args, "unavailable")
+            fields(args, common | PARENT | {"planning_id", "context_digest", "outcome"})
+            identifier(args["planning_id"])
+            validate_digest(args["context_digest"])
+            require(failure or (args["outcome"] == "proposed" and proposals))
+        else:
+            fields(args, common | PARENT)
+            require(proposals)
         validate_parent(args)
     for proposal in proposals:
         validate_proposal(proposal, child)

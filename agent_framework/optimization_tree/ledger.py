@@ -4,6 +4,7 @@ import json
 import time
 from uuid import uuid4
 
+from .continuous import Planning, public_parent
 from .contract import (
     PARENT, PROPOSAL, ROOT_NODE_ID, VERSION, digest, encode, fields, require, validate, validate_projection,
     validate_result,
@@ -51,18 +52,24 @@ class Ledger:
         if row is None:
             require(initialize, "unavailable")
             root = node_summary(self.now, ROOT_NODE_ID)
-            root.update(revision_id=plan["root_revision_id"], execution_state="succeeded",
-                        score=plan["baseline_score"], gain_vs_root=0)
+            root["revision_id"] = plan["root_revision_id"]
+            if "continuous" in plan:
+                root["run_id"] = plan["root_run_id"] or uid("run")
+            else:
+                root.update(execution_state="succeeded", score=plan["baseline_score"], gain_vs_root=0)
             self.data = dict(state="running", deadline=self.now + self.limits["wall_seconds"],
                              best=ROOT_NODE_ID, nodes={ROOT_NODE_ID: root}, gpu_used=0, model_used=0,
                              holds={}, failures={}, limited=False)
             db.execute("INSERT INTO state VALUES (?,?)", (key, encode(self.data)))
             self.emit("created", root)
+            if "continuous" in plan:
+                self.emit("queued", root)
         else:
             require(row[0] == key, "conflict")
             self.data = json.loads(row[1])
         self.nodes = self.data["nodes"]
         self.holds = self.data["holds"]
+        self.loop = Planning(self) if "continuous" in plan else None
 
     def emit(self, kind, node=None):
         self.changed = True
@@ -104,14 +111,20 @@ class Ledger:
         cursor = events[-1]["cursor"] if events else start
         nodes = [self.nodes[node_id]] if node_id else sorted(
             self.nodes.values(), key=lambda n: (n["depth"], n["created_at"], n["node_id"]))
-        return dict(self.identity, root_node_id=ROOT_NODE_ID, best_node_id=self.data["best"],
-                    state=self.data["state"], budget=self.budget(), nodes=nodes, events=events,
-                    cursor=cursor, snapshot_cursor=high, has_more=cursor < high)
+        result = dict(self.identity, root_node_id=ROOT_NODE_ID, best_node_id=self.data["best"],
+                      state=self.data["state"], budget=self.budget(), nodes=nodes, events=events,
+                      cursor=cursor, snapshot_cursor=high, has_more=cursor < high)
+        if self.loop:
+            result["loop"] = self.loop.view()
+        return result
 
     def unknown(self, key):
         hold = self.holds.get(key)
         if hold and not hold["unknown"]:
             hold["unknown"] = True
+            if hold["kind"] == "planning":
+                self.emit("planning_unknown")
+                return
             node = self.nodes[hold["node_id"]]
             node["execution_state" if hold["kind"] == "run" else "analysis_state"] = "unknown"
             self.emit("unknown", node)
@@ -129,6 +142,9 @@ class Ledger:
         for key, hold in self.holds.items():
             if late or self.now >= hold["expires_at"]:
                 self.unknown(key)
+        if self.loop:
+            self.loop.advance(late)
+            return
         if self.data["state"] == "stopped" and not late:
             return
         gpu_empty = self.gpu_exhausted()
@@ -157,6 +173,7 @@ class Ledger:
     def control(self, action):
         require(self.data["state"] in ("running", "stopped") and self.now < self.data["deadline"],
                 "stopped")
+        require(not self.loop or not self.loop.reached(), "stopped")
         if action == "stop" and self.data["state"] == "running":
             self.data["state"] = "stopped"
             for key, hold in self.holds.items():
@@ -223,14 +240,20 @@ class Ledger:
                 reply.update(status="queued", node_id=node_id)
             if not old:
                 self.db.execute("INSERT INTO intents VALUES (?,?,?)", (pid, fingerprint, reply["node_id"]))
+        if self.loop:
+            self.loop.record(items, replies, parent)
         return replies
 
     def proposal(self, node_id):
         return json.loads(self.db.execute("SELECT data FROM proposals WHERE node=?", (node_id,)).fetchone()[0])
 
     def reserve(self, kind, node, seconds, **details):
-        key = uid("attempt" if kind == "run" else "analysis")
-        self.holds[key] = dict(kind=kind, node_id=node["node_id"], unknown=False, revoked=False,
+        if (kind == "run" and node["node_id"] == ROOT_NODE_ID and node["attempt_id"] is None
+                and self.plan["root_attempt_id"] is not None):
+            key = self.plan["root_attempt_id"]
+        else:
+            key = uid("attempt" if kind == "run" else kind)
+        self.holds[key] = dict(kind=kind, node_id=node and node["node_id"], unknown=False, revoked=False,
                                expires_at=min(self.data["deadline"], self.now + seconds), **details)
         return key, self.holds[key]["expires_at"]
 
@@ -255,7 +278,13 @@ class Ledger:
         node.update(execution_state="running", attempt_id=attempt)
         self.emit("started", node)
         job = {k: node[k] for k in ("node_id", "parent_node_id", "parent_revision_id", "run_id", "attempt_id")}
-        job.update(self.identity, resources=list(resources), expires_at=until, proposal=self.proposal(node["node_id"]))
+        job.update(self.identity, resources=list(resources), expires_at=until)
+        if self.loop:
+            job["origin"] = self.loop.data["origins"].get(node["node_id"])
+        if node["node_id"] == ROOT_NODE_ID:
+            job.update(proposal=None, revision_id=node["revision_id"], evidence_id=uid("evidence"))
+        else:
+            job["proposal"] = self.proposal(node["node_id"])
         self.db.execute("INSERT INTO work VALUES (?,?,NULL)", (attempt, encode(job)))
         return job
 
@@ -263,9 +292,10 @@ class Ledger:
         budget = self.budget()
         if self.data["state"] != "running" or not budget["analyses"] or not budget["model_calls"]:
             return None
-        pending = [n for n in self.nodes.values() if n["analysis_state"] == "pending"]
+        pending = [n for n in self.nodes.values() if n["analysis_state"] == "pending"
+                   and not (self.loop and self.loop.waiting(n["node_id"]))]
         if not pending:
-            return None
+            return self.loop.take(actor) if self.loop else None
         node = min(pending, key=lambda n: n["updated_at"])
         key, until = self.reserve("analysis", node, self.plan["analysis_seconds"], actor=actor)
         node["analysis_state"] = "claimed"
@@ -279,6 +309,10 @@ class Ledger:
                        parent_node_id=parent["node_id"], parent_revision_id=parent["revision_id"])
         claim = dict(analysis_id=key, node_id=node["node_id"], context=context, expires_at=until,
                      result_digest=digest([self.identity, node["node_id"], node["attempt_id"], result]))
+        if self.loop:
+            claim["kind"] = "analysis"
+            if context["best"] not in path:
+                context["best"] = public_parent(context["best"])
         self.db.execute("INSERT INTO work VALUES (?,?,NULL)", (key, encode(claim)))
         return claim
 
@@ -314,13 +348,21 @@ class Ledger:
             self.db.execute("INSERT INTO evidence VALUES (?,?)", (evidence_id, node["node_id"]))
         self.data["gpu_used"] += cost
         job = self.payload(key)
+        root = node["node_id"] == ROOT_NODE_ID
+        if root and result["status"] == "succeeded":
+            require(result["revision_id"] == job["revision_id"], "stale_revision")
+            require(job["evidence_id"] in result["evidence_ids"], "invalid_evidence")
         job["result"] = result
         job["gpu_seconds"] = cost
         self.db.execute("UPDATE work SET payload=? WHERE id=?", (encode(job), key))
         self.close_hold(key, outcome)
-        node.update(projection, revision_id=result["revision_id"], score=result["score"],
-                    execution_state=result["status"], analysis_state="pending")
-        if result["status"] == "succeeded":
+        node.update(projection, revision_id=job["revision_id"] if root else result["revision_id"],
+                    score=result["score"], execution_state=result["status"],
+                    analysis_state="none" if root else "pending")
+        if root:
+            if result["status"] == "succeeded":
+                node["gain_vs_root"] = 0
+        elif result["status"] == "succeeded":
             score = result["score"]
             node["gain_vs_root"] = score / self.nodes[ROOT_NODE_ID]["score"] - 1
             node["gain_vs_parent"] = score / self.nodes[node["parent_node_id"]]["score"] - 1
@@ -335,17 +377,28 @@ class Ledger:
                 and hold["actor"] == actor and args["node_id"] == hold["node_id"], "stale_lease")
         claim = self.payload(key)
         require(args["result_digest"] == claim["result_digest"], "invalid_evidence")
+        require(hold.get("call_index", 1) == args.get("call_index", 1), "stale_lease")
+        node = self.nodes[args["node_id"]]
+        if self.loop and "outcome" in args:
+            self.data["model_used"] += 1
+            self.close_hold(key, {"outcome": args["outcome"], "proposals": []})
+            node["analysis_state"] = "pending"
+            self.loop.delay(args["outcome"], node)
+            return dict(analysis_id=key, node_id=node["node_id"], items=[])
         analysis = args["analysis"]
         refs = set(claim["context"]["result"]["evidence_ids"])
         cited = set(analysis["evidence_ids"])
         require(cited <= refs and (not refs or cited), "invalid_evidence")
-        node = self.nodes[args["node_id"]]
+        if self.loop:
+            self.loop.data["retries"].pop(node["node_id"], None)
         node.update(analysis=analysis, analysis_state="submitted")
         self.data["model_used"] += 1
         self.close_hold(key, {"analysis": analysis, "proposals": args["proposals"]})
         self.emit("submitted", node)
         parent = {p: claim["context"][p] for p in PARENT}
         items = self.enqueue(args["proposals"], parent, node["node_id"])
+        if self.loop:
+            self.loop.link(key, hold, None if reconcile else args["request_id"], items)
         return dict(analysis_id=key, node_id=node["node_id"], items=items)
 
     def reconcile(self, key, outcome):
@@ -358,6 +411,8 @@ class Ledger:
         require(hold["unknown"], "busy")
         if hold["kind"] == "run":
             self.seal(key, outcome, reconcile=True)
+        elif hold["kind"] == "planning":
+            self.loop.reconcile(key, hold, outcome)
         elif (outcome is None or outcome == {"charged": True} or hold["revoked"]
               or self.now >= self.data["deadline"]):
             # Stopping the tree fences proposals even if a later audit finds a valid response.
@@ -370,11 +425,17 @@ class Ledger:
             self.close_hold(key, outcome)
             self.emit(node["analysis_state"], node)
         else:
-            fields(outcome, {"analysis", "proposals"})
-            args = submission(self.payload(key), outcome)
-            validate("tree_submit_analysis", args, {"analyze", "propose"})
+            if self.loop and isinstance(outcome, dict) and "outcome" in outcome:
+                fields(outcome, {"outcome", "proposals"})
+                args = dict(outcome, request_id=key, analysis_id=key, node_id=hold["node_id"],
+                            result_digest=self.payload(key)["result_digest"])
+            else:
+                args = submission(self.payload(key), outcome)
+            if "call_index" in hold:
+                args["call_index"] = hold["call_index"]
+            validate("tree_submit_analysis", args, {"analyze", "propose"}, continuous=bool(self.loop))
             self.submit(hold["actor"], args, reconcile=True)
-        self.emit("reconciled", self.nodes[hold["node_id"]])
+        self.emit("reconciled", self.nodes.get(hold["node_id"]))
 
     def dispatch(self, actor, tool, args, fingerprint):
         rid = args["request_id"]
@@ -384,20 +445,34 @@ class Ledger:
             require(old[0] == fingerprint, "conflict")
             response = json.loads(old[1])
             if claim := response.get("claim"):
-                hold = self.holds.get(claim["analysis_id"])
+                hold = self.holds.get(claim.get("planning_id") or claim["analysis_id"])
                 require(hold and not hold["unknown"], "stale_lease")
+            if grant := response.get("continuation"):
+                if grant["granted"]:
+                    hold = self.holds.get(grant["continue_id"])
+                    require(hold and not hold["unknown"] and hold["call_index"] == grant["call_index"],
+                            "stale_lease")
             return response
         if tool == "tree_control":
             data = self.control(args["action"])
+        elif tool == "tree_claim_analysis" and "continue_id" in args:
+            require(self.data["state"] == "running", "stopped")
+            data = self.loop.extend(actor, args)
         elif tool == "tree_claim_analysis" and self.data["state"] in ("completed", "exhausted"):
             data = {"claim": None}
         else:
             require(self.data["state"] == "running", "stopped")
-            if tool == "tree_propose":
+            if tool == "tree_propose" and self.loop:
+                data = self.loop.submit(actor, args)
+            elif tool == "tree_propose":
                 parent = {p: args[p] for p in PARENT}
                 data = {"items": self.enqueue(args["proposals"], parent)}
             elif tool == "tree_claim_analysis":
-                data = {"claim": self.take_analysis(actor)}
+                claim = self.take_analysis(actor)
+                if self.loop and claim:
+                    key = claim.get("planning_id") or claim["analysis_id"]
+                    self.holds[key]["claim_request_id"] = rid
+                data = {"claim": claim}
             else:
                 data = self.submit(actor, args)
         response = dict(self.identity, **data)

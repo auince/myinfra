@@ -43,6 +43,7 @@ class Runtime:
 
     def __init__(self, tree, *, execute, lease, analyze=None):
         require(callable(execute) and callable(lease) and (analyze is None or callable(analyze)))
+        require(tree.continuous is None or analyze is None, "unavailable")
         self.tree = tree
         self.execute = execute
         self.analyze = analyze

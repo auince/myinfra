@@ -9,7 +9,7 @@ import threading
 import time
 
 from .contract import (
-    Budget, SCOPES, TreeError, VERSION, digest, encode, identifier, number, require, scalar, text, validate,
+    Budget, Continuous, SCOPES, TreeError, VERSION, digest, encode, identifier, number, require, scalar, text, validate,
 )
 from .ledger import Ledger, SCHEMA
 
@@ -28,8 +28,18 @@ class BoundTree:
     def tree_id(self):
         return self._tree.tree_id
 
+    @property
+    def continuous(self):
+        return self._tree.continuous is not None
+
+    @property
+    def api_authorized(self):
+        return self.continuous and self.actor_id == self._tree.continuous.api_actor_id
+
     def call(self, tool_name, arguments):
-        validate(tool_name, arguments, self.scopes)
+        if self.continuous and tool_name not in ("tree_status", "tree_control"):
+            require(self.api_authorized and {"propose", "analyze"} <= self.scopes, "unavailable")
+        validate(tool_name, arguments, self.scopes, continuous=self.continuous)
         if tool_name == "tree_status":
             return self._tree._status(arguments)
         fingerprint = digest([tool_name, arguments])
@@ -40,9 +50,10 @@ class BoundTree:
 class Tree:
     """Use a host-owned file on local disk, outside every writable worker sandbox."""
 
-    def __init__(self, db_path, *, task_id, tree_id, root_revision_id, baseline_score,
+    def __init__(self, db_path, *, task_id, tree_id, root_revision_id, baseline_score=None,
                  goal, rules, workload, acceptance, policy_version, budget, resources,
-                 run_seconds, analysis_seconds, repos=(), configs=None):
+                 run_seconds, analysis_seconds, repos=(), configs=None, continuous=None,
+                 target_score=None, root_run_id=None, root_attempt_id=None):
         self._path = Path(db_path).absolute()
         self._signal = threading.Condition()
         self._generation = 0
@@ -52,7 +63,15 @@ class Tree:
         require(isinstance(budget, Budget))
         for key in (task_id, tree_id, root_revision_id, policy_version):
             identifier(key)
-        for value in (baseline_score, run_seconds, analysis_seconds):
+        if continuous is None:
+            number(baseline_score, positive=True)
+            require(root_run_id is None and root_attempt_id is None)
+        else:
+            require(baseline_score is None)
+            for key in (root_run_id, root_attempt_id):
+                if key is not None:
+                    identifier(key)
+        for value in (run_seconds, analysis_seconds):
             number(value, positive=True)
         for value in (goal, rules, workload, acceptance):
             text(value, 32768)
@@ -79,6 +98,15 @@ class Tree:
             resources=resources, run_seconds=run_seconds, analysis_seconds=analysis_seconds,
             budget=asdict(budget),
         )))
+        # Preserve the plan fingerprint of databases created before continuous mode.
+        require(continuous is None or isinstance(continuous, Continuous))
+        if target_score is not None:
+            require(continuous is not None)
+            number(target_score, positive=True)
+        self.continuous = continuous
+        if continuous is not None:
+            self._plan.update(continuous=asdict(continuous), target_score=target_score,
+                              root_run_id=root_run_id, root_attempt_id=root_attempt_id)
         self._key = digest(self._plan)
         with self._transaction(initialize=True):
             pass
@@ -130,10 +158,53 @@ class Tree:
                 return result
             self._wait(generation, remaining)
 
+    def authorize_source(self, *, task_id, tree_id, actor_id, continue_id, revision_id, repo_id,
+                         parent_node_id=None):
+        """Host-only, read-only proof of the exact lease and parent. Never grants filesystem access."""
+        for value in (task_id, tree_id, actor_id, continue_id, revision_id, repo_id):
+            identifier(value)
+        if parent_node_id is not None:
+            identifier(parent_node_id)
+        require(self.continuous and actor_id == self.continuous.api_actor_id
+                and task_id == self.task_id and tree_id == self.tree_id and repo_id in self._plan["repos"],
+                "unavailable")
+        with self._transaction() as ledger:
+            require(ledger.data["state"] == "running", "stopped")
+            hold = ledger.holds.get(continue_id)
+            require(hold and hold["kind"] in ("planning", "analysis") and hold["actor"] == actor_id
+                    and not hold["unknown"] and not hold["revoked"], "stale_lease")
+            context = ledger.payload(continue_id)["context"]
+            if hold["kind"] == "planning":
+                allowed = [(n["node_id"], n["revision_id"]) for n in context["parents"]]
+            else:
+                allowed = [(context["parent_node_id"], context["parent_revision_id"])]
+            matches = [key for key, revision in allowed if revision == revision_id
+                       and (parent_node_id is None or key == parent_node_id)]
+            require(len(matches) == 1, "stale_revision")
+            parent = ledger.nodes[matches[0]]
+            require(parent["execution_state"] == "succeeded" and parent["revision_id"] == revision_id,
+                    "stale_revision")
+            return dict(task_id=task_id, tree_id=tree_id, actor_id=actor_id, continue_id=continue_id,
+                        kind=hold["kind"], expires_at=hold["expires_at"], call_index=hold.get("call_index", 1),
+                        parent_node_id=matches[0], parent_revision_id=revision_id, repo_id=repo_id)
+
+    def node_origin(self, node_id):
+        identifier(node_id)
+        require(self.continuous, "unavailable")
+        with self._transaction() as ledger:
+            require(node_id in ledger.nodes, "not_found")
+            return ledger.loop.data["origins"].get(node_id)
+
     def unresolved(self):
         with self._transaction() as ledger:
-            return [dict(id=key, kind=h["kind"], payload=ledger.payload(key))
-                    for key, h in ledger.holds.items() if h["unknown"]]
+            records = []
+            for key, hold in ledger.holds.items():
+                if hold["unknown"]:
+                    record = dict(id=key, kind=hold["kind"], payload=ledger.payload(key))
+                    if self.continuous and hold["kind"] != "run":
+                        record["call_index"] = hold.get("call_index", 1)
+                    records.append(record)
+            return records
 
     def reconcile(self, attempt_or_analysis_id, outcome):
         identifier(attempt_or_analysis_id)
