@@ -329,3 +329,39 @@ python3.11 -B -m agent_framework.integration.agent_tools.tree > trial.json
 - `model` 和 `report.tree.contexts` 按 request_id 关联。#31 在实际 send 时用 JSON.stringify 重算请求与输入摘要，对照发送前选择记录。保留属性顺序可用同一算法重算 [input,output] 投影、result_ref 和 test/fixture.js 的完整脚本响应。脱敏材料没有完整模型请求，不能从投影复原。相邻两次脚本时间允许落在同一 Unix 毫秒，保留各自 monotonic_ns 十进制字符串。
 - `timeline` 记录宿主事件，active 为当次真实 Popen 存活观测，用含独立启动实例的摘要关联。跨进程只比较同机 Unix 时间，Python 用墙钟前后两次单调纳秒夹取，Node 计入毫秒分辨率。要求 B 工作段覆盖 A 退出、释放、核心封存、领取、脚本应答与提交入队。A1 实际执行另查 evidence。若调度抖动导致未覆盖，此次不可验。
 - `evidence` 按本次记录摘要索引，含父节点与版本、子基线、Git 父提交和树、独立构建、proof、加载、子进程窗口和输出。根的运行与尝试由宿主分配，核心根摘要保持原空值。各分支均求相同 153600000 个逻辑元素的平方和。B 每次逐项平方，其他实现缓存平方值。没有额外延时轮次。仅以工作段纳秒之差取每秒完成整份负载数，构建、核验和进程启动不计入。试跑比例仅为调度输入，不是站点测量或正式收益。
+
+## 持续运行宿主
+
+仅供原项目私有启动器。旧组合不接入真实优化。独立组合
+`MYINFRA_AGENT_TOOLS_PROFILE=continuous-loop` 需要经核准的 #31、#34 和 #46。
+固定导出、依赖和授权不完整时拒绝运行。单独执行
+`python3.11 -B -m agent_framework.integration.agent_tools.loop run` 缺私有部署，
+会返回 unavailable。不从 CLI、任务或用户插件取得批准。分支边界检查可用
+`python3.11 -B -m unittest tests.test_integration_agent_tools_loop -v`。
+
+原控制端用 `loop.Deployment(work=..., actor=..., task=..., limits=..., executor=...,
+api_config=..., authorize=..., source=...)` 创建受信绑定，调用
+`loop.main(["run"], deployment=deployment)`。启动前专责必须确认没有旧进程、旧租约
+或未决费用，限定唯一任务、原始 20 步计划与双卡分工。全程使用独立固定部署、
+最小进程环境和持久 0700 目录。私有配置仅交原 Node 控制器按引用读取。站点和
+工具不得继承控制器环境。宿主核权读端 `authorize(mode, binding)` 必须独立复核
+task_id、tree_id、actor_id、task_sha256、root_revision_id 和实际权限，
+只有 True 放行。该函数和站点适配均由受信启动器提供。
+
+- 任务保留 #31 的目标、工作量、预算和 continuous=true 的树边界。宿主独占 MCP
+  连接，不接受模型指定路由、提案或回执。受信 limits 对应 #46 rules、policy_version、
+  Budget、resources、run_seconds、analysis_seconds 和可选 target_score。
+- 受信 executor 提供 identity、root_binding、lease(job)、execute(job,cancelled)。
+  根绑定含 task_id、tree_id、node_id、run_id、attempt_id 和 revision_id。
+  单组逻辑租约串行派发。站点负责隔离准备、核准源码和构建，实际执行窗口内双卡
+  同取同还，独立核验、按号登记和取消回收。准备、分析和构建不占用设备。
+  未取得真实作业或计费结果须交核心对账，禁止伪造失败或盲重试。
+- 可选 source 为授权仓和白名单文件二元组。executor.repos 提供 #34 私有仓配置，
+  source_at(parent_node_id) 提供 #43 backend 和独立审查的
+  repo_id、revision_id、commit、tree、module_sha256。每次读前和返回前复查领取。
+- 主机退出信号先停树再撤服务资格。原启动器只在核清旧尝试和计费后用同一绑定调用
+  `loop.main(["resume"], deployment=deployment)`，不会自动解除显式停止。
+  监控仅消费 `public/tree.json` 的原子快照及独立来源绑定，无权访问工作区。
+  每个游标保留一次未筛选整树，事件页按实际边界输出。控制记录和正文不公开。
+
+原站点和真实控制器的批准、实际运行及正式验收须由对应负责人独立记录。
