@@ -433,6 +433,17 @@ summary { cursor: pointer; }
 .tree-meta[open] { padding-block-end: var(--space-sm); }
 .map-summary { justify-content: space-between; border-block: 1px solid var(--color-rule); padding-block: var(--space-xs); }
 .map-summary .loop-status { border: 0; padding: 0; }
+.snapshot-note {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-2xs);
+  font-size: var(--text-sm); color: var(--color-ink-2); padding-block-end: var(--space-xs);
+}
+.snapshot-note > * + *::before { content: "·"; margin-inline-end: var(--space-2xs); }
+.snapshot-note time { white-space: nowrap; }
+@media (max-width: 27rem) {
+  .snapshot-note > * + *::before { display: none; }
+  .snapshot-year { position: absolute; width: 1px; height: 1px; overflow: clip; clip-path: inset(50%); }
+  .snapshot-note time { font-family: var(--font-body); }
+}
 .map-tools, .info-title { justify-content: space-between; padding-block: var(--space-xs); }
 .map-tools, .map-breadcrumb { gap: var(--space-xs); }
 .map-tools .control, .info-title .control { padding-inline: var(--space-xs); }

@@ -369,7 +369,29 @@ function refreshBindings(previous, incoming) {
   return changed ? { ...previous, detailRevision: incoming.detailRevision, nodes } : previous;
 }
 
+const modeFields = ['version', 'task_id', 'tree_id', 'snapshot_cursor', 'trial_only', 'mode',
+  'event_at', 'confirmed_at', 'revision'];
+const instant = value => utc(value) && new Date(value).toISOString() === value;
+
+function snapshotMode(raw, taskId, tree, versions, floor) {
+  const row = Array.isArray(raw) && raw.length === 1 && obj(raw[0]);
+  if (!row || Object.keys(row).length !== modeFields.length || !modeFields.every(key => Object.hasOwn(row, key))
+      || row.version !== 'monitor-snapshot-v1' || row.task_id !== taskId || row.tree_id !== tree.id
+      || uint(row.snapshot_cursor) === null || row.snapshot_cursor !== tree.snapshot
+      || bool(row.trial_only) === null || !seq(row.revision)
+      || !['last_snapshot', 'refreshing', 'unknown'].includes(row.mode)
+      || !instant(row.event_at) || !instant(row.confirmed_at)) return null;
+
+  // The publisher's revision spans snapshots and is independent of detail bindings.
+  const prior = versions.get(tree.key);
+  if (row.revision < Math.max(floor, prior?.revision ?? 0)) return undefined;
+  if (row.revision === prior?.revision && modeFields.some(key => row[key] !== prior[key])) return null;
+  versions.set(tree.key, row);
+  return { mode: row.mode, trial: row.trial_only, eventAt: row.event_at, revision: row.revision };
+}
+
 export function createClient(transport = sameOrigin, initialKind = null) {
+  const modeVersions = new Map();
   let kind = initialKind;
   let groupedOnly = false;
   async function get(path, params, decode, target, signal) {
@@ -434,6 +456,18 @@ export function createClient(transport = sameOrigin, initialKind = null) {
         cursor = packet.next;
       }
       throw new MonitorError('旧版服务无法定位该任务，请返回列表。', { protocol: true });
+    },
+    async snapshotMode(taskId, tree, signal, floor = 0) {
+      if (kind !== 'live' || !tree) return null;
+      // This optional static file is JSON, never executable code.
+      const response = await transport('/monitor-snapshot.js', signal);
+      if (response.status === 401 || response.status === 403) {
+        throw new MonitorError(errorMessages[response.status], { status: response.status });
+      }
+      if (!response.ok || response.redirected) return null;
+      const raw = await response.json();
+      signal?.throwIfAborted();
+      return snapshotMode(raw, taskId, tree, modeVersions, floor);
     },
     tree: (taskId, signal) =>
       get(`/tasks/${segment(taskId)}/optimization-tree`, null, treeData, { taskId }, signal),

@@ -213,19 +213,69 @@ function restoreBranches(root, state) {
   }
 }
 
+function snapshotNotice(taskId, signal, denied, { modeFloor, saveMode }) {
+  const line = el('p', { class: 'snapshot-note', role: 'note', 'aria-label': '快照更新状态', hidden: true });
+  let request;
+  function clear() {
+    request?.abort();
+    line.hidden = true;
+    line.replaceChildren();
+  }
+  function show(value) {
+    // A late, lower revision cannot replace an accepted mode. Missing or
+    // invalid data must remove a previously displayed stop notice.
+    if (value === undefined || (value === null && line.hidden)) return;
+    line.hidden = false;
+    if (!value || value.mode === 'unknown') {
+      line.textContent = '刷新状态未知';
+      return;
+    }
+    const parts = value.trial ? [el('strong', {}, '试跑')] : [];
+    if (value.mode === 'last_snapshot') {
+      const local = new Date(Date.parse(value.eventAt) + 8 * 3_600_000).toISOString().slice(0, -1).replace('T', ' ');
+      const stamp = el('time', { datetime: value.eventAt, 'aria-label': local + ' 北京时间', title: local + ' 北京时间' },
+        el('span', { class: 'snapshot-year' }, local.slice(0, 5)), local.slice(5), ' 北京时间');
+      parts.push(el('span', {}, '最后快照 ', stamp), el('strong', {}, '已停止刷新'));
+    } else parts.push(el('span', {}, '快照刷新中'));
+    line.replaceChildren(...parts);
+  }
+  async function read(client, tree) {
+    request?.abort();
+    request = new AbortController();
+    const current = AbortSignal.any([signal, request.signal]);
+    try {
+      const floor = modeFloor?.key === tree.key ? modeFloor.revision : 0;
+      const value = await client.snapshotMode(taskId, tree, current, floor);
+      if (current.aborted || !line.isConnected) return;
+      if (value && value.revision > floor) {
+        modeFloor = { key: tree.key, revision: value.revision };
+        saveMode(modeFloor);
+      }
+      show(value);
+    } catch (error) {
+      if (current.aborted || !line.isConnected || denied?.(error)) return;
+      show(null);
+    }
+  }
+  return { line, read, clear };
+}
+
 // A panel lives for one expanded task. Only version numbers survive navigation
 // within a data source. An aborted or disconnected panel cannot advance them.
 const versionsByClient = new WeakMap();
-export function treePanel(taskId, signal, returning, detailHref, diagram, denied, { floor, saveVersion } = {}) {
+export function treePanel(taskId, signal, returning, detailHref, diagram, denied, historyEntry = {}) {
+  const { floor, saveVersion } = historyEntry;
   const status = el('div', { class: 'inline-status', role: 'status', hidden: true });
   const body = el('div');
-  const element = el('div', { hidden: true }, status, body);
+  const notice = diagram && snapshotNotice(taskId, signal, denied, historyEntry);
+  const element = el('div', { hidden: true }, status, notice?.line, body);
   let trusted;
   let reading = false;
   let unsupported = false;
   let generation = 0;
   let expired = false;
   function clear() {
+    notice?.clear();
     generation++;
     expired = false;
     trusted = undefined;
@@ -235,6 +285,7 @@ export function treePanel(taskId, signal, returning, detailHref, diagram, denied
   }
 
   function expire() {
+    notice?.clear();
     generation++;
     if (!trusted || expired) return;
     expired = true;
@@ -275,6 +326,7 @@ export function treePanel(taskId, signal, returning, detailHref, diagram, denied
       body.hidden = false;
       status.hidden = true;
       element.hidden = !next && !diagram;
+      if (notice && (trusted?.key !== next?.key || trusted?.snapshot !== next?.snapshot)) notice.clear();
       if (diagram && trusted !== next) {
         if (next) saveVersion(next);
         if (!body.contains(diagram.element)) body.replaceChildren(diagram.element);
@@ -285,6 +337,10 @@ export function treePanel(taskId, signal, returning, detailHref, diagram, denied
         trusted = next;
         body.replaceChildren(...(next ? [treeView(next, { detailHref })] : []));
         restoreBranches(body.firstElementChild, state);
+      }
+      if (notice && next && packet.kind === 'live' && !olderTree(packet.tree, next)) {
+        // Do not delay tree rendering or the polling cycle for the optional file.
+        notice.read(client, next);
       }
       returning = null;
     } catch (error) {
@@ -306,5 +362,5 @@ export function treePanel(taskId, signal, returning, detailHref, diagram, denied
       reading = false;
     }
   }
-  return { element, refresh, clear, expire };
+  return { element, refresh, clear, expire, clearNotice: notice?.clear };
 }

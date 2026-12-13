@@ -320,6 +320,12 @@ function openTask(session) {
   const floor = history.state?.treeFloor;
   const branches = treePanel(route.subject, signal, null, detailHref, diagram, session.denied, {
     floor: floor?.source === route.source ? floor : null,
+    // Only a live API tree can publish a mode. Keep its independent lower
+    // bound on this entry, never the marker, timestamps or display state.
+    modeFloor: history.state?.modeFloor,
+    saveMode(modeFloor) {
+      history.replaceState({ ...history.state, modeFloor }, '');
+    },
     saveVersion({ key, snapshot, detailRevision }) {
       const treeFloor = { source: route.source, key, snapshot, detailRevision };
       history.replaceState({ ...history.state, treeFloor }, '');
@@ -387,6 +393,7 @@ function openTask(session) {
       session.plan(load, 10_000);
     } catch (error) {
       if (!session.alive || session.denied(error)) return;
+      branches.clearNotice();
       if (transient(error)) branches.expire();
       if (error.mismatch || error.status === 404) {
         branches.clear();

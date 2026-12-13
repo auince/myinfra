@@ -246,6 +246,102 @@ test('tree snapshots use the complete public key, seconds and only verified pair
   await assert.rejects(client.tree(task), /来源不一致/);
 });
 
+test('snapshot mode uses the fixed read-only path without caching or following redirects', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async (path, init) => {
+    assert.equal(path, '/monitor-snapshot.js');
+    assert.equal(init.method, 'GET');
+    assert.equal(init.cache, 'no-store');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.credentials, 'same-origin');
+    return response({}, 404);
+  });
+  const client = createClient(undefined, 'live');
+  assert.equal(await client.snapshotMode('task', { id: 'branches', snapshot: 1 }), null);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('snapshot modes require a single exact record for this live task, tree and cursor', async () => {
+  const tree = { key: 'key', id: 'branches', snapshot: 0 };
+  const mode = { version: 'monitor-snapshot-v1', task_id: 'task/one', tree_id: tree.id, snapshot_cursor: 0,
+    trial_only: true, mode: 'last_snapshot', revision: 1,
+    event_at: '2025-06-30T23:00:00.000Z', confirmed_at: '2025-07-01T00:00:00.000Z' };
+  let reply;
+  const client = createClient(async path => {
+    assert.equal(path, '/monitor-snapshot.js');
+    return reply;
+  }, 'live');
+  const read = () => client.snapshotMode(mode.task_id, tree);
+  const valid = { mode: mode.mode, trial: true, eventAt: mode.event_at, revision: 1 };
+  reply = response([mode]);
+  assert.deepEqual(await read(), valid);
+  for (const change of [{ version: 'future' }, { task_id: 'one' }, { tree_id: 'other' }, { snapshot_cursor: '0' },
+    { snapshot_cursor: 1 }, { trial_only: 1 }, { revision: 0 }, { revision: 1.1 }, { revision: 2 ** 53 },
+    { mode: 'running' }, { event_at: '2025-02-29T23:00:00.000Z' }, { confirmed_at: '2025-07-01T00:00:00Z' },
+    { confirmed_at: undefined }, { extra: true }]) {
+    reply = response([{ ...mode, ...change }]);
+    assert.equal(await read(), null);
+  }
+  for (const body of [[], [mode, mode], mode, [null], 'not an array']) {
+    reply = response(body);
+    assert.equal(await read(), null);
+  }
+  reply = Object.defineProperty(response([mode]), 'redirected', { value: true });
+  assert.equal(await read(), null);
+  for (const status of [401, 403]) {
+    reply = response({}, status);
+    await assert.rejects(read, { status });
+  }
+  for (const kind of ['simulated', 'replay']) {
+    const other = createClient(() => assert.fail('unexpected mode request'), kind);
+    assert.equal(await other.snapshotMode(mode.task_id, tree), null);
+  }
+});
+
+test('snapshot mode revision advances separately from details and survives frame changes', async () => {
+  const tree = { key: 'one', id: 'tree', snapshot: 3 };
+  const value = { version: 'monitor-snapshot-v1', task_id: 'task', tree_id: tree.id, snapshot_cursor: 3,
+    mode: 'last_snapshot', trial_only: false, revision: 4,
+    event_at: '2025-02-02T01:00:00.007Z', confirmed_at: '2025-02-02T01:10:00.000Z' };
+  const client = createClient(async () => response([value]), 'live');
+  const read = () => client.snapshotMode('task', tree);
+  assert.equal((await read()).trial, false);
+  value.mode = 'refreshing';
+  assert.equal(await read(), null);
+  value.revision++;
+  assert.equal((await read()).mode, 'refreshing');
+  tree.detailRevision = 2;
+  assert.equal((await read()).mode, 'refreshing');
+  tree.snapshot++;
+  assert.equal(await read(), null);
+  value.snapshot_cursor++;
+  value.revision--;
+  assert.equal(await read(), undefined);
+  value.revision += 2;
+  value.mode = 'unknown';
+  assert.equal((await read()).mode, 'unknown');
+});
+
+test('snapshot mode rejects a stale first read and a superseded request cannot advance its floor', async () => {
+  const tree = { key: 'one', id: 'tree', snapshot: 1 };
+  const value = { version: 'monitor-snapshot-v1', task_id: 'task', tree_id: tree.id, snapshot_cursor: 1,
+    mode: 'refreshing', trial_only: true, revision: 1,
+    event_at: '2025-01-10T00:00:00.000Z', confirmed_at: '2025-01-10T00:10:00.000Z' };
+  let deliver;
+  const delayed = new Promise(resolve => { deliver = resolve; });
+  const client = createClient(async (_, signal) => signal ? delayed : response([value]), 'live');
+  const read = signal => client.snapshotMode('task', tree, signal, 2);
+  assert.equal(await read(), undefined);
+  const request = new AbortController();
+  const old = read(request.signal);
+  request.abort();
+  value.revision = 2;
+  assert.equal((await read()).mode, 'refreshing');
+  deliver(response([{ ...value, revision: 4, mode: 'last_snapshot' }]));
+  await assert.rejects(old, { name: 'AbortError' });
+  value.revision++;
+  assert.equal((await read()).revision, 3);
+});
+
 test('only the snapshot boundary advances a whole tree, independent of the event page', async () => {
   const tree = { version: 'optimization-tree-v1', tree_id: 'tree', cursor: 2, nodes: [{ node_id: 'before' }] };
   const client = createClient(async () => response({
