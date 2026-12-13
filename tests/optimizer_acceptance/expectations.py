@@ -255,6 +255,7 @@ class AcceptanceExpectations:
     forbidden_proof_payloads: Tuple[Dict[str, Any], ...]
     forbidden_cross_task_payloads: Tuple[Dict[str, Any], ...]
     exp_controls: Optional[ExpControlsFixture] = None
+    source_read_sha256: Optional[str] = None
 
 
 _DEFAULT_MODULE_PATTERN = r"^site-packages/minipkg/kernel\.py$"
@@ -1188,6 +1189,7 @@ def load_expectations(expectations_file: Optional[str] = None) -> AcceptanceExpe
     states = _default_states()
     comparisons = _default_comparisons()
     repo_id = "minipkg"
+    source_read_sha256 = None
     default_workload_id = "eval_steps_16"
     unequal_workload_id = "eval_steps_8"
     simulated_workload_id = "simulated_bench"
@@ -1213,6 +1215,10 @@ def load_expectations(expectations_file: Optional[str] = None) -> AcceptanceExpe
         else:
             source_label = f"external override ({path})"
             repo_id = str(raw.get("repo_id", repo_id))
+            if "source_read_sha256" in raw:
+                source_read_sha256 = raw["source_read_sha256"]
+                if not isinstance(source_read_sha256, str) or not re.fullmatch("[0-9a-f]{64}", source_read_sha256):
+                    raise ValueError("source_read_sha256 must be a lowercase SHA-256 digest")
             default_workload_id = str(raw.get("default_workload_id", default_workload_id))
             unequal_workload_id = str(raw.get("unequal_workload_id", unequal_workload_id))
             simulated_workload_id = str(raw.get("simulated_workload_id", simulated_workload_id))
@@ -1292,6 +1298,7 @@ def load_expectations(expectations_file: Optional[str] = None) -> AcceptanceExpe
     return AcceptanceExpectations(
         source_label=source_label,
         repo_id=repo_id,
+        source_read_sha256=source_read_sha256,
         default_workload_id=default_workload_id,
         unequal_workload_id=unequal_workload_id,
         simulated_workload_id=simulated_workload_id,

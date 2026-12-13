@@ -14,7 +14,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from tests.optimizer_acceptance.client import McpStdioClient
+from tests.optimizer_acceptance.client import CallableToolClient, McpStdioClient
 from tests.optimizer_acceptance.expectations import load_expectations
 from tests.optimizer_acceptance.stub_harness import FaultConfig, create_minipkg_origin_repo
 from tests.optimizer_acceptance.validators import (
@@ -29,7 +29,40 @@ from tests.optimizer_acceptance.validators import (
     validate_tools_list,
     validate_unavailable_error,
 )
-from tests.optimizer_acceptance.verify_optimizer import _make_stub_client, _stub_cmd
+from tests.optimizer_acceptance.verify_optimizer import _check_source_read, _make_stub_client, _stub_cmd
+
+
+class SourceReadTests(unittest.TestCase):
+    def test_matching_failures_and_missing_evidence_are_not_parity(self):
+        entries = [{"type": "directory", "path": "dir"}, {"type": "file", "path": "model.py"}]
+        denied = {"ok": False, "error": {"code": "unavailable", "message": "Denied", "retryable": False}}
+        listing = {"ok": True, "data": {"entries": entries}}
+        good = {"ok": True, "data": {"content": "VALUE = 1\n"}}
+        digest = "e13df8c44af5dea1e412403910b99cc5a48f2ccbf68a66b3374d6ab9cef9fc65"
+
+        def check(files, left, right):
+            def call(name, args, caller):
+                if name == "source_list":
+                    return files
+                self.assertEqual(name, "source_read")
+                self.assertEqual(args["path"], "model.py")
+                return left if caller == "api_agent" else right
+
+            a = CallableToolClient(list, call)
+            b = CallableToolClient(list, call, caller="codex_native")
+            return _check_source_read(a, b, "demo", "r0", digest)
+
+        self.assertEqual(check(listing, good, good), digest)
+        for files in (denied, {"ok": True, "data": {"entries": []}},
+                      {"ok": True, "data": {"entries": entries[:1]}}):
+            with self.subTest(files=files), self.assertRaises(ValueError):
+                check(files, good, good)
+        for bad in (denied, {"ok": True, "data": {}}, {"ok": True, "data": {"content": ""}},
+                    {"ok": True, "data": {"content": "wrong"}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(listing, bad, bad)
+            with self.subTest(right=bad), self.assertRaises(ValueError):
+                check(listing, good, bad)
 
 
 class DualEntryParityTests(unittest.TestCase):

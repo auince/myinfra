@@ -30,6 +30,7 @@
 - [stub_harness.py](stub_harness.py)：明确标注 `SIMULATED / SELF-TEST` 的本地 Git + 新子进程替身及故障注入开关。
 - [verify_optimizer.py](verify_optimizer.py)：独立验收命令行入口，按版本输出 `PASS / FAIL / UNTESTED` 结构化报告。
 - [test_dual_entry_parity.py](test_dual_entry_parity.py)：双入口一致、空记录 `unknown`、`unavailable` 信封与权限边界及故障证明。
+- [test_continuous_tree_contract.py](test_continuous_tree_contract.py) 用独立协议样例和负例检查同树根执行、空队列续批、逐请求预约与重放、末笔对账、领取绑定读、主体权限和停树状态。只校验公开事件及回执，不启动调度器或连接站点。
 - [test_version_rollback_and_build_guard.py](test_version_rollback_and_build_guard.py)：6 态源码/构建/新进程回退生命周期、`100->80->90` 最优保留回退与过期产物阻断。
 - [test_idempotency_and_isolation.py](test_idempotency_and_isolation.py)：`request_id` 幂等/冲突、并发安全、中断重启恢复、跨任务隔离、全部负面缺陷拦截及 `exp-controls-v1` 推理/训练夹具验证。
 
@@ -45,12 +46,16 @@ PYTHONDONTWRITEBYTECODE=1 pytest tests/optimizer_acceptance -v
 # 3. 运行本地模拟自测总报告（输出能力对照、PASS/FAIL/UNTESTED 与故障注入证明）
 PYTHONDONTWRITEBYTECODE=1 python3 tests/optimizer_acceptance/verify_optimizer.py --self-test --version-label "local-dev"
 
-# 4. 对接真实集成 MCP 服务（只读契约+双入口一致+权限边界；加 --run-lifecycle 可测全生命周期）
+# 4. 对接真实集成 MCP 服务，核对只读契约、双入口一致和权限边界
 PYTHONDONTWRITEBYTECODE=1 python3 tests/optimizer_acceptance/verify_optimizer.py \
   --mcp-cmd "<real-mcp-stdio-cmd>" \
   --expectations-file path/to/infer_controls_v1.json \
   --version-label "branch@full-sha"
 ```
+
+只读检查从 `source_list` 选首个文件，兼容字符串路径和带 `type`、`path` 的目录项。两个客户端都须成功读取相同的非空文本。可另用普通 JSON 覆盖文件指定 `repo_id` 和 `source_read_sha256`，摘要按独立预期的 UTF-8 回执正文计算，保留换行。未提供摘要时仅核对两端一致性。报告不输出正文。
+
+基础 `--config` 不能授予可信运行策略。只读尝试不加 `--run-lifecycle`，修改、回退、构建和测量需要另行授权的专用宿主。客户端名称仅用于区分两条协议连接。
 
 ## `exp-controls-v1` 对齐说明
 

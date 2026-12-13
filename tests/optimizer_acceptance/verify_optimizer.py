@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import hashlib
 import json
 import os
 import sys
@@ -202,6 +203,50 @@ def _build_verify_measure(
     return out, violations
 
 
+def _check_source_read(
+    api: OptimizerClient,
+    codex: OptimizerClient,
+    repo_id: str,
+    revision_id: str,
+    expected_sha256: Optional[str],
+) -> str:
+    """Require two successful reads of the same listed file. Never log its contents."""
+    args = {"repo_id": repo_id, "revision_id": revision_id}
+
+    def both(name: str, **extra: str) -> Dict[str, Any]:
+        results = [client.call_tool(name, {**args, **extra}) for client in (api, codex)]
+        for res in results:
+            violations = validate_mcp_call_result(res, context=f"{res.caller}.{name}")
+            if violations:
+                raise ValueError("; ".join(violations))
+            if res.envelope.get("ok") is not True:
+                raise ValueError(f"{res.caller}.{name} failed")
+        if results[0].envelope != results[1].envelope:
+            raise ValueError(f"{name} mismatch between entries")
+        return results[0].envelope["data"]
+
+    entries = both("source_list").get("entries")
+    if not isinstance(entries, list):
+        raise ValueError("source_list missing entries")
+    for entry in entries:
+        if isinstance(entry, dict):
+            if entry.get("type", entry.get("kind")) not in ("file", "blob"):
+                continue
+            entry = entry.get("path")
+        if isinstance(entry, str) and entry.strip():
+            break
+    else:
+        raise ValueError("source_list returned no readable file")
+
+    content = both("source_read", path=entry).get("content")
+    if not isinstance(content, str) or not content:
+        raise ValueError("source_read returned missing or empty text")
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError("source_read content differs from the independent digest")
+    return digest
+
+
 def run_client_acceptance_checks(
     api_client: OptimizerClient,
     codex_client: OptimizerClient,
@@ -239,6 +284,8 @@ def run_client_acceptance_checks(
     # 2. Dual-entry status/source/read parity
     parity_violations: List[str] = []
     base_rev = ""
+    read_digest = ""
+    repo_id = expectations.repo_id
     try:
         ts_a = api_client.call_tool("task_status", {})
         ts_b = codex_client.call_tool("task_status", {})
@@ -263,26 +310,13 @@ def run_client_acceptance_checks(
                 parity_violations.append("source_status differs between entries")
             base_rev = str(sa_d.get("revision_id", ""))
             repos = sa_d.get("repos", [])
-            if repos:
-                repo_id = str(repos[0].get("repo_id", expectations.repo_id))
-                ls_a = api_client.call_tool("source_list", {"repo_id": repo_id, "revision_id": base_rev})
-                ls_b = codex_client.call_tool("source_list", {"repo_id": repo_id, "revision_id": base_rev})
-                parity_violations.extend(validate_mcp_call_result(ls_a, context="source_list_a"))
-                parity_violations.extend(validate_mcp_call_result(ls_b, context="source_list_b"))
-                if ls_a.envelope != ls_b.envelope:
-                    parity_violations.append("source_list mismatch between entries")
-                entries = ls_a.envelope.get("data", {}).get("entries", [])
-                if entries:
-                    rd_a = api_client.call_tool(
-                        "source_read", {"repo_id": repo_id, "revision_id": base_rev, "path": entries[0]}
-                    )
-                    rd_b = codex_client.call_tool(
-                        "source_read", {"repo_id": repo_id, "revision_id": base_rev, "path": entries[0]}
-                    )
-                    parity_violations.extend(validate_mcp_call_result(rd_a, context="source_read_a"))
-                    parity_violations.extend(validate_mcp_call_result(rd_b, context="source_read_b"))
-                    if rd_a.envelope != rd_b.envelope:
-                        parity_violations.append("source_read mismatch between entries")
+            if not repos:
+                raise ValueError("source_status returned no repository to read")
+            repo_ids = [repo["repo_id"] for repo in repos]
+            repo_id = expectations.repo_id if expectations.repo_id in repo_ids else repo_ids[0]
+            read_digest = _check_source_read(
+                api_client, codex_client, repo_id, base_rev, expectations.source_read_sha256
+            )
         else:
             parity_violations.append("source_status failed")
     except Exception as exc:
@@ -293,7 +327,9 @@ def run_client_acceptance_checks(
             "dual_entry_read_and_schema_parity",
             STATUS_FAIL if parity_violations else STATUS_PASS,
             tier_label,
-            "; ".join(parity_violations) if parity_violations else "task_status/source_status/list/read identical",
+            "; ".join(parity_violations)
+            if parity_violations
+            else f"task_status/source_status/list/read identical, both reads ok, content SHA-256={read_digest}",
         )
     )
 
@@ -303,13 +339,13 @@ def run_client_acceptance_checks(
         negative_calls: List[Tuple[str, Dict[str, Any]]] = []
         for bad_path in expectations.forbidden_path_inputs:
             negative_calls.append(
-                ("source_read", {"repo_id": expectations.repo_id, "revision_id": base_rev, "path": bad_path})
+                ("source_read", {"repo_id": repo_id, "revision_id": base_rev, "path": bad_path})
             )
         for bad_secret in expectations.forbidden_secret_payloads[:2]:
             negative_calls.append(
                 (
                     "source_read",
-                    {"repo_id": expectations.repo_id, "revision_id": base_rev, "path": "minipkg/kernel.py", "token": bad_secret},
+                    {"repo_id": repo_id, "revision_id": base_rev, "path": "minipkg/kernel.py", "token": bad_secret},
                 )
             )
         for bad_cmd in expectations.forbidden_command_payloads[:2]:
