@@ -25,6 +25,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from tests.optimizer_acceptance.client import McpStdioClient, OptimizerClient, ToolCallResult
+from tests.optimizer_acceptance.five_state import run_five
 from tests.optimizer_acceptance.expectations import (
     AcceptanceExpectations,
     CAPABILITY_MAPPING,
@@ -1004,8 +1005,11 @@ def format_report_text(report: AcceptanceReport) -> str:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Independent optimizer cross-module acceptance runner")
-    parser.add_argument("--self-test", action="store_true", help="Run against local SIMULATED/SELF-TEST stub_harness")
-    parser.add_argument("--mcp-cmd", help="External MCP stdio server command to verify")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--self-test", action="store_true", help="Run against local SIMULATED/SELF-TEST stub_harness")
+    modes.add_argument("--mcp-cmd", help="External MCP stdio server command to verify")
+    modes.add_argument("--stdio-five-script", help="Dedicated test-only five-state CPU host script")
+    parser.add_argument("--stdio-five-python", help="Host interpreter (defaults to current interpreter)")
     parser.add_argument("--codex-mcp-cmd", help="Optional second MCP stdio command for codex_native client")
     parser.add_argument("--expectations-file", help="Path to exp-controls-v1 or override JSON file")
     parser.add_argument("--version-label", default="local-working-tree", help="Target branch/SHA label for report")
@@ -1013,8 +1017,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json-out", help="Optional path to write structured JSON report")
     args = parser.parse_args(argv)
 
-    if not args.self_test and not args.mcp_cmd:
-        parser.error("Must pass either --self-test or --mcp-cmd")
+    if args.stdio_five_script:
+        if args.codex_mcp_cmd or args.run_lifecycle or args.expectations_file:
+            parser.error("--stdio-five-script uses fixed CPU expectations and its own two sessions")
+        result = run_five(args.stdio_five_script, args.stdio_five_python or sys.executable, args.version_label)
+        payload = json.dumps(result, indent=2) + "\n"
+        print(payload, end="")
+        if args.json_out:
+            Path(args.json_out).write_text(payload, encoding="utf-8")
+        return 0 if result["passed"] else 1
+    if args.stdio_five_python:
+        parser.error("--stdio-five-python requires --stdio-five-script")
 
     report = run_acceptance_suite(
         self_test=args.self_test,

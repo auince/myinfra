@@ -74,6 +74,7 @@ class McpStdioClient(OptimizerClient):
         *,
         cwd: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
+        inherit_env: bool = True,
         caller: str = "api_agent",
         timeout_sec: float = 20.0,
         pass_caller_in_arguments: bool = False,
@@ -94,7 +95,7 @@ class McpStdioClient(OptimizerClient):
         self._stderr_lines: Deque[str] = collections.deque(maxlen=200)
         self._closed = False
 
-        merged_env = os.environ.copy()
+        merged_env = os.environ.copy() if inherit_env else {}
         if env:
             merged_env.update(env)
         merged_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
@@ -132,6 +133,11 @@ class McpStdioClient(OptimizerClient):
     def stderr_tail(self) -> List[str]:
         """Return captured stderr tail lines for diagnostics."""
         return list(self._stderr_lines)
+
+    @property
+    def returncode(self) -> Optional[int]:
+        """Exit status after closing a stdio session."""
+        return self._proc.poll()
 
     def _read_exact(self, stream: Any, nbytes: int) -> bytes:
         chunks: List[bytes] = []
@@ -256,6 +262,9 @@ class McpStdioClient(OptimizerClient):
         )
         if "error" in resp:
             raise RuntimeError(f"MCP initialize failed: {resp['error']}")
+        result = resp.get("result")
+        if not isinstance(result, dict) or not result.get("protocolVersion"):
+            raise RuntimeError("Missing MCP initialization result")
         self._notify("notifications/initialized", {})
 
     def list_tools(self) -> List[Dict[str, Any]]:

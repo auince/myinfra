@@ -57,6 +57,43 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/optimizer_acceptance/verify_optimizer.py
 
 基础 `--config` 不能授予可信运行策略。只读尝试不加 `--run-lifecycle`，修改、回退、构建和测量需要另行授权的专用宿主。客户端名称仅用于区分两条协议连接。
 
+## 双会话五态 CPU 验收
+
+`--stdio-five-script` 单独使用。仅传入已审查的测试宿主。它会在新建的临时尝试中执行两次修改、两次回退和五次构建验证。旧的 `--mcp-cmd` 和基础 `--config` 权限保持原样。
+
+```sh
+# 离线自测。进程号、模块文件、授权和输出均由 SIMULATED 夹具生成
+python3 -B tests/optimizer_acceptance/verify_optimizer.py \
+  --stdio-five-script tests/optimizer_acceptance/simulated_five.py
+
+# 固定导出准备好后，用装有 MCP 依赖的解释器启动测试宿主
+python3 -B tests/optimizer_acceptance/verify_optimizer.py \
+  --stdio-five-script "$EXPORT/tests/stdio_five.py" \
+  --stdio-five-python "$VENV/bin/python" --version-label "$HOST_SHA" \
+  --json-out "$REPORT"
+```
+
+验收器使用 Python 3.9+ 标准库。宿主解释器默认为当前解释器。启动子进程时单独设置临时 `HOME` 和 `TMPDIR`，不继承凭证。先运行 `<python> -I -B <script> init`，标准输出只含一个 JSON 对象。以下 JSON 展示字段格式，补丁需替换为宿主提供的完整统一差异文本。
+
+```json
+{"root":"<新建尝试目录的绝对路径>","patches":["<补丁一>","<补丁二>"],"workload_id":"local","simulated":true}
+```
+
+- 必需字段为 `root` 和 `patches`。也接受 `ROOT` 和单列的 `patch1`、`patch2`。同一字段出现两种写法时必须一致。目录须在指定 `TMPDIR` 内，两个补丁必须是不同的非空字符串。可选 `workload_id` 默认为 `local`。模拟器必须声明 `simulated: true`。
+- 先执行 `<python> -I -B <script> serve A <ROOT>`，完成 MCP 初始化后保留 A，再以同一目录启动 `serve B <ROOT>`。关闭时先 B 后 A，退出状态都必须为 0。两端须发现同一组 21 个工具，每次调用同时检查 JSON 文本与 `structuredContent`。两端交替修改、构建、验证，另一端用 `request_status` 取回同一验证回执。
+- `source_apply` 只发送 `request_id`、`expected_revision_id`、`repo_id="micro"`、`patch`。`source_rollback` 只发送 `request_id`、`expected_revision_id`、`target_revision_id`。两个回退目标依次为第一次修改的版本和基线版本。五个版本、提交、构建、证明和子进程 PID 各自唯一，三棵源码树按原顺序回退。
+- 在基线上发出格式合法但未批准的补丁，必须返回 `unavailable`，并保留当前版本、已验证构建和授权。另测跨尝试参数覆盖。每次源码变更后、构建前，旧版本必须返回 `stale_revision`，当前版本配旧构建必须返回 `unverified_build`。每个负例使用新的请求 ID，要求 `ok=false`。五次 `bench_run` 均须为 `unavailable`。
+
+独立读取 `ROOT/events.jsonl`，每行一个对象。事件类别取 `event`、`kind` 或 `type`。验收器使用自己的五态输出序列 `[2,3] → [5,3] → [5,7] → [5,3] → [2,3]`，忽略宿主自报期望。
+
+| 事件 | 核验内容 |
+| --- | --- |
+| `grant`、`revoke` | 用 `grant_id`、`revision_id` 绑定每次授权、运行和撤销。若含 `commit`、`tree`，须与源码回执相同 |
+| `run` | 比对 `grant_id`、`revision_id`、`build_id`、`proof_id`、`request_id`、`receipt`、`pid`、`modules`、`actual`。请求 ID 对应本次 `env_verify`，`receipt` 为 `request_status` 返回的完整回执或其键排序、紧凑 JSON 的 SHA-256 |
+| `reject` | `request_id`、`code` 对应实际拒绝。未审补丁必须留下拒绝记录且沿用原授权 |
+
+`modules` 必须含 `micro` 和 `micro._value`。各自的 `path` 为相对 `ROOT` 的文件路径，`sha256` 为文件字节摘要。验收器拒绝越界、符号链接、源码目录、混用或复用构建目录，独立重算这十个文件的摘要。输出 JSON 仅记录公开标识、摘要、PID、运行结果和拒绝码。返回码 0 表示该 CPU 契约通过，1 表示失败。`passed` 不授予终审资格，`accepted` 与 `formal_measurement` 始终为 `false`。验收结束自动清理临时目录。
+
 ## `exp-controls-v1` 对齐说明
 
 `--expectations-file` 原生支持 `schema_version == "exp-controls-v1"` 的控制夹具（`domain` 为 `"inference"` 或 `"training"`，需含完整 `source_commit`、`synthetic_control_fixture`、`not_performance_evidence` 及 `cases[]`）。验收器强制执行：
