@@ -165,7 +165,11 @@ python3.11 -B -m agent_framework.monitoring import-tree-details \
 
 受信宿主可在独立的开发适配中使用 `detail_approval.TrialScoreApproval(frame, *, source, detail_source, read_registration)`。独立验收或发布方提供只读 `read_registration(binding_sha256)`。宿主分别调用 `read_approval(binding)`、`verify_approval(binding, record, approval)`。首版核对十键身份、整树当次成功、同轮完整 `site-verified-v1` 事实摘要、试跑标志和源分值。仅严格通过后，宿主可提取 `approval["detail"]` 的 `score`（`token/s`）。该分值只代表固定试跑的整组有效训练吞吐。没有独立登记时留空。监控服务不调用此适配，不连接站点或读取事实登记。
 
-同一游标的计划与试跑分值可分别抵达。计划文件每个节点只带 `detail.plan`，且来源须与树和原明细来源各异。当前公开计划结构是 `{phase:"planned",stage,change,purpose}`，三项分别校验 #31 固定词表（环节 13、拟改动 11、目的 7，机读 SHA-256 为 `af554f8750619544d6c54184bd42e8f65daa08b539a8a2de594147d5ab332b2d`）。只有同一已入队提案明确给出的完整组合才可登记；宿主核对完整的原提案事实和独立批准，不拼接词值。根无计划，其他节点的计划不代表执行或实装。受信宿主可用 `detail_approval.ProposalPlanApproval` 的 `read_plan_approval(binding, plan_binding)` 和 `verify_plan_approval(binding, plan_binding, record, approval)`，配合由独立发布方按两个绑定摘要读取的登记核对原提案事实。独立验证后仅导出 `approval["detail"]`。旧版、未登记或无词表时不发布计划。两种文件分别检查同游标签名。新整树游标同时淘汰旧计划与旧分值。目前没有同游标撤回协议。
+同一游标的计划与试跑分值可分别抵达。计划文件每个节点只带 `detail.plan`，且来源须与树和原明细来源各异。当前公开计划结构是 `{phase:"planned",stage,change,purpose}`，三项分别校验 #31 固定词表（环节 13、拟改动 11、目的 7，机读 SHA-256 为 `af554f8750619544d6c54184bd42e8f65daa08b539a8a2de594147d5ab332b2d`）。只有同一已入队提案明确给出的完整组合才可登记；宿主核对完整的原提案事实和独立批准，不拼接词值。根无计划，其他节点的计划不代表执行或实装。受信宿主可用 `detail_approval.ProposalPlanApproval` 的 `read_plan_approval(binding, plan_binding)` 和 `verify_plan_approval(binding, plan_binding, record, approval)`，配合由独立发布方按两个绑定摘要读取的登记核对原提案事实。独立验证后仅导出 `approval["detail"]`。旧版、未登记或无词表时不发布计划。两种文件分别检查同游标签名。新整树游标同时淘汰旧计划与旧分值。支持下述本地同游标撤回。
+
+已发布内容可由同一本地受信权限执行 `withdraw-tree-details`，使用与导入相同的命令参数。输入版本为 `monitor-tree-detail-withdrawal-v1`，其余顶层与原导入相同，另加 `channel=plan|score`。每个节点只带原 `node_id`、`revision_id`、`parent_revision_id`、`run_id`、`attempt_id`，值为 null 也须精确匹配。该命令只撤已发布项，首次未到或重复撤回是无操作。命令原子保留同版重放拒绝记录，另一来源、同路兄弟及已经核实的跳转保持原值。停供与撤回是两件事，宿主在明确失权后需可靠交付本地命令。
+
+整树 GET 在首次公开明细变化后提供可选单调 `tree.detail_revision`，缺失按 0 处理。前端按 `(snapshot_cursor,detail_revision)` 丢弃迟到响应，用最新完整回包替换显示。撤回提交后的下一次 GET 即可生效，客户端感知需等下一次成功刷新。发布端断联期间监控无法从旧公开数据知道撤权；生产若需自动失效，需另定授权租约或可信心跳，不应把无新回包当作仍获准。现有 HTTP 路由只读。
 
 ## 验证
 

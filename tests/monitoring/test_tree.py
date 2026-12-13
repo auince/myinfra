@@ -524,6 +524,118 @@ class TreeTests(unittest.TestCase):
             self.import_details(conflict)
         self.assertIsNone(self.current()["tree"]["nodes"][2]["detail"])
 
+
+    def detail_withdrawal(self, packet, channel, indexes=(0,)):
+        return dict(packet, version=details.WITHDRAWAL_VERSION, channel=channel, nodes=[
+            {key: value for key, value in packet["nodes"][index].items() if key != "detail"}
+            for index in indexes
+        ])
+
+    def withdraw(self, packet, source):
+        path = self.folder / "withdrawal.json"
+        path.write_text(json.dumps(packet), encoding="utf-8")
+        return details.withdraw_details(self.db, path, "simulated", "task-demo", "main-source", "tree-demo", source)
+
+    def test_same_cursor_withdrawal_survives_reopen_and_keeps_other_source_sibling_and_exact_link(self):
+        self.seed("late-run", "main-source", "task-demo")
+        self.ingest(self.detail_status())
+        plan = self.plan_documents()[-1]["detail"]["plan"]
+        plans = self.detail_packet(plan=plan)
+        plans["detail_source"] = "plan-review"
+        plans["nodes"].append({"node_id": "node-b", "revision_id": None, "parent_revision_id": "r0",
+                               "run_id": None, "attempt_id": None, "detail": {"plan": plan}})
+        score = self.detail_packet(score={"value": 110, "unit": "token/s"})
+        remove_plan = self.detail_withdrawal(plans, "plan")
+        remove_score = self.detail_withdrawal(score, "score")
+        path = "/api/v1/tasks/task-demo/optimization-tree"
+        first_port = self.start()
+        initial = self.http(first_port, path)[1]["tree"]
+        self.assertNotIn("detail_revision", initial)
+        not_yet = self.withdraw(remove_plan, "plan-review")
+        self.assertEqual((not_yet["accepted"], not_yet["withdrawn_count"], not_yet["detail_revision"]), (False, 0, 0))
+        self.assertTrue(self.import_details(plans, detail_source="plan-review")["accepted"])
+        self.assertTrue(self.import_details(score)["accepted"])
+        self.assertFalse(self.import_details(score)["accepted"])
+        before = self.http(first_port, path)[1]["tree"]
+        self.assertEqual(before["detail_revision"], 2)
+        self.assertEqual(before["nodes"][1]["detail"]["plan"], plan)
+        self.assertEqual(before["nodes"][1]["detail"]["score"]["value"], 110)
+
+        bad_source = dict(remove_plan, detail_source="wrong-review")
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_source_mismatch"):
+            self.withdraw(bad_source, "wrong-review")
+        crossed = dict(remove_plan, channel="score")
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_source_mismatch"):
+            self.withdraw(crossed, "plan-review")
+        for field, incorrect in (("attempt_id", "wrong-a"), ("run_id", "wrong"), ("parent_revision_id", "rX")):
+            packet = copy.deepcopy(remove_plan)
+            packet["nodes"][0][field] = incorrect
+            with self.assertRaisesRegex(schema.MonitorError, "tree_detail_binding_mismatch"):
+                self.withdraw(packet, "plan-review")
+        self.assertEqual(self.http(first_port, path)[1]["tree"], before)
+        receipt = self.withdraw(remove_plan, "plan-review")
+        self.assertEqual((receipt["accepted"], receipt["withdrawn_count"], receipt["detail_revision"]), (True, 1, 3))
+        self.assertFalse(self.withdraw(remove_plan, "plan-review")["accepted"])
+
+        second_port = self.start()
+        after = self.http(second_port, path)[1]["tree"]
+        self.assertEqual(after["detail_revision"], 3)
+        self.assertEqual(after["snapshot_cursor"], before["snapshot_cursor"])
+        self.assertEqual(after["state"], before["state"])
+        self.assertEqual(after["nodes"][1]["run_id"], "late-run")
+        self.assertEqual(after["nodes"][1]["attempt_id"], "A1")
+        self.assertNotIn("plan", after["nodes"][1]["detail"])
+        self.assertEqual(after["nodes"][1]["detail"]["score"]["value"], 110)
+        self.assertEqual(after["nodes"][2], before["nodes"][2])
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_withdrawn"):
+            self.import_details(plans, detail_source="plan-review")
+        self.assertEqual(self.http(first_port, path)[1]["tree"], after)
+        self.assertEqual(self.http(first_port, path, method="POST")[0], 405)
+
+        self.assertEqual(self.withdraw(remove_score, "public-review")["detail_revision"], 4)
+        closed = self.http(second_port, path)[1]["tree"]
+        self.assertIsNone(closed["nodes"][1]["detail"])
+        self.assertEqual(closed["nodes"][2]["detail"]["plan"], plan)
+        self.assertEqual(closed["nodes"][1]["attempt_id"], "A1")
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_withdrawn"):
+            self.import_details(score)
+        self.ingest(self.detail_status(snapshot_cursor=4))
+        advanced = self.http(first_port, path)[1]["tree"]
+        self.assertEqual((advanced["snapshot_cursor"], advanced["detail_revision"]), (4, 4))
+        self.assertTrue(all(node["detail"] is None for node in advanced["nodes"]))
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_snapshot_mismatch"):
+            self.withdraw(remove_plan, "plan-review")
+        self.assertTrue(self.import_details(dict(plans, snapshot_cursor=4), detail_source="plan-review")["accepted"])
+        recovered = self.http(first_port, path)[1]["tree"]
+        self.assertEqual(recovered["detail_revision"], 5)
+        self.assertEqual(recovered["nodes"][1]["detail"]["plan"], plan)
+
+    def test_origin_shape_matches_core_before_independent_lookup(self):
+        frame = self.detail_status()
+        frame["nodes"][1]["proposal_id"] = "private-proposal"
+        binding, original, _, approved = self.plan_documents()
+        lookups = []
+        policy = approval.ProposalPlanApproval(
+            frame, source="main-source", detail_source="plan-review",
+            read_registration=lambda *keys: lookups.append(keys) or approved,
+        )
+        for invalid in (
+            {"kind": "run"}, {"call_index": 0}, {"call_index": 2**53}, {"call_index": True},
+            {"call_index": 1, "continuation_request_ids": ["unexpected"]},
+            {"call_index": 2}, {"call_index": 2, "continuation_request_ids": ["extra", "also-extra"]},
+            {"call_index": 3, "continuation_request_ids": ["only-one"]},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(policy.read_plan_approval(binding, dict(original, **invalid)))
+        self.assertEqual(lookups, [])
+        # Valid analysis uses the last granted index and the exact order, checked again by digest.
+        exact = dict(original, kind="analysis", call_index=3, continuation_request_ids=["second", "third"])
+        exact_key = approval.canonical_sha256(exact)
+        approved["plan_binding_sha256"] = exact_key
+        self.assertIsNotNone(policy.read_plan_approval(binding, exact))
+        reverse = dict(exact, continuation_request_ids=["third", "second"])
+        self.assertIsNone(policy.read_plan_approval(binding, reverse))
+
     def test_version_uses_whole_tree_not_event_page_or_budget(self):
         first = status()
         self.assertTrue(self.ingest(first)["accepted"])

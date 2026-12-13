@@ -1,11 +1,13 @@
 """Offline import of independently approved, revision-bound public tree details."""
 
 import re
+from contextlib import contextmanager
 
 from . import schema, store, tree
 
 
 VERSION = "monitor-tree-detail-v1"
+WITHDRAWAL_VERSION = "monitor-tree-detail-withdrawal-v1"
 PACKET_KEYS = {"version", "tree_version", "task_id", "tree_id", "snapshot_cursor", "detail_source", "nodes"}
 NODE_BINDING = ("revision_id", "parent_revision_id", "run_id", "attempt_id")
 NODE_KEYS = {"node_id", "detail", *NODE_BINDING}
@@ -97,8 +99,8 @@ def public_detail(value, node):
     return result if any(item is not None for item in result.values()) else None
 
 
-def import_details(db_path, path, data_kind, task_id, task_source, tree_id, detail_source):
-    """Import an approved file for a single stored snapshot; never accept it over HTTP."""
+@contextmanager
+def bound_packet(db_path, path, data_kind, task_id, task_source, tree_id, detail_source, *, withdrawal=False):
     task_id = schema.task_handle(task_id)
     task_source = schema.identifier(task_source)
     detail_source = schema.identifier(detail_source)
@@ -107,13 +109,14 @@ def import_details(db_path, path, data_kind, task_id, task_source, tree_id, deta
     with open(path, "rb") as handle:
         raw = handle.read(tree.MAX_SNAPSHOT_BYTES + 1)
     schema.require(len(raw) <= tree.MAX_SNAPSHOT_BYTES, "tree_detail_too_large")
-    packet = fields(schema.loads(raw), PACKET_KEYS, exact=True)
-    schema.require(packet["version"] == VERSION and packet["tree_version"] == tree.VERSION,
+    expected_fields = PACKET_KEYS | {"channel"} if withdrawal else PACKET_KEYS
+    packet = fields(schema.loads(raw), expected_fields, exact=True)
+    expected_version = WITHDRAWAL_VERSION if withdrawal else VERSION
+    schema.require(packet["version"] == expected_version and packet["tree_version"] == tree.VERSION,
                    "unsupported_tree_detail_version")
     schema.require(packet["detail_source"] == detail_source, "tree_detail_source_mismatch")
     schema.require(packet["tree_id"] == tree_id, "tree_detail_identity_mismatch")
     cursor = schema.integer(packet["snapshot_cursor"])
-    raw_nodes = schema.array(packet["nodes"])
     with store.database(db_path, data_kind) as (db, _):
         row = store.tree_row(db, task_id)
         schema.require(row is not None, "tree_detail_tree_missing")
@@ -123,17 +126,30 @@ def import_details(db_path, path, data_kind, task_id, task_source, tree_id, deta
         schema.require(row["snapshot_cursor"] == cursor, "tree_detail_snapshot_mismatch")
         body = schema.loads(row["payload"])
         schema.require(body["version"] == packet["tree_version"], "unsupported_tree_detail_version")
-        nodes = {node["node_id"]: node for node in body["nodes"]}
+        yield db, packet, cursor, {node["node_id"]: node for node in body["nodes"]}
+
+
+def bound_nodes(packet, nodes, node_keys):
+    seen = set()
+    for value in schema.array(packet["nodes"]):
+        value = fields(value, node_keys, exact=True)
+        node_id = tree.tree_id(value["node_id"])
+        node = nodes.get(node_id)
+        schema.require(node is not None and node_id not in seen, "tree_detail_node_mismatch")
+        seen.add(node_id)
+        binding = tuple(schema.optional(value[key], tree.tree_id) for key in NODE_BINDING)
+        schema.require(any(item is not None for item in binding[:2]) and
+                       binding == tuple(node.get(key) for key in NODE_BINDING), "tree_detail_binding_mismatch")
+        yield node_id, value, node
+
+
+def import_details(db_path, path, data_kind, task_id, task_source, tree_id, detail_source):
+    """Import an approved file for a single stored snapshot; never accept it over HTTP."""
+    with bound_packet(db_path, path, data_kind, task_id, task_source, tree_id, detail_source) as bound:
+        db, packet, cursor, nodes = bound
         reviewed = {}
         plan_packet = None
-        for value in raw_nodes:
-            value = fields(value, NODE_KEYS, exact=True)
-            node_id = tree.tree_id(value["node_id"])
-            node = nodes.get(node_id)
-            schema.require(node is not None and node_id not in reviewed, "tree_detail_node_mismatch")
-            binding = tuple(schema.optional(value[key], tree.tree_id) for key in NODE_BINDING)
-            schema.require(any(item is not None for item in binding[:2]) and
-                           binding == tuple(node.get(key) for key in NODE_BINDING), "tree_detail_binding_mismatch")
+        for node_id, value, node in bound_nodes(packet, nodes, NODE_KEYS):
             detail = schema.object_value(value["detail"])
             includes_plan = "plan" in detail
             schema.require(plan_packet is None or plan_packet == includes_plan, "mixed_tree_detail_packet")
@@ -148,3 +164,17 @@ def import_details(db_path, path, data_kind, task_id, task_source, tree_id, deta
             db, task_id, tree_id, cursor, detail_source, reviewed, plans=bool(plan_packet)
         )
     return {"accepted": accepted, "task_id": task_id, "tree_id": tree_id, "snapshot_cursor": cursor}
+
+
+def withdraw_details(db_path, path, data_kind, task_id, task_source, tree_id, detail_source):
+    """Remove published values and deny reimport of those nodes for this channel and cursor."""
+    with bound_packet(db_path, path, data_kind, task_id, task_source, tree_id, detail_source,
+                      withdrawal=True) as bound:
+        db, packet, cursor, nodes = bound
+        channel = schema.choice(packet["channel"], {"plan", "score"})
+        node_ids = [node_id for node_id, _, _ in bound_nodes(packet, nodes, NODE_KEYS - {"detail"})]
+        count = store.withdraw_tree_details(db, task_id, tree_id, cursor, detail_source, node_ids,
+                                            plans=channel == "plan")
+        revision = store.tree_detail_revision(db, task_id)
+    return {"accepted": count > 0, "withdrawn_count": count, "detail_revision": revision,
+            "task_id": task_id, "tree_id": tree_id, "snapshot_cursor": cursor}

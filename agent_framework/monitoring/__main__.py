@@ -30,14 +30,18 @@ def main(argv=None):
     tree_import.add_argument("--tree-id", required=True, help="tree ID explicitly bound by the trusted exporter")
     tree_import.add_argument("--reviewed-text", action="store_true", help="legacy compatibility flag; advice is no longer published")
     tree_import.add_argument("--register-task", action="store_true", help="explicitly bind a task before its runs exist")
-    detail_import = subcommands.add_parser("import-tree-details", help="import independently approved tree node details")
-    detail_import.add_argument("--db", required=True)
-    detail_import.add_argument("--input", required=True)
-    detail_import.add_argument("--data-kind", choices=sorted(schema.DATA_KINDS), required=True)
-    detail_import.add_argument("--task-id", required=True)
-    detail_import.add_argument("--task-source", required=True)
-    detail_import.add_argument("--tree-id", required=True)
-    detail_import.add_argument("--detail-source", required=True)
+    for command, help_text in (
+        ("import-tree-details", "import independently approved tree node details"),
+        ("withdraw-tree-details", "withdraw published details for an exact stored snapshot"),
+    ):
+        operation = subcommands.add_parser(command, help=help_text)
+        operation.add_argument("--db", required=True)
+        operation.add_argument("--input", required=True)
+        operation.add_argument("--data-kind", choices=sorted(schema.DATA_KINDS), required=True)
+        operation.add_argument("--task-id", required=True)
+        operation.add_argument("--task-source", required=True)
+        operation.add_argument("--tree-id", required=True)
+        operation.add_argument("--detail-source", required=True)
     serve = subcommands.add_parser("serve", help="start the read-only server at 127.0.0.1")
     serve.add_argument("--db", required=True)
     serve.add_argument("--port", type=int, default=8765)
@@ -61,9 +65,10 @@ def main(argv=None):
                                           args.task_source, args.tree_id, reviewed_text=args.reviewed_text,
                                           register_task=args.register_task)
             print(schema.dumps(dict(result, data_kind=args.data_kind, acceptance_eligible=False)))
-        elif args.command == "import-tree-details":
-            result = details.import_details(args.db, args.input, args.data_kind, args.task_id,
-                                            args.task_source, args.tree_id, args.detail_source)
+        elif args.command in {"import-tree-details", "withdraw-tree-details"}:
+            operation = details.import_details if args.command == "import-tree-details" else details.withdraw_details
+            result = operation(args.db, args.input, args.data_kind, args.task_id,
+                               args.task_source, args.tree_id, args.detail_source)
             print(schema.dumps(dict(result, data_kind=args.data_kind, acceptance_eligible=False)))
         elif args.command == "import-replay":
             result = importer.import_bundle(args.db, args.input, args.task_source)

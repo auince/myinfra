@@ -180,7 +180,9 @@ def status_only(body):
                     change_summary=None, failure_reason=None)
         node.pop("detail", None)
         nodes.append(node)
-    return dict(body, nodes=nodes)
+    clean = dict(body, nodes=nodes)
+    clean.pop("detail_revision", None)
+    return clean
 
 
 def snapshot_signature(body):
@@ -221,6 +223,9 @@ def public_tree(db, task_id):
     saved = store.tree_snapshot(db, task_id)
     if saved is not None:
         saved = status_only(saved)
+        revision = store.tree_detail_revision(db, task_id)
+        if revision:
+            saved["detail_revision"] = revision
         links = store.task_attempt_links(db, task_id)
         details = store.tree_details(db, task_id, saved["tree_id"], saved["snapshot_cursor"])
         plans = store.tree_details(db, task_id, saved["tree_id"], saved["snapshot_cursor"], plans=True)

@@ -80,6 +80,19 @@ CREATE TABLE IF NOT EXISTS monitor_tree_plans (
     detail_source TEXT NOT NULL,
     payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS monitor_tree_withdrawals (
+    task_id TEXT NOT NULL REFERENCES monitor_trees(task_id),
+    tree_id TEXT NOT NULL,
+    snapshot_cursor INTEGER NOT NULL,
+    channel TEXT NOT NULL CHECK(channel IN ('plan', 'score')),
+    detail_source TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, tree_id, snapshot_cursor, channel, detail_source, node_id)
+);
+CREATE TABLE IF NOT EXISTS monitor_tree_detail_revisions (
+    task_id TEXT PRIMARY KEY REFERENCES monitor_trees(task_id),
+    revision INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS task_tree_versions (
     revision INTEGER NOT NULL,
     task_id TEXT NOT NULL,
@@ -228,24 +241,77 @@ def save_tree_snapshot(db, task_id, origin, source_task_id, body, *, signature):
     return True
 
 
-def save_tree_details(db, task_id, tree_id, cursor, detail_source, details, *, plans=False):
+def detail_tables(plans):
     tables = ("monitor_tree_details", "monitor_tree_plans")
-    table, other_table = tables[::-1] if plans else tables
+    return tables[::-1] if plans else tables
+
+
+def tree_detail_row(db, task_id, tree_id, detail_source, table, other_table):
     other = db.execute(f"SELECT detail_source FROM {other_table} WHERE task_id=?", (task_id,)).fetchone()
     schema.require(other is None or other["detail_source"] != detail_source, "tree_detail_source_mismatch")
     prior = db.execute(f"SELECT * FROM {table} WHERE task_id=?", (task_id,)).fetchone()
     if prior is not None:
         schema.require(prior["tree_id"] == tree_id, "tree_detail_identity_mismatch")
         schema.require(prior["detail_source"] == detail_source, "tree_detail_source_mismatch")
-        if prior["snapshot_cursor"] == cursor:
-            schema.require(schema.loads(prior["payload"]) == details, "tree_detail_conflict")
-            return False
+    return prior
+
+
+def save_tree_details(db, task_id, tree_id, cursor, detail_source, details, *, plans=False):
+    table, other_table = detail_tables(plans)
+    prior = tree_detail_row(db, task_id, tree_id, detail_source, table, other_table)
+    channel = "plan" if plans else "score"
+    withdrawn = db.execute(
+        """SELECT node_id FROM monitor_tree_withdrawals
+           WHERE task_id=? AND tree_id=? AND snapshot_cursor=? AND channel=? AND detail_source=?""",
+        (task_id, tree_id, cursor, channel, detail_source),
+    )
+    schema.require(not any(row["node_id"] in details for row in withdrawn), "tree_detail_withdrawn")
+    if prior is not None and prior["snapshot_cursor"] == cursor:
+        schema.require(schema.loads(prior["payload"]) == details, "tree_detail_conflict")
+        return False
     db.execute(
         f"""INSERT INTO {table} VALUES (?,?,?,?,?)
             ON CONFLICT(task_id) DO UPDATE SET snapshot_cursor=excluded.snapshot_cursor,payload=excluded.payload""",
         (task_id, tree_id, cursor, detail_source, schema.dumps(details)),
     )
+    bump_tree_detail_revision(db, task_id)
     return True
+
+
+def tree_detail_revision(db, task_id):
+    if not has_table(db, "monitor_tree_detail_revisions"):
+        return 0
+    row = db.execute("SELECT revision FROM monitor_tree_detail_revisions WHERE task_id=?", (task_id,)).fetchone()
+    return row[0] if row is not None else 0
+
+
+def bump_tree_detail_revision(db, task_id):
+    db.execute(
+        """INSERT INTO monitor_tree_detail_revisions VALUES (?,1)
+           ON CONFLICT(task_id) DO UPDATE SET revision=revision+1""",
+        (task_id,),
+    )
+
+
+def withdraw_tree_details(db, task_id, tree_id, cursor, detail_source, node_ids, *, plans=False):
+    table, other_table = detail_tables(plans)
+    prior = tree_detail_row(db, task_id, tree_id, detail_source, table, other_table)
+    if prior is None or prior["snapshot_cursor"] != cursor:
+        return 0
+    current = schema.loads(prior["payload"])
+    withdrawn = [node_id for node_id in node_ids if current.get(node_id) is not None]
+    if not withdrawn:
+        return 0
+    channel = "plan" if plans else "score"
+    db.executemany(
+        "INSERT INTO monitor_tree_withdrawals VALUES (?,?,?,?,?,?)",
+        ((task_id, tree_id, cursor, channel, detail_source, node_id) for node_id in withdrawn),
+    )
+    for node_id in withdrawn:
+        del current[node_id]
+    db.execute(f"UPDATE {table} SET payload=? WHERE task_id=?", (schema.dumps(current), task_id))
+    bump_tree_detail_revision(db, task_id)
+    return len(withdrawn)
 
 
 def tree_details(db, task_id, tree_id, cursor, *, plans=False):

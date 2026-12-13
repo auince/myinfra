@@ -124,9 +124,12 @@ class ProposalPlanApproval(_BoundFrame):
         plan_binding = details.fields(plan_binding, PLAN_BINDING_KEYS, exact=True)
         for key in PLAN_BINDING_IDS:
             tree.tree_id(plan_binding[key])
-        call_index = schema.integer(plan_binding["call_index"], minimum=1)
-        renewals = [tree.tree_id(item) for item in schema.array(plan_binding["continuation_request_ids"])]
-        schema.require(call_index > 1 or not renewals, "invalid_trial_plan_binding")
+        schema.choice(plan_binding["kind"], {"planning", "analysis"})
+        call_index = schema.integer(plan_binding["call_index"], minimum=1, maximum=2**53 - 1)
+        renewals = schema.array(plan_binding["continuation_request_ids"])
+        schema.require(len(renewals) == call_index - 1, "invalid_trial_plan_binding")
+        for request_id in renewals:
+            tree.tree_id(request_id)
         expected = {
             "task_id": binding["task_id"], "tree_id": binding["tree_id"], "node_id": node["node_id"],
             "parent_node_id": node["parent_node_id"], "parent_revision_id": node["parent_revision_id"],
