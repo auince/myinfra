@@ -12,7 +12,22 @@ NODE_KEYS = {"node_id", "detail", *NODE_BINDING}
 QUANTITIES = ("score", "measurement", "change_vs_parent", "change_vs_root")
 DETAIL_KEYS = {"optimization_point", "change_summary", "conclusion", "failure_reason", "rollback", *QUANTITIES}
 PLAN_KEYS = {"phase", "stage", "change", "purpose"}
-PLAN_TERMS = {("输入整理", "调整顺序", "减少等待")}
+PLAN_TERMS = {
+    "stage": {
+        "输入整理", "输出整理", "数据加载", "批次构建", "任务调度",
+        "内存管理", "设备传输", "采样", "前向计算", "反向计算",
+        "梯度同步", "参数更新", "结果汇总",
+    },
+    "change": {
+        "调整顺序", "调整粒度", "调整布局", "调整批次", "合并操作",
+        "拆分操作", "复用缓冲区", "减少复制", "调整并发", "调整同步",
+        "调整计算方式",
+    },
+    "purpose": {
+        "减少等待", "减少重复工作", "降低内存占用", "减少数据传输", "降低调度开销",
+        "降低延迟", "提高吞吐",
+    },
+}
 UNITS = {"ratio", "s"}.union(*schema.METRIC_UNITS.values())
 FAILURE_REASONS = {"进程退出", "process_exit", "timeout", "out_of_memory", "preempted", "node_failure", "invalid_input"}
 PUBLIC_LABEL = re.compile(r"[\w][\w .,%+()\-，。；、！（）]{0,159}")
@@ -42,9 +57,9 @@ def public_label(value):
 
 def public_plan(value):
     value = fields(value, PLAN_KEYS, exact=True)
-    terms = tuple(value[key] for key in ("stage", "change", "purpose"))
-    schema.require(value["phase"] == "planned" and all(isinstance(term, str) for term in terms) and
-                   terms in PLAN_TERMS, "invalid_public_plan")
+    schema.require(value["phase"] == "planned" and all(
+        isinstance(value[key], str) and value[key] in allowed for key, allowed in PLAN_TERMS.items()
+    ), "invalid_public_plan")
     return value
 
 

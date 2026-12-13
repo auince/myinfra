@@ -395,6 +395,15 @@ class TreeTests(unittest.TestCase):
         self.assertIsNone(policy.read_plan_approval(dict(binding, snapshot_cursor=4), private))
         self.assertFalse(policy.verify_plan_approval(binding, private, dict(record, phase="applied"), allowed))
         self.assertFalse(policy.verify_plan_approval(binding, private, record, dict(allowed, detail={"score": 110})))
+        # A permitted word from another proposal cannot replace the original approved combination.
+        private_record = copy.deepcopy(record)
+        private_record["plan"]["stage"] = "输出整理"
+        registry[(registered["binding_sha256"], registered["plan_binding_sha256"])] = dict(
+            registered, api_record_sha256=approval.canonical_sha256(private_record)
+        )
+        self.assertIsNotNone(policy.read_plan_approval(binding, private))
+        self.assertFalse(policy.verify_plan_approval(binding, private, private_record,
+                                                     policy.read_plan_approval(binding, private)))
         registry.clear()
         self.assertFalse(policy.verify_plan_approval(binding, private, record, allowed))
 
@@ -440,6 +449,10 @@ class TreeTests(unittest.TestCase):
     def test_plan_import_rejects_root_arbitrary_terms_and_combining_approval_sources(self):
         self.ingest(self.detail_status())
         plan = self.plan_documents()[-1]["detail"]["plan"]
+        self.assertEqual({key: len(values) for key, values in details.PLAN_TERMS.items()},
+                         {"stage": 13, "change": 11, "purpose": 7})
+        alternate = dict(plan, stage="结果汇总", change="拆分操作", purpose="降低调度开销")
+        self.assertEqual(details.public_plan(alternate), alternate)
         for plan_change, code in (({"stage": "Withheld"}, "invalid_public_plan"),
                                   ({"phase": "applied"}, "invalid_public_plan"),
                                   ({"text": "Unapproved prose"}, "invalid_tree_detail_fields")):
