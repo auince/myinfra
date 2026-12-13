@@ -476,3 +476,145 @@ class ContinuousTest(unittest.TestCase):
         self.assertEqual(self.status()["loop"]["reason"], "model_limit")
         self.assertIsNone(self.claim())
         self.assertIsNone(self.take())
+
+    def test_single_runtime_crosses_two_drains_while_analysis_overlaps_autonomous_child(self):
+        self.open()
+        lock = Lock()
+        timeline, processes, calls, windows = [], [], [], []
+        started = Event()
+        acquire = site_lease(self.path.parent, ["x", "y"])
+        marker = self.path.parent / "fixture.txt"
+        marker.write_text("fixture")
+        cpu = """
+import time
+print("started", flush=True)
+deadline = time.monotonic() + 0.6
+count = 0
+while time.monotonic() < deadline:
+    count += 1
+print(count, flush=True)
+"""
+
+        def mark(event, label, **details):
+            with lock:
+                timeline.append(dict(event=event, label=label, monotonic_ns=time.monotonic_ns(),
+                                     at=time.time(), **details))
+
+        def label(job):
+            return job["proposal"]["proposal_id"] if job["proposal"] else "root"
+
+        @contextmanager
+        def lease(job):
+            with acquire(job) as held:
+                if held:
+                    mark("acquire", label(job), slots=job["resources"])
+                yield held
+            if held:
+                mark("release", label(job))
+
+        def execute(job, cancelled):
+            name = label(job)
+            mark("execute", name, run_id=job["run_id"], attempt_id=job["attempt_id"],
+                 node_id=job["node_id"], parent_revision_id=job["parent_revision_id"])
+            if name == "B":
+                # B ends by itself. No message from A or the consumer can release this process.
+                with subprocess.Popen([sys.executable, "-I", "-c", cpu], stdout=subprocess.PIPE,
+                                      text=True, stdin=subprocess.DEVNULL) as child:
+                    processes.append(child)
+                    self.assertEqual(child.stdout.readline().strip(), "started")
+                    mark("live", name)
+                    started.set()
+                    output, _ = child.communicate(timeout=4)
+                    self.assertEqual(child.returncode, 0)
+                    mark("exit", name, iterations=int(output))
+            elif name == "A":
+                self.assertTrue(started.wait(3))
+                self.assertIsNone(processes[0].poll())
+            self.assertFalse(cancelled())
+            return receipt(job, failed=name == "A")
+
+        def offline_call(claim, index, label):
+            status = self.status()
+            self.assertEqual(status["state"], "running")
+            self.assertEqual(status["budget"]["model_calls"], 16 - len(calls) - 1)
+            calls.append(dict(kind=claim["kind"], index=index, round=status["loop"]["round"],
+                              balance=status["budget"]["model_calls"], at=time.time()))
+            mark("offline_call", label, index=index)
+
+        runtime = Runtime(self.tree, execute=execute, lease=lease).start()
+        try:
+            end = time.monotonic() + 8
+            while time.monotonic() < end:
+                status = self.status()
+                if status["state"] != "running" or runtime.errors:
+                    break
+                c = self.claim()
+                if not c:
+                    self.status(cursor=status["snapshot_cursor"], wait_ms=250)
+                    continue
+                if c["kind"] == "planning":
+                    request_label = f"plan{c['round']}"
+                    offline_call(c, 1, request_label)
+                    # Simulate a read tool round-trip. Only this test consumer supplies symbols.
+                    binding = self.authorize(c)
+                    self.assertEqual(marker.read_text(), "fixture")
+                    self.assertEqual(self.authorize(c), binding)
+                    continuation = self.extend(c)
+                    self.assertTrue(continuation["granted"])
+                    self.assertEqual(continuation["expires_at"], c["expires_at"])
+                    offline_call(c, 2, request_label)
+                    labels = ("AB", "C", "D")[c["round"] - 1]
+                    args = batch(c, labels, call_index=2)
+                    self.assertEqual(args["parent_revision_id"], binding["parent_revision_id"])
+                    submitted = self.call("tree_propose", args)
+                    self.assertTrue(all(x["status"] == "queued" for x in submitted["items"]))
+                else:
+                    name = c["context"]["proposal"]["proposal_id"]
+                    if name == "A":
+                        self.assertEqual(c["context"]["result"]["status"], "failed")
+                        self.assertIsNone(processes[0].poll())
+                        mark("child_alive", name)
+                    offline_call(c, 1, name)
+                    self.call("tree_submit_analysis", review(c))
+                    if name == "A":
+                        self.assertIsNone(processes[0].poll())
+                        mark("submitted_during_B", name)
+                windows.append(self.status())
+        finally:
+            runtime.stop()
+        self.assertEqual(runtime.errors, [])
+        self.open()
+        final = self.status()
+        self.assertEqual(final["state"], "exhausted")
+        self.assertEqual(final["loop"]["reason"], "node_limit")
+        self.assertEqual(final["budget"]["model_calls"], 6)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(len(final["nodes"]), 5)
+        self.assertEqual(len([n for n in final["nodes"] if n["analysis_state"] == "submitted"]), 4)
+        self.assertEqual(sum(e["kind"] == "planning_pending" for e in final["events"]), 3)
+        self.assertEqual(sum(e["kind"] == "planning_claimed" for e in final["events"]), 3)
+        self.assertEqual(sum(e["kind"] == "sealed" for e in final["events"]), 5)
+        marks = {(e["label"], e["event"]): e["monotonic_ns"] for e in timeline}
+        order = [marks[pair] for pair in [("B", "live"), ("A", "release"), ("A", "child_alive"),
+                                          ("A", "submitted_during_B"), ("B", "exit"), ("C", "execute"),
+                                          ("D", "execute")]]
+        self.assertEqual(order, sorted(order))
+        for node in final["nodes"]:
+            if node["node_id"] != "root":
+                self.assertEqual(self.tree.node_origin(node["node_id"])["call_index"], 2)
+        self.trace = dict(mode="offline synthetic API stand-in and CPU subprocess", timeline=timeline,
+                          calls=calls, windows=[dict(loop=s["loop"], snapshot_cursor=s["snapshot_cursor"])
+                                                for s in windows], status=final)
+
+
+if __name__ == "__main__":
+    # Isolated protocol proof for reviewers. No production entry point or model client.
+    evidence = {}
+    for name, attribute in (("test_single_runtime_crosses_two_drains_while_analysis_overlaps_autonomous_child",
+                             "trace"),
+                            ("test_explicit_stop_freezes_both_unknowns_and_does_not_refund_automatically",
+                             "stop_trace")):
+        test = ContinuousTest(name)
+        test.debug()
+        evidence[attribute] = getattr(test, attribute)
+    print(json.dumps(evidence, indent=2))
