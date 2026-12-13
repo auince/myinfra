@@ -118,6 +118,13 @@ async def invoke(host, command, *, payload=None, observe=None, stopping):
         require(process.returncode in (0, 1), "controller failed")
         return json.loads(raw)
     except BaseException:
+        # Close admission before draining. For an operator stop or lost
+        # permission the durable stop must precede revocation instead.
+        server.close()
+        if not stopping.is_set() and not host.lost_access.is_set():
+            host.channel_closed.set()
+            if process is not None and process.returncode is None:
+                process.terminate()
         host.disconnect(stopping)
         raise
     finally:

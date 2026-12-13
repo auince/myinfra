@@ -15,12 +15,11 @@ import sys
 from threading import Event
 from typing import Callable
 
-from . import PROFILE_ENV, preflight
+from . import PAUSE_PROFILE as PROFILE, PROFILE_ENV, preflight
 from ._loop_controller import endpoint, invoke, transport
 from ._loop_host import Session
 from ._shared import ROOT, digest, require
 
-PROFILE = "continuous-loop"
 API = ROOT / "agents/api-optimizer"
 
 
@@ -41,7 +40,7 @@ class Deployment:
 def dependencies():
     issues = []
     if os.environ.get(PROFILE_ENV) != PROFILE:
-        issues.append("continuous-loop required")
+        issues.append("continuous-pause required")
     try:
         modules = preflight(profile=PROFILE)["modules"]
         issues.extend(k for k, v in modules.items() if v["files"] != "match")
@@ -170,6 +169,43 @@ def _controller_mode(work, mode):
     return "resume"
 
 
+def receipt_link(report, claim, reservation):
+    """Cross-check one private #31 transport. No HTTP interpretation or settlement."""
+    mid = reservation["model_request_id"]
+    rid = reservation["request_id"]
+    index = reservation["call_index"]
+    kinds = [k for k in ("planning_id", "analysis_id") if claim.get(k)]
+    require(len(kinds) == 1 and mid and rid and type(index) is int and index > 0, "incomplete claim")
+    key, = kinds
+    model, = [r for r in report["requests"] if r["request_id"] == mid]
+    frame, = [f for f in report["tree"]["contexts"] if f["request_id"] == mid]
+    grant, = [r for r in report["requests"] if r["request_id"] == rid]
+    require(grant["name"] == "tree_claim_analysis" and grant["outcome"] == "confirmed"
+            and model["name"] == "responses" and model["kind"] == key.removesuffix("_id")
+            and frame["kind"] == model["kind"]
+            and model[key] == frame[key] == claim[key]
+            and model["call_index"] == frame["call_index"] == index
+            and model["reservation_id"] == frame["reservation_id"] == rid
+            and frame["claim_request_id"] == claim["claim_request_id"]
+            and (rid == claim["claim_request_id"]) == (index == 1), "mismatched reservation")
+    return digest([claim[key], claim["claim_request_id"], rid, index, mid, model["outcome"]])
+
+
+def pending_links(report):
+    unresolved = report.get("tree", {}).get("unsettled", [])
+    if report.get("reason") in ("provider_rejected", "unknown_model"):
+        require(unresolved, "unbound rejection")
+    links = []
+    for item in unresolved:
+        reservation = item.get("reservation") or {}
+        if reservation.get("model_request_id"):
+            links.append(receipt_link(report, item, reservation))
+        elif item.get("reason") in ("provider_rejected", "unknown_model"):
+            raise ValueError("unconfirmed model intent")
+    require(len(links) == len(set(links)), "duplicate reservation")
+    return links
+
+
 def _resume_guard(work, binding):
     """Inspect only the owned, closed #31 journal. Never call a live status command."""
     path = work / "controller/api-optimizer/checkpoint.json"
@@ -178,6 +214,7 @@ def _resume_guard(work, binding):
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
                 and not info.st_mode & 0o077 and info.st_nlink == 1, "private checkpoint")
         journal = json.load(stream)
+    pending_links(journal)
     require(journal["task_id"] == binding["task_id"]
             and journal["tree"]["tree_id"] == binding["tree_id"]
             and journal["status"] in ("running", "failed_retryable", "reconciliation_required")
@@ -248,6 +285,7 @@ def main(argv=None, *, deployment=None):
                                                   and host.capture()["state"] == "running"):
                 event.set()
             result["unsettled"] = len(report.get("tree", {}).get("unsettled", []))
+            result["pending_links"] = pending_links(report)
             require(report["status"] == "stopped" and result["unsettled"] == 0,
                     "controller unavailable")
 
@@ -259,7 +297,12 @@ def main(argv=None, *, deployment=None):
                     host.check_access()
                     require(not stopping.is_set(), "stopping")
                     _exclusive_file(d.work / "started.json", _binding(d), "run")
-                status = asyncio.run(drive(host, argv[0], stopping, launch))
+                try:
+                    status = asyncio.run(drive(host, argv[0], stopping, launch))
+                finally:
+                    result["drain"] = host.drain
+                require(status["loop"]["reason"] != "baseline_failed"
+                        and not host.runtime.errors and not host.tree.unresolved(), "unconfirmed result")
                 result.update(ok=True, state=status["state"], loop=status["loop"],
                               snapshot_cursor=status["snapshot_cursor"])
             finally:

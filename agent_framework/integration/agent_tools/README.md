@@ -332,8 +332,8 @@ python3.11 -B -m agent_framework.integration.agent_tools.tree > trial.json
 
 ## 持续运行宿主
 
-仅供原项目私有启动器。旧组合不接入真实优化。独立组合
-`MYINFRA_AGENT_TOOLS_PROFILE=continuous-loop` 需要经核准的 #31、#34 和 #46。
+仅供原项目私有启动器。旧组合不接入真实优化。本版独立组合
+`MYINFRA_AGENT_TOOLS_PROFILE=continuous-pause` 需要经核准的 #31、#34 和 #46。
 固定导出、依赖和授权不完整时拒绝运行。单独执行
 `python3.11 -B -m agent_framework.integration.agent_tools.loop run` 缺私有部署，
 会返回 unavailable。不从 CLI、任务或用户插件取得批准。分支边界检查可用
@@ -366,8 +366,9 @@ task_id、tree_id、actor_id、task_sha256、root_revision_id 和实际权限，
 
 原站点和真实控制器的批准、实际运行及正式验收须由对应负责人独立记录。
 
-持续模式单选锁以 #46 9c4bc90c、#34 e2a871bb、#31 55d88c9c、#43 6dc5a9a6 为准，
-完整 SHA 见本包 `_pins("continuous-loop")`。正式 API 只核 17 项生产文件，
+原 7a3a5d7 的 continuous-loop 单选锁以 #46 9c4bc90c、#34 e2a871bb、#31 55d88c9c、#43 6dc5a9a6 为准，
+该组合只在原部署使用。本版运行锁仅把 #46 换为 c6ebc708，
+完整 SHA 见本包 `_pins("continuous-pause")`。正式 API 只核 17 项生产文件，
 隔离单测另核含脚本的 20 项。不要从测试目录启动真实工作。专责适配器还需
 `attach(tree)` 与 `lookup(attempt_id=..., evidence_id=...)`。前者在派发前绑定，
 后者按根原号或子节点首个登记号重查一致回执。缺号或失联交未决，禁止重派。
@@ -375,7 +376,7 @@ task_id、tree_id、actor_id、task_sha256、root_revision_id 和实际权限，
 在隔离测试导出中，单条命令为一次冷启动及终态重开。两条之间不共享状态。
 
 ```sh
-export MYINFRA_AGENT_TOOLS_PROFILE=continuous-loop
+export MYINFRA_AGENT_TOOLS_PROFILE=continuous-pause
 python3.11 -B -m tests.test_integration_agent_tools_loop
 python3.11 -B -m tests.test_integration_agent_tools_loop --read
 ```
@@ -400,7 +401,10 @@ allow_nan=False、separators=(",", ":") 生成 UTF-8 后取 SHA-256。缺省 con
   pending 拒绝在 Host 启动前重派，不据核心尚未过期推导费用已确认。
 - 显式停止和撤权写入树的停止状态。普通断联关闭控制通道并停止新作业进入执行器，
   保留已在执行的工作直到释放与封存。9c4bc90c 只能在逻辑租约前关闸，
-  不能保证调度内部不发生额外 started/requeued。需后续固定核心的原子暂停接口。
+  不能保证调度内部不发生额外 started/requeued。本版调用 c6ebc708 的
+  `pause_dispatch()`，每 0.1 秒内由 `wait_drained` 返回并重查站点和控制资格。
+  只在退出原实例且已核权和查账后同树重开，不把排空当作已清账。
+  `--interrupt` 独立验证在途时显式停止和撤权，两者都保留未知尝试。
 - 测试 `--boundaries` 覆盖预启动重入、丢失站点回执、显式停止、进行中根排空和根失败。
   `--reconnect` 与 `--rejected` 经 main 和 Deployment，测试边界只用本地标记文件、
   内存站点、离线 #31 应答和隔离 Git。前者丢失续订回执后同树重开。后者用本地

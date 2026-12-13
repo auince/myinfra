@@ -319,6 +319,171 @@ def trial(read=False, drop=None):
                     reads=host.source.reads if read else [], actor=host.actor, drop=drop)
 
 
+def audit_loop(raw):
+    """Audit the real offline wire in memory. Publish hashes, never request or source bodies."""
+    def js(value):
+        return sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":"),
+                                 allow_nan=False).encode()).hexdigest()
+
+    def one(rows, **keys):
+        item, = (v for v in rows if all(v.get(k) == val for k, val in keys.items()))
+        return item
+
+    tree = raw["status"]
+    runs = raw["sessions"]
+    report = runs[-1]["report"]
+    requests = [m for r in runs for m in r["model"]]
+    identity = {k: tree[k] for k in ("version", "task_id", "tree_id")}
+    require(report["task_id"] == tree["task_id"] and report["tree"]["tree_id"] == tree["tree_id"]
+            and not report["tree"]["unsettled"], "report scope")
+    operations, links, events = {}, [], tree["events"]
+    replayed = 0
+    for call in raw["wire"]:
+        name, args, reply = call["name"], call["arguments"], call["reply"]
+        if name == "tools/list":
+            require(len(set(reply)) == 26 and "tree_control" in reply, "discovery")
+            continue
+        require(reply["ok"] is True and name != "tree_control", "operation unavailable")
+        data = reply["data"]
+        if name == "task_status":
+            caps = data["capabilities"]
+            require(not caps["tree_control"]["available"] and all(
+                caps[key]["available"] for key in ("tree_status", "tree_claim_analysis",
+                                                   "tree_propose", "tree_submit_analysis")), "authority")
+        elif name == "source_read":
+            require(all(data[k] == args[k] for k in ("repo_id", "revision_id", "continue_id"))
+                    and data["content"] == contents("base")[NAME] and args["path"] == NAME,
+                    "wrong file")
+        else:
+            require(all(data[k] == v for k, v in identity.items()), "MCP identity")
+            if name == "tree_status":
+                continue
+            key = args["request_id"]
+            if key in operations:
+                prior = operations[key]
+                require((name, args, reply) == (prior["name"], prior["arguments"], prior["reply"]),
+                        "different replay")
+                replayed += 1
+            else:
+                operations[key] = call
+    require(len([e for e in events if e["kind"] == "planning_pending"]) == 3 and
+            [f["loop"]["round"] for f in raw["frames"]
+             if f["loop"]["phase"] == "planning_pending" and f["loop"]["reason"] == "drained"]
+            == [2, 3], "refill")
+    origins = raw["origins"]
+    for row in report["rounds"]:
+        first = operations[row["claim_request_id"]]
+        last = operations[row["request_id"]]
+        result = last["arguments"]
+        claim = first["reply"]["data"]["claim"]
+        context = claim["context"]
+        planning = claim["kind"] == "planning"
+        identifier = "planning_id" if planning else "analysis_id"
+        field = "context_digest" if planning else "result_digest"
+        parts = ([identity, claim[identifier], claim["round"], context] if planning else
+                 [identity, claim["node_id"], context["node"]["attempt_id"], context["result"]])
+        require(digest(parts) == claim[field] == result[field] == row[field]
+                and claim[identifier] == row[identifier] == result[identifier]
+                and result.get("call_index", 1) == len(row["reservations"])
+                and row["items"] == last["reply"]["data"]["items"], "wrong submission")
+        if planning:
+            require(any(p["node_id"] == result["parent_node_id"]
+                        and p["revision_id"] == result["parent_revision_id"]
+                        for p in context["parents"]), "unapproved parent")
+        else:
+            require(row["evidence_ids"] == context["result"]["evidence_ids"]
+                    and row["node_id"] == context["node"]["node_id"]
+                    and result["analysis"]["decision"] == "stop", "wrong analysis")
+        for item in row["items"]:
+            origin = origins[item["node_id"]]
+            require(origin == dict(actor_id=raw["actor"], kind=row["kind"], continue_id=row[identifier],
+                                   claim_request_id=row["claim_request_id"], submit_request_id=row["request_id"],
+                                   call_index=len(row["reservations"]), continuation_request_ids=[
+                                       r["request_id"] for r in row["reservations"][1:]]), "wrong origin")
+        for index, grant in enumerate(row["reservations"], 1):
+            link = loop.receipt_link(report, row, grant)
+            reservation = operations[grant["request_id"]]
+            request = one(requests, request_id=grant["model_request_id"])
+            frame = one(report["tree"]["contexts"], request_id=request["request_id"])
+            receipt = one(report["requests"], request_id=request["request_id"])
+            if planning and index == 1 and len(context["parents"]) > 1:
+                choice = context["parents"][request["output"][0]["parent_index"]]
+                require(not request["input"]["base"] and "parent_node_id" not in frame
+                        and choice["node_id"] == row["parent_node_id"]
+                        and choice["revision_id"] == row["parent_revision_id"], "first parent choice")
+            else:
+                require(frame["parent_node_id"] == row["parent_node_id"]
+                        and frame["parent_revision_id"] == row["parent_revision_id"], "parent changed")
+            require(index == grant["call_index"] and frame[field] == row[field]
+                    and request["input_digest"] == frame["input_digest"]
+                    and request["request_digest"] == frame["request_digest"]
+                    and request["response_digest"] == receipt["response_digest"]
+                    and request["projection_digest"] == js([request["input"], request["output"]])
+                    and not frame["omitted"] and receipt["outcome"] == "received", "request")
+            if index > 1:
+                continuation = reservation["reply"]["data"]["continuation"]
+                require(continuation == dict(continue_id=row[identifier], call_index=index,
+                                             granted=True, expires_at=claim["expires_at"]), "reservation")
+                prior = one(requests, request_id=row["reservations"][index-2]["model_request_id"])
+                pair, = request["input"]["pairs"]
+                require(pair["call_id"] == prior["output"][0]["call_id"]
+                        and prior["output"][0]["name"] == "source_read"
+                        and frame["pairs"] == [pair["ref"]]
+                        and pair["ref"] == js(dict(content=contents("base")[NAME]))
+                        and any(r["continue_id"] == row[identifier]
+                                and r["revision_id"] == row["parent_revision_id"]
+                                and r["parent_node_id"] == row["parent_node_id"]
+                                for r in raw["reads"]), "unbound read")
+            begin, end = request["received"], request["returned"]
+            require(reservation["returned"]["unix_ns"] < (begin["unix_ms"] + 1) * 1_000_000
+                    and begin["unix_ms"] <= end["unix_ms"] < claim["expires_at"] * 1000
+                    and int(begin["monotonic_ns"]) <= int(end["monotonic_ns"])
+                    and end["unix_ms"] * 1_000_000 <= last["received"]["unix_ns"], "lease time")
+            links.append(dict(link_sha256=link, kind=row["kind"], call_index=index,
+                              context_sha256=row[field], request_sha256=request["request_digest"],
+                              response_sha256=request["response_digest"], received=begin, returned=end))
+    require(len(links) == len(requests) == len({l["link_sha256"] for l in links})
+            and sum(e["kind"] == "continued" for e in events) == len(links) - 7, "extra request")
+    processes = {}
+    for key, entry in raw["evidence"].items():
+        binding, live = entry["binding"], entry["process"]
+        node = binding["node_id"]
+        public = one(tree["nodes"], node_id=node)
+        require(entry["sha256"] == digest(dict(binding=binding, process=live))
+                and key in entry["receipt"]["evidence_ids"] and live["binding_sha256"] == digest(binding)
+                and binding["origin_sha256"] == digest(origins[node])
+                and live["loaded_sha256"] == binding["snapshot"]["module_sha256"]
+                and live["returncode"] == 0 and live["cpu_ns"] > 0
+                and (live["actual"] == live["expected"]) == (public["execution_state"] == "succeeded")
+                and all(public[k] == binding[k] for k in ("node_id", "run_id", "attempt_id",
+                                                          "parent_node_id", "parent_revision_id")),
+                "CPU evidence")
+        if binding["baseline"]:
+            parent = one(tree["nodes"], node_id=binding["parent_node_id"])
+            require(parent["revision_id"] == binding["parent_revision_id"]
+                    and binding["baseline"]["repos"][0]["commit"] == binding["snapshot"]["git_parent"],
+                    "Git lineage")
+        times = {event: one(events, node_id=node, kind=event)["at"]
+                 for event in ("queued", "started", "sealed")}
+        require(times["queued"] <= times["started"] <= live["start"]["unix_ns"] / 1e9
+                < live["finish"]["unix_ns"] / 1e9 <= times["sealed"], "event order")
+        processes[binding["snapshot"]["symbol"]] = (node, live)
+    a, b = processes["A"][0], processes["B"][0]
+    process = processes["B"][1]
+    row = one(report["rounds"], node_id=a)
+    model = one(requests, request_id=row["reservations"][0]["model_request_id"])
+    release = one(raw["timeline"], node_id=a, event="released")
+    returned = operations[row["request_id"]]["returned"]
+    sealed = one(events, node_id=a, kind="sealed")
+    require(release["active"].get(b) == returned["active"].get(b) == process["instance"]
+            and process["start"]["unix_ns"] < release["unix_ns"] <= sealed["at"] * 1e9
+            <= (model["received"]["unix_ms"] + 1) * 1e6
+            and max((model["returned"]["unix_ms"] + 1) * 1e6, returned["unix_ns"])
+            < process["finish"]["unix_ns"], "absent overlap")
+    return dict(links=links, replays=replayed, overlap=True,
+                clock_resolution_ms=1, refill_rounds=[2, 3])
+
+
 def summary(raw):
     """Public CPU output. Keep payloads, actor and claim/request IDs private."""
     status = raw["status"]
@@ -336,7 +501,7 @@ def summary(raw):
             and sum(r.get("decision") == "stop" for r in report["rounds"]) == 4, "rounds")
     return dict(ok=True, formal="blocked", scope="synthetic-cpu", status=redact(status),
                 frames=raw["frames"], timeline=raw["timeline"], evidence=raw["evidence"],
-                counts=report["used"], drop=raw["drop"], sends=[len(run["model"]) for run in runs],
+                audit=audit_loop(raw), counts=report["used"], drop=raw["drop"], sends=[len(run["model"]) for run in runs],
                 wire_messages=len(raw["wire"]), source_reads=len(raw["reads"]))
 
 
@@ -656,6 +821,15 @@ def reconnect(reject=False):
             require(actual == code, "wrong exit")
             frame = json.loads((work / "public/tree.json").read_text())
             if action == "run":
+                drain = json.loads(out.getvalue())["drain"]
+                require(drain["runtime_errors"] == 0 and drain["pending_runs"] == 0
+                        and not any(e["kind"] in ("started", "requeued")
+                                    and e["cursor"] > drain["pause_cursor"] for e in frame["events"]),
+                        "new dispatch after pause")
+                if reject:
+                    require(any(e["kind"] == "sealed" and e["cursor"] > drain["pause_cursor"]
+                                for e in frame["events"]), "did not retain sibling")
+                require(len(json.loads(out.getvalue())["pending_links"]) == 1, "missing receipt binding")
                 require(frame["state"] == "running" and (reject or site.executions == [ROOT_NODE_ID]),
                         "transport stopped the tree")
                 checkpoint = work / "controller/api-optimizer/checkpoint.json"
@@ -682,14 +856,14 @@ def reconnect(reject=False):
                     and site.sibling.returncode == 0 and not site.tree.unresolved(), "rejection guard")
             return dict(controllers=audit, checkpoint_unchanged=True, sends_after_disconnect=0,
                         sibling_live_at_disconnect=True, sealed=3, unsettled=1,
-                        controller_probe_sends=len(again["sent"]), snapshot=frame)
+                        controller_probe_sends=len(again["sent"]), drain=drain, snapshot=frame)
         require(inode == (work / "tree.db").stat().st_ino and frame["loop"]["reason"] == "node_limit"
                 and modes == ["run", "resume"] and len(site.executions) == 2
                 and len(reservations) == 2 and len(set(reservations)) == 1
                 and len(set(sent)) == len(sent) == 3 and audit[0][1] == "unknown_write"
                 and digest(task) == expected["task_sha256"], "duplicate or changed task")
         return dict(controllers=audit, dispatches=len(site.executions), transmissions=len(sent),
-                    unique_reservations=len(set(reservations)), reservation_replays=1)
+                    unique_reservations=len(set(reservations)), reservation_replays=1, drain=drain)
 
 
 
@@ -721,9 +895,46 @@ def interrupted_root():
         return dict(dispatched=1, sealed=1, pending=0, next_controller="run")
 
 
+def interrupt_drain(revoke):
+    """Keep the actual pause/wait methods. Cut permission or signal stop during the first wait."""
+    with TemporaryDirectory() as tmp:
+        host, permit = fixture(Path(tmp).resolve(), False)
+        entered, stop = Event(), Event()
+        original = host.executor.execute
+        wait = host.runtime.wait_drained
+
+        def active(job, cancelled):
+            entered.set()
+            return original(job, cancelled)
+
+        def interrupt(timeout):
+            if revoke:
+                permit.clear()
+            else:
+                stop.set()
+            return wait(timeout=timeout)
+
+        host.executor.execute = active
+        host.runtime.wait_drained = interrupt
+        host.start()
+        try:
+            require(entered.wait(15), "no active work")
+        finally:
+            host.disconnect(stop)
+        frame = host.capture()
+        require(frame["state"] == "stopped" and not host.executor.held and not host.executor.children
+                and host.service.reason("tree_propose") is not None, "stop not fenced")
+        return dict(state=frame["state"], unresolved=frame["loop"]["unresolved_runs"],
+                    released=True, new_requests=0)
+
+
 def main(args):
     try:
-        if args in (["--reconnect"], ["--rejected"]):
+        if args == ["--interrupt"]:
+            check_packages()
+            data = dict(ok=True, formal="blocked", stop=interrupt_drain(False),
+                        revoke=interrupt_drain(True))
+        elif args in (["--reconnect"], ["--rejected"]):
             check_packages()
             data = dict(ok=True, formal="blocked", reconnect=reconnect(reject=args == ["--rejected"]))
         elif args == ["--boundaries"]:

@@ -1,7 +1,6 @@
 """Private continuous-v1 control plane. No provider, task loader or model decisions."""
 
 from copy import deepcopy
-from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -17,6 +16,7 @@ from ._shared import ALLOWED, SCOPES, checked, digest, require
 def redact(status):
     result = deepcopy(status)
     for node in result["nodes"]:
+        node.pop("rollback_evidence_ids", None)
         if node.get("hypothesis") is not None:
             node["hypothesis"] = "Withheld"
         if node.get("analysis") is not None:
@@ -163,11 +163,11 @@ class Session:
                 and all(self.service.reason(k) is None for k in expected["allow_tools"])
                 and self.service.reason("tree_control") is not None, "unavailable service")
         executor.attach(self.tree)
-        self.gate = Lock()
         self.channel_closed = Event()
-        self.pausing = False
-        self.inflight = set()
-        self.runtime = Runtime(self.tree, execute=self._execute, lease=self._lease, analyze=None)
+        self.drain = None
+        self.runtime = Runtime(self.tree, execute=self._execute, lease=executor.lease, analyze=None)
+        require(all(callable(getattr(self.runtime, k, None)) for k in
+                    ("pause_dispatch", "wait_drained", "resume_dispatch")), "atomic pause required")
         self.public = work / "public"
         self.last_cursor = -1
         self.export_error = False
@@ -187,23 +187,6 @@ class Session:
                 and self.bound.continuous is True and self.bound.actor_id == self.actor
                 and set(self.bound.scopes) == SCOPES and digest(self.task) == self.task_digest
                 and all(getattr(self.bound, k) == v for k, v in self.identity.items()), "unbound")
-
-    @contextmanager
-    def _lease(self, job):
-        with self.gate:
-            accept = not self.pausing
-            if accept:
-                self.inflight.add(job["attempt_id"])
-        if not accept:
-            yield False
-            return
-        try:
-            self._verify_dispatch(job)
-            with self.executor.lease(job) as acquired:
-                yield acquired
-        finally:
-            with self.gate:
-                self.inflight.remove(job["attempt_id"])
 
     def _verify_dispatch(self, job):
         from agent_framework.optimization_tree import ROOT_NODE_ID
@@ -312,38 +295,30 @@ class Session:
             return
         self.channel_closed.set()
         self.grant.revoke()
-        # A core with an atomic pause fences take_run itself. For the older
-        # pinned runtime only the external lease can be gated.
-        pause = getattr(self.runtime, "pause_dispatch", None)
-        drain = getattr(self.runtime, "wait_drained", None)
-        atomic = self.started and callable(pause) and callable(drain)
-        if atomic:
-            pause()
-        else:
-            with self.gate:
-                self.pausing = True
-        while not stopping.is_set() and not self.lost_access.is_set():
-            if atomic:
-                if drain(timeout=0.1):
+        try:
+            if not self.started:
+                return
+            self.runtime.pause_dispatch()
+            first = self.capture()
+            while not stopping.is_set():
+                try:
+                    self.check_access()
+                except Exception:
+                    self.lost_access.set()
                     break
+                if self.runtime.wait_drained(timeout=0.1):
+                    last = self.capture()
+                    self.drain = dict(
+                        pause_cursor=first["snapshot_cursor"], drained_cursor=last["snapshot_cursor"],
+                        pending_runs=last["loop"]["unresolved_runs"],
+                        pending_models=last["loop"]["unresolved_model_calls"],
+                        runtime_errors=len(self.runtime.errors))
+                    break
+        finally:
+            if stopping.is_set() or self.lost_access.is_set():
+                self.stop()
             else:
-                with self.gate:
-                    if not self.inflight:
-                        break
-            # Do not set Runtime's cancellation flag while an executor is
-            # releasing resources or registering its result. Keep stop live.
-            try:
-                self.check_access()
-            except Exception:
-                self.lost_access.set()
-            if not atomic:
-                stopping.wait(0.1)
-        if stopping.is_set() or self.lost_access.is_set():
-            self.stop()
-        else:
-            # Runtime.stop joins the threads, including the transaction after
-            # lease release. Only the subsequent tree read can confirm sealing.
-            self.close()
+                self.close()
 
     def close(self):
         self.revoked.set()

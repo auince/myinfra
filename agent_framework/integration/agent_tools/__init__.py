@@ -76,7 +76,8 @@ SEARCH_PROFILES = ("profile-search", *ROLLBACK_PROFILES)
 TIME_PROFILE = "time-inspector"
 TREE_PROFILE = "optimization-tree"
 LOOP_PROFILE = "continuous-loop"
-PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE, TREE_PROFILE, LOOP_PROFILE)
+PAUSE_PROFILE = "continuous-pause"
+PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE, TREE_PROFILE, LOOP_PROFILE, PAUSE_PROFILE)
 _TREE = {
     "source_revisions": (
         "6dc5a9a68be09756e57ed53132d6c2cc3bedf500", _PINS["source_revisions"][1],
@@ -147,6 +148,11 @@ def profile_name(profile=None):
 
 
 def _pins(profile):
+    if profile == PAUSE_PROFILE:
+        return {**_pins(LOOP_PROFILE), "optimization_tree": (
+            "c6ebc708bee22b5b6dd6a2ce4795314723003231", _TREE["optimization_tree"][1],
+            "7a979e784ac92a9b6340e14aa368a29b29e4af5a3819b73f1ebc726e1e09d028",
+        )}
     if profile == LOOP_PROFILE:
         return {**_pins(TREE_PROFILE), **_LOOP}
     if profile == TREE_PROFILE:
