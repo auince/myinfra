@@ -5,11 +5,13 @@ from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
+from math import inf, nextafter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 import time
 import unittest
+from unittest.mock import patch
 
 from agent_framework.optimization_tree import Budget, ROOT_NODE_ID, Runtime, Tree, TreeError, site_lease
 from agent_framework.optimization_tree.demo import run
@@ -436,18 +438,52 @@ class OptimizationTreeTest(unittest.TestCase):
         self.assertEqual(status["state"], "exhausted")
         self.assertEqual(sum(n["analysis_state"] == "skipped" for n in status["nodes"]), 1)
 
-    def test_wall_budget_survives_reopen_and_blocks_late_analysis(self):
+    @patch("agent_framework.optimization_tree.ledger.time")
+    def test_wall_budget_survives_reopen_and_blocks_late_analysis(self, clock):
+        clock.time.return_value = 1_800_000_000.0
+        deadline = clock.time.return_value + 0.25
+        self.open(budget=replace(self.options["budget"], wall_seconds=0.25))
+        self.batch(proposal("A"))
+        clock.time.return_value += 0.125
+        self.open()
+        job = self.take()
+        self.assertEqual(job["expires_at"], deadline)
+        self.seal(job, result())
+        clock.time.return_value = nextafter(deadline, -inf)
+        c = self.claim()
+        self.assertIsNotNone(c)
+        self.assertEqual(c["expires_at"], deadline)
+        for now in (deadline, nextafter(deadline, inf)):
+            clock.time.return_value = now
+            self.open()
+            s = self.status()
+            self.assertEqual(s["state"], "stopped")
+            self.assertEqual(s["budget"]["wall_seconds"], 0)
+            self.assertEqual(s["budget"]["model_calls"], 3)
+            self.assertEqual([u["id"] for u in self.tree.unresolved()], [c["analysis_id"]])
+            with self.assertRaisesRegex(TreeError, "stopped"):
+                self.call("tree_submit_analysis", answer(c))
+        self.tree.reconcile(c["analysis_id"], None)
+        self.assertEqual(self.status()["state"], "exhausted")
+        self.assertEqual(self.status()["budget"]["model_calls"], 4)
+        self.assertIsNone(self.claim("fresh"))
+
+    @patch("agent_framework.optimization_tree.ledger.time")
+    def test_wall_deadline_before_first_analysis_skips_without_charge(self, clock):
+        clock.time.return_value = 1_800_000_000.0
         self.open(budget=replace(self.options["budget"], wall_seconds=0.25))
         self.batch(proposal("A"))
         self.seal(self.take(), result())
-        c = self.claim()
-        time.sleep(max(0, c["expires_at"] - time.time()) + 0.01)
+        clock.time.return_value += 0.25
+        self.assertIsNone(self.claim())
+        clock.time.return_value = nextafter(clock.time.return_value, inf)
         self.open()
-        self.assertEqual(self.status()["state"], "stopped")
-        with self.assertRaisesRegex(TreeError, "stopped"):
-            self.call("tree_submit_analysis", answer(c))
-        self.tree.reconcile(c["analysis_id"], None)
-        self.assertEqual(self.status()["state"], "exhausted")
+        self.assertIsNone(self.claim("fresh"))
+        s = self.status()
+        self.assertEqual(s["state"], "exhausted")
+        self.assertEqual(s["budget"]["model_calls"], 4)
+        self.assertEqual(self.tree.unresolved(), [])
+        self.assertEqual([e["kind"] for e in s["events"]][-2:], ["skipped", "exhausted"])
 
     def test_cursor_pages_snapshot_and_no_cached_status(self):
         self.open()
