@@ -54,6 +54,15 @@ const failures = {
   preempted: '资源被抢占', node_failure: '执行节点故障', invalid_input: '输入无效',
 };
 const measurement = item => item ? item.value + ' ' + item.unit : null;
+const graphemes = new Intl.Segmenter('zh-CN');
+function shortPoint(text) {
+  let count = 0;
+  for (const { index } of graphemes.segment(text)) {
+    if (++count > 12) return text.slice(0, index) + '…';
+  }
+  return text;
+}
+
 function signedChange(item) {
   if (!item) return null;
   if (item.unit === 'ratio') return gainText(item.value);
@@ -144,7 +153,7 @@ export function explorer(detailHref, initial, signal) {
     const choose = action([
       el('span', { class: 'map-name' }, el('strong', {}, label),
         best && el('span', { class: 'map-best' }, node.adoption === 'trial' ? '试跑最佳' : '最佳')),
-      node.detail?.point ? el('span', { class: 'map-point' }, node.detail.point)
+      node.detail?.point ? el('span', { class: 'map-point' }, shortPoint(node.detail.point))
         : node.detail?.plan && el('span', { class: 'map-point' }, '计划 · ' + node.detail.plan.stage),
       el('span', { class: 'map-state' }, status, analysis && ' · ' + analysis),
       node.stopped && el('span', {}, '本分支已结束'),

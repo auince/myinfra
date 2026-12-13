@@ -1,6 +1,8 @@
 /* Hallmark · v2.0.0 · shape: app screen · genre: modern-minimal · theme: Console paper, adapted for one signal · posture: restrained · data: sample and same-origin v0 · signature: running ledger with separate execution, collection and judgment columns */
 /* Hallmark · pre-emit critique: P4 H5 E4 S4 R5 V4 · weakest: E, long API IDs can threaten scanning; the ledger reflows to labeled rows and preserves full identifiers */
 /* Hallmark · answered F4 · the listing has one filled filter action; detail and retry controls are outlined */
+/* Hallmark · waive 39b · node selectors contain multiple rows and separate paging buttons have 44px targets · myInfra keeps each tree node's label, status and result together in one keyboard and touch target */
+/* Hallmark · dismissed F25 · myInfra paginates siblings to fit the viewport, with counts and navigation to every group on mobile */
 :root {
   --color-paper: oklch(98.3% 0.005 135);
   --color-paper-2: oklch(96% 0.008 150);
@@ -444,7 +446,7 @@ summary { cursor: pointer; }
 }
 .map-canvas { min-width: 0; padding: var(--space-md) 0; background: var(--color-paper-2); }
 .map-level { display: grid; margin: 0; padding: 0; list-style: none; }
-.map-cell { display: flex; flex-direction: column; align-items: center; min-width: 0; padding-inline: 6px; }
+.map-cell { display: flex; flex-direction: column; align-items: center; min-width: 0; padding-inline: var(--space-xs); }
 .map-cell[data-connected]::after { content: ""; flex: 1; border-inline-start: 2px solid var(--color-control); }
 .map-cell[data-path][data-connected]::after { border-color: var(--color-accent); }
 .map-continuation { display: grid; margin-block-start: var(--space-sm); text-align: center; color: var(--color-ink-2); }
@@ -471,7 +473,7 @@ summary { cursor: pointer; }
 .child-controls button { background: var(--color-empty); color: var(--color-accent); border: 0; padding: 0 var(--space-2xs);
   min-width: 44px; flex: 1; min-height: 44px; cursor: pointer; font: inherit; white-space: normal; }
 .child-controls button::before { display: none; }
-.child-controls button:disabled { color: var(--color-muted); opacity: .55; cursor: default; }
+.child-controls button:disabled { color: var(--color-muted); background: var(--color-paper-3); cursor: not-allowed; }
 .child-controls button:not([aria-expanded]):not(:only-child) { font-size: var(--text-xl); flex: 0 0 44px; }
 .node-info { min-width: 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--color-rule);
   background: var(--color-surface); border-block-start: 2px solid var(--color-accent); }
@@ -484,6 +486,7 @@ summary { cursor: pointer; }
 .info-facts dd { font-variant-numeric: tabular-nums; }
 .info-missing { margin-block-start: var(--space-xs); }
 .node-ids { border-block-start: 1px solid var(--color-rule); margin-block-start: var(--space-sm); }
+.node-ids:not([open]) > :not(summary) { display: none; }
 .node-ids dd { font-family: var(--font-data); user-select: all; }
 @media (hover:hover) {
   .map-select:hover, .child-controls button:enabled:hover { background: var(--color-accent-soft); }
@@ -501,4 +504,3 @@ summary { cursor: pointer; }
 .map-plot { margin-inline: auto; }
 .map-tools { min-height: 54px; }
 .map-breadcrumb h2 { font-size: var(--text-lg); }
-.map-point { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
