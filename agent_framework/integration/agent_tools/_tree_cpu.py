@@ -4,13 +4,13 @@ from contextlib import ExitStack, contextmanager
 from difflib import unified_diff
 import fcntl
 from hashlib import sha1, sha256
-import json
 import os
 from pathlib import Path
 import subprocess
 from threading import Event, Lock, Thread
 import time
 
+from ._shared import checked, digest, require
 from .local import _check_export
 
 
@@ -69,17 +69,6 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 '''
 
 
-def require(condition, reason):
-    if not condition:
-        raise ValueError(reason)
-
-
-def digest(value):
-    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
-                     separators=(",", ":")).encode()
-    return sha256(raw).hexdigest()
-
-
 def stamp():
     before = time.monotonic_ns()
     wall = time.time_ns()
@@ -117,12 +106,6 @@ def seed(repo, versions=TILES, contents=files):
         trees[tile] = git(repo, "write-tree").decode().strip()
     git(repo, "commit", "-m", "CPU trial")
     return git(repo, "rev-parse", "HEAD").decode().strip(), trees
-
-
-def checked(backend, tool, **args):
-    result = backend.call(tool, args)
-    require(result.get("ok") is True, tool)
-    return result["data"]
 
 
 def review(state, source, snapshot, tile, tree, parent, *, contents=files):

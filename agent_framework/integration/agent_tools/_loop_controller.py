@@ -9,8 +9,7 @@ import struct
 import subprocess
 import sys
 
-from ._tree_cpu import require
-from .tree import ROOT
+from ._shared import ROOT, require
 
 
 def endpoint(work):
@@ -48,6 +47,7 @@ class Wire:
 
     async def __aiter__(self):
         async for line in self.reader:
+            require(not self.session.channel_closed.is_set(), "disconnected")
             self.session.check_access()
             if self.observe:
                 self.observe("in", json.loads(line))
@@ -118,7 +118,7 @@ async def invoke(host, command, *, payload=None, observe=None, stopping):
         require(process.returncode in (0, 1), "controller failed")
         return json.loads(raw)
     except BaseException:
-        host.stop()
+        host.disconnect(stopping)
         raise
     finally:
         server.close()

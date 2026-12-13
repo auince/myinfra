@@ -10,15 +10,15 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import sys
 from threading import Event
 from typing import Callable
 
 from . import PROFILE_ENV, preflight
-from ._loop_controller import invoke, transport
+from ._loop_controller import endpoint, invoke, transport
 from ._loop_host import Session
-from ._tree_cpu import digest, require
-from .tree import ROOT
+from ._shared import ROOT, digest, require
 
 PROFILE = "continuous-loop"
 API = ROOT / "agents/api-optimizer"
@@ -70,7 +70,8 @@ def _binding(deployment):
                                 "analysis_seconds", "target_score"}
             and d.limits["budget"].parallel == 1 and len(d.limits["resources"]) == 1
             and tuple(d.limits["resources"][0]) == ("gpu0", "gpu1")
-            and all(callable(getattr(d.executor, k, None)) for k in ("attach", "lease", "execute", "lookup")),
+            and all(callable(getattr(d.executor, k, None)) for k in
+                    ("attach", "authorized", "lease", "execute", "lookup", "lookup_attempt")),
             "paired executor required")
     require(d.source == ("trl", "trl/trainer/grpo_trainer.py")
             and task["tree"].get("repos") == ["trl"] and "configs" not in task["tree"],
@@ -100,7 +101,7 @@ def ownership(work):
 
 
 def _exclusive_file(path, value, mode):
-    if mode == "run":
+    if mode == "run" and not os.path.lexists(path):
         with path.open("x") as stream:
             os.fchmod(stream.fileno(), 0o600)
             json.dump(value, stream, allow_nan=False)
@@ -115,15 +116,25 @@ def _deployment_session(d, mode):
     binding = _binding(d)
 
     def permission():
-        return binding == _binding(d) and d.authorize(mode, dict(binding)) is True
+        return (binding == _binding(d) and d.authorize(mode, dict(binding)) is True
+                and d.executor.authorized(dict(binding)) is True)
 
     require(permission(), "authorization")
+    require(len(os.fsencode(endpoint(d.work))) < 104 and not os.path.lexists(endpoint(d.work)),
+            "invalid or occupied local endpoint")
     if mode == "run":
-        require(not any(d.work.iterdir()), "existing task")
+        names = {p.name for p in d.work.iterdir()}
+        # Recover only a demonstrably pre-dispatch initialization. Never delete,
+        # replace or auto-upgrade even a partially written binding.
+        require(not names or ("binding.json" in names and names <= {
+            "binding.json", "controller.json", "tree.db", "trusted.json", "service", "public"}
+            and not any(p.is_symlink() for p in d.work.iterdir())), "existing task")
     else:
         require(all(not p.is_symlink() and p.exists() for p in (
-            d.work / "tree.db", d.work / "controller", d.work / "trusted.json",
+            d.work / "tree.db", d.work / "started.json", d.work / "trusted.json",
             d.work / "service")), "no existing task")
+        if _controller_mode(d.work, mode) == "resume":
+            _resume_guard(d.work, binding)
     task = dict(d.task, mcp=transport(d.work))
     lock = dict(binding=binding, root=d.executor.root_binding, source=d.source,
                 limits=dict(d.limits, budget=asdict(d.limits["budget"])),
@@ -132,7 +143,51 @@ def _deployment_session(d, mode):
                     __file__).parent.glob("*.py"))]))
     _exclusive_file(d.work / "binding.json", lock, mode)
     _exclusive_file(d.work / "controller.json", task, mode)
-    return Session(d.work, d.actor, task, d.executor, d.limits, source=d.source, permission=permission)
+    if mode == "resume":
+        _exclusive_file(d.work / "started.json", binding, mode)
+    host = Session(d.work, d.actor, task, d.executor, d.limits, source=d.source, permission=permission)
+    if mode == "run":
+        frame = host.capture()
+        require(len(frame["nodes"]) == 1 and frame["nodes"][0]["execution_state"] == "queued"
+                and not host.tree.unresolved()
+                and not any(e["kind"] == "started" for e in frame["events"]), "used tree")
+    return host
+
+
+def _controller_mode(work, mode):
+    """An attempt can be interrupted before the first controller exists."""
+    intent = work / "controller-started.json"
+    state = work / "controller"
+    if not os.path.lexists(intent):
+        require(not os.path.lexists(state), "unexpected controller")
+        return "run"
+    require(mode == "resume" and not intent.is_symlink() and intent.is_file()
+            and not state.is_symlink() and state.is_dir(), "controller state unknown")
+    journal = state / "api-optimizer"
+    checkpoint = journal / "checkpoint.json"
+    require(not journal.is_symlink() and not checkpoint.is_symlink() and checkpoint.is_file()
+            and checkpoint.stat().st_size > 0, "checkpoint missing")
+    return "resume"
+
+
+def _resume_guard(work, binding):
+    """Inspect only the owned, closed #31 journal. Never call a live status command."""
+    path = work / "controller/api-optimizer/checkpoint.json"
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o077 and info.st_nlink == 1, "private checkpoint")
+        journal = json.load(stream)
+    require(journal["task_id"] == binding["task_id"]
+            and journal["tree"]["tree_id"] == binding["tree_id"]
+            and journal["status"] in ("running", "failed_retryable", "reconciliation_required")
+            and journal.get("reason") not in ("unknown_model", "provider_rejected", "reconcile")
+            and not any(row.get("reason") in ("unknown_model", "provider_rejected")
+                        for row in journal["tree"].get("unsettled", ()))
+            and not any(row["name"] == "responses" and row["outcome"] == "sent"
+                        for row in journal["requests"])
+            and not any(job.get("model") for job in journal["privateState"]["tree"]["jobs"]),
+            "controller reconciliation required")
 
 
 def cli(mode, work, api_config):
@@ -145,8 +200,10 @@ def cli(mode, work, api_config):
 async def drive(host, mode, stopping, launch):
     """Start the one runtime, seal its root and enter the internal controller once."""
     require(mode in ("run", "resume") and not stopping.is_set(), "mode")
-    host.start()
+    if mode == "resume":
+        host.reconcile_runs()
     try:
+        host.start(resuming=mode == "resume")
         while True:
             host.check_access()
             status = host.capture()
@@ -165,13 +222,8 @@ async def drive(host, mode, stopping, launch):
         require(status["state"] in ("completed", "exhausted", "stopped")
                 and not host.tree.unresolved() and not host.runtime.errors, "unconfirmed completion")
         return status
-    except BaseException:
-        if not host.revoked.is_set():
-            host.stop()
-        raise
     finally:
-        if not host.revoked.is_set():
-            host.close()
+        host.disconnect(stopping)
 
 
 def main(argv=None, *, deployment=None):
@@ -188,14 +240,25 @@ def main(argv=None, *, deployment=None):
         stopping = Event()
 
         async def launch(host, mode, event):
-            report = await invoke(host, cli(mode, d.work, d.api_config), stopping=event)
-            require(report["status"] not in ("reconciliation_required", "failed_fatal",
-                                             "failed_retryable"), "controller unavailable")
+            action = _controller_mode(d.work, mode)
+            _exclusive_file(d.work / "controller-started.json", _binding(d), action)
+            report = await invoke(host, cli(action, d.work, d.api_config), stopping=event)
+            result["controller_status"] = report["status"]
+            if report["status"] == "cancelled" or (report["status"] == "stopped"
+                                                  and host.capture()["state"] == "running"):
+                event.set()
+            result["unsettled"] = len(report.get("tree", {}).get("unsettled", []))
+            require(report["status"] == "stopped" and result["unsettled"] == 0,
+                    "controller unavailable")
 
         with ownership(d.work):
             old = {s: signal.signal(s, lambda *_: stopping.set()) for s in (signal.SIGINT, signal.SIGTERM)}
             try:
                 host = _deployment_session(d, argv[0])
+                if argv[0] == "run":
+                    host.check_access()
+                    require(not stopping.is_set(), "stopping")
+                    _exclusive_file(d.work / "started.json", _binding(d), "run")
                 status = asyncio.run(drive(host, argv[0], stopping, launch))
                 result.update(ok=True, state=status["state"], loop=status["loop"],
                               snapshot_cursor=status["snapshot_cursor"])

@@ -383,3 +383,26 @@ python3.11 -B -m tests.test_integration_agent_tools_loop --read
 只有测试模块提供离线应答传输、无业务含义的 marker 包和 CPU 租约。
 A 的独立校验故意不符。B 自主运行额外的循环，用于观测并发。各点记录实际
 循环次数与墙钟，试跑分值按每秒循环数归一，不能据此推断提速、站点计费或验收。
+
+### 授权、停机和重开
+
+当前专责边界只接受仅 repos 的 TRL 任务。控制端按原 mode 提供独立
+`authorize(mode, binding)`，站点另验 `executor.authorized(binding)`。任务摘要取注入
+mcp 前的原字典，按 Python json.dumps 的 sort_keys=True、ensure_ascii=False、
+allow_nan=False、separators=(",", ":") 生成 UTF-8 后取 SHA-256。缺省 configs
+不加入原任务。丢执行回执时仅查 `lookup_attempt(attempt_id=...)`，仅 sealed
+和原始双号完整回查一致时可结算。源读取与服务均按原 API 资格复验。
+
+- 尚未进入首次派发的绑定中断只允许原 run 及一致锁重入。出现 started.json 后
+  使用原 work 和 resume。树中有未决执行时先按原尝试核对，无法确认则不续。
+  根已封存且从未生成控制器启动意图时，同树首次启动 #31 仍用 run。
+  已有控制器启动意图只能用原 checkpoint 执行 resume。缺账本、未知传输和
+  pending 拒绝在 Host 启动前重派，不据核心尚未过期推导费用已确认。
+- 显式停止和撤权写入树的停止状态。普通断联关闭控制通道并停止新作业进入执行器，
+  保留已在执行的工作直到释放与封存。9c4bc90c 只能在逻辑租约前关闸，
+  不能保证调度内部不发生额外 started/requeued。需后续固定核心的原子暂停接口。
+- 测试 `--boundaries` 覆盖预启动重入、丢失站点回执、显式停止、进行中根排空和根失败。
+  `--reconnect` 与 `--rejected` 经 main 和 Deployment，测试边界只用本地标记文件、
+  内存站点、离线 #31 应答和隔离 Git。前者丢失续订回执后同树重开。后者用本地
+  403 应答核对未决、兄弟进程封存和阻断重发。`--lost` 为四标记读取续订丢回执。
+  这些检查不触及真实站点或模型。

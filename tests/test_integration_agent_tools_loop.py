@@ -62,6 +62,7 @@ from difflib import unified_diff
 from hashlib import sha256
 import os
 import shutil
+import subprocess
 import sys
 from threading import Event
 import time
@@ -145,6 +146,12 @@ class CPU(Slots):
         require(record["binding"]["attempt_id"] == attempt_id, "wrong attempt")
         self.lookups.append(evidence_id)
         return deepcopy(record["receipt"])
+
+    def lookup_attempt(self, *, attempt_id):
+        if not self.visible:
+            return {"state": "unresolved"}
+        key, = [k for k, v in self.evidence.items() if v["binding"]["attempt_id"] == attempt_id]
+        return dict(state="sealed", evidence_id=key, result=deepcopy(self.evidence[key]["receipt"]))
 
     def execute(self, job, cancelled):
         from agent_framework.source_revisions import derive_backend
@@ -333,10 +340,399 @@ def summary(raw):
                 wire_messages=len(raw["wire"]), source_reads=len(raw["reads"]))
 
 
+
+def deployment_check():
+    """Exercise the real setup with a non-running, test-only site boundary."""
+    from agent_framework.optimization_tree import Budget, ROOT_NODE_ID
+
+    class BeforeLaunch:
+        def authorized(self, binding):
+            return self.allowed and binding == expected
+
+        def attach(self, tree):
+            self.attached += 1
+            if self.attached == 1:
+                raise ConnectionError("deliberate pre-start interruption")
+
+        def forbidden(self, *args, **kwargs):
+            raise AssertionError("no dispatch, source read, provider or device")
+
+        execute = lease = lookup = lookup_attempt = source_at = forbidden
+
+    with TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        work = base / "owner"
+        work.mkdir(mode=0o700)
+        route = base / "inert"
+        route.touch(mode=0o600)
+        site = BeforeLaunch()
+        site.attached = 0
+        site.allowed = False
+        site.identity = dict(task_id="isolated", tree_id="fixture")
+        site.root_binding = dict(**site.identity, node_id=ROOT_NODE_ID, run_id="run",
+                                 attempt_id="first", revision_id="private-fixture")
+        site.repos = {"trl": dict(path=str(base / "isolated-repo"), commit="a" * 40)}
+        task = dict(task_id="isolated", run_id="run", attempt_id="first", goal="合成",
+                    workload_id="fixture", budget=dict(model_calls=3),
+                    tree=dict(continuous=True, tree_id="fixture", repos=["trl"], acceptance=["local"]))
+        raw = json.dumps(task, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        expected = dict(**site.identity, actor_id="private", task_sha256=sha256(raw).hexdigest(),
+                        root_revision_id=site.root_binding["revision_id"])
+        limits = dict(rules="test", policy_version="test", resources=(("gpu0", "gpu1"),),
+                      run_seconds=30, analysis_seconds=15, budget=Budget(
+                          nodes=2, depth=2, parallel=1, analyses=1, wall_seconds=90,
+                          gpu_seconds=120, model_calls=3))
+        deployment = loop.Deployment(work=work, task=task, executor=site, actor="private",
+                                     api_config=route, source=("trl", "trl/trainer/grpo_trainer.py"),
+                                     limits=limits, authorize=lambda mode, b: mode == "run" and b == expected)
+        with loop.ownership(work):
+            try:
+                loop._deployment_session(deployment, "run")
+                raise AssertionError("station grant was required")
+            except ValueError:
+                require(not any(work.iterdir()), "early side effects")
+            site.allowed = True
+            try:
+                loop._deployment_session(deployment, "run")
+                raise AssertionError("attach should fail")
+            except ConnectionError:
+                pass
+            before = (work / "tree.db").stat().st_ino
+            host = loop._deployment_session(deployment, "run")
+            try:
+                status = host.capture()
+                root, = status["nodes"]
+                require(before == (work / "tree.db").stat().st_ino and site.attached == 2
+                        and not host.started and host.params["configs"] is None
+                        and "configs" not in host.task["tree"] and digest(task) == expected["task_sha256"]
+                        and root["execution_state"] == "queued" and root["score"] is None
+                        and root["revision_id"] == site.root_binding["revision_id"], "changed task")
+                loop._exclusive_file(work / "started.json", expected, "run")
+                try:
+                    loop._deployment_session(deployment, "run")
+                    raise AssertionError("duplicate initialization")
+                except ValueError:
+                    require(site.attached == 2, "re-attached a used deployment")
+            finally:
+                host.close()
+    return dict(root="queued", attachments=2, api=0, execution=0)
+
+
+def isolated_recovery():
+    """Lose an actual CPU response, never manufacture a site receipt or a model claim."""
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp).resolve()
+        host, _ = fixture(work, False)
+        cpu = host.executor
+        first = cpu.execute
+
+        def lost(job, cancelled):
+            first(job, cancelled)
+            raise ConnectionError("offline lost receipt")
+
+        cpu.execute = lost
+        cpu.visible = False
+
+        async def never(*args):
+            raise AssertionError("unconfirmed root must not launch controller")
+
+        try:
+            asyncio.run(loop.drive(host, "run", Event(), never))
+            raise AssertionError("unknown attempt")
+        except ValueError:
+            pass
+        require(host.capture()["state"] == "running", "disconnect stopped tree")
+        host.control.call("tree_control", {"action": "stop", "request_id": uuid4().hex})
+        pending = host.capture()
+        require(pending["state"] == "stopped" and pending["loop"]["unresolved_runs"] == 1
+                and len(cpu.evidence) == 1 and not cpu.lookups, "must isolate")
+        cpu.visible = True
+        limits = {k: host.params[k] for k in ("rules", "policy_version", "budget", "resources",
+                                             "analysis_seconds", "run_seconds")}
+        reopened = Session(work, host.actor, host.task, cpu, limits, permission=lambda: True)
+        try:
+            reopened.reconcile_runs()
+            reopened.reconcile_runs()
+            final = reopened.capture()
+            require(final["state"] == "stopped" and not reopened.tree.unresolved()
+                    and len(cpu.evidence) == len(cpu.lookups) == 1
+                    and not cpu.held and not cpu.children, "duplicate or resumed")
+            return dict(pending=redact(pending), settled=redact(final),
+                        executions=len(cpu.evidence), lookups=len(cpu.lookups))
+        finally:
+            reopened.close()
+
+
+def failure_check():
+    with TemporaryDirectory() as tmp:
+        host, _ = fixture(Path(tmp).resolve(), False, bad_root=True)
+
+        async def never(*args):
+            raise AssertionError("unverified root")
+
+        status = asyncio.run(loop.drive(host, "run", Event(), never))
+        require(status["loop"]["reason"] == "baseline_failed" and len(status["nodes"]) == 1,
+                "unexpected plan")
+        return redact(status)
+
+
+
+# A single marker-only response fixture for the production task *shape*. The
+# upstream four-symbol loopback requires configs and cannot cover this case.
+_OFFLINE = r"""
+import {readFileSync} from "node:fs";
+import {randomUUID} from "node:crypto";
+import {optimize} from "./src/index.js";
+import {route, post} from "./src/responses.js";
+import {Tools} from "./src/mcp.js";
+import {response} from "./test/fixture.js";
+const {mode, task, stateDir, drop, reject} = JSON.parse(readFileSync(0, "utf8"));
+const target = route("synthetic", 'model_provider="local"\n[model_providers.local]\nwire_api="responses"\nbase_url="https://offline.invalid"');
+const sent = [];
+class Channel extends Tools {
+  async call(name, args, options) {
+    const value = await super.call(name, args, options);
+    if (drop && value.ok && name === "tree_claim_analysis" && args.continue_id) {
+      throw Error("offline loss");
+    }
+    return value;
+  }
+}
+const result = await optimize({
+  mode, task, stateDir, tools: new Channel(), target, env: {[target.env]: randomUUID()},
+  async send(_t, _k, body, _signal, request) {
+    sent.push(request);
+    const context = JSON.parse(body.input[0].content);
+    const path = "trl/trainer/grpo_trainer.py";
+    if (context.kind === "analysis" && reject) {
+      globalThis.fetch = async () => new Response(null, {status:403});
+      return post(_t, _k, body, _signal, request, true);
+    }
+    if (context.kind === "analysis") return response(["tree_submit_analysis", {
+      analysis:{findings:"Synthetic marker", decision:"stop", next_steps:"End marker",
+        evidence_ids:context.evidence_ids}, proposals:[]}], request.slice(0, 12));
+    if (body.input.length === 1) return response(["source_read", {repo_id:"trl",path}], request.slice(0,12));
+    const text = JSON.parse(body.input.at(-1).output).content;
+    if (text !== "# synthetic zero\n") throw Error("fixture only");
+    const patch = "diff --git a/"+path+" b/"+path+"\n--- a/"+path+"\n+++ b/"+path+
+      "\n@@ -1 +1 @@\n-"+text+"+# synthetic one\n";
+    const proposals = [{hypothesis:"Marker", expected:"One", validation:"Read marker",
+      risk:"Synthetic", priority:2, change:{kind:"patch",repo_id:"trl",patch}}];
+    if (reject) proposals.push({...proposals[0], priority:1,
+      change:{...proposals[0].change,patch:patch.replace("one","two")}});
+    return response(["tree_propose", {proposals}], request.slice(0,12));
+  }
+});
+console.log(JSON.stringify({result, sent}));
+"""
+
+
+def reconnect(reject=False):
+    """One in-memory test site, real root/child Git and persistent controller/core/service."""
+    from unittest.mock import patch
+    from agent_framework.optimization_tree import Budget, ROOT_NODE_ID
+    from agent_framework.source_revisions import create_backend, derive_backend
+    from agent_framework.integration.agent_tools._tree_cpu import git
+
+    name = "trl/trainer/grpo_trainer.py"
+    initial = "# synthetic zero\n"
+    changed = "# synthetic one\n"
+    audit, sent, reservations, modes = [], [], [], []
+    token = uuid4().hex
+    task = dict(**identity(token), goal="Check marker", workload_id="synthetic",
+                tree=dict(continuous=True, tree_id="tree-" + token,
+                          repos=["trl"], acceptance=["Read marker"]),
+                budget=dict(rounds=3, no_gain=3, model_calls=6, tool_calls=128,
+                            timeout_ms=20000, tokens=300000, output_tokens=2000, wall_ms=120000))
+
+    class Station(Slots):
+        def __init__(self, base):
+            super().__init__(base, (("gpu0", "gpu1"),))  # only empty files in this test directory
+            self.identity = dict(task_id=task["task_id"], tree_id=task["tree"]["tree_id"])
+            self.executions = []
+            self.rows = {}
+            repo = base / "marker"
+            (repo / name).parent.mkdir(parents=True)
+            git(repo, "init", "--template=", ".")
+            (repo / name).write_text(initial)
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "synthetic")
+            self.repos = dict(trl=dict(path=str(repo), commit=git(repo, "rev-parse", "HEAD").decode().strip()))
+            ids = dict(**self.identity, node_id=ROOT_NODE_ID, run_id=task["run_id"],
+                       attempt_id=task["attempt_id"])
+            self.parent = create_backend(dict(**ids, repos=self.repos, state_dir=str(base / ROOT_NODE_ID)))
+            self.original = checked(self.parent, "source_status")
+            self.root_binding = dict(**ids, revision_id=self.original["revision_id"])
+
+        def attach(self, tree):
+            self.tree = tree
+
+        def authorized(self, binding):
+            return binding == expected
+
+        def source_at(self, node):
+            require(node == ROOT_NODE_ID, "wrong parent")
+            return self.parent, dict(**self.original["repos"][0], revision_id=self.original["revision_id"],
+                                     module_sha256=sha256(initial.encode()).hexdigest())
+
+        def lookup(self, *, attempt_id, evidence_id):
+            return deepcopy(self.rows[attempt_id, evidence_id])
+
+        def lookup_attempt(self, *, attempt_id):
+            raise AssertionError("no missing execution receipt")
+
+        def execute(self, job, cancelled):
+            require(not cancelled() and job["node_id"] not in self.executions, "repeated dispatch")
+            self.executions.append(job["node_id"])
+            if job["node_id"] == ROOT_NODE_ID:
+                receipt, key = self.original, job["evidence_id"]
+            else:
+                child = derive_backend(dict(**{k: job[k] for k in IDENTITY}, state_dir=str(self.root / job["node_id"])),
+                                       parent=self.parent, parent_node_id=ROOT_NODE_ID,
+                                       parent_revision_id=job["parent_revision_id"],
+                                       parent_snapshot=self.original)
+                receipt = checked(child, "source_apply", repo_id="trl", request_id="only-marker",
+                                  expected_revision_id=child.baseline_revision_id,
+                                  patch=job["proposal"]["change"]["patch"])
+                value = checked(child, "source_read", repo_id="trl", path=name,
+                                revision_id=receipt["revision_id"])["content"]
+                require(value in (changed, "# synthetic two\n"), "bad marker")
+                if value == "# synthetic two\n":
+                    with subprocess.Popen([sys.executable, "-IBS", "-c",
+                                           "print(sum(i % 10 for i in range(320000000)))"],
+                                          env={"PATH": os.defpath}, cwd=self.root,
+                                          stdout=subprocess.PIPE) as sibling:
+                        self.sibling = sibling
+                        answer, _ = sibling.communicate(timeout=30)
+                        require(answer == b"1440000000\n" and sibling.returncode == 0
+                                and not cancelled(), "cancelled sibling")
+                key = digest(receipt)
+            result = dict(status="succeeded", revision_id=receipt["revision_id"], evidence_ids=[key],
+                          gpu_seconds=0, score=1, summary="Isolated marker read")
+            self.rows[job["attempt_id"], key] = result
+            return deepcopy(result)
+
+    async def offline(host, command, *, stopping):
+        require(command[1:4] == ["cli.js", command[2], "--continuous"], "route")
+        modes.append(command[2])
+
+        def trace(direction, message):
+            params = message.get("params", {})
+            if direction == "in" and params.get("name") == "tree_claim_analysis":
+                args = params["arguments"]
+                if args.get("continue_id"):
+                    reservations.append(digest(args))
+
+        body = dict(mode=command[2], stateDir=command[5], task=host.task, reject=reject,
+                    drop=not reject and len(modes) == 1)
+        data = await invoke(host, [shutil.which("node"), "--input-type=module", "-e", _OFFLINE],
+                            payload=json.dumps(body).encode(), observe=trace, stopping=stopping)
+        if reject:
+            require(site.sibling.poll() is None, "no live sibling at disconnect")
+        sent.extend(data["sent"])
+        audit.append((data["result"]["status"], data["result"]["reason"], len(data["sent"])))
+        return data["result"]
+
+    with TemporaryDirectory() as tmp, patch.object(loop, "invoke", offline):
+        base = Path(tmp).resolve()
+        site = Station(base)
+        route = base / "inert"
+        route.touch(mode=0o600)
+        work = base / "owner"
+        work.mkdir(mode=0o700)
+        expected = dict(**site.identity, actor_id="offline", task_sha256=digest(task),
+                        root_revision_id=site.root_binding["revision_id"])
+        limits = dict(rules="Only synthetic markers", policy_version="fixture", resources=site.groups,
+                      run_seconds=30, analysis_seconds=30, budget=Budget(
+                          nodes=2 if reject else 1, depth=2, parallel=1, analyses=1, wall_seconds=120,
+                          gpu_seconds=120, model_calls=6))
+        owner = loop.Deployment(work=work, actor="offline", api_config=route, executor=site,
+                                source=("trl", name), task=task, limits=limits,
+                                authorize=lambda mode, b: mode in ("run", "resume") and b == expected)
+        for action, code in (("run", 2), ("resume", 2 if reject else 0)):
+            out = StringIO()
+            with redirect_stdout(out):
+                actual = loop.main([action], deployment=owner)
+            require(actual == code, "wrong exit")
+            frame = json.loads((work / "public/tree.json").read_text())
+            if action == "run":
+                require(frame["state"] == "running" and (reject or site.executions == [ROOT_NODE_ID]),
+                        "transport stopped the tree")
+                checkpoint = work / "controller/api-optimizer/checkpoint.json"
+                before = sha256(checkpoint.read_bytes()).digest()
+                inode = (work / "tree.db").stat().st_ino
+        if reject:
+            state = json.loads(checkpoint.read_text())
+            # A separate offline #31 check only. There is no running host or
+            # socket, and no provider. The host itself refused before launch.
+            probe = subprocess.run([shutil.which("node"), "--input-type=module", "-e", _OFFLINE],
+                                   input=json.dumps(dict(task=json.loads((work / "controller.json").read_text()),
+                                                         mode="resume", stateDir=str(work / "controller"))),
+                                   capture_output=True, text=True, timeout=15, check=True, cwd=loop.API,
+                                   env={"HOME": str(work), "TMPDIR": str(work), "PATH": os.defpath})
+            again = json.loads(probe.stdout)
+            require(not again["sent"] and again["result"] == {k: v for k, v in state.items()
+                                                              if k != "privateState"}, "changed report")
+            require(before == sha256(checkpoint.read_bytes()).digest() and len(modes) == 1
+                    and audit == [("pending", "provider_rejected", 3)]
+                    and len(state["tree"]["unsettled"]) == 1
+                    and len(site.executions) == len(site.rows) == 3 and not site.held
+                    and all(n["execution_state"] == "succeeded" for n in frame["nodes"])
+                    and sum(n["analysis_state"] == "claimed" for n in frame["nodes"]) == 1
+                    and site.sibling.returncode == 0 and not site.tree.unresolved(), "rejection guard")
+            return dict(controllers=audit, checkpoint_unchanged=True, sends_after_disconnect=0,
+                        sibling_live_at_disconnect=True, sealed=3, unsettled=1,
+                        controller_probe_sends=len(again["sent"]), snapshot=frame)
+        require(inode == (work / "tree.db").stat().st_ino and frame["loop"]["reason"] == "node_limit"
+                and modes == ["run", "resume"] and len(site.executions) == 2
+                and len(reservations) == 2 and len(set(reservations)) == 1
+                and len(set(sent)) == len(sent) == 3 and audit[0][1] == "unknown_write"
+                and digest(task) == expected["task_sha256"], "duplicate or changed task")
+        return dict(controllers=audit, dispatches=len(site.executions), transmissions=len(sent),
+                    unique_reservations=len(set(reservations)), reservation_replays=1)
+
+
+
+def interrupted_root():
+    """Drop the local channel while the only granted CPU attempt is in progress."""
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp).resolve()
+        host, _ = fixture(work, False)
+        cpu = host.executor
+        entered = Event()
+        execute = cpu.execute
+
+        def mark(job, cancelled):
+            entered.set()
+            return execute(job, cancelled)
+
+        cpu.execute = mark
+        host.start()
+        try:
+            require(entered.wait(15), "missing dispatch")
+            require(host.capture()["nodes"][0]["execution_state"] == "running", "not live")
+        finally:
+            host.disconnect(Event())
+        final = host.capture()
+        require(not host.tree.unresolved() and len(cpu.evidence) == len(cpu.lookups) == 1
+                and final["nodes"][0]["execution_state"] == "succeeded"
+                and not cpu.held and not cpu.children and final["state"] == "running"
+                and loop._controller_mode(work, "resume") == "run", "cancelled on transport loss")
+        return dict(dispatched=1, sealed=1, pending=0, next_controller="run")
+
+
 def main(args):
     try:
-        require(args in ([], ["--read"]), "arguments")
-        data = summary(trial(read=bool(args)))
+        if args in (["--reconnect"], ["--rejected"]):
+            check_packages()
+            data = dict(ok=True, formal="blocked", reconnect=reconnect(reject=args == ["--rejected"]))
+        elif args == ["--boundaries"]:
+            check_packages()
+            data = dict(ok=True, formal="blocked", deployment=deployment_check(),
+                        execution=isolated_recovery(), failure=failure_check(), drain=interrupted_root())
+        else:
+            require(args in ([], ["--read"], ["--lost"]), "arguments")
+            data = summary(trial(read=bool(args), drop="continuation" if args == ["--lost"] else None))
         print(json.dumps(data, allow_nan=False))
         return 0
     except Exception:

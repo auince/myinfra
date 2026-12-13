@@ -1,6 +1,7 @@
 """Private continuous-v1 control plane. No provider, task loader or model decisions."""
 
 from copy import deepcopy
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -10,8 +11,7 @@ import time
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-from ._tree_cpu import checked, digest, require
-from .tree import ALLOWED, SCOPES
+from ._shared import ALLOWED, SCOPES, checked, digest, require
 
 
 def redact(status):
@@ -120,6 +120,7 @@ class Session:
         self.task = deepcopy(task)
         self.task_digest = digest(task)
         self.revoked = Event()
+        self.lost_access = Event()
         scope = task["tree"]
         require(scope["continuous"] is True and actor and len(scope["acceptance"]) == 1
                 and scope.get("repos", []) == ([source[0]] if source else [])
@@ -133,7 +134,7 @@ class Session:
         self.params = dict(**self.identity, root_revision_id=root["revision_id"],
                            root_run_id=root["run_id"], root_attempt_id=root["attempt_id"],
                            goal=task["goal"], workload=task["workload_id"],
-                           acceptance=scope["acceptance"][0], configs=scope["configs"],
+                           acceptance=scope["acceptance"][0], configs=scope.get("configs"),
                            repos=tuple(scope.get("repos", ())), **limits,
                            continuous=Continuous(api_actor_id=actor))
         self.db = work / "tree.db"
@@ -162,7 +163,11 @@ class Session:
                 and all(self.service.reason(k) is None for k in expected["allow_tools"])
                 and self.service.reason("tree_control") is not None, "unavailable service")
         executor.attach(self.tree)
-        self.runtime = Runtime(self.tree, execute=self._execute, lease=executor.lease, analyze=None)
+        self.gate = Lock()
+        self.channel_closed = Event()
+        self.pausing = False
+        self.inflight = set()
+        self.runtime = Runtime(self.tree, execute=self._execute, lease=self._lease, analyze=None)
         self.public = work / "public"
         self.last_cursor = -1
         self.export_error = False
@@ -171,18 +176,40 @@ class Session:
         self.capture()
 
     def check_access(self):
-        require(not self.revoked.is_set() and self.permission() is True
+        try:
+            allowed = self.permission() is True
+        except Exception:
+            allowed = False
+        if not allowed:
+            self.lost_access.set()
+        require(not self.revoked.is_set() and not self.lost_access.is_set()
                 and self.bound.api_authorized is True
                 and self.bound.continuous is True and self.bound.actor_id == self.actor
                 and set(self.bound.scopes) == SCOPES and digest(self.task) == self.task_digest
                 and all(getattr(self.bound, k) == v for k, v in self.identity.items()), "unbound")
 
-    def _execute(self, job, cancelled):
+    @contextmanager
+    def _lease(self, job):
+        with self.gate:
+            accept = not self.pausing
+            if accept:
+                self.inflight.add(job["attempt_id"])
+        if not accept:
+            yield False
+            return
+        try:
+            self._verify_dispatch(job)
+            with self.executor.lease(job) as acquired:
+                yield acquired
+        finally:
+            with self.gate:
+                self.inflight.remove(job["attempt_id"])
+
+    def _verify_dispatch(self, job):
         from agent_framework.optimization_tree import ROOT_NODE_ID
 
         self.check_access()
-        require(not cancelled() and time.time() < job["expires_at"]
-                and all(job[k] == v for k, v in self.identity.items()), "stale job")
+        require(all(job[k] == v for k, v in self.identity.items()), "wrong tree")
         origin = self.tree.node_origin(job["node_id"])
         require(origin == job["origin"], "unregistered job")
         if job["node_id"] == ROOT_NODE_ID:
@@ -194,15 +221,46 @@ class Session:
                     and origin["submit_request_id"] and origin["continue_id"]
                     and origin["call_index"] == 1 + len(origin["continuation_request_ids"])
                     and job["parent_revision_id"] and job["parent_node_id"], "unknown origin")
-        # An ambiguous completion must reach Runtime's unknown path, never be retried.
-        receipt = self.executor.execute(deepcopy(job), lambda: self.revoked.is_set() or cancelled())
-        self.check_access()
-        require(not cancelled() and receipt["evidence_ids"], "missing execution receipt")
+
+    def _confirmed(self, job, receipt, *, recovered_id=None):
+        self._verify_dispatch(job)
+        require(receipt and receipt["evidence_ids"], "missing execution receipt")
         key = job.get("evidence_id", receipt["evidence_ids"][0])
-        require(key in receipt["evidence_ids"], "missing original evidence")
+        require(key in receipt["evidence_ids"] and (recovered_id is None or key == recovered_id),
+                "missing original evidence")
         saved = self.executor.lookup(attempt_id=job["attempt_id"], evidence_id=key)
-        require(saved and digest(saved) == digest(receipt) and not cancelled(), "receipt changed")
+        self.check_access()
+        require(saved and digest(saved) == digest(receipt), "receipt changed")
         return deepcopy(saved)
+
+    def _recover(self, job):
+        self._verify_dispatch(job)
+        row = self.executor.lookup_attempt(attempt_id=job["attempt_id"])
+        require(row and row["state"] == "sealed" and row["evidence_id"], "pending attempt")
+        return self._confirmed(job, row["result"], recovered_id=row["evidence_id"])
+
+    def _execute(self, job, cancelled):
+        self._verify_dispatch(job)
+        require(not cancelled() and time.time() < job["expires_at"], "stale job")
+        try:
+            receipt = self.executor.execute(deepcopy(job), lambda: self.revoked.is_set() or cancelled())
+        except Exception:
+            receipt = None
+        # Never execute a second time. A missing confirmation remains unknown.
+        saved = self._recover(job) if receipt is None else self._confirmed(job, receipt)
+        require(not cancelled() and time.time() < job["expires_at"], "expired")
+        return saved
+
+    def reconcile_runs(self):
+        """Only sealed attempts, never a model refund or a replacement job."""
+        self.check_access()
+        for hold in self.tree.unresolved():
+            if hold["kind"] != "run":
+                continue
+            job = hold["payload"]
+            require(job["attempt_id"] == hold["id"], "attempt mismatch")
+            self.tree.reconcile(hold["id"], self._recover(job))
+        self.capture()
 
     def capture(self):
         # Each frame is exactly one unfiltered transaction, never reconstructed from pages.
@@ -224,13 +282,16 @@ class Session:
                 self.export_error = True
         return status
 
-    def start(self):
+    def start(self, *, resuming=False):
         self.check_access()
         frame = self.capture()
         require(not self.started and not self.tree.unresolved() and frame["state"] == "running"
-                and frame["loop"]["phase"] not in ("reconcile", "planning_claimed")
+                and frame["loop"]["phase"] != "reconcile"
+                and (resuming or frame["loop"]["phase"] != "planning_claimed")
                 and not any(n["execution_state"] in ("running", "unknown")
-                            or n["analysis_state"] in ("claimed", "unknown") for n in frame["nodes"]),
+                            or n["analysis_state"] == "unknown"
+                            or (not resuming and n["analysis_state"] == "claimed")
+                            for n in frame["nodes"]),
                 "already running or pending reconciliation")
         self.runtime.start()
         self.started = True
@@ -239,6 +300,49 @@ class Session:
         try:
             self.control.call("tree_control", {"action": "stop", "request_id": uuid4().hex})
         finally:
+            self.close()
+
+    def disconnect(self, stopping):
+        # A transport failure does not imply operator stop. Revoke this
+        # channel and halt dispatch; ambiguous work remains in the ledger.
+        if self.revoked.is_set():
+            return
+        if stopping.is_set() or self.lost_access.is_set():
+            self.stop()
+            return
+        self.channel_closed.set()
+        self.grant.revoke()
+        # A core with an atomic pause fences take_run itself. For the older
+        # pinned runtime only the external lease can be gated.
+        pause = getattr(self.runtime, "pause_dispatch", None)
+        drain = getattr(self.runtime, "wait_drained", None)
+        atomic = self.started and callable(pause) and callable(drain)
+        if atomic:
+            pause()
+        else:
+            with self.gate:
+                self.pausing = True
+        while not stopping.is_set() and not self.lost_access.is_set():
+            if atomic:
+                if drain(timeout=0.1):
+                    break
+            else:
+                with self.gate:
+                    if not self.inflight:
+                        break
+            # Do not set Runtime's cancellation flag while an executor is
+            # releasing resources or registering its result. Keep stop live.
+            try:
+                self.check_access()
+            except Exception:
+                self.lost_access.set()
+            if not atomic:
+                stopping.wait(0.1)
+        if stopping.is_set() or self.lost_access.is_set():
+            self.stop()
+        else:
+            # Runtime.stop joins the threads, including the transaction after
+            # lease release. Only the subsequent tree read can confirm sealing.
             self.close()
 
     def close(self):

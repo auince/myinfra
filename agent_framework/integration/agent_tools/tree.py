@@ -10,15 +10,13 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from . import PROFILE_ENV, TREE_PROFILE, preflight
+from ._shared import ALLOWED, ROOT, SCOPES
 from ._tree_cpu import GROUPS, TILES, TrialHost, digest, require
 
-ROOT = Path(__file__).resolve().parents[3]
 GOAL = "Evaluate independent tile choices on a fixed CPU sum of squares."
 ACCEPT = "Match the independent sum and record elapsed time for the same workload."
 WORKLOAD = "cpu-squares"
 CONFIGS = {"tile": list(TILES[1:])}
-SCOPES = {"read", "propose", "analyze"}
-ALLOWED = ("tree_status", "tree_propose", "tree_claim_analysis", "tree_submit_analysis")
 
 
 def snapshot(reader):
