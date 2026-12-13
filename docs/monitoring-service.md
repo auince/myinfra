@@ -167,7 +167,7 @@ python3.11 -B -m agent_framework.monitoring import-tree-details \
 
 同一游标的计划与试跑分值可分别抵达。计划文件每个节点只带 `detail.plan`，且来源须与树和原明细来源各异。当前公开计划结构是 `{phase:"planned",stage,change,purpose}`，三项分别校验 #31 固定词表（环节 13、拟改动 11、目的 7，机读 SHA-256 为 `af554f8750619544d6c54184bd42e8f65daa08b539a8a2de594147d5ab332b2d`）。只有同一已入队提案明确给出的完整组合才可登记；宿主核对完整的原提案事实和独立批准，不拼接词值。根无计划，其他节点的计划不代表执行或实装。受信宿主可用 `detail_approval.ProposalPlanApproval` 的 `read_plan_approval(binding, plan_binding)` 和 `verify_plan_approval(binding, plan_binding, record, approval)`，配合由独立发布方按两个绑定摘要读取的登记核对原提案事实。独立验证后仅导出 `approval["detail"]`。旧版、未登记或无词表时不发布计划。两种文件分别检查同游标签名。新整树游标同时淘汰旧计划与旧分值。支持下述本地同游标撤回。
 
-已发布内容可由同一本地受信权限执行 `withdraw-tree-details`，使用与导入相同的命令参数。输入版本为 `monitor-tree-detail-withdrawal-v1`，其余顶层与原导入相同，另加 `channel=plan|score`。每个节点只带原 `node_id`、`revision_id`、`parent_revision_id`、`run_id`、`attempt_id`，值为 null 也须精确匹配。明确撤权须交撤回包。即使该明细尚在途中，命令也会原子记下拒绝记录，之后整份包含已撤项的包都会被拒绝。收据分别报告 `blocked_count`（新增拦截）和 `withdrawn_count`（已删除的可见内容）。重复撤回无操作，单纯缺首次材料不提交撤回。另一来源、同路兄弟及已核实的跳转保持原值。先导入当前可信树、发送撤回并核对收据，再允许当前权限下的其余明细入库。
+已发布内容可由同一本地受信权限执行 `withdraw-tree-details`，使用与导入相同的命令参数。输入版本为 `monitor-tree-detail-withdrawal-v1`，其余顶层与原导入相同，另加 `channel=plan|score`。每个节点只带原 `node_id`、`revision_id`、`parent_revision_id`、`run_id`、`attempt_id`，值为 null 也须精确匹配。明确撤权须交撤回包。即使该明细尚在途中，命令也会原子记下拒绝记录，之后整份包含已撤项的包都会被拒绝。收据分别报告 `blocked_count`（新增拦截）和 `withdrawn_count`（已删除的可见内容）。重复撤回无操作，单纯缺首次材料不提交撤回。另一来源、同路兄弟及已核实的跳转保持原值。发生撤回后，同路还未到的合法节点可单独首次导入，既有节点的不同值继续拒绝。未发生撤回时保持同版整包规则。根节点不能发布或撤回计划。先导入当前可信树、发送撤回并核对收据，再允许当前权限下的其余明细入库。
 
 整树 GET 在首次公开明细变化后提供可选单调 `tree.detail_revision`，缺失按 0 处理。前端按 `(snapshot_cursor,detail_revision)` 丢弃迟到响应，用最新完整回包替换显示。撤回提交后的下一次 GET 即可生效，客户端感知需等下一次成功刷新。发布端断联期间监控无法从旧公开数据知道撤权；生产若需自动失效，需另定授权租约或可信心跳，不应把无新回包当作仍获准。现有 HTTP 路由只读。
 

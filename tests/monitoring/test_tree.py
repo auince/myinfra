@@ -645,6 +645,53 @@ class TreeTests(unittest.TestCase):
             self.import_details(inflight, detail_source="plan-review")
         self.assertEqual(self.current()["tree"], updated)
 
+
+    def test_first_valid_sibling_can_arrive_after_withdrawal_without_rewriting_committed_items(self):
+        frame = self.detail_status()
+        frame["nodes"].append(node("node-c", "root"))
+        self.ingest(frame)
+        plan = self.plan_documents()[-1]["detail"]["plan"]
+        a = self.detail_packet(plan=plan)
+        a["detail_source"] = "plan-review"
+        approved = lambda node_id: dict(a, nodes=[{
+            "node_id": node_id, "revision_id": None, "parent_revision_id": "r0", "run_id": None, "attempt_id": None,
+            "detail": {"plan": plan},
+        }])
+        b = approved("node-b")
+        c = approved("node-c")
+        self.assertTrue(self.import_details(a, detail_source="plan-review")["accepted"])
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_conflict"):
+            self.import_details(b, detail_source="plan-review")
+        self.assertTrue(self.withdraw(self.detail_withdrawal(a, "plan"), "plan-review")["accepted"])
+        self.assertTrue(self.import_details(b, detail_source="plan-review")["accepted"])
+        self.assertTrue(self.import_details(c, detail_source="plan-review")["accepted"])
+        self.assertFalse(self.import_details(b, detail_source="plan-review")["accepted"])
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_withdrawn"):
+            self.import_details(a, detail_source="plan-review")
+        changed = copy.deepcopy(b)
+        changed["nodes"][0]["detail"]["plan"]["stage"] = "数据加载"
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_conflict"):
+            self.import_details(changed, detail_source="plan-review")
+        tree_view = self.current()["tree"]
+        self.assertEqual(tree_view["detail_revision"], 4)
+        _, a_node, b_node, c_node = tree_view["nodes"]
+        self.assertIsNone(a_node["detail"])
+        self.assertEqual(b_node["detail"], c_node["detail"])
+        self.assertEqual(b_node["detail"]["plan"], plan)
+
+    def test_invalid_root_plan_withdrawal_does_not_reserve_source_or_detail_version(self):
+        self.ingest(self.detail_status())
+        plan = self.plan_documents()[-1]["detail"]["plan"]
+        legitimate = self.detail_packet(plan=plan)
+        wrong = dict(self.detail_withdrawal(legitimate, "plan"), detail_source="wrong-review")
+        wrong["nodes"][0].update(node_id="root", revision_id="r0", parent_revision_id=None,
+                                 run_id=None, attempt_id=None)
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_plan_mismatch"):
+            self.withdraw(wrong, "wrong-review")
+        self.assertNotIn("detail_revision", self.current()["tree"])
+        self.assertTrue(self.import_details(legitimate)["accepted"])
+        self.assertEqual(self.current()["tree"]["nodes"][1]["detail"]["plan"], plan)
+
     def test_origin_shape_matches_core_before_independent_lookup(self):
         frame = self.detail_status()
         frame["nodes"][1]["proposal_id"] = "private-proposal"

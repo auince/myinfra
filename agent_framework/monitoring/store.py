@@ -279,8 +279,16 @@ def save_tree_details(db, task_id, tree_id, cursor, detail_source, details, *, p
     removed = withdrawn_nodes(db, task_id, tree_id, cursor, channel, detail_source)
     schema.require(removed.isdisjoint(details), "tree_detail_withdrawn")
     if prior is not None and prior["snapshot_cursor"] == cursor:
-        schema.require(schema.loads(prior["payload"]) == details, "tree_detail_conflict")
-        return False
+        current = schema.loads(prior["payload"])
+        if current == details:
+            return False
+        # After a withdrawal, accept a first delivery for unaffected nodes.
+        # Keep any remaining records and never update a key already on file.
+        schema.require(removed and all(key not in current or current[key] == value
+                                       for key, value in details.items()), "tree_detail_conflict")
+        if details.keys() <= current.keys():
+            return False
+        details = dict(current, **details)
     db.execute(
         f"""INSERT INTO {table} VALUES (?,?,?,?,?)
             ON CONFLICT(task_id) DO UPDATE SET snapshot_cursor=excluded.snapshot_cursor,payload=excluded.payload""",

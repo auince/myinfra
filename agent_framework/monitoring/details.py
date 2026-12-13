@@ -172,7 +172,10 @@ def withdraw_details(db_path, path, data_kind, task_id, task_source, tree_id, de
                       withdrawal=True) as bound:
         db, packet, cursor, nodes = bound
         channel = schema.choice(packet["channel"], {"plan", "score"})
-        node_ids = [node_id for node_id, _, _ in bound_nodes(packet, nodes, NODE_KEYS - {"detail"})]
+        node_ids = []
+        for node_id, _, node in bound_nodes(packet, nodes, NODE_KEYS - {"detail"}):
+            schema.require(channel != "plan" or node["parent_node_id"] is not None, "tree_detail_plan_mismatch")
+            node_ids.append(node_id)
         removed, blocked = store.withdraw_tree_details(db, task_id, tree_id, cursor, detail_source, node_ids,
                                                        channel=channel)
         revision = store.tree_detail_revision(db, task_id)
