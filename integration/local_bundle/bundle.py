@@ -393,15 +393,45 @@ def verify_tree_files(inventory, digests):
             raise BundleError(f"optimization-tree cumulative file mismatch: {module}")
 
 
-def export(repo, versions):
-    files, owners = plan(repo, versions)
-    parent = Path(tempfile.gettempdir()).resolve()
+def seal_release(directory):
+    # Only touch the new private export, including its independent Git metadata.
+    # This prevents accidental edits, not changes by the owning account.
+    for path in directory.iterdir():
+        if path.is_symlink():
+            raise BundleError("unexpected link in read-only export")
+        if path.is_dir():
+            seal_release(path)
+        elif path.is_file():
+            path.chmod(path.stat().st_mode & 0o555, follow_symlinks=False)
+        else:
+            raise BundleError("unexpected file type in read-only export")
+    directory.chmod(0o500, follow_symlinks=False)
+
+
+def export(repo, versions, *, expect_manifest_sha256=None, read_only_parent=None):
+    if expect_manifest_sha256 is not None and not re.fullmatch("[0-9a-f]{64}", expect_manifest_sha256):
+        raise BundleError("expected a full 64-character lowercase manifest SHA-256")
+    if read_only_parent is None:
+        parent = Path(tempfile.gettempdir()).resolve()
+    else:
+        if not expect_manifest_sha256:
+            raise BundleError("read-only export requires --expect-manifest-sha256")
+        if versions["pending"] or versions.get("pending_tests"):
+            raise BundleError("read-only export requires complete module and test pins")
+        parent = Path(read_only_parent)
+        if (not parent.is_absolute() or parent.is_symlink() or not parent.is_dir()
+                or parent.stat().st_uid != os.geteuid() or parent.stat().st_mode & 0o077
+                or any(parent.iterdir())):
+            raise BundleError("read-only export requires a new empty private parent directory")
+        parent = parent.resolve(strict=True)
     if parent.is_relative_to(repo.resolve()):
         raise BundleError("temporary directory must be outside the source repository")
+    files, owners = plan(repo, versions)
     run = Path(tempfile.mkdtemp(prefix="myinfra-bundle-", dir=parent))
     root = run / "src"
     root.mkdir(mode=0o700)
-    (run / "state").mkdir(mode=0o700)
+    if read_only_parent is None:
+        (run / "state").mkdir(mode=0o700)
     inventory = {}
     for path, (mode, oid) in sorted(files.items()):
         dest = root / path
@@ -418,8 +448,13 @@ def export(repo, versions):
                 "inventory_sha256": hashlib.sha256(encode(inventory)).hexdigest()}
     if versions["modules"]["vllm"] and versions["modules"]["grpo"]:
         manifest["pilot_objects"] = include_pilot_objects(repo, root, versions["modules"])
+    data = encode(manifest)
+    if expect_manifest_sha256 is not None and hashlib.sha256(data).hexdigest() != expect_manifest_sha256:
+        raise BundleError("manifest SHA-256 mismatch for " + versions["variant"])
     with (run / "manifest.json").open("xb") as handle:
-        handle.write(encode(manifest))
+        handle.write(data)
+    if read_only_parent is not None:
+        seal_release(run)
     return root
 
 
@@ -522,7 +557,11 @@ def check(root, versions):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--entry", required=True, help="approved full commit of this exporter")
-    parser.add_argument("--variant", choices=VARIANTS, default="primary",
+    parser.add_argument("--expect-manifest-sha256",
+                        help="require the independently pinned manifest.json digest before running checks")
+    parser.add_argument("--read-only-parent", type=Path,
+                        help="export a locked read-only copy into a fresh private directory without state")
+    parser.add_argument("--variant", choices=VARIANTS,
                         help="select one locked composition (default: primary)")
     parser.add_argument("--check", action="store_true",
                         help="tree: preflight and A0, time-inspector: refusal, otherwise tests and audits")
@@ -532,17 +571,23 @@ def main():
         parser.add_argument("--" + name.replace("_", "-"), metavar="SHA",
                             help="assert that the pinned adapter has this exact SHA")
     args = parser.parse_args()
+    if args.read_only_parent is not None:
+        if args.check:
+            parser.error("run --check in a separate writable export")
+        if args.variant is None:
+            parser.error("read-only export requires an explicit --variant")
     repo = Path.cwd()
     try:
         if not (repo / ".git").exists():
             raise BundleError("run from the project Git root")
         versions = read_versions(repo, args.entry, {k: getattr(args, k) for k in ADAPTERS},
-                                 args.variant, require_rollback_test=args.require_rollback_test)
+                                 args.variant or "primary", require_rollback_test=args.require_rollback_test)
         if versions.get("pending_tests"):
             print("compatibility only, pending tests:", *versions["pending_tests"], file=sys.stderr)
         if versions["pending"]:
             print("excluded pending modules:", ", ".join(versions["pending"]), file=sys.stderr)
-        root = export(repo, versions)
+        root = export(repo, versions, expect_manifest_sha256=args.expect_manifest_sha256,
+                      read_only_parent=args.read_only_parent)
         print(root, flush=True)
         if args.check:
             with protected_source(root):

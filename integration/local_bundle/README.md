@@ -26,6 +26,33 @@ TMPDIR=/tmp python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENT
 
 使用已装的 Python 3.11、Git 和系统编译器。入口不下载或安装依赖。标准输出只给组合根 `src/` 的绝对路径。先检查退出码，回归失败也会保留路径和日志。去掉 `--check` 可仅导出。每次都新建私有目录，拒绝输出到来源仓库内。调用方保留需要的证据后可自行清理本次临时目录。
 
+### 独立复验前核对完整清单
+
+从同一份已核准的交付记录取得 `ENTRY`、`VARIANT` 和 `MANIFEST_SHA256`。最后一项是原导出目录中 `shasum -a 256 manifest.json` 的 64 位小写结果，覆盖入口、组合名、全部基点和模块提交、文件归属和模式、内容摘要及隔离快照。仅用文件清单的 `inventory_sha256` 会漏掉内容相同但提交不同的情况。不要用待验副本自己生成的摘要为自己作证。
+
+```sh
+python3.11 -IBS integration/local_bundle/bundle.py --entry "${ENTRY:?}" \
+  --variant "${VARIANT:?}" --expect-manifest-sha256 "${MANIFEST_SHA256:?}"
+```
+
+启用此项后，缺值、格式错误或整份清单不符均在输出组合根及执行任何 `--check` 之前报错退出。不得去掉锁重试、改用默认组或把单批树演练当作持续模式。清单匹配只证明固定来源与导出一致。
+
+### 在独立目录保存只读源码
+
+对同一固定版本，在来源仓库外准备一个新的绝对路径 `EMPTY_PARENT`，权限为 0700。该目录由当前用户独占，须为空，不得是符号链接。不要指向运行目录或以前的导出。只取成功退出时输出的路径，失败时隔离该次暂存内容。
+
+```sh
+python3.11 -IBS integration/local_bundle/bundle.py --entry "${ENTRY:?}" \
+  --variant "${VARIANT:?}" --expect-manifest-sha256 "${MANIFEST_SHA256:?}" \
+  --read-only-parent "${EMPTY_PARENT:?}"
+```
+
+只读导出强制核对完整清单，不能同时运行 `--check`。新子目录只含 `manifest.json` 和 `src/`，包括独立 Git 元数据。导出后移除写位，保留可执行位。清单记录 Git 原模式。这只能防止误写，所有者仍可修改权限。解释器与依赖在代码外单独固定，不在只读树中安装依赖。开发复验另建可写目录和账本。
+
+实际任务只由获权的宿主控制器在同一持久树内启动。独立保存私有运行状态、树与调用账本，恢复沿用原版本和原状态。若已有工作，保持运行，不以新版覆盖。更新需由运行方确认无在途且兼容。本命令不授予启动权限，也不验证执行器或站点。持续模式须另有完整的获批版本及实测记录。
+
+### 默认可写导出的内容
+
 | 组合根的同级文件或目录 | 用途 |
 | --- | --- |
 | `manifest.json` | `versions` 锁定入口、基点、模块和缺项。`files` 逐路径列出归属、Git 模式、blob 和 SHA-256。`inventory_sha256` 对排序后的文件清单取摘要。`local_snapshot` 记录独立快照提交及 tree |

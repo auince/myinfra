@@ -90,6 +90,16 @@ class LocalBundleTest(unittest.TestCase):
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("measurements: cannot replace a locked commit", rejected.stderr)
         self.assertEqual(rejected.stdout, "")
+        self.assertIn("explicit --variant", invoke("--read-only-parent", str(self.tmp)).stderr)
+        self.assertIn("separate writable export",
+                      invoke("--read-only-parent", str(self.tmp), "--check").stderr)
+        for digest in ("", "0" * 63, "A" * 64, "0" * 64):
+            with self.subTest(digest=digest):
+                result = invoke("--expect-manifest-sha256", digest, "--check")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("manifest SHA-256", result.stderr)
+                self.assertNotIn("local check failed", result.stderr)
+                self.assertEqual(result.stdout, "")
         # The fixture contains inert file markers and no A0 package.
         failed = invoke("--check")
         self.assertNotEqual(failed.returncode, 0)
@@ -98,6 +108,58 @@ class LocalBundleTest(unittest.TestCase):
         self.assertTrue(run.is_relative_to(self.tmp))
         for name in ("manifest.json", "unittest.log", "a0.log", "skills.log"):
             self.assertTrue((run / name).is_file())
+
+    def test_manifest_pin_binds_versions_and_modes_even_for_identical_content(self):
+        def digest(versions):
+            root = bundle.export(self.repo, versions)
+            return hashlib.sha256((root.parent / "manifest.json").read_bytes()).hexdigest()
+
+        expected = digest(self.versions)
+        copy = bundle.export(self.repo, self.versions, expect_manifest_sha256=expected)
+        self.assertEqual(hashlib.sha256((copy.parent / "manifest.json").read_bytes()).hexdigest(),
+                         expected)
+        # A commit with the same tree must still fail the external version lock.
+        original = self.versions["modules"]["vllm"]
+        for changes in ({}, {self.early: ("100755", b"early")}):
+            changed = deepcopy(self.versions)
+            changed["modules"]["vllm"] = self.commit(original, changes)
+            with self.assertRaisesRegex(bundle.BundleError, "manifest SHA-256 mismatch"):
+                bundle.export(self.repo, changed, expect_manifest_sha256=expected)
+
+    def test_read_only_copy_is_locked_and_distinct_from_state_and_development(self):
+        development = bundle.export(self.repo, self.versions)
+        manifest = (development.parent / "manifest.json").read_bytes()
+        digest = hashlib.sha256(manifest).hexdigest()
+        parent = Path(tempfile.mkdtemp(dir=self.tmp))
+
+        def release(directory):
+            return bundle.export(self.repo, self.versions, read_only_parent=directory,
+                                 expect_manifest_sha256=digest)
+
+        with self.assertRaisesRegex(bundle.BundleError, "requires --expect-manifest"):
+            bundle.export(self.repo, self.versions, read_only_parent=parent)
+        with patch.dict(self.versions, {"pending": ["agent_tools"]}):
+            with self.assertRaisesRegex(bundle.BundleError, "complete module and test pins"):
+                release(parent)
+        parent.chmod(0o755)
+        with self.assertRaisesRegex(bundle.BundleError, "private parent"):
+            release(parent)
+        parent.chmod(0o700)
+        alias = parent.with_suffix(".alias")
+        alias.symlink_to(parent, target_is_directory=True)
+        with self.assertRaisesRegex(bundle.BundleError, "private parent"):
+            release(alias)
+        root = release(parent)
+        self.assertEqual((root.parent / "manifest.json").read_bytes(), manifest)
+        self.assertEqual(set(p.name for p in root.parent.iterdir()), {"src", "manifest.json"})
+        self.assertFalse(any(p.stat().st_mode & 0o222 for p in parent.rglob("*")))
+        self.assertTrue((root / "original").stat().st_mode & 0o100)
+        self.assertEqual(bundle.git(root, "status", "--porcelain", "--ignored"), b"")
+        (development.parent / "state/ledger").write_bytes(b"private")
+        (development / self.early).write_bytes(b"changed")
+        self.assertEqual((root / self.early).read_bytes(), b"early")
+        with self.assertRaisesRegex(bundle.BundleError, "private parent"):
+            release(parent)
 
     def test_parallel_exports_match_and_ignore_workspace_and_old_state(self):
         source = self.repo / "original"
