@@ -18,12 +18,17 @@ let heldRounds = false;
 let verdictShape;
 let invalidBounds = false;
 let opaqueIds = false;
+let taskTree;
 const longRun = 'opaque/' + 'unbroken'.repeat(17) + '?中文';
 const longTask = 'task-' + 'long'.repeat(24);
 const service = createLocalServer({ api: async (url) => {
   const path = url.pathname;
   requests.push(path + url.search);
   if (failure?.(url)) return { status: 503, body: {} };
+  if (taskTree && path.endsWith('/tasks/vision-fixture/optimization-tree')) {
+    return { status: 200, body: { schema_version: 'v0', data_kind: 'simulated',
+      task_id: 'vision-fixture', has_tree: true, tree: taskTree } };
+  }
   if (heldRounds && url.searchParams.get('task_id') === 'vision-fixture') await delay(1_000);
   if (oldEvents && path.endsWith('/A2/events')) await delay(1_000);
   if (invalidBounds && path.endsWith('/G1/events')) return { status: 410, body: { first_available_seq: 4, last_seq: 2 } };
@@ -152,6 +157,33 @@ try {
   await page.locator('#task-back').press('Enter');
   await visible(subject);
   assert.ok(await subject.evaluate(element => document.activeElement === element));
+  taskTree = { version: 'optimization-tree-v1', tree_id: 'position', snapshot_cursor: 1, root_node_id: 'top',
+    nodes: [{ node_id: 'top', parent_node_id: null }, { node_id: 'group', parent_node_id: 'top' },
+      ...Array.from({ length: 9 }, (_, i) => ({ node_id: 'child-' + i, parent_node_id: 'group',
+        detail: { optimization_point: 'SAMPLE_POINT' } }))] };
+  const control = key => page.locator('[data-control="' + key + '"]');
+  await subject.press('Enter');
+  const entries = await page.evaluate(() => history.length);
+  for (const key of ['select-group', 'zoom', '下一组group', 'select-child-8']) await control(key).press('Enter');
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify(history.state)), /SAMPLE_POINT|child-0|nodes|numbers/);
+  taskTree.snapshot_cursor++;
+  taskTree.nodes.at(-1).detail = null;
+  await page.reload();
+  await visible(control('select-child-8'));
+  assert.equal(await control('select-child-8').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('.map-cell').first().getAttribute('data-node-id'), 'group');
+  assert.doesNotMatch(await page.locator('.node-info').innerText(), /SAMPLE_POINT/);
+  assert.equal(await page.evaluate(() => history.length), entries);
+  taskTree.nodes.at(-1).parent_node_id = 'top';
+  taskTree.snapshot_cursor++;
+  await page.reload();
+  await visible(control('select-top'));
+  assert.equal(await control('select-top').getAttribute('aria-pressed'), 'true');
+  taskTree = null;
+  await page.goBack();
+  await visible(subject);
+  assert.ok(await subject.evaluate(element => document.activeElement === element));
+  check('reload keeps only validated tree position, refreshes details and rejects changed parents');
   await page.locator('#q').fill('R1');
   await page.locator('#status').selectOption('cancelled');
   await page.getByRole('button', { name: '筛选', exact: true }).click();

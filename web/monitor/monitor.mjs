@@ -158,6 +158,7 @@ function mount(options = {}) {
       // End this page's read lifetime, including concurrent rounds and trees.
       session.close();
       session.diagram?.update(null);
+      if (history.state?.restore?.diagram) history.replaceState({ ...history.state, restore: null }, '');
       active = null;
       document.title = '运行监控 | myInfra';
       const retry = button('重试');
@@ -307,7 +308,13 @@ function openTask(session) {
   heading, status, content);
   const initial = options.restore?.diagram;
   const detailHref = run => href({ ...route, run: run.runId, attempt: run.attemptId });
-  const diagram = session.diagram = explorer(detailHref, initial, signal);
+  const diagram = session.diagram = explorer(detailHref, initial, signal, {
+    source: route.source,
+    savePosition(position) {
+      if (!session.alive) return;
+      history.replaceState({ ...history.state, restore: position && { diagram: position } }, '');
+    },
+  });
   const branches = treePanel(route.subject, signal, null, detailHref, diagram, session.denied);
   session.expire = branches.expire;
   const empty = panelMessage('暂无优化树', '该任务尚无可显示的分支。');
@@ -782,4 +789,5 @@ window.addEventListener('online', () => {
   if (active?.route.source === 'api') active.request?.();
 });
 history.scrollRestoration = 'manual';
-mount();
+const entry = readRoute();
+mount(entry.subject && !entry.run ? { restore: history.state?.restore } : {});

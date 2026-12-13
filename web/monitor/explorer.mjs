@@ -104,7 +104,7 @@ function inspector(node, label, detailHref, actions) {
         node.created && fact('创建', time(node.created)), node.updated && fact('更新', time(node.updated)))));
 }
 
-export function explorer(detailHref, initial, signal) {
+export function explorer(detailHref, initial, signal, { source, savePosition }) {
   const element = el('section', { class: 'tree-explorer', 'aria-label': '优化树' });
   const summary = el('div', { class: 'map-summary' });
   const canvas = el('div', { class: 'map-canvas' });
@@ -118,10 +118,16 @@ export function explorer(detailHref, initial, signal) {
   let tree, selected, scope, columns, mobile, showInfo = false;
   let nodes, children, numbers = new Map(), collapsed = new Set(), anchors = new Map();
   const title = id => id === tree.rootId ? '原版' : '节点 ' + numbers.get(id);
+  function lineage(id) {
+    const path = [];
+    for (let current = nodes.get(id); current; current = nodes.get(current.parentId)) path.push(current.id);
+    return path;
+  }
   function remember(target = document.activeElement) {
     if (!tree) return null;
-    return { key: tree.key, selected, scope, showInfo, collapsed: [...collapsed], anchors: [...anchors],
-      numbers: [...numbers], ids: !!board.querySelector('[data-control=ids]')?.parentElement.open, missing: !!board.querySelector('[data-control=missing]')?.parentElement.open, more: more.open, scroll: window.scrollY,
+    return { source, key: tree.key, selected, scope, showInfo, collapsed: [...collapsed], anchors: [...anchors],
+      path: lineage(selected), ids: !!board.querySelector('[data-control=ids]')?.parentElement.open,
+      missing: !!board.querySelector('[data-control=missing]')?.parentElement.open, more: more.open, scroll: window.scrollY,
       focus: element.contains(target) ? target.dataset.control ?? target.getAttribute('href') : null };
   }
   function action(text, key, label, fn, options = {}) {
@@ -132,6 +138,7 @@ export function explorer(detailHref, initial, signal) {
       if (mobile && showInfo && key.startsWith('select-')) {
         canvas.querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'start' });
       } else if (focus) document.activeElement.scrollIntoView({ block: 'nearest' });
+      savePosition(remember());
     });
     return b;
   }
@@ -204,8 +211,7 @@ export function explorer(detailHref, initial, signal) {
     if (!tree || !nodes.size || !canvas.clientWidth) return;
     mobile = narrow.matches;
     columns = Math.max(1, Math.min(6, Math.floor(canvas.clientWidth / 160)));
-    const path = new Set();
-    for (let current = nodes.get(selected); current; current = nodes.get(current.parentId)) path.add(current.id);
+    const path = new Set(lineage(selected));
     if (!path.has(scope)) scope = tree.rootId;
     function demand(node, depth = 0) {
       if (depth === 4 || collapsed.has(node.id)) return 1;
@@ -282,6 +288,7 @@ export function explorer(detailHref, initial, signal) {
     initial = null;
     tree = next;
     if (!tree) {
+      if (restore) savePosition(null);
       nodes = children = null;
       side.replaceChildren();
       canvas.replaceChildren();
@@ -296,9 +303,12 @@ export function explorer(detailHref, initial, signal) {
     const { ordered, detached } = hierarchy(tree);
     nodes = new Map(ordered.map(({ node }) => [node.id, node]));
     children = new Map();
-    const same = restore?.key === tree.key;
+    // Rebind only positions on the same validated lineage. Never persist a
+    // copy of the diagram or trust an old group index after the tree shrinks.
+    const path = restore && lineage(restore.selected);
+    const same = restore?.key === tree.key && restore.source === source && path.includes(restore.scope) &&
+      restore.path?.length === path.length && path.every((id, i) => id === restore.path[i]);
     if (!same) numbers = new Map();
-    else if (!numbers.size && restore.numbers) numbers = new Map(restore.numbers);
     for (const { node } of ordered) {
       if (node.parentId === null) continue;
       if (!numbers.has(node.id)) numbers.set(node.id, numbers.size + 1);
@@ -308,8 +318,11 @@ export function explorer(detailHref, initial, signal) {
     selected = same && nodes.has(restore.selected) ? restore.selected : tree.rootId;
     scope = same && nodes.has(restore.scope) ? restore.scope : tree.rootId;
     showInfo = same && restore.showInfo;
-    collapsed = new Set(same ? restore.collapsed : []);
-    anchors = new Map(same ? restore.anchors : []);
+    collapsed = new Set(same ? restore.collapsed.filter(id => children.has(id)) : []);
+    anchors = new Map(same ? restore.anchors.filter(([parent, child]) => nodes.get(child)?.parentId === parent) : []);
+    if (restore && (!same || collapsed.size !== restore.collapsed.length || anchors.size !== restore.anchors.length)) {
+      savePosition(null);
+    }
     summary.replaceChildren(tree.loop ? loopStatus(tree, true) : el('strong', {}, '全树状态 · ' + named(TREE, tree.state)),
       el('span', { class: 'muted' }, '快照 ' + tree.snapshot));
     more.replaceChildren(el('summary', { 'data-control': 'meta' }, tree.loop ? '预算、对账与树编号' : '树编号'),
