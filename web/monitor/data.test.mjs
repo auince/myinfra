@@ -315,6 +315,11 @@ test('continuous snapshots retain the first wall observation on relink and rejec
   assert.equal(bound.nodes[0].runs.length, 1);
   assert.equal(bound.loop, stopped.loop);
   assert.equal(bound.loop.budget.wall_seconds, 10);
+  assert.equal(nextTree(bound, stopped), bound);
+  node.attempt_id = 'other';
+  const changedPair = await read();
+  assert.throws(() => nextTree(bound, changedPair), /运行绑定不一致/);
+  node.attempt_id = 'attempt';
   tree.budget.model_calls = 0;
   const conflict = await read();
   assert.throws(() => nextTree(stopped, conflict), /同一快照/);

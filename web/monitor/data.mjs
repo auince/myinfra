@@ -287,11 +287,20 @@ export function nextTree(previous, incoming) {
   const facts = tree => JSON.stringify(tree, (key, value) =>
     key === 'runs' || key === 'wall_seconds' ? undefined : value);
   check(facts(previous) === facts(incoming), '同一快照版本的数据不一致。');
-  const changed = incoming.nodes.some((node, i) => {
-    const prior = previous.nodes[i].runs[0];
-    return node.runs[0]?.runId !== prior?.runId || node.runs[0]?.attemptId !== prior?.attemptId;
+  // A delayed pre-registration response cannot revoke a verified pair.
+  let added = false;
+  const nodes = previous.nodes.map((node, i) => {
+    const prior = node.runs[0];
+    const binding = incoming.nodes[i].runs[0];
+    if (!binding) return node;
+    if (prior) {
+      check(prior.runId === binding.runId && prior.attemptId === binding.attemptId, '同一快照的运行绑定不一致。');
+      return node;
+    }
+    added = true;
+    return incoming.nodes[i];
   });
-  return changed ? { ...previous, nodes: incoming.nodes } : previous;
+  return added ? { ...previous, nodes } : previous;
 }
 
 export function createClient(transport = sameOrigin, initialKind = null) {

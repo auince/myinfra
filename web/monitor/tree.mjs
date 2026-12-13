@@ -67,14 +67,14 @@ function fact(label, value) {
 function loopStatus({ state, loop }) {
   const { phase, reason, round, retryAt, unresolvedRuns, unresolvedCalls, budget } = loop;
   // A startup round is only a compatibility value until planning is explicit.
-  const planning = phase === 'planning_pending' || phase === 'planning_claimed';
+  const hasOpportunity = round > 1 || phase === 'planning_pending' || phase === 'planning_claimed';
   const balances = Object.entries(BUDGET).filter(([key]) => budget[key] != null);
   return el('div', { class: 'loop-status', role: 'status' },
     el('dl', { class: 'loop-facts' },
       fact('全树状态', el('strong', {}, state === 'exhausted' ? '已终止' : named(TREE, state))),
       fact('持续阶段', el('span', { class: phase === 'reconcile' ? 'state warning' : 'state strong' }, named(PHASE, phase))),
       reason != null && fact('原因', named(REASON, reason)),
-      planning && round != null && fact('规划机会', '第 ' + round + ' 次'),
+      hasOpportunity && round != null && fact('规划机会', '第 ' + round + ' 次'),
       phase === 'backoff' && retryAt && fact('可重试时间（UTC）', time(retryAt))),
     (phase === 'reconcile' || unresolvedRuns != null || unresolvedCalls != null) &&
       el('dl', { class: 'loop-facts' }, fact('待核对执行尝试', unresolvedRuns ?? '未知'),
