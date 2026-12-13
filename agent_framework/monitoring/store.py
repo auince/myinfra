@@ -241,31 +241,43 @@ def save_tree_snapshot(db, task_id, origin, source_task_id, body, *, signature):
     return True
 
 
-def detail_tables(plans):
+def detail_tables(channel):
     tables = ("monitor_tree_details", "monitor_tree_plans")
-    return tables[::-1] if plans else tables
+    return tables[::-1] if channel == "plan" else tables
 
 
-def tree_detail_row(db, task_id, tree_id, detail_source, table, other_table):
+def tree_detail_row(db, task_id, tree_id, detail_source, channel):
+    table, other_table = detail_tables(channel)
     other = db.execute(f"SELECT detail_source FROM {other_table} WHERE task_id=?", (task_id,)).fetchone()
     schema.require(other is None or other["detail_source"] != detail_source, "tree_detail_source_mismatch")
     prior = db.execute(f"SELECT * FROM {table} WHERE task_id=?", (task_id,)).fetchone()
     if prior is not None:
         schema.require(prior["tree_id"] == tree_id, "tree_detail_identity_mismatch")
         schema.require(prior["detail_source"] == detail_source, "tree_detail_source_mismatch")
+    # An explicit withdrawal can establish source ownership before any packet arrives.
+    reservations = db.execute(
+        "SELECT DISTINCT channel,detail_source FROM monitor_tree_withdrawals WHERE task_id=?", (task_id,)
+    )
+    for row in reservations:
+        schema.require((row["channel"] == channel) == (row["detail_source"] == detail_source),
+                       "tree_detail_source_mismatch")
     return prior
 
 
-def save_tree_details(db, task_id, tree_id, cursor, detail_source, details, *, plans=False):
-    table, other_table = detail_tables(plans)
-    prior = tree_detail_row(db, task_id, tree_id, detail_source, table, other_table)
-    channel = "plan" if plans else "score"
-    withdrawn = db.execute(
+def withdrawn_nodes(db, task_id, tree_id, cursor, channel, detail_source):
+    return {row["node_id"] for row in db.execute(
         """SELECT node_id FROM monitor_tree_withdrawals
            WHERE task_id=? AND tree_id=? AND snapshot_cursor=? AND channel=? AND detail_source=?""",
         (task_id, tree_id, cursor, channel, detail_source),
-    )
-    schema.require(not any(row["node_id"] in details for row in withdrawn), "tree_detail_withdrawn")
+    )}
+
+
+def save_tree_details(db, task_id, tree_id, cursor, detail_source, details, *, plans=False):
+    channel = "plan" if plans else "score"
+    table, _ = detail_tables(channel)
+    prior = tree_detail_row(db, task_id, tree_id, detail_source, channel)
+    removed = withdrawn_nodes(db, task_id, tree_id, cursor, channel, detail_source)
+    schema.require(removed.isdisjoint(details), "tree_detail_withdrawn")
     if prior is not None and prior["snapshot_cursor"] == cursor:
         schema.require(schema.loads(prior["payload"]) == details, "tree_detail_conflict")
         return False
@@ -293,25 +305,24 @@ def bump_tree_detail_revision(db, task_id):
     )
 
 
-def withdraw_tree_details(db, task_id, tree_id, cursor, detail_source, node_ids, *, plans=False):
-    table, other_table = detail_tables(plans)
-    prior = tree_detail_row(db, task_id, tree_id, detail_source, table, other_table)
-    if prior is None or prior["snapshot_cursor"] != cursor:
-        return 0
-    current = schema.loads(prior["payload"])
-    withdrawn = [node_id for node_id in node_ids if current.get(node_id) is not None]
-    if not withdrawn:
-        return 0
-    channel = "plan" if plans else "score"
+def withdraw_tree_details(db, task_id, tree_id, cursor, detail_source, node_ids, *, channel):
+    table, _ = detail_tables(channel)
+    prior = tree_detail_row(db, task_id, tree_id, detail_source, channel)
+    blocked = withdrawn_nodes(db, task_id, tree_id, cursor, channel, detail_source)
+    new_blocks = [node_id for node_id in node_ids if node_id not in blocked]
+    if not new_blocks:
+        return 0, 0
     db.executemany(
         "INSERT INTO monitor_tree_withdrawals VALUES (?,?,?,?,?,?)",
-        ((task_id, tree_id, cursor, channel, detail_source, node_id) for node_id in withdrawn),
+        ((task_id, tree_id, cursor, channel, detail_source, node_id) for node_id in new_blocks),
     )
-    for node_id in withdrawn:
-        del current[node_id]
-    db.execute(f"UPDATE {table} SET payload=? WHERE task_id=?", (schema.dumps(current), task_id))
+    withdrawn = 0
+    if prior is not None and prior["snapshot_cursor"] == cursor:
+        current = schema.loads(prior["payload"])
+        withdrawn = sum(current.pop(node_id, None) is not None for node_id in new_blocks)
+        db.execute(f"UPDATE {table} SET payload=? WHERE task_id=?", (schema.dumps(current), task_id))
     bump_tree_detail_revision(db, task_id)
-    return len(withdrawn)
+    return withdrawn, len(new_blocks)
 
 
 def tree_details(db, task_id, tree_id, cursor, *, plans=False):

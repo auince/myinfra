@@ -167,14 +167,14 @@ def import_details(db_path, path, data_kind, task_id, task_source, tree_id, deta
 
 
 def withdraw_details(db_path, path, data_kind, task_id, task_source, tree_id, detail_source):
-    """Remove published values and deny reimport of those nodes for this channel and cursor."""
+    """Remove published values and block delayed packets for this channel and cursor."""
     with bound_packet(db_path, path, data_kind, task_id, task_source, tree_id, detail_source,
                       withdrawal=True) as bound:
         db, packet, cursor, nodes = bound
         channel = schema.choice(packet["channel"], {"plan", "score"})
         node_ids = [node_id for node_id, _, _ in bound_nodes(packet, nodes, NODE_KEYS - {"detail"})]
-        count = store.withdraw_tree_details(db, task_id, tree_id, cursor, detail_source, node_ids,
-                                            plans=channel == "plan")
+        removed, blocked = store.withdraw_tree_details(db, task_id, tree_id, cursor, detail_source, node_ids,
+                                                       channel=channel)
         revision = store.tree_detail_revision(db, task_id)
-    return {"accepted": count > 0, "withdrawn_count": count, "detail_revision": revision,
+    return {"accepted": blocked > 0, "withdrawn_count": removed, "blocked_count": blocked, "detail_revision": revision,
             "task_id": task_id, "tree_id": tree_id, "snapshot_cursor": cursor}

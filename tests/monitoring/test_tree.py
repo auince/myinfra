@@ -551,8 +551,6 @@ class TreeTests(unittest.TestCase):
         first_port = self.start()
         initial = self.http(first_port, path)[1]["tree"]
         self.assertNotIn("detail_revision", initial)
-        not_yet = self.withdraw(remove_plan, "plan-review")
-        self.assertEqual((not_yet["accepted"], not_yet["withdrawn_count"], not_yet["detail_revision"]), (False, 0, 0))
         self.assertTrue(self.import_details(plans, detail_source="plan-review")["accepted"])
         self.assertTrue(self.import_details(score)["accepted"])
         self.assertFalse(self.import_details(score)["accepted"])
@@ -574,7 +572,8 @@ class TreeTests(unittest.TestCase):
                 self.withdraw(packet, "plan-review")
         self.assertEqual(self.http(first_port, path)[1]["tree"], before)
         receipt = self.withdraw(remove_plan, "plan-review")
-        self.assertEqual((receipt["accepted"], receipt["withdrawn_count"], receipt["detail_revision"]), (True, 1, 3))
+        self.assertEqual((receipt["accepted"], receipt["withdrawn_count"], receipt["blocked_count"],
+                          receipt["detail_revision"]), (True, 1, 1, 3))
         self.assertFalse(self.withdraw(remove_plan, "plan-review")["accepted"])
 
         second_port = self.start()
@@ -609,6 +608,42 @@ class TreeTests(unittest.TestCase):
         recovered = self.http(first_port, path)[1]["tree"]
         self.assertEqual(recovered["detail_revision"], 5)
         self.assertEqual(recovered["nodes"][1]["detail"]["plan"], plan)
+
+
+    def test_explicit_withdrawal_before_first_delivery_blocks_inflight_package_only_for_that_scope(self):
+        self.ingest(self.detail_status())
+        plan = self.plan_documents()[-1]["detail"]["plan"]
+        inflight = self.detail_packet(plan=plan)
+        inflight["detail_source"] = "plan-review"
+        inflight["nodes"].append({"node_id": "node-b", "revision_id": None, "parent_revision_id": "r0",
+                                  "run_id": None, "attempt_id": None, "detail": {"plan": plan}})
+        withdrawal = self.detail_withdrawal(inflight, "plan")
+        self.assertNotIn("detail_revision", self.current()["tree"])
+        receipt = self.withdraw(withdrawal, "plan-review")
+        self.assertEqual((receipt["accepted"], receipt["withdrawn_count"], receipt["blocked_count"],
+                          receipt["detail_revision"]), (True, 0, 1, 1))
+        self.assertFalse(self.withdraw(withdrawal, "plan-review")["accepted"])
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_withdrawn"):
+            self.import_details(inflight, detail_source="plan-review")
+        self.assertTrue(all(node["detail"] is None for node in self.current()["tree"]["nodes"]))
+        source_alias = dict(inflight, detail_source="another-publisher")
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_source_mismatch"):
+            self.import_details(source_alias, detail_source="another-publisher")
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_source_mismatch"):
+            self.import_details(dict(self.detail_packet(score={"value": 110, "unit": "1"}),
+                                     detail_source="plan-review"), detail_source="plan-review")
+
+        sibling = dict(inflight, nodes=inflight["nodes"][1:])
+        self.assertTrue(self.import_details(sibling, detail_source="plan-review")["accepted"])
+        self.assertTrue(self.import_details(self.detail_packet(score={"value": 110, "unit": "1"}))["accepted"])
+        updated = self.current()["tree"]
+        self.assertEqual(updated["detail_revision"], 3)
+        self.assertNotIn("plan", updated["nodes"][1]["detail"])
+        self.assertEqual(updated["nodes"][1]["detail"]["score"]["value"], 110)
+        self.assertEqual(updated["nodes"][2]["detail"]["plan"], plan)
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_withdrawn"):
+            self.import_details(inflight, detail_source="plan-review")
+        self.assertEqual(self.current()["tree"], updated)
 
     def test_origin_shape_matches_core_before_independent_lookup(self):
         frame = self.detail_status()
