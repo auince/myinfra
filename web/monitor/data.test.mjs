@@ -267,6 +267,48 @@ test('only the snapshot boundary advances a whole tree, independent of the event
   assert.throws(() => nextTree(current, foreign), /绑定已变化/);
 });
 
+test('tree detail withdrawals survive lower revisions, navigation and same-version relinking', async () => {
+  const node = { node_id: 'item', score: 0 };
+  const tree = { version: 'optimization-tree-v1', tree_id: 'tree', snapshot_cursor: 3, nodes: [node] };
+  const client = createClient(async () => response({
+    schema_version: 'v0', data_kind: 'simulated', task_id: 'task', has_tree: true, tree,
+  }));
+  const read = async () => (await client.tree('task')).tree;
+  const versions = new Map();
+  const original = await read();
+  assert.equal(original.detailRevision, 0);
+  for (const invalid of [null, -1, 0.5, '2', false]) {
+    tree.detail_revision = invalid;
+    await assert.rejects(read(), /明细版本无效/);
+  }
+  tree.detail_revision = 1;
+  node.detail = { score: { value: 0, unit: 'ms' } };
+  const late = nextTree(original, await read(), versions);
+  assert.equal(late.nodes[0].detail.score.value, 0);
+  tree.detail_revision++;
+  node.detail = null;
+  const removed = nextTree(late, await read(), versions);
+  assert.equal(removed.nodes[0].detail, null);
+  assert.equal(removed.nodes[0].score, 0);
+  assert.equal(nextTree(removed, late), removed);
+  assert.throws(() => nextTree(null, late, versions), /过期/);
+  assert.deepEqual(versions.get(removed.key), { snapshot: 3, detailRevision: 2 });
+  Object.assign(node, { run_id: 'run', attempt_id: 'attempt' });
+  const linked = nextTree(removed, await read(), versions);
+  assert.equal(linked.nodes[0].runs.length, 1);
+  assert.equal(linked.nodes[0].detail, null);
+  tree.detail_revision++;
+  const advanced = nextTree(linked, await read(), versions);
+  assert.equal(advanced.detailRevision, 3);
+  assert.equal(nextTree(advanced, linked), advanced);
+  tree.snapshot_cursor++;
+  tree.detail_revision = 0;
+  const updated = nextTree(advanced, await read(), versions);
+  assert.equal(updated.snapshot, 4);
+  assert.equal(nextTree(updated, advanced), updated);
+  assert.equal(nextTree(null, original, new Map()), original);
+});
+
 test('continuous tree separates branch stop, pending counts and budget without free text', async () => {
   const loop = { version: 'continuous-v1', phase: 'reconcile', reason: 'unknown', round: 1,
     unresolved_runs: 0, unresolved_model_calls: 2, private: 'UNLISTED' };

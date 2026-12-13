@@ -307,25 +307,40 @@ function treeData(raw, { taskId }) {
   check(raw.has_tree === true && tree.version === 'optimization-tree-v1' && str(tree.tree_id)
     && Array.isArray(tree.nodes), '优化树版本或内容无效。');
   check(uint(tree.snapshot_cursor) !== null, '缺少有效的整树快照版本。');
+  const detailRevision = tree.detail_revision === undefined ? 0 : uint(tree.detail_revision);
+  check(detailRevision !== null, '明细版本无效。', { mismatch: true });
   const loop = loopData(tree);
   return { tree: {
     key: JSON.stringify([raw.data_kind, taskId, tree.version, tree.tree_id]),
     id: tree.tree_id, rootId: str(tree.root_node_id), bestId: str(tree.best_node_id),
-    snapshot: tree.snapshot_cursor, state: str(tree.state), loop, nodes: tree.nodes.map(row => branchNode(row, !!loop)),
+    snapshot: tree.snapshot_cursor, detailRevision, state: str(tree.state), loop,
+    nodes: tree.nodes.map(row => branchNode(row, !!loop)),
   } };
 }
 
-export function nextTree(previous, incoming) {
-  if (!previous || !incoming) return incoming;
-  check(previous.key === incoming.key, '优化树绑定已变化，请重新展开任务。', { mismatch: true });
-  if (incoming.snapshot !== previous.snapshot) return incoming.snapshot > previous.snapshot ? incoming : previous;
+export function nextTree(previous, incoming, versions) {
+  if (!incoming) return incoming;
+  if (previous) check(previous.key === incoming.key, '优化树绑定已变化，请重新展开任务。', { mismatch: true });
+  const { key, snapshot, detailRevision = 0 } = incoming;
+  const prior = previous ?? versions?.get(key);
+  if (prior && (snapshot < prior.snapshot || (snapshot === prior.snapshot && detailRevision < prior.detailRevision))) {
+    check(previous, '收到过期的优化树，请重新读取。');
+    return previous;
+  }
+  const next = previous?.snapshot === snapshot ? refreshBindings(previous, incoming) : incoming;
+  // On history navigation remember only version boundaries, never the content.
+  versions?.set(key, { snapshot, detailRevision });
+  return next;
+}
+
+function refreshBindings(previous, incoming) {
   // The service verifies bindings at read time. Keep the first wall-clock
   // observation and require all other snapshot facts to agree before relinking.
   const facts = tree => JSON.stringify(tree, (key, value) =>
-    key === 'runs' || key === 'wall_seconds' || key === 'detail' ? undefined : value);
+    key === 'runs' || key === 'wall_seconds' || key === 'detail' || key === 'detailRevision' ? undefined : value);
   check(facts(previous) === facts(incoming), '同一快照版本的数据不一致。');
   // A delayed pre-registration response cannot revoke a verified pair.
-  let changed = false;
+  let changed = previous.detailRevision !== incoming.detailRevision;
   const nodes = previous.nodes.map((node, i) => {
     const fresh = incoming.nodes[i];
     const updated = JSON.stringify(node.detail) !== JSON.stringify(fresh.detail);
@@ -346,7 +361,7 @@ export function nextTree(previous, incoming) {
     changed = true;
     return binding ? fresh : { ...fresh, runs: node.runs };
   });
-  return changed ? { ...previous, nodes } : previous;
+  return changed ? { ...previous, detailRevision: incoming.detailRevision, nodes } : previous;
 }
 
 export function createClient(transport = sameOrigin, initialKind = null) {

@@ -213,7 +213,9 @@ function restoreBranches(root, state) {
   }
 }
 
-// A panel lives for one expanded task. Poll with the list and share its abort signal.
+// A panel lives for one expanded task. Only version numbers survive navigation
+// within a data source. An aborted or disconnected panel cannot advance them.
+const versionsByClient = new WeakMap();
 export function treePanel(taskId, signal, returning, detailHref, diagram, denied) {
   const status = el('div', { class: 'inline-status', role: 'status', hidden: true });
   const body = el('div');
@@ -240,7 +242,9 @@ export function treePanel(taskId, signal, returning, detailHref, diagram, denied
       const packet = await client.tree(taskId, signal);
       if (signal.aborted || !element.isConnected) return;
       // A fresh, identity-checked task GET may point at a replacement tree.
-      const next = nextTree(diagram && trusted?.key !== packet.tree?.key ? null : trusted, packet.tree);
+      if (!versionsByClient.has(client)) versionsByClient.set(client, new Map());
+      const prior = diagram && trusted?.key !== packet.tree?.key ? null : trusted;
+      const next = nextTree(prior, packet.tree, versionsByClient.get(client));
       unsupported = packet.unsupported;
       body.hidden = false;
       status.hidden = true;
