@@ -365,3 +365,21 @@ task_id、tree_id、actor_id、task_sha256、root_revision_id 和实际权限，
   每个游标保留一次未筛选整树，事件页按实际边界输出。控制记录和正文不公开。
 
 原站点和真实控制器的批准、实际运行及正式验收须由对应负责人独立记录。
+
+持续模式单选锁以 #46 9c4bc90c、#34 e2a871bb、#31 55d88c9c、#43 6dc5a9a6 为准，
+完整 SHA 见本包 `_pins("continuous-loop")`。正式 API 只核 17 项生产文件，
+隔离单测另核含脚本的 20 项。不要从测试目录启动真实工作。专责适配器还需
+`attach(tree)` 与 `lookup(attempt_id=..., evidence_id=...)`。前者在派发前绑定，
+后者按根原号或子节点首个登记号重查一致回执。缺号或失联交未决，禁止重派。
+
+在隔离测试导出中，单条命令为一次冷启动及终态重开。两条之间不共享状态。
+
+```sh
+export MYINFRA_AGENT_TOOLS_PROFILE=continuous-loop
+python3.11 -B -m tests.test_integration_agent_tools_loop
+python3.11 -B -m tests.test_integration_agent_tools_loop --read
+```
+
+只有测试模块提供离线应答传输、无业务含义的 marker 包和 CPU 租约。
+A 的独立校验故意不符。B 自主运行额外的循环，用于观测并发。各点记录实际
+循环次数与墙钟，试跑分值按每秒循环数归一，不能据此推断提速、站点计费或验收。

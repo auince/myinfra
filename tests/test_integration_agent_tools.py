@@ -33,7 +33,7 @@ def call(name, result, **args):
 
 class PreflightTests(unittest.TestCase):
     def test_only_explicit_complete_profile_changes_the_pins(self):
-        legacy, count, select, search, rollback, confirmed, timing, tree = [
+        legacy, count, select, search, rollback, confirmed, timing, tree, loop = [
             preflight(profile=p)["modules"] for p in agent_tools.PROFILES]
         self.assertEqual(rollback, search)
         self.assertEqual(preflight(profile="edit-rollback")["profile"], "edit-rollback")
@@ -50,7 +50,9 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(set(tree) - set(timing), {"optimization_tree"})
         self.assertEqual({k for k in timing if timing[k] != tree[k]},
                          {"api_agent", "source_revisions", "mcp_service"})
-        for left, right in ((legacy, count), (count, select), (count, search),
+        self.assertEqual({k for k in tree if tree[k] != loop[k]},
+                         {"api_agent", "mcp_service", "optimization_tree"})
+        for left, right in ((tree, loop), (legacy, count), (count, select), (count, search),
                             (rollback, confirmed), (confirmed, timing), (timing, tree)):
             for name in left:
                 if left[name]["pin"] != right[name]["pin"]:

@@ -69,9 +69,12 @@ def _binding(deployment):
     require(d.limits.keys() <= {"rules", "policy_version", "budget", "resources", "run_seconds",
                                 "analysis_seconds", "target_score"}
             and d.limits["budget"].parallel == 1 and len(d.limits["resources"]) == 1
-            and len(d.limits["resources"][0]) == len(set(d.limits["resources"][0])) == 2
-            and all(callable(getattr(d.executor, k, None)) for k in ("lease", "execute")),
+            and tuple(d.limits["resources"][0]) == ("gpu0", "gpu1")
+            and all(callable(getattr(d.executor, k, None)) for k in ("attach", "lease", "execute", "lookup")),
             "paired executor required")
+    require(d.source == ("trl", "trl/trainer/grpo_trainer.py")
+            and task["tree"].get("repos") == ["trl"] and "configs" not in task["tree"],
+            "only the approved site boundary")
     if d.source:
         require(callable(getattr(d.executor, "source_at", None)) and d.source[0] in d.executor.repos
                 and d.source[1] and not Path(d.source[1]).is_absolute()

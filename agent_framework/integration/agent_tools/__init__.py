@@ -75,7 +75,8 @@ ROLLBACK_PROFILES = ("edit-rollback", "edit-rollback-confirmed")
 SEARCH_PROFILES = ("profile-search", *ROLLBACK_PROFILES)
 TIME_PROFILE = "time-inspector"
 TREE_PROFILE = "optimization-tree"
-PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE, TREE_PROFILE)
+LOOP_PROFILE = "continuous-loop"
+PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE, TREE_PROFILE, LOOP_PROFILE)
 _TREE = {
     "source_revisions": (
         "6dc5a9a68be09756e57ed53132d6c2cc3bedf500", _PINS["source_revisions"][1],
@@ -94,6 +95,20 @@ _TREE = {
         (*_PINS["api_agent"][1], "agents/api-optimizer/test/fixture.js",
          "agents/api-optimizer/test/tree-fixture.js", "agents/api-optimizer/test/tree-loopback.js"),
         "26000688f5624a624034cbadaaaa7d39b547daeb742d717bb488b01ba29483ca",
+    ),
+}
+_LOOP = {
+    "api_agent": (
+        "55d88c9c04a648e83328192fb00e0e384d5621a0", _PINS["api_agent"][1],
+        "2647f24dbc6e7ec1efba3b0b909d441047002d0888fbe6750981b95d195e55b7",
+    ),
+    "optimization_tree": (
+        "9c4bc90ccd2afd8c3b909caa8819f9d0af9f0201", _TREE["optimization_tree"][1],
+        "e281d5f9345b9aa7b84b53e72df3e0d8166627f5231e5a6984db5c176971b074",
+    ),
+    "mcp_service": (
+        "e2a871bbc1923d5d8fab2f4d8daf52eca477feb8", _PINS["mcp_service"][1],
+        "01d0aef682872d36e00cb7d934fd2611d0feb12945c65682b1809ad10011e0c2",
     ),
 }
 _GRANT = {
@@ -132,6 +147,8 @@ def profile_name(profile=None):
 
 
 def _pins(profile):
+    if profile == LOOP_PROFILE:
+        return {**_pins(TREE_PROFILE), **_LOOP}
     if profile == TREE_PROFILE:
         return {**_pins(TIME_PROFILE), **_TREE}
     if profile == "legacy":

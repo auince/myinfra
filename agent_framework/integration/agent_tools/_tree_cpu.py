@@ -105,13 +105,13 @@ def git(repo, *args):
         cwd=repo, env=env, timeout=15, stderr=subprocess.DEVNULL)
 
 
-def seed(repo):
+def seed(repo, versions=TILES, contents=files):
     repo.mkdir()
     git(repo, "init", "--template=", ".")
     (repo / "tiles").mkdir()
     trees = {}
-    for tile in reversed(TILES):
-        for name, value in files(tile).items():
+    for tile in reversed(versions):
+        for name, value in contents(tile).items():
             (repo / name).write_text(value, encoding="utf-8")
         git(repo, "add", ".")
         trees[tile] = git(repo, "write-tree").decode().strip()
@@ -125,7 +125,7 @@ def checked(backend, tool, **args):
     return result["data"]
 
 
-def review(state, source, snapshot, tile, tree, parent):
+def review(state, source, snapshot, tile, tree, parent, *, contents=files):
     """Raw retained Git object, private resolver and independently prepared bytes."""
     item, = snapshot["repos"]
     commit = item["commit"]
@@ -143,9 +143,9 @@ def review(state, source, snapshot, tile, tree, parent):
     require(resolved["revision_id"] == snapshot["revision_id"]
             and repo == {**item, "path": str(export), "submodules": []}
             and {p.relative_to(export).as_posix(): p.read_bytes() for p in export.rglob("*")
-                 if p.is_file()} == {k: v.encode() for k, v in files(tile).items()}, "wrong export")
+                 if p.is_file()} == {k: v.encode() for k, v in contents(tile).items()}, "wrong export")
     return {**item, "revision_id": snapshot["revision_id"], "git_parent": parent, "tile": tile,
-            "module_sha256": sha256(files(tile)[NAME].encode()).hexdigest()}
+            "module_sha256": sha256(contents(tile)[NAME].encode()).hexdigest()}
 
 
 def build(context, source, reviewed, checkpoint):
@@ -193,6 +193,12 @@ def guard(child, cancelled):
 
 
 def exercise(runtime, proof, binding, record, cancelled):
+    live = observe(runtime, proof, binding, record, cancelled, expected=EXPECTED)
+    require(live["actual"] == EXPECTED, "wrong observation")
+    return live
+
+
+def observe(runtime, proof, binding, record, cancelled, *, expected):
     ids = {key: proof[key] for key in ("revision_id", "build_id", "proof_id")}
     child = None
     try:
@@ -217,7 +223,7 @@ def exercise(runtime, proof, binding, record, cancelled):
                 require(all(live[k] == v for k, v in identity.items())
                         and live["pid"] == child.pid and digest(channel.identity) == instance
                         and loaded == binding["snapshot"]["module_sha256"], "wrong execution")
-                require(actual == EXPECTED and begin < end and cpu > 0
+                require(type(actual) is int and begin < end and cpu > 0
                         and start["unix_ns"] <= first["unix_ns"] < last["unix_ns"] <= finish["unix_ns"],
                         "wrong observation")
     finally:
@@ -227,7 +233,7 @@ def exercise(runtime, proof, binding, record, cancelled):
     return {**identity, "instance": instance, "returncode": child.returncode,
             "before_sha256": live["before_sha256"], "after_sha256": live["after_sha256"],
             "loaded_sha256": loaded, "process_sha256": digest(live), "actual": actual,
-            "expected": EXPECTED, "begin_ns": begin, "end_ns": end, "cpu_ns": cpu,
+            "expected": expected, "begin_ns": begin, "end_ns": end, "cpu_ns": cpu,
             "start": first, "finish": last}
 
 

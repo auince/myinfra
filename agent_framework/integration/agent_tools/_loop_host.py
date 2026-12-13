@@ -128,7 +128,8 @@ class Session:
         self.identity = dict(task_id=task["task_id"], tree_id=scope["tree_id"])
         root = executor.root_binding
         require(executor.identity == self.identity and root["node_id"] == ROOT_NODE_ID
-                and all(root[k] == v for k, v in self.identity.items()), "root identity")
+                and all(root[k] == v for k, v in self.identity.items())
+                and all(root[k] == task[k] for k in ("run_id", "attempt_id")), "root identity")
         self.params = dict(**self.identity, root_revision_id=root["revision_id"],
                            root_run_id=root["run_id"], root_attempt_id=root["attempt_id"],
                            goal=task["goal"], workload=task["workload_id"],
@@ -160,6 +161,7 @@ class Session:
         require(self.service.problem is None and self.service.tree.continuous is True
                 and all(self.service.reason(k) is None for k in expected["allow_tools"])
                 and self.service.reason("tree_control") is not None, "unavailable service")
+        executor.attach(self.tree)
         self.runtime = Runtime(self.tree, execute=self._execute, lease=executor.lease, analyze=None)
         self.public = work / "public"
         self.last_cursor = -1
@@ -192,7 +194,15 @@ class Session:
                     and origin["submit_request_id"] and origin["continue_id"]
                     and origin["call_index"] == 1 + len(origin["continuation_request_ids"])
                     and job["parent_revision_id"] and job["parent_node_id"], "unknown origin")
-        return self.executor.execute(job, lambda: self.revoked.is_set() or cancelled())
+        # An ambiguous completion must reach Runtime's unknown path, never be retried.
+        receipt = self.executor.execute(deepcopy(job), lambda: self.revoked.is_set() or cancelled())
+        self.check_access()
+        require(not cancelled() and receipt["evidence_ids"], "missing execution receipt")
+        key = job.get("evidence_id", receipt["evidence_ids"][0])
+        require(key in receipt["evidence_ids"], "missing original evidence")
+        saved = self.executor.lookup(attempt_id=job["attempt_id"], evidence_id=key)
+        require(saved and digest(saved) == digest(receipt) and not cancelled(), "receipt changed")
+        return deepcopy(saved)
 
     def capture(self):
         # Each frame is exactly one unfiltered transaction, never reconstructed from pages.
@@ -216,8 +226,12 @@ class Session:
 
     def start(self):
         self.check_access()
-        require(not self.started and not self.tree.unresolved()
-                and self.capture()["state"] == "running", "not runnable")
+        frame = self.capture()
+        require(not self.started and not self.tree.unresolved() and frame["state"] == "running"
+                and frame["loop"]["phase"] not in ("reconcile", "planning_claimed")
+                and not any(n["execution_state"] in ("running", "unknown")
+                            or n["analysis_state"] in ("claimed", "unknown") for n in frame["nodes"]),
+                "already running or pending reconciliation")
         self.runtime.start()
         self.started = True
 
