@@ -264,6 +264,8 @@ class LocalBundleTest(unittest.TestCase):
                     parent = lock["comparisons"][source][name]
                 if group == "inspector" and name == "agent_tools":
                     parent = lock["comparisons"]["confirmed"][name]
+                if group == "pause":
+                    parent = lock["comparisons"]["loop"][name]
                 if group == "loop":
                     parent = lock["comparisons"]["tree"][name]
                 lock["comparisons"][group][name] = self.commit(
@@ -522,6 +524,26 @@ class LocalBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(bundle.BundleError, "missing required paths"):
             bundle.plan(self.repo, selected)
 
+    def test_pause_requires_both_new_sources_and_separate_inventory(self):
+        lock = self.comparison_fixture()
+        path = "integration/local_bundle/versions.json"
+        entry = self.commit(self.entry, {path: bundle.encode(lock)})
+        old = bundle.read_versions(self.repo, entry, {}, bundle.LOOP, projection="entry")
+        selected = bundle.read_versions(self.repo, entry, {}, bundle.PAUSE, projection="entry")
+        pins = lock["comparisons"]["pause"]
+        self.assertEqual(selected["modules"], {**old["modules"], **pins})
+        self.assertNotIn("pause_inventory_sha256", old)
+        self.assertNotEqual(selected["loop_inventory_sha256"], old["loop_inventory_sha256"])
+        for key in pins:
+            with self.subTest(key=key), patch.dict(pins, {key: old["modules"][key]}):
+                mixed = self.commit(entry, {path: bundle.encode(lock)})
+                with self.assertRaisesRegex(bundle.BundleError, "requires updated " + key):
+                    bundle.read_versions(self.repo, mixed, {}, bundle.PAUSE, projection="runtime")
+        del lock["pause_inventory_sha256"]
+        incomplete = self.commit(entry, {path: bundle.encode(lock)})
+        with self.assertRaisesRegex(bundle.BundleError, "three distinct inventory pins"):
+            bundle.read_versions(self.repo, incomplete, {}, bundle.PAUSE, projection="entry")
+
     def test_loop_projections_differ_only_by_dedicated_tests(self):
         api = "agents/api-optimizer/"
         allowed = {api + s for s in ("test/fixture.js", "test/loop-script.js", "test/loop-loopback.js")}
@@ -550,7 +572,7 @@ class LocalBundleTest(unittest.TestCase):
                 env = bundle.check_environment(self.repo, name)
                 enabled = name in ("grant-count", "grant-select", "profile-search", "edit-rollback",
                                    "edit-rollback-confirmed", "time-inspector", "optimization-tree",
-                                   "continuous-loop")
+                                   "continuous-loop", "continuous-pause")
                 self.assertEqual(env.get(key), name if enabled else None)
                 self.assertEqual(os.environ[key], "untrusted")
                 self.assertNotIn(key, bundle.OFFLINE)

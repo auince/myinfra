@@ -380,3 +380,15 @@ ROOT=$(python3.11 -IBS integration/local_bundle/bundle.py --entry "${ENTRY:?}" \
 边界检查分列站点授权、根未封存与执行回执查账。断联和拒绝两项经同版 main 与 Deployment，替换传输和站点边界，使用原控制器、MCP 服务及合成仓库。核对同树恢复是否实际新增派发、原预约是否只结算一次。拒绝专项须核原账本、未决领取、兄弟释放和零重发。测试命令退出 0 只说明相应断言成立，合成拒绝不能解释实际 HTTP 状态或费用。
 
 基础与读专项各自单次启动并重开终态。分别核根封存、首批两个同父节点、分支失败与兄弟进程的时间窗、两次耗尽后补充、真实派发和开算、按号读回以及模型请求与预约。读专项须同时核准父版本和领取号。保留各自的首次快照上界和原始分页，不固定抽样帧数。两项使用测试 Session、脚本应答、合成工作量和真实本机 CPU 进程，不证明由 Deployment 处理断联重派、实际项目授权、正式取证或站点加载。
+
+## continuous-pause 隔离复核
+
+此组在 continuous-loop 上仅更新 #46 和 #42，不改原组。用本次固定 ENTRY 与相应清单的外部摘要，按前节命令将 --variant 和 MYINFRA_AGENT_TOOLS_PROFILE 同时设为 continuous-pause。投影数量不变，完整摘要独立。只在 entry 临时副本离线安装依赖，按前文定义隔离函数并修改其中的选择名后逐次执行。
+
+```sh
+for mode in rejected reconnect interrupt read; do
+  run_loop_check -m tests.test_integration_agent_tools_loop "--$mode" > "$WORK/pause-$mode.json"
+done
+```
+
+拒绝及恢复经同版 main、Deployment、优化控制器和 MCP，发送与站点使用测试边界。核对暂停后在途封存、新派发与重新排队、原号请求和树内预算。排空后还要核对控制器原账本。保留未决，禁止重发、补号或推定退款。中断与读取使用隔离 Session，前者检查停止及撤权，后者核对两次补充及父版本读权。这里未验证实际站点、费用或正式终审。需复现部署包时另核同版 runtime 的只读导出、固定解释器与依赖，禁止使用测试包或覆盖正在运行的状态。

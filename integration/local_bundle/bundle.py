@@ -61,6 +61,8 @@ SCOPES = {
 ADAPTERS = ("measurements", "agent_tools")
 ROLLBACK_TEST = "tests/test_integration_agent_tools_rollback.py"
 LOOP = "continuous-loop"
+PAUSE = "continuous-pause"
+LOOP_GROUPS = {LOOP: "loop", PAUSE: "pause"}
 LOOP_TEST = "tests/test_integration_agent_tools_loop.py"
 LOOP_SCRIPTS = {"test/fixture.js", "test/loop-script.js", "test/loop-loopback.js"}
 VARIANTS = {
@@ -76,6 +78,7 @@ VARIANTS = {
     "optimization-tree": ("host", "wiring", "search", "rollback", "confirmed", "inspector", "tree"),
     LOOP: ("host", "wiring", "search", "rollback", "confirmed", "inspector", "tree", "loop"),
 }
+VARIANTS[PAUSE] = (*VARIANTS[LOOP], "pause")
 # Exact files required only by the independently approved comparison commits.
 EXTRA_FILES = {
     "host": {
@@ -133,6 +136,13 @@ EXTRA_FILES = {
             "loop-host.md")) + ("tests/test_optimization_tree_loop.py",),
         "agent_tools": tuple("agent_framework/integration/agent_tools/" + path for path in (
             "__init__.py", "_loop_controller.py", "_loop_host.py", "_loop_proxy.py", "_shared.py", "loop.py",
+        )) + (LOOP_TEST,),
+    },
+    "pause": {
+        "optimization_tree": ("agent_framework/optimization_tree/runtime.py",
+                              "tests/test_optimization_tree_loop.py"),
+        "agent_tools": tuple("agent_framework/integration/agent_tools/" + name for name in (
+            "__init__.py", "_loop_controller.py", "_loop_host.py", "loop.py",
         )) + (LOOP_TEST,),
     },
 }
@@ -205,17 +215,19 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
         raise BundleError("--require-rollback-test requires --variant edit-rollback or edit-rollback-confirmed")
     comparisons = versions.pop("comparisons")
     digests = versions.pop("tree_files_sha256", None)
-    loop_pins = versions.pop("loop_inventory_sha256", None)
-    if variant == LOOP:
+    inventories = {name: versions.pop(group + "_inventory_sha256", None)
+                   for name, group in LOOP_GROUPS.items()}
+    if variant in LOOP_GROUPS:
+        loop_pins = inventories[variant]
         if projection not in ("runtime", "entry"):
-            raise BundleError("continuous-loop requires --projection runtime or entry")
+            raise BundleError(f"{variant} requires --projection runtime or entry")
         if (not isinstance(loop_pins, dict) or set(loop_pins) != {"all", "runtime", "entry"}
                 or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
                            for v in loop_pins.values()) or len(set(loop_pins.values())) != 3):
-            raise BundleError("continuous-loop requires three distinct inventory pins")
+            raise BundleError(f"{variant} requires three distinct inventory pins")
         versions.update(projection=projection, loop_inventory_sha256=loop_pins)
     elif projection is not None:
-        raise BundleError("--projection requires continuous-loop")
+        raise BundleError("--projection requires continuous-loop or continuous-pause")
     if variant == "optimization-tree":
         if not isinstance(digests, dict) or digests.keys() != EXTRA_FILES["tree"].keys():
             raise BundleError("optimization-tree requires all five cumulative file digests")
@@ -235,7 +247,7 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
                 if require_rollback_test:
                     raise BundleError(f"edit-rollback unavailable: missing required test {ROLLBACK_TEST}")
                 versions["pending_tests"] = [ROLLBACK_TEST]
-        if group in ("confirmed", "inspector", "tree", "loop"):
+        if group in ("confirmed", "inspector", "tree", "loop", "pause"):
             # Check changed files against the preceding composition, or main for the new core.
             for name, sha in pins.items():
                 previous = modules.get(name, versions["independent_base"])
@@ -440,7 +452,7 @@ def loop_projection(repo, files, owners, versions):
                           sha256=hashlib.sha256(content).hexdigest())
     pins = versions["loop_inventory_sha256"]
     if hashlib.sha256(encode(rows)).hexdigest() != pins["all"]:
-        raise BundleError("continuous-loop cumulative inventory mismatch")
+        raise BundleError(versions["variant"] + " cumulative inventory mismatch")
     return {p: item for p, item in files.items()
             if loop_path(p, owners[p], versions["projection"])}
 
@@ -491,7 +503,7 @@ def export(repo, versions, *, expect_manifest_sha256=None, read_only_parent=None
     if parent.is_relative_to(repo.resolve()):
         raise BundleError("temporary directory must be outside the source repository")
     files, owners = plan(repo, versions)
-    if versions["variant"] == LOOP:
+    if versions["variant"] in LOOP_GROUPS:
         files = loop_projection(repo, files, owners, versions)
     run = Path(tempfile.mkdtemp(prefix="myinfra-bundle-", dir=parent))
     root = run / "src"
@@ -511,11 +523,11 @@ def export(repo, versions, *, expect_manifest_sha256=None, read_only_parent=None
     if versions["variant"] == "optimization-tree":
         verify_tree_files(inventory, versions["tree_files_sha256"])
     inventory_sha = hashlib.sha256(encode(inventory)).hexdigest()
-    if versions["variant"] == LOOP and inventory_sha != versions["loop_inventory_sha256"][versions["projection"]]:
-        raise BundleError("continuous-loop projection inventory mismatch")
+    if versions["variant"] in LOOP_GROUPS and inventory_sha != versions["loop_inventory_sha256"][versions["projection"]]:
+        raise BundleError(versions["variant"] + " projection inventory mismatch")
     manifest = {"versions": versions, "files": inventory, "local_snapshot": snapshot(root, files),
                 "inventory_sha256": inventory_sha}
-    if versions["variant"] != LOOP and versions["modules"]["vllm"] and versions["modules"]["grpo"]:
+    if versions["variant"] not in LOOP_GROUPS and versions["modules"]["vllm"] and versions["modules"]["grpo"]:
         manifest["pilot_objects"] = include_pilot_objects(repo, root, versions["modules"])
     data = encode(manifest)
     if expect_manifest_sha256 is not None and hashlib.sha256(data).hexdigest() != expect_manifest_sha256:
@@ -639,7 +651,7 @@ def main():
     parser.add_argument("--variant", choices=VARIANTS,
                         help="select one locked composition (default: primary)")
     parser.add_argument("--projection", choices=("runtime", "entry"),
-                        help="continuous-loop only: runtime sources or isolated offline test entry")
+                        help="continuous variants only: runtime sources or isolated offline test entry")
     parser.add_argument("--check", action="store_true",
                         help="tree: preflight and A0, time-inspector: refusal, otherwise tests and audits")
     parser.add_argument("--require-rollback-test", action="store_true",
