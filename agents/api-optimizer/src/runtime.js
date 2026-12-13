@@ -236,8 +236,12 @@ export class Runtime {
     this.save();
     let response;
     try {
+      const observe = this.send === post ? diagnostic => {
+        entry.diagnostic = diagnostic;
+        this.save();
+      } : undefined;
       response = await this.send(this.target, this.key, { ...body, max_output_tokens: output },
-        options.signal, entry.request_id, Boolean(branch?.kind));
+        options.signal, entry.request_id, Boolean(branch?.kind), observe);
     } catch (error) {
       if (error instanceof Fault && ["rate_limited", "provider_rejected"].includes(error.code)) {
         this.settle(entry, error.code);

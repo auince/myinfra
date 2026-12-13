@@ -5,7 +5,7 @@ import { recall } from "./skills.js";
 import { Optimizer } from "./loop.js";
 import { runTree } from "./tree.js";
 import { initial } from "./runtime.js";
-import { credential } from "./responses.js";
+import { credential, httpDiagnostic } from "./responses.js";
 import { digest, Fault, requireThat, validateTask } from "./policy.js";
 
 const resumable = new Set(["running", "cancelled", "failed_retryable", "reconciliation_required"]);
@@ -34,7 +34,15 @@ function halt(state, error) {
   if (round && !round.reason) round.reason = code;
 }
 
-export function status(stateDir) { return new Journal(stateDir).status(); }
+export function status(stateDir, requestId) {
+  const journal = new Journal(stateDir);
+  if (requestId === undefined) return journal.status();
+  const entry = journal.read()?.requests.find(r => r.name === "responses" && r.request_id === requestId);
+  requireThat(entry, "not_found");
+  const diagnostic = httpDiagnostic(entry.diagnostic?.http_status);
+  requireThat(diagnostic.http_kind === entry.diagnostic.http_kind, "unavailable");
+  return { request_id: entry.request_id, ...diagnostic };
+}
 export function stop(stateDir) { return new Journal(stateDir).stop(); }
 export function steer(stateDir, change) { return new Journal(stateDir).steer(change); }
 

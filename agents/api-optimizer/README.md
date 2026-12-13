@@ -55,6 +55,7 @@ base_url = "https://example.invalid/v1"
 ```sh
 node cli.js run --state .state --task task.local.json --api-config provider.local.toml --events
 node cli.js status --state .state
+node cli.js status --state .state --request-id "$LOCAL_REQUEST_ID"
 node cli.js steer --state .state --change change.local.json
 node cli.js stop --state .state
 node cli.js resume --state .state --task task.local.json --api-config provider.local.toml
@@ -65,6 +66,14 @@ node cli.js resume --state .state --task task.local.json --api-config provider.l
 - 控制器在状态目录的 `api-optimizer` 子目录加 SQLite 写锁并原子更新检查点。并发启动返回 `busy`，重复 `run` 只重读。显式 `resume` 支持取消、进程中断和退避后的可重试失败。未知模型提交停在 `reconciliation_required`。未知写操作按 `request_status(request_id)` 对账，校验工具、成功回执和现场快照。旧服务可用 `progress.receipts[request_id]`，无法确认时停止。不保证外部请求恰好一次。
 - 私有检查点和纠正队列可能含受限源码片段、相对文件名、待提交补丁、选择的经验正文和纠正文本。严禁发布。无需持久化完整提示或原始会话。控制端过滤常见敏感内容，服务端仍须限定可读源码、阻断训练数据和秘密，并隔离构建及真实执行。
 - 每轮最多 30 分钟。可选顶层 `allocation` 形如 `{"cards":2,"card_seconds":3600}`，按整段占用折算为更短的墙钟上限。令牌按输入字节与输出上限预留，收到用量后校正。外部作业的实际卡时、终止与计费依赖站点。取消、超时或失联可能留下待核实版本，检查 `current`、`best`、`pending` 和每轮起点后再处置。
+
+### Responses 请求诊断
+
+`status(stateDir, requestId)` 和 CLI 单笔查询只读本地记录，返回 `request_id`、`http_status` 和 `http_kind`。请求号取自 `requests` 中 `name=responses` 的本地记录。旧记录或自定义传输缺少可信诊断时返回 `unavailable`。未找到该模型请求返回 `not_found`。
+
+默认传输仅从 fetch 取得状态码，写入该笔 `diagnostic`。独立调用 `post` 时，第七个可选同步回调可接收这两个诊断字段。2xx 为 `success`，3xx 为 `redirect` 且禁止跟随。400、401、403、404、408、429 分别为 `bad_request`、`unauthorized`、`forbidden`、`not_found`、`request_timeout`、`rate_limited`。其余 4xx 为 `client_error`，5xx 为 `server_error`。无响应记 `null` 和 `no_response`。收到响应后断流保留实际状态，2xx 也可能需要对账。
+
+持续模式的 `provider_rejected` 保留原原因，未结领取进入 `reconciliation_required`，退出码 1。宿主使用 `tree.unsettled[].reservation.model_request_id` 关联该笔请求，按领取号、预留号和 `call_index` 核对。断联或用量未知保留预留，禁止据此推断零用量、退款或重发。429 仍由核心依据临时失败回执和独立额度决定后续调度。历史 `pending` 须先核对原记录，无法补推状态码。
 
 ## 候选与验收
 

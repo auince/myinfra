@@ -85,14 +85,36 @@ export function parseAction(response, validators) {
   return { type: "toolCall", id: call.call_id, name: call.name, arguments: args };
 }
 
-export async function post(target, key, body, signal, requestId, continuous = false) {
-  const response = await fetch(target.endpoint, {
+const clientErrors = new Map([
+  [400, "bad_request"], [401, "unauthorized"], [403, "forbidden"], [404, "not_found"],
+  [408, "request_timeout"], [429, "rate_limited"],
+]);
+
+// The only diagnostic inputs are fetch's numeric status and a rejected fetch.
+// Never interpret provider text, headers or exception properties as evidence.
+export function httpDiagnostic(status) {
+  requireThat(status === null || (Number.isInteger(status) && status >= 200 && status <= 599), "unavailable");
+  const kind = status === null ? "no_response" : status < 300 ? "success"
+    : status < 400 ? "redirect" : status < 500 ? clientErrors.get(status) ?? "client_error" : "server_error";
+  return { http_status: status, http_kind: kind };
+}
+
+export async function post(target, key, body, signal, requestId, continuous = false, onDiagnostic) {
+  const options = {
     method: "POST", redirect: "manual", signal, body: JSON.stringify(body),
     headers: { Authorization: "Bearer " + key, "Content-Type": "application/json",
       "X-Client-Request-Id": requestId },
-  });
+  };
+  let response;
+  try {
+    response = await fetch(target.endpoint, options);
+  } catch {
+    onDiagnostic?.(httpDiagnostic(null));
+    throw new Fault("unknown_model");
+  }
+  onDiagnostic?.(httpDiagnostic(response.status));
   if (!response.ok) {
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => {});
     if (response.status === 429) throw new Fault("rate_limited", true);
     if (response.status >= 500 || response.status === 408) throw new Fault("unknown_model");
     throw new Fault("provider_rejected");

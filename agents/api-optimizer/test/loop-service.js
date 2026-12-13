@@ -46,6 +46,8 @@ function reply(name, args, c) {
     } else if (c.unknown) {
       state = "stopped";
       Object.assign(loop, { phase: "reconcile", reason: "unknown", unresolved_runs: 1 });
+    } else if (c.unresolvedAfterGrant && s.models === c.unresolvedAfterGrant) {
+      loop.unresolved_model_calls = 1;
     } else if (c.waitRoot && !s.waited) {
       s.waited = true;
       Object.assign(nodes[0], { execution_state: "running", score: null });

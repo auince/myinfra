@@ -10,13 +10,14 @@ async function main() {
     allowPositionals: true,
     options: {
       state: { type: "string" }, task: { type: "string" }, model: { type: "string" },
-      change: { type: "string" },
+      change: { type: "string" }, "request-id": { type: "string" },
       "api-config": { type: "string" }, events: { type: "boolean" }, continuous: { type: "boolean" },
     },
   });
   const [mode] = positionals;
   requireThat(positionals.length === 1 && values.state, "invalid_arguments");
-  if (mode === "status") return status(values.state);
+  if (mode === "status") return status(values.state, values["request-id"]);
+  requireThat(values["request-id"] === undefined, "invalid_arguments");
   if (mode === "stop") return stop(values.state);
   if (mode === "steer") {
     return steer(values.state, JSON.parse(readFileSync(values.change === "-" ? 0 : values.change, "utf8")));

@@ -312,3 +312,71 @@ test("continuous CLI uses real Pi requests across drains and pins the chosen non
   await f.cli("resume", args);
   assert.equal(bodies.length, 8);
 });
+
+for (const [http_status, http_kind, reason] of [
+  [403, "forbidden", "provider_rejected"], [503, "server_error", "unknown_model"],
+  [null, "no_response", "unknown_model"], [200, "success", "unknown_model"],
+]) {
+  test("continuous HTTP diagnostic and host reconciliation after " + http_kind, async t => {
+    const { fileURLToPath } = await import("node:url");
+    const ids = [];
+    const f = await cliFixture(t, (req, res) => {
+      ids.push(req.headers["x-client-request-id"]);
+      if (http_status === null) return req.socket.destroy();
+      if (http_status === 200) {
+        res.writeHead(200, { "Content-Length": "200" });
+        res.write("body-canary", () => res.destroy());
+        return;
+      }
+      res.writeHead(http_status, "private-canary", { "X-Private": "private-canary" });
+      res.end(JSON.stringify({ http_status: 200, message: "body-canary",
+        usage: { input_tokens: 0, output_tokens: 0 } }));
+    }, f => {
+      f.task.mcp.args[0] = fileURLToPath(new URL("./loop-service.js", import.meta.url));
+      f.task.tree = { continuous: true, tree_id: "tree1", acceptance: ["Match"],
+        configs: { symbol: ["A", "B", "C", "D"] } };
+      f.task.goal = "Fixture scope";
+    });
+    const run = async mode => {
+      const { code, stdout, stderr } = await f.run(mode).catch(e => e);
+      const result = JSON.parse(stdout);
+      assert.equal(result.reason, reason);
+      assert.equal(result.status, "reconciliation_required");
+      assert.equal(code, 1);
+      const dir = join(f.root, "api-optimizer");
+      const files = ["checkpoint.json", "FINAL.json", "WORK_LOG.md"].map(p => readFileSync(join(dir, p), "utf8"));
+      assert.doesNotMatch(stdout + stderr + files.join(""), /private-canary|body-canary|credential|127\.0\.0\.1|X-Private/);
+      return result;
+    };
+    const result = await run("run");
+    const [request_id] = ids;
+    const entry = result.requests.find(r => r.name === "responses");
+    assert.ok(request_id && entry.request_id === request_id);
+    assert.deepEqual(entry.diagnostic, { http_status, http_kind });
+    assert.equal(entry.tokens, undefined);
+    assert.ok(entry.reserved_tokens > 0 && result.used.tokens === entry.reserved_tokens);
+    assert.equal(result.used.model_calls, 1);
+    const [open] = result.tree.unsettled;
+    assert.equal(open.reservation.model_request_id, request_id);
+    assert.equal(open.reservation.request_id, entry.reservation_id);
+    assert.equal(open.reservation.call_index, entry.call_index);
+    assert.equal(open.planning_id, entry.planning_id);
+    const { calls } = f.tools();
+    assert.equal(calls.filter(c => c.name === "tree_claim_analysis").length, 1);
+    assert.ok(!calls.some(c => ["tree_control", "tree_propose", "tree_submit_analysis"].includes(c.name)));
+    const status = await f.cli("status", ["--request-id", request_id]);
+    assert.deepEqual(JSON.parse(status.stdout), { request_id, http_status, http_kind });
+    if (http_status === 403) {
+      const wrong = ["--request-id", open.claim_request_id];
+      await assert.rejects(f.cli("status", wrong), e => e.code === 2 && e.stderr.includes("not_found") && !e.stdout);
+      await assert.rejects(f.cli("run", wrong), e => e.code === 2 && e.stderr.includes("invalid_arguments"));
+    }
+    assert.deepEqual(await run("run"), result);
+    const resumed = await run("resume");
+    assert.deepEqual(resumed.tree.unsettled, result.tree.unsettled);
+    assert.deepEqual(resumed.requests, result.requests);
+    assert.deepEqual(resumed.used, result.used);
+    assert.deepEqual(f.tools().calls, calls);
+    assert.deepEqual(ids, [request_id]);
+  });
+}

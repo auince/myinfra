@@ -13,6 +13,10 @@ const errors = new Set(["invalid_arguments", "unavailable", "conflict", "stale_r
   "invalid_evidence", "not_found", "stale_lease", "stopped", "busy"]);
 const limits = new Set(["context_limit", "model_calls_limit", "tokens_limit", "wall_limit", "tool_calls_limit"]);
 
+function hostUnresolved({ loop }) {
+  return loop?.phase === "reconcile" || loop?.unresolved_runs || loop?.unresolved_model_calls;
+}
+
 function live(job) {
   requireThat((job.root && !job.kind) || job.expires_at * 1000 > Date.now(), "stale_lease");
 }
@@ -195,11 +199,12 @@ class TreeClient extends Runtime {
     }
     if (job.next?.pending) await reserveNext(this, job);
     if ((!job.root || job.kind) && !claim) ({ claim } = await this.claim(job));
-    const fresh = async () => {
+    const fresh = async (beforeRequest = false) => {
       live(job);
       await this.authorize();
       requireThat(job.reads.every(read => this.allowed(read.name)), "unavailable");
       const view = await this.view();
+      if (beforeRequest && hostUnresolved(view)) throw new Fault("reconcile");
       requireThat(view.state === "running", "stopped");
       live(job);
       revise(this);
@@ -228,10 +233,10 @@ class TreeClient extends Runtime {
               if (job.kind) {
                 live(job);
                 requireThat(this.state.used.model_calls < this.state.budget.model_calls, "model_calls_limit");
-                if (job.reservations.at(-1).model_request_id) await fresh();
+                if (job.reservations.at(-1).model_request_id) await fresh(true);
                 await reserveNext(this, job);
               }
-              frame = await fresh();
+              frame = await fresh(true);
               requireThat(body.tools.every(tool => this.allowed(tool.name)), "unavailable");
               job.guidance = this.state.guidance_revision;
               const request = projectTree(this, job, frame, body, pairs);
@@ -351,8 +356,7 @@ class TreeClient extends Runtime {
           launch(saved);
           continue;
         }
-        if (!p.pending && !active.size && (view.loop?.phase === "reconcile"
-          || view.loop?.unresolved_runs || view.loop?.unresolved_model_calls)) throw new Fault("reconcile");
+        if (!p.pending && !active.size && hostUnresolved(view)) throw new Fault("reconcile");
         if (["completed", "exhausted", "stopped"].includes(view.state)) {
           if (active.size) {
             await Promise.all(active.values());
@@ -431,6 +435,18 @@ class TreeClient extends Runtime {
   }
 }
 
+// A rejected transport has a local outcome but no host settlement. Check
+// the receipt too, in case a checkpoint preceded the job's failure marker.
+function unresolvedModel(jobs, requests) {
+  if (jobs.some(j => j.model)) return "unknown_model";
+  for (const job of jobs) {
+    const id = job.reservations?.at(-1)?.model_request_id;
+    if (id && requests.some(r => r.request_id === id && r.outcome === "provider_rejected")) {
+      return "provider_rejected";
+    }
+  }
+}
+
 export async function runTree(options, mode) {
   const { state: s, task, journal } = options;
   s.phase = "tree";
@@ -439,7 +455,8 @@ export async function runTree(options, mode) {
   const loop = new TreeClient(options);
   loop.mode = mode;
   try {
-    if (local.jobs.some(j => j.model)) throw new Fault("unknown_model");
+    const blocked = unresolvedModel(local.jobs, s.requests);
+    if (blocked) throw new Fault(blocked);
     for (const job of local.jobs) {
       if (job.pending || job.next?.pending || job.retryable || job.failure === "cancelled") delete job.failure;
     }
@@ -447,10 +464,10 @@ export async function runTree(options, mode) {
   } catch (error) {
     const reason = error instanceof Fault ? error.code : "infra_error";
     if (journal.stopping() || options.signal.aborted || limits.has(reason)) await loop.stopHost();
-    const unknown = local.jobs.some(j => j.model);
+    const blocked = unresolvedModel(local.jobs, s.requests);
     const pending = local.pending || local.control.pending || local.jobs.some(j => j.pending || j.next?.pending);
-    s.reason = unknown ? "unknown_model" : reason;
-    if (unknown || pending || reason === "reconcile" || s.tree.stop_unconfirmed) s.status = "reconciliation_required";
+    s.reason = blocked ?? reason;
+    if (blocked || pending || reason === "reconcile" || s.tree.stop_unconfirmed) s.status = "reconciliation_required";
     else if (limits.has(reason)) s.status = "stopped";
     else if (reason === "cancelled" || reason === "stopped") s.status = "cancelled";
     else if (error.retryable || reason === "infra_error") s.status = "failed_retryable";

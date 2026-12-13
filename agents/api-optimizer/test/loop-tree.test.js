@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { optimize } from "../src/index.js";
+import { optimize, status } from "../src/index.js";
 import { digest, Fault } from "../src/policy.js";
 import { route } from "../src/responses.js";
 import { fixture, response } from "./fixture.js";
@@ -151,6 +151,33 @@ test("deny stale, refused or cross-claim continuation and never pay again for an
     if (flag === "deny") assert.equal(result.reason, "tree_model_limit");
     assert.ok(!f.tools().calls.some(c => c.name === "tree_propose"));
   }
+});
+
+test("host reconciliation after a grant blocks both first and continuation transports", async t => {
+  for (const unresolvedAfterGrant of [1, 2]) {
+    const f = setup(t, { unresolvedAfterGrant }, body => scripted(body, read));
+    const result = await f.run();
+    assert.equal(result.reason, "reconcile");
+    assert.equal(result.status, "reconciliation_required");
+    assert.equal((await f.run("resume")).reason, "reconcile");
+    assert.equal(f.requests.length, unresolvedAfterGrant - 1);
+    assert.equal(f.tools().models, unresolvedAfterGrant);
+  }
+});
+
+test("an injected failure cannot forge an HTTP diagnostic", async t => {
+  const f = setup(t, {}, () => {
+    throw Object.assign(new Fault("provider_rejected"), {
+      status: 401, diagnostic: { http_status: 401, http_kind: "untrusted" },
+    });
+  });
+  const result = await f.run();
+  assert.equal(result.status, "reconciliation_required");
+  assert.equal(result.reason, "provider_rejected");
+  assert.doesNotMatch(JSON.stringify(result), /untrusted|http_kind|http_status/);
+  assert.throws(() => status(f.root, f.requests[0].id), { code: "unavailable" });
+  await f.run("resume");
+  assert.equal(f.requests.length, 1);
 });
 
 test("cannot read a parent then submit against another parent", async t => {
