@@ -39,6 +39,35 @@ class LoopBoundaryTests(unittest.TestCase):
         for body in (args, dict(args, continue_id="other")):
             self.assertFalse(reader.call("source_read", body)["ok"])
 
+    def test_before_unsettled_is_published(self):
+        # Partial journal only, never passed to the real controller or dispatcher.
+        grant = dict(request_id="grant", name="tree_claim_analysis", outcome="confirmed")
+        last = dict(request_id="grant", model_request_id="mid", call_index=1)
+        link = dict(kind="planning", planning_id="p", request_id="mid",
+                    reservation_id="grant", call_index=1)
+        job = dict(kind="planning", planning_id="p", claim_id="grant", reservations=[last])
+        model = dict(link, name="responses")
+        state = dict(status="running", reason=None, requests=[grant, model],
+                     tree=dict(contexts=[dict(link, claim_request_id="grant")], unsettled=[]),
+                     privateState=dict(tree=dict(jobs=[job])))
+        for outcome in ("provider_rejected", "sent", "unknown_model", "missing"):
+            model["outcome"] = outcome
+            with self.assertRaises(ValueError):
+                loop._check_jobs(state)
+        model["outcome"] = "rate_limited"
+        job["intent"] = {"outcome": "temporary"}
+        loop._check_jobs(state)
+        model["outcome"] = "received"
+        del job["intent"]
+        loop._check_jobs(state)
+        job["failure"] = "provider_rejected"
+        with self.assertRaises(ValueError):
+            loop._check_jobs(state)
+        del job["failure"]
+        last["model_request_id"] = "different"
+        with self.assertRaises(ValueError):
+            loop._check_jobs(state)
+
     def test_monitor_file_keeps_cursor_and_withholds_text(self):
         data = dict(nodes=[dict(hypothesis="internal", analysis=dict(
             findings="internal", next_steps="internal", decision="stop", evidence_ids=["internal"]))],
@@ -253,9 +282,11 @@ def check_packages():
     require(not loop.dependencies(), "missing dependencies")
     scripts = tuple("agents/api-optimizer/test/" + f + ".js"
                     for f in ("fixture", "loop-script", "loop-loopback"))
-    require(_files((*_LOOP["api_agent"][1], *scripts),
-                   "de66365db4d7d610106486546b032ac7b7d4131ebf0c02d39bb62f1aed0df245")
-            == "match", "wrong offline scripts")
+    expected = {
+        loop.PAUSE_PROFILE: "de66365db4d7d610106486546b032ac7b7d4131ebf0c02d39bb62f1aed0df245",
+        loop.DIAGNOSTIC_PROFILE: "aea4db412bc2b696cee3fe686933329f02ee46dc58c5e25051448b0647e058a1",
+    }[loop.PROFILE]
+    require(_files((*_LOOP["api_agent"][1], *scripts), expected) == "match", "wrong offline scripts")
 
 
 def trial(read=False, drop=None):
@@ -648,10 +679,10 @@ _OFFLINE = r"""
 import {readFileSync} from "node:fs";
 import {randomUUID} from "node:crypto";
 import {optimize} from "./src/index.js";
-import {route, post} from "./src/responses.js";
+import {route} from "./src/responses.js";
 import {Tools} from "./src/mcp.js";
 import {response} from "./test/fixture.js";
-const {mode, task, stateDir, drop, reject} = JSON.parse(readFileSync(0, "utf8"));
+const {mode, task, stateDir, drop, reject, cli} = JSON.parse(readFileSync(0, "utf8"));
 const target = route("synthetic", 'model_provider="local"\n[model_providers.local]\nwire_api="responses"\nbase_url="https://offline.invalid"');
 const sent = [];
 class Channel extends Tools {
@@ -663,15 +694,12 @@ class Channel extends Tools {
     return value;
   }
 }
-const result = await optimize({
-  mode, task, stateDir, tools: new Channel(), target, env: {[target.env]: randomUUID()},
-  async send(_t, _k, body, _signal, request) {
+function marker(body, request) {
     sent.push(request);
     const context = JSON.parse(body.input[0].content);
     const path = "trl/trainer/grpo_trainer.py";
     if (context.kind === "analysis" && reject) {
-      globalThis.fetch = async () => new Response(null, {status:403});
-      return post(_t, _k, body, _signal, request, true);
+      return null;
     }
     if (context.kind === "analysis") return response(["tree_submit_analysis", {
       analysis:{findings:"Synthetic marker", decision:"stop", next_steps:"End marker",
@@ -686,9 +714,27 @@ const result = await optimize({
     if (reject) proposals.push({...proposals[0], priority:1,
       change:{...proposals[0].change,patch:patch.replace("one","two")}});
     return response(["tree_propose", {proposals}], request.slice(0,12));
-  }
-});
-console.log(JSON.stringify({result, sent}));
+}
+let result;
+if (reject) {
+  // Exercise the real CLI and its built-in post. There is no network fallback.
+  globalThis.fetch = async (url, options) => {
+    if (url !== target.endpoint) throw Error("offline only");
+    const data = marker(JSON.parse(options.body), options.headers["X-Client-Request-Id"]);
+    return data ? Response.json(data) : new Response(null, {status:403});
+  };
+  process.env[target.env] = randomUUID();
+  // node -e parseArgs consumes argv from index one, without a script filename.
+  process.argv = [process.execPath, ...cli.slice(1)];
+  const log = console.log;
+  console.log = line => { result = JSON.parse(line); };
+  await import("./cli.js");
+  console.log = log;
+} else {
+  result = await optimize({mode, task, stateDir, tools: new Channel(), target,
+    env: {[target.env]: randomUUID()}, send: async (_t, _k, body, _signal, id) => marker(body, id)});
+}
+console.log(JSON.stringify({result, sent, exit: process.exitCode ?? 0}));
 """
 
 
@@ -702,7 +748,8 @@ def reconnect(reject=False):
     name = "trl/trainer/grpo_trainer.py"
     initial = "# synthetic zero\n"
     changed = "# synthetic one\n"
-    audit, sent, reservations, modes = [], [], [], []
+    audit, sent, reservations, modes, exits = [], [], [], [], []
+    diagnostic = loop.PROFILE == loop.DIAGNOSTIC_PROFILE
     token = uuid4().hex
     task = dict(**identity(token), goal="Check marker", workload_id="synthetic",
                 tree=dict(continuous=True, tree_id="tree-" + token,
@@ -788,13 +835,14 @@ def reconnect(reject=False):
                 if args.get("continue_id"):
                     reservations.append(digest(args))
 
-        body = dict(mode=command[2], stateDir=command[5], task=host.task, reject=reject,
+        body = dict(mode=command[2], cli=command[1:], stateDir=command[5], task=host.task, reject=reject,
                     drop=not reject and len(modes) == 1)
         data = await invoke(host, [shutil.which("node"), "--input-type=module", "-e", _OFFLINE],
                             payload=json.dumps(body).encode(), observe=trace, stopping=stopping)
         if reject:
             require(site.sibling.poll() is None, "no live sibling at disconnect")
         sent.extend(data["sent"])
+        exits.append(data["exit"])
         audit.append((data["result"]["status"], data["result"]["reason"], len(data["sent"])))
         return data["result"]
 
@@ -803,6 +851,9 @@ def reconnect(reject=False):
         site = Station(base)
         route = base / "inert"
         route.touch(mode=0o600)
+        if reject:
+            route.write_text('model="synthetic"\nmodel_provider="local"\n[model_providers.local]\n'
+                             'wire_api="responses"\nbase_url="https://offline.invalid"')
         work = base / "owner"
         work.mkdir(mode=0o700)
         expected = dict(**site.identity, actor_id="offline", task_sha256=digest(task),
@@ -837,24 +888,56 @@ def reconnect(reject=False):
                 inode = (work / "tree.db").stat().st_ino
         if reject:
             state = json.loads(checkpoint.read_text())
-            # A separate offline #31 check only. There is no running host or
-            # socket, and no provider. The host itself refused before launch.
+            # Probe the CLI against a private copy. It may persist a new timestamp.
+            # The host refused before both dispatch and controller launch.
+            probe_dir = work / "probe"
+            shutil.copytree(work / "controller", probe_dir)
+            args = loop.cli("resume", work, route)
+            args[5] = str(probe_dir)
             probe = subprocess.run([shutil.which("node"), "--input-type=module", "-e", _OFFLINE],
-                                   input=json.dumps(dict(task=json.loads((work / "controller.json").read_text()),
-                                                         mode="resume", stateDir=str(work / "controller"))),
-                                   capture_output=True, text=True, timeout=15, check=True, cwd=loop.API,
+                                   input=json.dumps(dict(reject=True, cli=args[1:])),
+                                   capture_output=True, text=True, timeout=15, cwd=loop.API,
                                    env={"HOME": str(work), "TMPDIR": str(work), "PATH": os.defpath})
             again = json.loads(probe.stdout)
-            require(not again["sent"] and again["result"] == {k: v for k, v in state.items()
-                                                              if k != "privateState"}, "changed report")
+            expected = "reconciliation_required" if diagnostic else "pending"
+            require(not again["sent"] and exits == [probe.returncode] == [int(diagnostic)]
+                    and all(again["result"][k] == state[k] for k in
+                            ("task_id", "tree", "requests", "used", "status", "reason")),
+                    "changed report or exit")
+            reservation = state["tree"]["unsettled"][0]["reservation"]
+            mid = reservation["model_request_id"]
+            request, = [r for r in state["requests"] if r["request_id"] == mid]
+            require(mid == sent[-1] and request["outcome"] == "provider_rejected"
+                    and request["reserved_tokens"] > 0 and "tokens" not in request,
+                    "unaccounted rejection")
+            early = deepcopy(state)
+            early.update(status="running", reason=None)
+            early["tree"].pop("unsettled")
+            for job in early["privateState"]["tree"]["jobs"]:
+                job.pop("failure", None)
+            try:
+                loop._check_jobs(early)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("rejection missed before summary")
+            observation = request.get("diagnostic")
+            if diagnostic:
+                require(observation == {"http_status": 403, "http_kind": "forbidden"}, "diagnostic")
+                query = subprocess.check_output(
+                    [args[0], "cli.js", "status", "--state", str(probe_dir), "--request-id", mid],
+                    text=True, cwd=loop.API, timeout=15, stderr=subprocess.DEVNULL,
+                    env={"HOME": str(work), "TMPDIR": str(work), "PATH": os.defpath})
+                require(json.loads(query) == dict(request_id=mid, **observation), "request mismatch")
             require(before == sha256(checkpoint.read_bytes()).digest() and len(modes) == 1
-                    and audit == [("pending", "provider_rejected", 3)]
+                    and audit == [(expected, "provider_rejected", 3)]
                     and len(state["tree"]["unsettled"]) == 1
                     and len(site.executions) == len(site.rows) == 3 and not site.held
                     and all(n["execution_state"] == "succeeded" for n in frame["nodes"])
                     and sum(n["analysis_state"] == "claimed" for n in frame["nodes"]) == 1
                     and site.sibling.returncode == 0 and not site.tree.unresolved(), "rejection guard")
-            return dict(controllers=audit, checkpoint_unchanged=True, sends_after_disconnect=0,
+            return dict(controllers=audit, cli_exit=exits[0], diagnostic=observation,
+                        pre_summary_blocked=True, checkpoint_unchanged=True, sends_after_disconnect=0,
                         sibling_live_at_disconnect=True, sealed=3, unsettled=1,
                         controller_probe_sends=len(again["sent"]), drain=drain, snapshot=frame)
         require(inode == (work / "tree.db").stat().st_ino and frame["loop"]["reason"] == "node_limit"

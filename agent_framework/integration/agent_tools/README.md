@@ -410,3 +410,31 @@ allow_nan=False、separators=(",", ":") 生成 UTF-8 后取 SHA-256。缺省 con
   内存站点、离线 #31 应答和隔离 Git。前者丢失续订回执后同树重开。后者用本地
   403 应答核对未决、兄弟进程封存和阻断重发。`--lost` 为四标记读取续订丢回执。
   这些检查不触及真实站点或模型。
+
+### 诊断版的独立副本
+
+`continuous-diagnostic` 只替换 `continuous-pause` 的 API 为 #31
+`d08f08d9113c70fd327a06420d3f2706bbb30fd7`。#46 仍为
+`c6ebc708bee22b5b6dd6a2ce4795314723003231`。控制端取 17 个文件，隔离
+入口另核 20 项指纹。每份副本使用自己的私有父目录，源码根为其下的
+`src`，与按原锁离线安装的 `node_modules` 同级。禁止在源码树安装依赖。
+在核对来源后，由 Node 24 从实际导入目录解析六个入口，不执行包代码。
+仅允许该父目录下的对应文件与版本。拒绝近层覆盖、跳转、环境注入和
+任意上级查找。旧暂停副本仍用包内布局。不得在已启动任务中更换版本。
+
+隔离测试包从源码根复跑以下命令。
+
+```sh
+export MYINFRA_AGENT_TOOLS_PROFILE=continuous-diagnostic
+python3.11 -B -m unittest tests.test_integration_agent_tools_loop.LoopBoundaryTests -v
+python3.11 -B -m tests.test_integration_agent_tools_loop --rejected
+python3.11 -B -m tests.test_integration_agent_tools_loop --reconnect
+```
+
+`--rejected` 以测试进程内的 fetch 应答驱动原 CLI。仅使用标记文件和临时
+站点，拒绝场景中再从隔离检查点副本重开 CLI。旧版 pending 退出 0，诊断版
+reconciliation_required 退出 1。宿主均保留原号并拒绝续派。重开时在启动
+Runtime 前检查私有 jobs 中末次预约、对应 responses、上下文和失败标记，
+覆盖已删 model 但还未公布 unsettled 的中间态。诊断只在测试副本按请求号
+读回，不从 HTTP 推断费用。429 的 rate_limited 仍交原控制器处理临时回执。
+`--reconnect` 检查已确认请求的续订回执丢失后同号重放及同树新派发。

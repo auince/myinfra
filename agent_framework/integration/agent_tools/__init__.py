@@ -77,7 +77,9 @@ TIME_PROFILE = "time-inspector"
 TREE_PROFILE = "optimization-tree"
 LOOP_PROFILE = "continuous-loop"
 PAUSE_PROFILE = "continuous-pause"
-PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE, TREE_PROFILE, LOOP_PROFILE, PAUSE_PROFILE)
+DIAGNOSTIC_PROFILE = "continuous-diagnostic"
+PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE,
+            TREE_PROFILE, LOOP_PROFILE, PAUSE_PROFILE, DIAGNOSTIC_PROFILE)
 _TREE = {
     "source_revisions": (
         "6dc5a9a68be09756e57ed53132d6c2cc3bedf500", _PINS["source_revisions"][1],
@@ -148,6 +150,11 @@ def profile_name(profile=None):
 
 
 def _pins(profile):
+    if profile == DIAGNOSTIC_PROFILE:
+        return {**_pins(PAUSE_PROFILE), "api_agent": (
+            "d08f08d9113c70fd327a06420d3f2706bbb30fd7", _LOOP["api_agent"][1],
+            "2e3618760c330c5050f3a8f93da705882627cd883e7358044b6e6c5cabfd786b",
+        )}
     if profile == PAUSE_PROFILE:
         return {**_pins(LOOP_PROFILE), "optimization_tree": (
             "c6ebc708bee22b5b6dd6a2ce4795314723003231", _TREE["optimization_tree"][1],

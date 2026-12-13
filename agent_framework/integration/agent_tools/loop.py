@@ -11,16 +11,21 @@ from pathlib import Path
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 from threading import Event
 from typing import Callable
 
-from . import PAUSE_PROFILE as PROFILE, PROFILE_ENV, preflight
+from . import DIAGNOSTIC_PROFILE, PAUSE_PROFILE, PROFILE_ENV, preflight
 from ._loop_controller import endpoint, invoke, transport
 from ._loop_host import Session
 from ._shared import ROOT, digest, require
 
 API = ROOT / "agents/api-optimizer"
+# Choose once at process start. Never infer the lock from the installed files.
+PROFILE = os.environ.get(PROFILE_ENV)
+if PROFILE not in (PAUSE_PROFILE, DIAGNOSTIC_PROFILE):
+    PROFILE = None
 
 
 @dataclass(frozen=True, repr=False, kw_only=True)
@@ -37,10 +42,48 @@ class Deployment:
     source: tuple[str, str] | None = None
 
 
+def _node_ready():
+    """Resolve the six imports from the actual importer directory, without loading JS."""
+    node = shutil.which("node")
+    if not node:
+        return False
+    if PROFILE != DIAGNOSTIC_PROFILE:
+        return (API / "node_modules/@modelcontextprotocol/sdk").is_dir()
+    root = ROOT.parent
+    modules = root / "node_modules"
+    if (ROOT.name != "src" or root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077
+            or os.environ.get("NODE_OPTIONS") or os.environ.get("NODE_PATH")
+            or any(os.path.lexists(p / "node_modules")
+                   for p in (ROOT, API.parent, API, API / "src"))):
+        return False
+    imports = {
+        "@modelcontextprotocol/sdk/client/index.js": "@modelcontextprotocol/sdk/dist/esm/client/index.js",
+        "@modelcontextprotocol/sdk/client/stdio.js": "@modelcontextprotocol/sdk/dist/esm/client/stdio.js",
+        "@earendil-works/pi-ai": "@earendil-works/pi-ai/dist/index.js",
+        "@earendil-works/pi-coding-agent": "@earendil-works/pi-coding-agent/dist/index.js",
+        "ajv": "ajv/dist/ajv.js",
+        "smol-toml": "smol-toml/dist/index.js",
+    }
+    for name, version in json.loads((API / "package.json").read_text())["dependencies"].items():
+        package = modules / name / "package.json"
+        if package.resolve(strict=True) != package or json.loads(package.read_text())["version"] != version:
+            return False
+    expected = [modules / p for p in imports.values()]
+    if any(p.resolve(strict=True) != p or not p.is_file() for p in expected):
+        return False
+    js = ("import {fileURLToPath} from 'node:url';"
+          "if(process.versions.node.split('.')[0] !== '24') process.exit(1);"
+          "console.log(JSON.stringify(process.argv.slice(1).map(x=>fileURLToPath(import.meta.resolve(x)))))")
+    result = subprocess.check_output([node, "--input-type=module", "-e", js, *imports],
+                                     cwd=API / "src", env={"PATH": os.defpath},
+                                     stderr=subprocess.DEVNULL, timeout=15)
+    return json.loads(result) == [str(p) for p in expected]
+
+
 def dependencies():
     issues = []
-    if os.environ.get(PROFILE_ENV) != PROFILE:
-        issues.append("continuous-pause required")
+    if not PROFILE or os.environ.get(PROFILE_ENV) != PROFILE:
+        issues.append("explicit pause or diagnostic profile required")
     try:
         modules = preflight(profile=PROFILE)["modules"]
         issues.extend(k for k, v in modules.items() if v["files"] != "match")
@@ -51,7 +94,11 @@ def dependencies():
             issues.append("MCP version")
     except importlib.metadata.PackageNotFoundError:
         issues.append("MCP SDK")
-    if not shutil.which("node") or not (API / "node_modules/@modelcontextprotocol/sdk").is_dir():
+    try:
+        # Read the package descriptor only after validating the pinned source.
+        if issues or not _node_ready():
+            issues.append("API dependencies")
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         issues.append("API dependencies")
     return issues
 
@@ -206,6 +253,29 @@ def pending_links(report):
     return links
 
 
+def _check_jobs(journal):
+    """An interrupted checkpoint can precede publication of tree.unsettled."""
+    for job in journal["privateState"]["tree"]["jobs"]:
+        require(not job.get("model") and job.get("failure") not in
+                ("provider_rejected", "unknown_model", "model_timeout", "reconcile"),
+                "unresolved job")
+        reservations = job["reservations"]
+        last = reservations[-1]
+        require(last["call_index"] == len(reservations) and job["kind"] in ("analysis", "planning"),
+                "invalid job reservation")
+        entries = [r for r in journal["requests"] if r["name"] == "responses"
+                   and r.get("reservation_id") == last["request_id"]]
+        if "model_request_id" not in last:
+            require(not entries, "unlinked transport")
+            continue
+        receipt, = entries
+        key = job["kind"] + "_id"
+        receipt_link(journal, {key: job[key], "claim_request_id": job["claim_id"]}, last)
+        require(receipt["request_id"] == last["model_request_id"]
+                and receipt["outcome"] in ("received", "rate_limited"),
+                "unconfirmed transport")
+
+
 def _resume_guard(work, binding):
     """Inspect only the owned, closed #31 journal. Never call a live status command."""
     path = work / "controller/api-optimizer/checkpoint.json"
@@ -215,15 +285,15 @@ def _resume_guard(work, binding):
                 and not info.st_mode & 0o077 and info.st_nlink == 1, "private checkpoint")
         journal = json.load(stream)
     pending_links(journal)
+    _check_jobs(journal)
     require(journal["task_id"] == binding["task_id"]
             and journal["tree"]["tree_id"] == binding["tree_id"]
             and journal["status"] in ("running", "failed_retryable", "reconciliation_required")
             and journal.get("reason") not in ("unknown_model", "provider_rejected", "reconcile")
             and not any(row.get("reason") in ("unknown_model", "provider_rejected")
                         for row in journal["tree"].get("unsettled", ()))
-            and not any(row["name"] == "responses" and row["outcome"] == "sent"
-                        for row in journal["requests"])
-            and not any(job.get("model") for job in journal["privateState"]["tree"]["jobs"]),
+            and not any(row["name"] == "responses" and row["outcome"] in ("sent", "provider_rejected")
+                        for row in journal["requests"]),
             "controller reconciliation required")
 
 
