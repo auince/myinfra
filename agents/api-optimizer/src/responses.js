@@ -85,7 +85,7 @@ export function parseAction(response, validators) {
   return { type: "toolCall", id: call.call_id, name: call.name, arguments: args };
 }
 
-export async function post(target, key, body, signal, requestId) {
+export async function post(target, key, body, signal, requestId, continuous = false) {
   const response = await fetch(target.endpoint, {
     method: "POST", redirect: "manual", signal, body: JSON.stringify(body),
     headers: { Authorization: "Bearer " + key, "Content-Type": "application/json",
@@ -103,5 +103,10 @@ export async function post(target, key, body, signal, requestId) {
     requireThat((bytes += chunk.length) <= 262144, "invalid_response");
     chunks.push(chunk);
   }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const raw = Buffer.concat(chunks).toString("utf8");
+  if (continuous) {
+    if (!raw.trim()) return null;
+    try { return JSON.parse(raw); } catch { return {}; }
+  }
+  return JSON.parse(raw);
 }

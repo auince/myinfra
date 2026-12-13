@@ -42,7 +42,7 @@ const validate = new Ajv().compile(fields({
   plan: planSchema,
   skills: { type: "array", items: token, uniqueItems: true, maxItems: 4 },
   tree: fields({ tree_id: { type: "string", pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,159}$" },
-    analysis_concurrency: int(8), acceptance: { ...planSchema, maxItems: 1 },
+    continuous: { const: true }, analysis_concurrency: int(8), acceptance: { ...planSchema, maxItems: 1 },
     configs: { type: "object", maxProperties: 32, propertyNames: token,
       additionalProperties: { type: "array", minItems: 1, maxItems: 32,
         items: { anyOf: [token, { type: "integer" }, { type: "boolean" }] } } },
@@ -86,6 +86,9 @@ export function validateTask(task, key) {
     && ![task.mcp.command, ...task.mcp.args].some(arg => arg.includes("\0")
       || (key && arg.includes(key)) || /bearer |(?:api[_-]?key|secret|token|password)=/i.test(arg)),
   "invalid_task");
+  if (task.tree?.continuous) {
+    requireThat(task.tree.repos?.length || Object.keys(task.tree.configs ?? {}).length, "invalid_task");
+  }
 }
 
 export function snapshot(data) {

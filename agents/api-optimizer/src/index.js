@@ -42,6 +42,7 @@ export async function optimize({ mode = "run", task, target, stateDir, emit, sig
   env = process.env, tools = new Tools(), send, session }) {
   requireThat(mode === "run" || mode === "resume", "invalid_mode");
   validateTask(task);
+  if (task.tree?.continuous) requireThat(target?.env === "MYINFRA_API_KEY", "invalid_provider");
   const journal = new Journal(stateDir, emit);
   journal.lock();
   try {

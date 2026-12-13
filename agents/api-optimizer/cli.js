@@ -11,7 +11,7 @@ async function main() {
     options: {
       state: { type: "string" }, task: { type: "string" }, model: { type: "string" },
       change: { type: "string" },
-      "api-config": { type: "string" }, events: { type: "boolean" },
+      "api-config": { type: "string" }, events: { type: "boolean" }, continuous: { type: "boolean" },
     },
   });
   const [mode] = positionals;
@@ -24,6 +24,11 @@ async function main() {
   requireThat(values.task && ["run", "resume"].includes(mode), "invalid_arguments");
   const task = JSON.parse(readFileSync(values.task, "utf8"));
   const config = values["api-config"];
+  // A host invoking this entry must never fall back to a legacy task or
+  // implicit provider. The actual authorization is checked by the service.
+  if (values.continuous || task.tree?.continuous) {
+    requireThat(task.tree?.continuous === true && config && !values.model, "continuous_required");
+  }
   const target = route(values.model, config === undefined ? undefined
     : readFileSync(config === "-" ? 0 : config, "utf8"));
   const controller = new AbortController();

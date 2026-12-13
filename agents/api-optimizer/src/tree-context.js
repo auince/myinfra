@@ -22,7 +22,9 @@ export function projectTree(loop, job, frame, body, pairs) {
   const siblings = [...frame.siblings];
   const visible = pairs.slice();
   const facts = {
-    version: "api-tree-context-v1",
+    version: job.kind ? "api-continuous-context-v1" : "api-tree-context-v1",
+    kind: job.kind, planning_round: job.round, parents: frame.parents, parent_index: job.choice,
+    history: frame.history, feedback: frame.feedback,
     goal: p.goal ?? task.goal, guidance_revision: s.guidance_revision,
     project_instructions: task.instructions, plan: p.userPlan ?? task.plan, corrections: p.notes,
     workload_id: task.workload_id, acceptance: task.tree.acceptance,
@@ -46,6 +48,13 @@ export function projectTree(loop, job, frame, body, pairs) {
     request = render();
   }
   if (bytes(request) > limit && siblings.length) omit("siblings", siblings.splice(0));
+  for (const key of ["history", "feedback"]) {
+    if (bytes(request) > limit && facts[key]?.length > 1) {
+      const old = facts[key];
+      facts[key] = old.slice(-1);
+      omit(key, old.slice(0, -1));
+    }
+  }
   if (bytes(request) > limit && ancestors.length > 1) {
     omit("distant_ancestors", ancestors.splice(0, ancestors.length - 1));
   }
@@ -62,6 +71,11 @@ export function projectTree(loop, job, frame, body, pairs) {
   // must re-authorize the source and reconstruct from the service's facts.
   s.tree.contexts.push({
     version: facts.version, guidance_revision: s.guidance_revision, node_id: job.node_id,
+    ...(job.kind && { kind: job.kind, planning_id: job.planning_id, context_digest: job.context_digest,
+      round: job.round, parent_node_id: frame.base.node_id, parent_revision_id: frame.base.revision_id,
+      claim_request_id: job.claim_id, reservation_id: job.reservations.at(-1).request_id,
+      call_index: job.reservations.at(-1).call_index, history_digest: digest(frame.history ?? []),
+      feedback_digest: digest(frame.feedback ?? []) }),
     analysis_id: job.analysis_id, result_digest: job.result_digest, policy_version: frame.host?.policy_version,
     snapshot_digest: digest(frame), input_digest: digest(request.input), request_digest: digest(request),
     bytes: size, limit, reserved_output: output, omitted,

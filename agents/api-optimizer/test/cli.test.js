@@ -247,3 +247,68 @@ test("tree CLI sends isolated Pi requests and submits A1 while B is still runnin
   assert.equal(JSON.parse((await f.run("resume")).stdout).used.model_calls, 4);
   assert.equal(f.tools().calls.length, calls.length);
 });
+
+test("continuous CLI uses real Pi requests across drains and pins the chosen non-root source", async t => {
+  const { scripted } = await import("./loop-script.js");
+  const { fileURLToPath } = await import("node:url");
+  const bodies = [];
+  const f = await cliFixture(t, async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    const facts = JSON.parse(body.input[0].content);
+    bodies.push({ raw, body, facts, id: req.headers["x-client-request-id"] });
+    const action = scripted(body);
+    if (facts.planning_round === 2) {
+      const parent_index = facts.parents.findIndex(p => p.node_id === "B");
+      if (body.input.length === 1) {
+        action.splice(0, 2, "source_read", { repo_id: "fixture", path: "marker.py", parent_index });
+      } else {
+        action[1].parent_index = parent_index;
+        const current = JSON.parse(body.input.at(-1).output).content.trim();
+        action[1].proposals[0].change = { kind: "patch", repo_id: "fixture", patch: [
+          "diff --git a/marker.py b/marker.py", "--- a/marker.py", "+++ b/marker.py",
+          "@@ -1 +1 @@", "-" + current, "+x = 'C'", "",
+        ].join("\n") };
+      }
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(response(action, bodies.length)));
+  }, f => {
+    f.task.mcp.args[0] = fileURLToPath(new URL("./loop-service.js", import.meta.url));
+    f.task.tree = { continuous: true, tree_id: "tree1", acceptance: ["Match"], analysis_concurrency: 1,
+      repos: ["fixture"], configs: { symbol: ["A", "B", "C", "D"] } };
+    f.task.goal = "Fixture scope";
+    f.task.budget.tool_calls = 160;
+  });
+  const args = ["--continuous", "--task", join(f.root, "task.json")];
+  await assert.rejects(f.cli("run", args), e => e.stderr.includes("continuous_required"));
+  args.push("--api-config", join(f.root, "provider.toml"));
+  const result = JSON.parse((await f.cli("run", args)).stdout);
+  assert.equal(result.reason, "tree_node_limit");
+  assert.equal(bodies.length, 8);
+  const [first, second] = bodies.filter(r => r.facts.planning_round === 2);
+  assert.equal(first.facts.parents.length, 2);
+  assert.equal(first.facts.base.revision_id, undefined);
+  assert.deepEqual(second.facts.base, { node_id: "B", revision_id: "rB" });
+  assert.match(second.raw, /x = 'rB'/);
+  assert.equal(second.body.input[1].call_id, second.body.input[2].call_id);
+  for (const { raw, id, facts } of bodies) {
+    assert.doesNotMatch(raw, /actor_id|tree_claim_analysis|continue_id|analysis_id|planning_id|claim_request_id|context_digest|MYINFRA_API_KEY/);
+    if (facts.current.node_id !== "B" && !facts.ancestors.some(a => a.node_id === "B")) {
+      assert.doesNotMatch(raw, /sibling-only-B|current-only-B|x = 'rB'/);
+    }
+    assert.ok(result.requests.some(r => r.name === "responses" && r.request_id === id));
+  }
+  const { calls } = f.tools();
+  const read = calls.find(c => c.name === "source_read");
+  assert.deepEqual(read.args, { repo_id: "fixture", path: "marker.py", revision_id: "rB", continue_id: "plan-2" });
+  const submitted = calls.find(c => c.args.planning_id === "plan-2").args;
+  assert.equal(submitted.parent_node_id, "B");
+  assert.equal(submitted.parent_revision_id, "rB");
+  assert.equal(submitted.call_index, 2);
+  assert.match(submitted.proposals[0].change.patch, /-x = 'rB'/);
+  assert.equal(result.rounds.find(r => r.planning_id === "plan-2").reservations[1].model_request_id, second.id);
+  await f.cli("resume", args);
+  assert.equal(bodies.length, 8);
+});

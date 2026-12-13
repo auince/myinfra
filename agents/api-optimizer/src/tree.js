@@ -1,24 +1,36 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { resultFor, revise } from "./context.js";
+import { failedIntent, hash, reserveNext, selectParent } from "./continuous.js";
 import { observation } from "./mcp.js";
 import { search } from "./pi.js";
 import { digest, Fault, record, relative, requireThat, safeText, sourceFile } from "./policy.js";
 import { Runtime } from "./runtime.js";
 import { projectTree } from "./tree-context.js";
-import { bound, frameFor, itemsFor, snapshot, submission, treeTools, version } from "./tree-wire.js";
+import { bound, frameFor, identifier, itemsFor, snapshot, submission, treeTools, version } from "./tree-wire.js";
 
 const errors = new Set(["invalid_arguments", "unavailable", "conflict", "stale_revision",
   "invalid_evidence", "not_found", "stale_lease", "stopped", "busy"]);
 const limits = new Set(["context_limit", "model_calls_limit", "tokens_limit", "wall_limit", "tool_calls_limit"]);
 
 function live(job) {
-  requireThat(job.root || job.expires_at * 1000 > Date.now(), "stale_lease");
+  requireThat((job.root && !job.kind) || job.expires_at * 1000 > Date.now(), "stale_lease");
 }
 
 class TreeClient extends Runtime {
   get local() { return this.state.privateState.tree; }
   get tree() { return this.state.tree; }
+  get continuous() { return this.task.tree.continuous; }
+
+  // The service owns the backoff deadline. A timer never creates work.
+  async pause(ms) {
+    this.guard();
+    if (ms > 0) {
+      try { await delay(Math.min(this.remaining(), ms), undefined, { signal: this.signal }); }
+      catch { throw new Fault("cancelled"); }
+    }
+    this.guard();
+  }
 
   allowed(name) {
     return this.tools.registry.has(name) && this.capabilities?.[name]?.available === true;
@@ -30,33 +42,45 @@ class TreeClient extends Runtime {
     this.capabilities = data.capabilities;
     requireThat(["tree_status", "tree_propose", "tree_claim_analysis", "tree_submit_analysis"]
       .every(name => this.allowed(name)), "unavailable");
+    if (this.continuous && !Object.keys(this.task.tree.configs ?? {}).length) {
+      requireThat(this.allowed("source_read"), "unavailable");
+    }
   }
 
   async view(wait = false) {
-    const wait_ms = wait ? Math.min(1000, Math.floor(this.task.budget.timeout_ms / 2)) : 0;
-    const view = snapshot(this, await this.read("tree_status", { cursor: this.tree.cursor, wait_ms }));
+    const wait_ms = wait ? Math.min(this.continuous ? 5000 : 1000,
+      Math.max(0, this.remaining() - 100), Math.floor(this.task.budget.timeout_ms / 2)) : 0;
+    const cursorAtRead = this.tree.cursor;
+    const view = snapshot(this, await this.read("tree_status", { cursor: cursorAtRead, wait_ms }));
+    requireThat(view.cursor >= cursorAtRead, "stale_revision");
     const { original, best, cursor, state, limits } = view;
     if (this.tree.original) {
       requireThat(original.node_id === this.tree.original.node_id
         && original.revision_id === this.tree.original.revision_id, "stale_revision");
     }
-    if (cursor >= this.tree.cursor) Object.assign(this.tree, { original, best, cursor, state, limits });
+    if (cursor >= this.tree.cursor) Object.assign(this.tree, { original, best, cursor, state, limits, loop: view.loop });
     return view;
   }
 
   // v1 has its own idempotency ledger, scoped to the bound actor. Tree writes
   // never use source request_status. A replay carries the exact saved intent.
   async mutate(owner, name, args = {}, replayId) {
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.writeOnce(owner, name, args, replayId); }
+      catch (error) {
+        if (!this.continuous || error.code !== "busy" || attempt >= 2) throw error;
+        await this.pause(100 * 2 ** attempt);
+      }
+    }
+  }
+
+  async writeOnce(owner, name, args, replayId) {
     requireThat(this.allowed(name), "unavailable");
     const intent = owner.pending ?? { name, args: { ...args, request_id: replayId ?? randomUUID() } };
     requireThat(intent.name === name, "reconcile");
     this.tools.validate(name, intent.args);
-    const entry = this.reserve(name, false);
     const prior = this.state.requests.find(r => r.request_id === intent.args.request_id);
-    if (prior) entry.replay_of = prior.request_id;
-    else entry.request_id = intent.args.request_id;
-    owner.pending = intent;
-    this.save();
+    const entry = this.reserve(name, false, undefined, { owner, intent, prior });
     let reply;
     try {
       reply = await this.tools.call(name, intent.args, this.options());
@@ -79,23 +103,34 @@ class TreeClient extends Runtime {
     const owner = job ?? this.local;
     const data = await this.mutate(owner, "tree_claim_analysis", {}, job?.claim_id);
     const { claim } = data;
+    requireThat(data.continuation === undefined, "invalid_claim");
     const request = owner.pending.args.request_id;
     if (claim === null && !job) {
       delete owner.pending;
       this.save();
       return null;
     }
-    requireThat(record(claim) && typeof claim.node_id === "string" && typeof claim.analysis_id === "string"
-      && /^[a-f0-9]{64}$/.test(claim.result_digest) && Number.isFinite(claim.expires_at), "invalid_claim");
+    requireThat(record(claim) && Number.isFinite(claim.expires_at)
+      && (this.continuous ? ["analysis", "planning"].includes(claim.kind) : claim.kind === undefined),
+    "invalid_claim");
     live(claim);
-    const { node_id, analysis_id, result_digest, expires_at } = claim;
+    const { kind, expires_at } = claim;
+    const planning = kind === "planning";
+    const binding = planning
+      ? { planning_id: identifier(claim.planning_id), context_digest: claim.context_digest, round: claim.round }
+      : { node_id: identifier(claim.node_id), analysis_id: identifier(claim.analysis_id),
+        result_digest: claim.result_digest };
+    requireThat(planning ? hash(claim.context_digest) && Number.isSafeInteger(claim.round) && claim.round > 0
+      : hash(claim.result_digest), "invalid_claim");
     if (job) {
-      requireThat(job.node_id === node_id && job.analysis_id === analysis_id
-        && job.result_digest === result_digest && job.expires_at === expires_at, "stale_lease");
+      requireThat(job.kind === kind && job.expires_at === expires_at
+        && Object.entries(binding).every(([k, v]) => job[k] === v), "stale_lease");
     } else {
-      requireThat(!this.local.jobs.some(j => j.node_id === node_id)
-        && !this.state.rounds.some(r => r.node_id === node_id), "duplicate_claim");
-      job = { node_id, analysis_id, result_digest, expires_at, claim_id: request, reads: [] };
+      const key = planning ? "planning_id" : kind ? "analysis_id" : "node_id";
+      requireThat(!this.local.jobs.some(j => j[key] === binding[key])
+        && !this.state.rounds.some(r => r[key] === binding[key]), "duplicate_claim");
+      job = { ...binding, kind, root: planning, expires_at, claim_id: request, reads: [],
+        ...(kind && { reservations: [{ request_id: request, call_index: 1 }] }) };
       this.local.jobs.push(job);
     }
     delete owner.pending;
@@ -103,13 +138,18 @@ class TreeClient extends Runtime {
     return { job, claim };
   }
 
-  async inspect(frame, action) {
+  async inspect(job, frame, action) {
     const { name, args, callId } = action;
     const revision_id = frame.base.revision_id;
     requireThat(this.allowed(name) && this.task.tree.repos?.includes(args.repo_id)
       && (name === "source_read" ? sourceFile(args.path) : name === "source_list"
         && (args.path === undefined || relative(args.path))), "invalid_source_request");
-    const data = await this.read(name, { ...args, revision_id });
+    live(job);
+    const continue_id = job.planning_id ?? job.analysis_id;
+    const { parent_index, ...query } = args;
+    const data = await this.read(name, { ...query, revision_id, ...(job.kind && { continue_id }) });
+    if (job.kind) requireThat(data.continue_id === continue_id && data.revision_id === revision_id
+      && data.repo_id === args.repo_id, "receipt_mismatch");
     requireThat((data.revision_id === undefined || data.revision_id === revision_id)
       && (data.repo_id === undefined || data.repo_id === args.repo_id), "receipt_mismatch");
     const output = resultFor(this.task, observation(name, data, this.key));
@@ -122,16 +162,21 @@ class TreeClient extends Runtime {
   async submit(job) {
     live(job);
     const name = job.root ? "tree_propose" : "tree_submit_analysis";
+    if (job.reservations?.length > 1) job.intent.call_index = job.reservations.at(-1).call_index;
     const result = await this.mutate(job, name, job.intent);
     const items = itemsFor(job, result);
     const entry = { number: this.state.rounds.length + 1, node_id: job.node_id,
       analysis_id: job.analysis_id, result_digest: job.result_digest, items,
-      request_id: job.pending.args.request_id, decision: job.intent.analysis?.decision ?? "propose",
+      ...(job.kind && { kind: job.kind, planning_id: job.planning_id, context_digest: job.context_digest,
+        round: job.round, outcome: job.intent.outcome ?? "analyzed", reservations: job.reservations,
+        claim_request_id: job.claim_id, parent_node_id: job.parent?.node_id,
+        parent_revision_id: job.parent?.revision_id }),
+      request_id: job.pending.args.request_id, decision: job.intent.analysis?.decision ?? job.intent.outcome ?? "propose",
       evidence_ids: job.intent.analysis?.evidence_ids, guidance_revision: job.guidance };
     this.state.rounds.push(entry);
     delete job.pending;
     delete job.intent;
-    if (job.root && items.every(item => item.status === "rejected")) {
+    if (job.root && !job.kind && items.every(item => item.status === "rejected")) {
       job.rejections = items;
       requireThat(++job.batches < this.task.budget.rounds, "proposals_rejected");
     } else {
@@ -148,7 +193,8 @@ class TreeClient extends Runtime {
       requireThat(job.guidance === this.state.guidance_revision, "reconcile");
       return this.submit(job);
     }
-    if (!job.root && !claim) ({ claim } = await this.claim(job));
+    if (job.next?.pending) await reserveNext(this, job);
+    if ((!job.root || job.kind) && !claim) ({ claim } = await this.claim(job));
     const fresh = async () => {
       live(job);
       await this.authorize();
@@ -156,56 +202,79 @@ class TreeClient extends Runtime {
       const view = await this.view();
       requireThat(view.state === "running", "stopped");
       live(job);
-      const frame = frameFor(this, view, claim);
-      const binding = digest([frame.base, frame.current, frame.evidence_ids, frame.ancestors,
-        frame.host?.policy_version, frame.host?.workload, frame.host?.rules]);
+      revise(this);
+      const frame = frameFor(this, view, claim, job.choice);
+      const binding = digest([frame.parents ?? [frame.base, frame.current, frame.evidence_ids, frame.ancestors],
+        frame.host?.policy_version, frame.host?.workload, frame.host?.rules, frame.history, frame.feedback]);
       requireThat(!job.binding || job.binding === binding, "stale_revision");
       job.binding = binding;
-      revise(this);
+      if (!job.planning_id || frame.base.node_id) job.parent = frame.base;
       return frame;
     };
-    let frame = await fresh();
+    let frame;
     const pairs = [];
     // Rebuild only this path. No source result is trusted from a previous process.
-    for (const action of job.reads) pairs.push(await this.inspect(frame, action));
+    if (job.reads.length) frame = await fresh();
+    for (const action of job.reads) pairs.push(await this.inspect(job, frame, action));
     while (this.local.jobs.includes(job)) {
       if (job.intent && job.guidance !== this.state.guidance_revision) delete job.intent;
       if (!job.intent) {
         const session = this.session ?? search;
-        await session({
-          target: this.target, key: this.key, definitions: treeTools(this, job.root),
-          prompt: { node_id: job.node_id },
-          request: async (body, signal) => {
-            frame = await fresh();
-            requireThat(body.tools.every(tool => this.allowed(tool.name)), "unavailable");
-            job.guidance = this.state.guidance_revision;
-            const request = projectTree(this, job, frame, body, pairs);
-            return this.request(request, signal, job);
-          },
-          act: async (name, args, callId) => {
-            delete job.model;
-            this.guard();
-            live(job);
-            const call = digest([job.node_id, job.analysis_id, callId]);
-            const seen = this.state.privateState.seenCalls;
-            requireThat(!seen.includes(call), "duplicate_call");
-            seen.push(call);
-            requireThat(!JSON.stringify(args).includes(this.key), "unsafe_context");
-            if (["source_read", "source_list"].includes(name)) {
-              requireThat(safeText(JSON.stringify(args), this.key), "invalid_source_request");
-              const action = { name, args, callId };
-              job.reads.push(action);
+        try {
+          await session({
+            target: this.target, key: this.key, definitions: treeTools(this, job.root),
+            prompt: { node_id: job.node_id },
+            request: async (body, signal) => {
+              if (job.kind) {
+                live(job);
+                requireThat(this.state.used.model_calls < this.state.budget.model_calls, "model_calls_limit");
+                if (job.reservations.at(-1).model_request_id) await fresh();
+                await reserveNext(this, job);
+              }
+              frame = await fresh();
+              requireThat(body.tools.every(tool => this.allowed(tool.name)), "unavailable");
+              job.guidance = this.state.guidance_revision;
+              const request = projectTree(this, job, frame, body, pairs);
+              const result = await this.request(request, signal, job);
+              if (job.kind && (result == null || (Array.isArray(result.output) && !result.output.length))) {
+                throw new Fault("empty_response");
+              }
+              return result;
+            },
+            act: async (name, args, callId) => {
+              delete job.model;
+              this.guard();
+              live(job);
+              const call = digest([job.node_id, job.analysis_id ?? job.planning_id, callId]);
+              const seen = this.state.privateState.seenCalls;
+              requireThat(!seen.includes(call), "duplicate_call");
+              seen.push(call);
+              selectParent(job, frame, args.parent_index);
+              requireThat(!JSON.stringify(args).includes(this.key), "unsafe_context");
+              if (["source_read", "source_list"].includes(name)) {
+                requireThat(safeText(JSON.stringify(args), this.key), "invalid_source_request");
+                const action = { name, args, callId };
+                delete job.answerPending;
+                job.reads.push(action);
+                this.save();
+                const pair = await this.inspect(job, frame, action);
+                pairs.push(pair);
+                return { terminate: false, output: pair.output };
+              }
+              requireThat(name === (job.root ? "tree_propose" : "tree_submit_analysis"), "invalid_action");
+              job.intent = submission(this, job, frame, args, job.reads.filter(r => r.name === "source_read").map(r => r.args));
+              delete job.answerPending;
               this.save();
-              const pair = await this.inspect(frame, action);
-              pairs.push(pair);
-              return { terminate: false, output: pair.output };
-            }
-            requireThat(name === (job.root ? "tree_propose" : "tree_submit_analysis"), "invalid_action");
-            job.intent = submission(this, job, frame, args, job.reads.filter(r => r.name === "source_read").map(r => r.args));
-            this.save();
-            return { terminate: true, output: { prepared: true } };
-          },
-        });
+              return { terminate: true, output: { prepared: true } };
+            },
+          });
+        } catch (error) {
+          if (!job.kind || !frame) throw error;
+          job.intent = failedIntent(this, job, frame, error);
+          delete job.answerPending;
+          delete job.model;
+          this.save();
+        }
       }
       requireThat(job.intent, "invalid_action");
       frame = await fresh();
@@ -231,6 +300,7 @@ class TreeClient extends Runtime {
     const launch = (job, claim) => {
       const work = this.analyze(job, claim).catch(error => {
         const code = error instanceof Fault ? error.code : "analysis_failed";
+        if (code === "continuation_denied") return;
         // A malformed answer was received. Its charge is known, even when
         // Pi refused it before dispatch. Never reissue it as a fresh call.
         if (job.model && s.requests.some(r => r.request_id === job.model && r.outcome === "received")) {
@@ -238,7 +308,10 @@ class TreeClient extends Runtime {
         }
         job.failure = code;
         job.retryable = error.retryable === true;
-        if (job.pending || job.model || limits.has(code) || job.root || this.signal.aborted) failure ??= error;
+        if (job.pending || job.next?.pending || job.model || limits.has(code) || job.root
+          || this.signal.aborted || (job.kind && ["unavailable", "stopped", "provider_rejected"].includes(code))) {
+          failure ??= error;
+        }
         else this.tree.blocked.push({ node_id: job.node_id, reason: code });
         this.save();
       }).finally(() => active.delete(job));
@@ -257,7 +330,7 @@ class TreeClient extends Runtime {
         this.save();
         view = await this.view();
       }
-      if (view.state === "running" && !p.started && !p.jobs.length) {
+      if (!this.continuous && view.state === "running" && !p.started && !p.jobs.length) {
         if (view.nodes.size === 1) {
           p.jobs.push({ root: true, node_id: view.original.node_id, reads: [], batches: 0 });
           this.save();
@@ -278,13 +351,15 @@ class TreeClient extends Runtime {
           launch(saved);
           continue;
         }
+        if (!p.pending && !active.size && (view.loop?.phase === "reconcile"
+          || view.loop?.unresolved_runs || view.loop?.unresolved_model_calls)) throw new Fault("reconcile");
         if (["completed", "exhausted", "stopped"].includes(view.state)) {
           if (active.size) {
             await Promise.all(active.values());
             continue;
           }
           s.status = view.state === "stopped" ? "cancelled" : "stopped";
-          s.reason = "tree_" + view.state;
+          s.reason = "tree_" + (view.loop?.reason ?? view.state);
           return;
         }
         if (active.size && p.jobs.some(j => j.root)) {
@@ -293,17 +368,31 @@ class TreeClient extends Runtime {
           continue;
         }
         const pending = [...view.nodes.values()].some(n => n.analysis_state === "pending");
-        if (p.pending || (pending && view.limits.analyses > 0)) {
+        // A single analysis can be in backoff while another is ready.
+        // Probe each changed snapshot at most once, then respect retry_at.
+        const backingOff = view.loop?.phase === "backoff";
+        if (backingOff && !p.pending && (!pending || p.probed === view.cursor)) {
+          this.save();
+          await this.pause(Math.min(1000, Math.max(25, Math.ceil(view.loop.retry_at * 1000 - Date.now()))));
+          view = await this.view();
+          continue;
+        }
+        const available = view.loop ? view.original.execution_state === "succeeded" && view.original.score > 0
+          && (view.loop.phase === "planning_pending"
+          || ((view.loop.phase === "working" || backingOff) && pending)) && view.limits.model_calls > 0 : pending;
+        if (p.pending || (available && view.limits.analyses > 0)) {
           // A just-launched session can still be preparing its first request.
           // Let it finish before spending the final allowance on another lease.
-          if (active.size && s.used.model_calls + active.size >= s.budget.model_calls) {
+          const preparing = [...active.keys()].filter(j => !j.reservations?.at(-1)?.model_request_id).length;
+          if (active.size && s.used.model_calls + preparing >= s.budget.model_calls) {
             await Promise.race(active.values());
             continue;
           }
           requireThat(s.used.model_calls < s.budget.model_calls, "model_calls_limit");
+          if (backingOff) p.probed = view.cursor;
           const next = await this.claim();
           if (next) launch(next.job, next.claim);
-          view = await this.view(!next);
+          view = await this.view(!next && !active.size && !backingOff);
           continue;
         }
         if (!active.size && (p.jobs.some(j => j.failure) || [...view.nodes.values()].some(n =>
@@ -312,7 +401,11 @@ class TreeClient extends Runtime {
           throw new Fault("reconcile");
         }
         // Do not block the stdio channel behind a long poll during a submission.
-        if (active.size) await Promise.race([...active.values(), delay(100)]);
+        if (active.size) {
+          const executing = [...view.nodes.values()].some(n => ["running", "queued"].includes(n.execution_state));
+          if (this.continuous && !executing) await Promise.race(active.values());
+          else await Promise.race([...active.values(), delay(this.continuous ? 1000 : 100)]);
+        }
         view = await this.view(!active.size);
       }
     } finally {
@@ -348,20 +441,25 @@ export async function runTree(options, mode) {
   try {
     if (local.jobs.some(j => j.model)) throw new Fault("unknown_model");
     for (const job of local.jobs) {
-      if (job.pending || job.retryable || job.failure === "cancelled") delete job.failure;
+      if (job.pending || job.next?.pending || job.retryable || job.failure === "cancelled") delete job.failure;
     }
     await loop.drive();
   } catch (error) {
     const reason = error instanceof Fault ? error.code : "infra_error";
     if (journal.stopping() || options.signal.aborted || limits.has(reason)) await loop.stopHost();
     const unknown = local.jobs.some(j => j.model);
-    const pending = local.pending || local.control.pending || local.jobs.some(j => j.pending);
+    const pending = local.pending || local.control.pending || local.jobs.some(j => j.pending || j.next?.pending);
     s.reason = unknown ? "unknown_model" : reason;
     if (unknown || pending || reason === "reconcile" || s.tree.stop_unconfirmed) s.status = "reconciliation_required";
     else if (limits.has(reason)) s.status = "stopped";
     else if (reason === "cancelled" || reason === "stopped") s.status = "cancelled";
     else if (error.retryable || reason === "infra_error") s.status = "failed_retryable";
     else s.status = "pending";
+  }
+  if (task.tree.continuous) {
+    s.tree.unsettled = local.jobs.map(j => ({ planning_id: j.planning_id, analysis_id: j.analysis_id,
+      claim_request_id: j.claim_id, reservation: j.reservations.at(-1), pending_id:
+        j.pending?.args.request_id ?? j.next?.pending?.args.request_id, reason: j.failure ?? s.reason }));
   }
   journal.save(s);
 }

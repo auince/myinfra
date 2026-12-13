@@ -69,15 +69,27 @@ export class Runtime {
     return { signal: AbortSignal.any(signals), timeout, maxTotalTimeout: timeout };
   }
 
-  reserve(name, tracked, branch) {
+  reserve(name, tracked, branch, write) {
     this.guard();
     const s = this.state;
     const kind = name === "responses" ? "model_calls" : "tool_calls";
     requireThat(s.used[kind] < s.budget[kind], kind + "_limit");
     s.used[kind]++;
     const entry = { name, request_id: randomUUID(), round: s.rounds.length, outcome: "sent" };
+    if (write) {
+      if (write.prior) entry.replay_of = write.prior.request_id;
+      else entry.request_id = write.intent.args.request_id;
+      write.owner.pending = write.intent;
+    }
     if (branch) {
       requireThat(!branch.model, "unknown_model");
+      if (branch.kind) {
+        const grant = branch.reservations.at(-1);
+        requireThat(!grant.model_request_id, "duplicate_transport");
+        grant.model_request_id = entry.request_id;
+        Object.assign(entry, { kind: branch.kind, planning_id: branch.planning_id,
+          analysis_id: branch.analysis_id, call_index: grant.call_index, reservation_id: grant.request_id });
+      }
       branch.model = entry.request_id;
       entry.node_id = branch.node_id;
       s.tree.contexts.at(-1).request_id = entry.request_id;
@@ -225,7 +237,7 @@ export class Runtime {
     let response;
     try {
       response = await this.send(this.target, this.key, { ...body, max_output_tokens: output },
-        options.signal, entry.request_id);
+        options.signal, entry.request_id, Boolean(branch?.kind));
     } catch (error) {
       if (error instanceof Fault && ["rate_limited", "provider_rejected"].includes(error.code)) {
         this.settle(entry, error.code);
@@ -243,6 +255,10 @@ export class Runtime {
       entry.tokens = total;
     }
     this.settle(entry, "received");
+    if (branch?.kind) {
+      branch.answerPending = true;
+      entry.response_digest = digest(response ?? null);
+    }
     requireThat(s.used.tokens <= s.budget.tokens, "tokens_limit");
     // Pi validates and dispatches next. Until that checkpoint, a hard crash
     // leaves the durable reservation ambiguous and therefore non-replayable.

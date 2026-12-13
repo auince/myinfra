@@ -1,4 +1,5 @@
 import { checkPatch, digest, record, requireThat, safeText } from "./policy.js";
+import { loopStatus, planningFrame } from "./continuous.js";
 
 export const version = "optimization-tree-v1";
 const line = { type: "string", minLength: 1, maxLength: 2048 };
@@ -16,26 +17,33 @@ const analysis = object({ findings: line, next_steps: line, decision: { enum: ["
   evidence_ids: { type: "array", items: token, maxItems: 32, uniqueItems: true } });
 
 export function treeTools(loop, root) {
-  const proposals = { type: "array", items: proposal, minItems: root ? 1 : 0, maxItems: 16 };
+  const continuous = loop.task.tree.continuous;
+  const { proposal_id, ...fields } = proposal.properties;
+  if (!loop.task.tree.repos?.length || !loop.allowed("source_read")) fields.change = config;
+  else if (!Object.keys(loop.task.tree.configs ?? {}).length) fields.change = patch;
+  const proposals = { type: "array", items: continuous ? object(fields) : proposal,
+    minItems: root && !continuous ? 1 : 0, maxItems: 16 };
+  const choice = continuous && root ? { parent_index: { type: "integer", minimum: 0,
+    description: "Zero-based index into parents. Required on first choice when multiple parents exist. Never switch." } } : {};
   const tools = [];
   for (const name of ["source_list", "source_read"]) {
     if (!loop.task.tree.repos?.length || !loop.allowed(name)) continue;
     const read = name === "source_read";
     tools.push({ name, description: "Inspect the authorized base revision. Relative source paths only.",
-      parameters: object({ repo_id: token, path: line,
+      parameters: object({ ...choice, repo_id: token, path: line,
         ...(read && { start_line: { type: "integer", minimum: 1 },
           max_lines: { type: "integer", minimum: 1, maximum: 200 } }) }, read ? ["repo_id", "path"] : ["repo_id"]) });
   }
   tools.push(root
-    ? { name: "tree_propose", description: "Queue multiple independent points against the original baseline.",
-      parameters: object({ proposals }) }
+    ? { name: "tree_propose", description: "Queue multiple independent points against the supplied base revision.",
+      parameters: object({ ...choice, proposals }, ["proposals"]) }
     : { name: "tree_submit_analysis",
       description: "Cite current evidence. Supply executable proposals to explore, or end this branch with an empty list.",
       parameters: object({ analysis, proposals }) });
   return tools;
 }
 
-function identifier(value) {
+export function identifier(value) {
   requireThat(typeof value === "string" && new RegExp(token.pattern).test(value) && safeText(value));
   return value;
 }
@@ -91,7 +99,9 @@ export function snapshot(loop, status) {
     requireThat(Number.isFinite(status.budget?.[field]));
     limits[field] = status.budget[field];
   }
-  return { original, best, limits, nodes, cursor: status.cursor, state: status.state };
+  const loopInfo = loopStatus(loop, status);
+  return { original, best, limits, nodes, cursor: status.snapshot_cursor ?? status.cursor,
+    state: status.state, loop: loopInfo };
 }
 
 function bindChange(loop, change, reads) {
@@ -105,13 +115,19 @@ function bindChange(loop, change, reads) {
   return { kind: "config", key: change.key, value: change.value };
 }
 
-export function frameFor(loop, view, claim) {
+export function frameFor(loop, view, claim, choice) {
   const { original, best, limits, nodes } = view;
   const frame = { original, best, limits, current: original, base: original,
     ancestors: [], evidence_ids: [], siblings: [] };
   if (!claim) return frame;
+  if (loop.task.tree.continuous) requireThat(original.execution_state === "succeeded"
+    && original.score > 0 && view.loop?.phase !== "reconcile", "reconcile");
   const c = claim.context;
   requireThat(c?.acceptance === loop.task.tree.acceptance[0], "acceptance_mismatch");
+  frame.host = { policy_version: identifier(c.policy_version), workload: text(c.workload, loop.key),
+    rules: text(c.rules, loop.key), acceptance: text(c.acceptance, loop.key),
+    ...(loop.state.privateState.goal ? {} : { original_goal: text(c.goal, loop.key) }) };
+  if (claim.kind === "planning") return planningFrame(loop, frame, view, claim, summary, identifier, choice);
   requireThat(record(c) && Array.isArray(c.path) && c.path.length > 1
     && c.root?.node_id === original.node_id && c.root.revision_id === original.revision_id
     && c.node?.node_id === claim.node_id && c.path.at(-1).node_id === claim.node_id
@@ -136,9 +152,6 @@ export function frameFor(loop, view, claim) {
   const base = status === "succeeded" ? current : path.at(-1);
   requireThat(base.node_id === c.parent_node_id && base.revision_id === c.parent_revision_id
     && base.revision_id, "stale_revision");
-  frame.host = { policy_version: identifier(c.policy_version), workload: text(c.workload, loop.key),
-    rules: text(c.rules, loop.key), acceptance: text(c.acceptance, loop.key),
-    ...(loop.state.privateState.goal ? {} : { original_goal: text(c.goal, loop.key) }) };
   frame.evidence_ids = evidence_ids.map(identifier);
   frame.base = { node_id: base.node_id, revision_id: base.revision_id };
   frame.ancestors = path;
@@ -172,11 +185,14 @@ export function submission(loop, job, frame, args, reads) {
   const raw = JSON.stringify(args);
   requireThat(safeText(raw, loop.key) && !blocked.some(value => raw.includes(value)), "unsafe_proposal");
   const parent = { parent_node_id: frame.base.node_id, parent_revision_id: frame.base.revision_id };
-  const proposals = args.proposals.map(item => {
+  const proposals = args.proposals.map((item, position) => {
     for (const key of ["hypothesis", "risk", "validation", "expected"]) text(item[key], loop.key);
-    identifier(item.proposal_id);
-    return { ...item, change: bindChange(loop, item.change, reads), ...(!job.root && parent) };
+    const proposal_id = job.kind ? digest([s.task_id, s.tree.tree_id, job.planning_id ?? job.analysis_id, position])
+      : identifier(item.proposal_id);
+    return { ...item, proposal_id, change: bindChange(loop, item.change, reads), ...(!job.root && parent) };
   });
+  if (job.planning_id) return { ...parent, proposals, planning_id: job.planning_id,
+    context_digest: job.context_digest, outcome: proposals.length ? "proposed" : "empty" };
   if (job.root) return { ...parent, proposals };
   const { evidence_ids, decision, findings, next_steps } = args.analysis;
   text(findings, loop.key);
@@ -191,7 +207,8 @@ export function submission(loop, job, frame, args, reads) {
 
 export function itemsFor(job, data) {
   const proposals = job.pending.args.proposals;
-  if (!job.root) requireThat(job.analysis_id === data.analysis_id && job.node_id === data.node_id, "receipt_mismatch");
+  if (job.planning_id) requireThat(job.planning_id === data.planning_id && job.round === data.round, "receipt_mismatch");
+  else if (!job.root) requireThat(job.analysis_id === data.analysis_id && job.node_id === data.node_id, "receipt_mismatch");
   requireThat(Array.isArray(data.items) && data.items.length === proposals.length, "receipt_mismatch");
   return data.items.map(({ proposal_id, status, reason, node_id }, i) => {
     requireThat(proposal_id === proposals[i].proposal_id && ["queued", "duplicate", "rejected"].includes(status)
