@@ -407,6 +407,55 @@ class TreeTests(unittest.TestCase):
         registry.clear()
         self.assertFalse(policy.verify_plan_approval(binding, private, record, allowed))
 
+
+    def test_same_parent_proposals_keep_two_approved_combinations_in_their_original_slots(self):
+        fixture = self.detail_status()
+        _, left, right = fixture["nodes"]
+        left["proposal_id"] = "proposal-left"
+        right["proposal_id"] = "proposal-right"
+        self.ingest(fixture)
+        registry = {}
+        policy = approval.ProposalPlanApproval(
+            fixture, source="main-source", detail_source="plan-review",
+            read_registration=lambda *keys: registry.get(keys),
+        )
+        binding, private, record, _ = self.plan_documents()
+        proposals = []
+        selections = [
+            record["plan"],
+            {"stage": "结果汇总", "change": "拆分操作", "purpose": "降低调度开销"},
+        ]
+        for node, terms in zip((left, right), selections):
+            scope = dict(binding, node_id=node["node_id"], revision_id=node["revision_id"],
+                         run_id=node.get("run_id"), attempt_id=node.get("attempt_id"))
+            association = dict(private, node_id=node["node_id"], proposal_id=node["proposal_id"])
+            key, origin_key = map(approval.canonical_sha256, (scope, association))
+            original = dict(record, binding_sha256=origin_key, plan=terms)
+            registry[(key, origin_key)] = {
+                "version": approval.PLAN_VERSION, "binding_sha256": key, "plan_binding_sha256": origin_key,
+                "api_record_sha256": approval.canonical_sha256(original),
+                "detail": {"plan": dict(terms, phase="planned")},
+            }
+            proposals.append((scope, association, original))
+        packet = dict(self.detail_packet(), detail_source="plan-review", nodes=[])
+        for scope, association, original in proposals:
+            allowed = policy.read_plan_approval(scope, association)
+            self.assertTrue(policy.verify_plan_approval(scope, association, original, allowed))
+            bindings = {key: scope[key] for key in ("node_id", *details.NODE_BINDING)}
+            packet["nodes"].append(dict(bindings, detail=allowed["detail"]))
+        self.assertTrue(self.import_details(packet, detail_source="plan-review")["accepted"])
+        left_view, right_view = self.current()["tree"]["nodes"][1:]
+        self.assertEqual(left_view["detail"]["plan"]["stage"], "输入整理")
+        self.assertEqual(right_view["detail"]["plan"]["stage"], "结果汇总")
+        self.assertEqual(left_view["parent_node_id"], right_view["parent_node_id"])
+        left_scope, left_origin, left_result = proposals[0]
+        right_scope, right_origin, _ = proposals[1]
+        self.assertIsNone(policy.read_plan_approval(right_scope, dict(left_origin, node_id=right["node_id"])))
+        right_allowed = policy.read_plan_approval(right_scope, right_origin)
+        self.assertFalse(policy.verify_plan_approval(right_scope, right_origin, left_result, right_allowed))
+        self.assertFalse(policy.verify_plan_approval(left_scope, left_origin, None,
+                                                     policy.read_plan_approval(left_scope, left_origin)))
+
     def test_plan_score_import_order_and_refresh_preserve_both_approvals(self):
         plan = self.plan_documents()[-1]["detail"]["plan"]
         score = self.detail_packet(score={"value": 110, "unit": "token/s"})
