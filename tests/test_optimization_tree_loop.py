@@ -17,6 +17,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from agent_framework.optimization_tree import Budget, Continuous, Runtime, Tree, TreeError, site_lease
+from agent_framework.optimization_tree.ledger import Ledger
 
 
 def point(label):
@@ -548,6 +549,205 @@ class ContinuousTest(unittest.TestCase):
         self.assertEqual(self.status()["loop"]["reason"], "model_limit")
         self.assertIsNone(self.claim())
         self.assertIsNone(self.take())
+
+    @contextmanager
+    def observe_wait(self, runtime):
+        # Observe the actual wait rather than inferring it from a scheduling delay.
+        waiting = Event()
+        wait = runtime._gate.wait
+
+        def observe(timeout=None):
+            waiting.set()
+            return wait(timeout)
+
+        with patch.object(runtime._gate, "wait", observe):
+            yield waiting
+
+    def blocked_wait(self, pool, runtime, method, *args):
+        with self.observe_wait(runtime) as waiting:
+            future = pool.submit(method, *args)
+            self.assertTrue(waiting.wait(3))
+            self.assertFalse(future.done())
+            return future
+
+    @contextmanager
+    def pause_during_claim(self, pool, runtime):
+        taken, commit = Event(), Event()
+        take = Ledger.take_run
+
+        def before_commit(ledger):
+            job = take(ledger)
+            if job:
+                taken.set()
+                self.assertTrue(commit.wait(5))
+            return job
+
+        with patch.object(Ledger, "take_run", before_commit):
+            runtime.start()
+            try:
+                self.assertTrue(taken.wait(3))
+                yield self.blocked_wait(pool, runtime, runtime.pause_dispatch)
+            finally:
+                commit.set()
+
+    def test_pause_fences_committing_claim_then_resumes_same_queue_once(self):
+        self.ready(budget=replace(self.options["budget"], parallel=1))
+        self.call("tree_propose", batch(self.claim(), "AB"))
+        cursor = self.status()["snapshot_cursor"]
+        release, released, seal, second = Event(), Event(), Event(), Event()
+        runs = []
+        acquire = site_lease(self.path.parent, ["x", "y"])
+
+        @contextmanager
+        def lease(job):
+            with acquire(job) as held:
+                yield held
+            released.set()
+            self.assertTrue(seal.wait(5))
+
+        def execute(job, cancelled):
+            runs.append(job["proposal"]["proposal_id"])
+            if len(runs) == 2:
+                second.set()
+            self.assertTrue(release.wait(5))
+            self.assertFalse(cancelled())
+            return receipt(job)
+
+        host = Runtime(self.tree, execute=execute, lease=lease)
+        self.addCleanup(host.stop)
+        self.addCleanup(seal.set)
+        self.addCleanup(release.set)
+        with ThreadPoolExecutor(1) as pool:
+            with self.pause_during_claim(pool, host) as pause:
+                self.assertEqual(runs, [])
+            pause.result(timeout=3)
+        host.pause_dispatch()
+        self.assertFalse(host.wait_drained(0))
+        with self.assertRaisesRegex(TreeError, "busy"):
+            host.resume_dispatch()
+        self.assertEqual([e["kind"] for e in self.status(cursor=cursor)["events"]], ["started"])
+        release.set()
+        self.assertTrue(released.wait(3))
+        self.assertFalse(host.wait_drained(0))
+        self.assertEqual([e["kind"] for e in self.status(cursor=cursor)["events"]], ["started"])
+        # Confirm the slot actually parks at the gate with the sibling queued.
+        with self.observe_wait(host) as parked:
+            seal.set()
+            self.assertTrue(parked.wait(3))
+        self.assertTrue(host.wait_drained(0))
+        paused = self.status(cursor=cursor)
+        self.assertEqual([e["kind"] for e in paused["events"]], ["started", "sealed"])
+        self.assertEqual(paused["budget"]["parallel"], 1)
+        self.assertEqual(paused["budget"]["model_calls"], 15)
+        self.tree._notify()
+        host.pause_dispatch()
+        self.assertTrue(host.wait_drained(0))
+        self.assertEqual(self.status()["snapshot_cursor"], paused["snapshot_cursor"])
+        host.resume_dispatch()
+        self.assertTrue(second.wait(3))
+        host.pause_dispatch()
+        self.assertTrue(host.wait_drained(3))
+        host.stop()
+        self.open()
+        self.assertCountEqual(runs, ["A", "B"])
+        self.assertEqual([e["kind"] for e in self.status(cursor=cursor)["events"]],
+                         ["started", "sealed", "started", "sealed"])
+        self.assertEqual(host.errors, [])
+
+    def test_stop_interrupts_pause_before_commit(self):
+        self.open(budget=replace(self.options["budget"], parallel=1))
+        runs = []
+        host = Runtime(self.tree, execute=lambda job, cancelled: runs.append(job),
+                       lease=site_lease(self.path.parent, ["x", "y"]))
+        self.addCleanup(host.stop)
+        with ThreadPoolExecutor(2) as pool:
+            with self.pause_during_claim(pool, host) as pause:
+                stop = pool.submit(host.stop)
+                with self.assertRaisesRegex(TreeError, "stopped"):
+                    pause.result(timeout=3)
+                self.assertFalse(stop.done())
+            stop.result(timeout=3)
+        self.assertEqual(runs, [])
+        self.assertEqual(self.status()["nodes"][0]["execution_state"], "queued")
+
+    def test_stop_interrupts_drain_on_revocation_before_callback_exit(self):
+        self.open(budget=replace(self.options["budget"], parallel=1))
+        entered, release, revoked = Event(), Event(), Event()
+
+        def execute(job, cancelled):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            if cancelled():
+                revoked.set()
+                raise InterruptedError
+            return receipt(job)
+
+        host = Runtime(self.tree, execute=execute, lease=site_lease(self.path.parent, ["x", "y"])).start()
+        self.addCleanup(host.stop)
+        self.addCleanup(release.set)
+        self.assertTrue(entered.wait(3))
+        host.pause_dispatch()
+        with ThreadPoolExecutor(2) as pool:
+            waiter = self.blocked_wait(pool, host, host.wait_drained, 10)
+            self.control("stop")
+            stop = pool.submit(host.stop)
+            try:
+                self.assertFalse(waiter.result(timeout=3))
+                self.assertFalse(stop.done())
+            finally:
+                release.set()
+            stop.result(timeout=3)
+        self.assertTrue(revoked.is_set())
+        with self.assertRaisesRegex(TreeError, "stopped"):
+            host.resume_dispatch()
+        s = self.status()
+        self.assertEqual((s["state"], s["loop"]["unresolved_runs"]), ("stopped", 1))
+
+    def test_pause_holds_unknown_run_and_analysis_until_reconciled(self):
+        self.ready(budget=replace(self.options["budget"], parallel=1))
+        self.call("tree_propose", batch(self.claim(), "AB"))
+        entered, release, second = Event(), Event(), Event()
+        jobs = []
+
+        def execute(job, cancelled):
+            jobs.append(job)
+            if len(jobs) == 1:
+                entered.set()
+                self.assertTrue(release.wait(5))
+                raise ConnectionError
+            second.set()
+            return receipt(job)
+
+        host = Runtime(self.tree, execute=execute, lease=site_lease(self.path.parent, ["x", "y"])).start()
+        self.addCleanup(host.stop)
+        self.addCleanup(release.set)
+        self.assertTrue(entered.wait(3))
+        host.pause_dispatch()
+        release.set()
+        self.assertTrue(host.wait_drained(3))
+        self.open()
+        first, = jobs
+        self.assertEqual(host.errors, [(first["attempt_id"], "ConnectionError")])
+        self.assertEqual(self.status()["loop"]["unresolved_runs"], 1)
+        with self.assertRaisesRegex(TreeError, "busy"):
+            host.resume_dispatch()
+        self.tree.reconcile(first["attempt_id"], receipt(first))
+        analysis = self.claim()
+        with self.assertRaisesRegex(TreeError, "busy"):
+            host.resume_dispatch()
+        self.tree._unknown(analysis["analysis_id"])
+        self.assertEqual(self.status()["loop"]["unresolved_model_calls"], 1)
+        with self.assertRaisesRegex(TreeError, "busy"):
+            host.resume_dispatch()
+        self.assertEqual(jobs, [first])
+        self.tree.reconcile(analysis["analysis_id"], {"charged": True})
+        host.resume_dispatch()
+        self.assertTrue(second.wait(3))
+        host.pause_dispatch()
+        self.assertTrue(host.wait_drained(3))
+        self.assertCountEqual([job["proposal"]["proposal_id"] for job in jobs], ["A", "B"])
+        self.assertEqual(self.tree.unresolved(), [])
+        self.assertEqual(self.status()["budget"]["model_calls"], 14)
 
     def test_single_runtime_crosses_two_drains_while_analysis_overlaps_autonomous_child(self):
         self.open()

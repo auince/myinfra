@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 import time
 
-from .contract import TreeError, identifier, require
+from .contract import TreeError, identifier, number, require
 from .ledger import submission, uid
 
 
@@ -50,12 +50,15 @@ class Runtime:
         self.lease = lease
         self._actor = tree.bind(actor_id=uid("host"), scopes={"analyze", "propose"})
         self._halt = threading.Event()
-        self._lifecycle = threading.Lock()
+        self._halt.set()
+        self._gate = threading.Condition()
+        self._pause = None
+        self._claiming = self._active = 0
         self._threads = []
         self.errors = []
 
     def start(self):
-        with self._lifecycle:
+        with self._gate:
             require(not self._threads, "busy")
             self._halt.clear()
             budget = self.tree.budget
@@ -69,24 +72,91 @@ class Runtime:
         return self
 
     def stop(self):
-        with self._lifecycle:
+        with self._gate:
             self._halt.set()
-            self.tree._notify()
-            for thread in self._threads:
-                thread.join()
-            self._threads.clear()
+            self._pause = None
+            threads = self._threads
+            self._gate.notify_all()
+        self.tree._notify()
+        for thread in threads:
+            thread.join()
+        with self._gate:
+            if self._threads is threads:
+                self._threads = []
+
+    def pause_dispatch(self) -> None:
+        """Fence this host's claims at commit, without cancelling admitted work."""
+        with self._gate:
+            require(not self._halt.is_set(), "stopped")
+            ticket = self._pause = self._pause or object()
+            self._gate.wait_for(lambda: not self._claiming or self._pause is not ticket)
+            require(self._pause is ticket, "stopped")
+
+    def wait_drained(self, timeout=0.1) -> bool:
+        """Only local callbacks and claims. Unknown receipts still need reconciliation."""
+        number(timeout)
+        require(timeout <= threading.TIMEOUT_MAX)
+        with self._gate:
+            ticket = self._pause
+            if ticket is None:
+                return False
+            ready = self._gate.wait_for(
+                lambda: self._pause is not ticket or not (self._claiming or self._active), timeout)
+            return ready and self._pause is ticket
+
+    def resume_dispatch(self) -> None:
+        """Reopen the same host only after authorization and accounting checks."""
+        with self._gate:
+            require(not self._halt.is_set(), "stopped")
+            ticket = self._pause
+            require(ticket is not None and not (self._claiming or self._active), "busy")
+        with self.tree._transaction() as ledger:
+            running = ledger.data["state"] == "running"
+            clear = not ledger.holds
+        with self._gate:
+            require(running and not self._halt.is_set(), "stopped")
+            require(clear and self._pause is ticket, "busy")
+            self._pause = None
+            self._gate.notify_all()
+        self.tree._notify()
+
+    @contextmanager
+    def _claim_slot(self):
+        # Include the commit in the fence. Never hold the condition over SQLite or a callback.
+        with self._gate:
+            self._gate.wait_for(lambda: self._pause is None)
+            self._claiming += 1
+        try:
+            yield
+        finally:
+            with self._gate:
+                self._claiming -= 1
+                self._gate.notify_all()
 
     def _loop(self, kind):
         while not self._halt.is_set():
             generation = self.tree._generation
             try:
-                with self.tree._transaction() as ledger:
-                    if self._halt.is_set() or ledger.data["state"] in ("completed", "exhausted"):
+                with self._claim_slot():
+                    if self._halt.is_set():
                         return
-                    job = (ledger.take_run() if kind == "run"
-                           else ledger.take_analysis(self._actor.actor_id))
+                    with self.tree._transaction() as ledger:
+                        if self._halt.is_set() or ledger.data["state"] in ("completed", "exhausted"):
+                            return
+                        if self._pause is not None:
+                            continue
+                        job = (ledger.take_run() if kind == "run"
+                               else ledger.take_analysis(self._actor.actor_id))
+                    if job:
+                        with self._gate:
+                            self._active += 1
                 if job:
-                    self._perform(kind, job)
+                    try:
+                        self._perform(kind, job)
+                    finally:
+                        with self._gate:
+                            self._active -= 1
+                            self._gate.notify_all()
                     continue
             except Exception as error:
                 self.errors.append(("dispatcher", type(error).__name__))
