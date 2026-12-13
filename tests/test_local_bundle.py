@@ -533,6 +533,16 @@ class LocalBundleTest(unittest.TestCase):
             self.assertEqual(bundle.loop_path(bundle.LOOP_TEST, "agent_tools", kind), kind == "entry")
             self.assertFalse(bundle.loop_path("tests/test_optimizer_tools_loop.py", "optimizer_tools", kind))
 
+    def test_loop_runtime_excludes_offline_host_and_unknown_files(self):
+        host = "agent_framework/integration/agent_tools/"
+        for name in ("__main__.py", "_tree_cpu.py", "_tree_review.py", "inspector.py", "tree.py"):
+            self.assertFalse(bundle.loop_path(host + name, "agent_tools", "runtime"))
+            self.assertTrue(bundle.loop_path(host + name, "agent_tools", "entry"))
+        for kind in ("entry", "runtime"):
+            self.assertTrue(bundle.loop_path(host + "_shared.py", "agent_tools", kind))
+            for name in ("other.py", "other/loop.py", "../loop.py"):
+                self.assertFalse(bundle.loop_path(host + name, "agent_tools", kind))
+
     def test_profile_is_confined_to_the_requested_check(self):
         key = "MYINFRA_AGENT_TOOLS_PROFILE"
         with patch.dict(os.environ, {key: "untrusted"}):

@@ -54,7 +54,7 @@
       "api_agent": "55d88c9c04a648e83328192fb00e0e384d5621a0",
       "optimizer_tools": "e2a871bbc1923d5d8fab2f4d8daf52eca477feb8",
       "optimization_tree": "9c4bc90ccd2afd8c3b909caa8819f9d0af9f0201",
-      "agent_tools": "6a3d422860f28d164185e80554e0c78d5b755f51"
+      "agent_tools": "7a3a5d777620c61b7c09d913f66b6fea9218ef21"
     }
   },
   "pending": [],
@@ -67,8 +67,8 @@
     "agent_tools": "2e22a2f8d9228cc75bba01a8ce40e2f570ac151f54f25b323bb8eadbab33a684"
   },
   "loop_inventory_sha256": {
-    "all": "88737094eff055b917970efc27d20e827bd8b6be6438f235ad98701d7080e29e",
-    "runtime": "07345067c759edd9a058cc3497ace5f24570e0a08242dc5b0a3bbdcb1e3fa542",
-    "entry": "ec06a78f21fd86e5d2c451220dd129fab20001c29adaef2c8f9137245ec86401"
+    "all": "595ef7af9f5eced7ace2f8f29da36a42b6aa9fcf29099da60e11d5b5ff9aa99e",
+    "runtime": "800bb95d64b67f8b1cf3559b7068c045c77222e0b9ab043d20a2ea770f23747d",
+    "entry": "bbf5c317ce84997c8a0f69d50e6941b93c6d50931af38c310fb7455eed5c3869"
   }
 }

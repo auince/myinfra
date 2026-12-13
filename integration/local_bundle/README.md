@@ -57,7 +57,7 @@ python3.11 -IBS integration/local_bundle/bundle.py --entry "${ENTRY:?}" \
 | --- | --- |
 | `manifest.json` | `versions` 锁定入口、基点、模块和缺项。`files` 逐路径列出归属、Git 模式、blob 和 SHA-256。`inventory_sha256` 对排序后的文件清单取摘要。`local_snapshot` 记录独立快照提交及 tree |
 | `state/` | 本次回归专用的 HOME 和 TMPDIR，子进程使用最小环境，不继承用户凭证或外部 Python 搜索路径 |
-| `unittest.log`、`a0.log` | 除 time-inspector 和 optimization-tree 外，`--check` 分别执行 Python 3.11 的 `-B -m unittest discover -s tests -v` 和 `agent_framework.site.verify(PACKAGE)`。任一失败、快照提交变化或工作树变脏均返回非零。另查日志中的跳过项，退出 0 不能证明所有依赖都已实测 |
+| `unittest.log`、`a0.log` | 除 time-inspector、optimization-tree 和 continuous-loop 外，`--check` 分别执行 Python 3.11 的 `-B -m unittest discover -s tests -v` 和 `agent_framework.site.verify(PACKAGE)`。任一失败、快照提交变化或工作树变脏均返回非零。另查日志中的跳过项，退出 0 不能证明所有依赖都已实测 |
 | `preflight.json`、`time-inspector.log` | time-inspector 专项的来源预检和缺批准时的拒绝记录 |
 
 在入口所在项目根可单独验证导出器，再对比两次导出的完整清单。自检只用临时 Git 数据，不依赖试点提交已在 CI 内。
@@ -123,7 +123,7 @@ python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --varian
 
 `host` 和 `host-selection` 保留旧接线负例。预检应报告 API 和共用工具来源不符，后者另有经验来源不符。主组合不用对照版本的 Git 对象。不得跳过来源校验、替换期望摘要或将单独的宿主测试当成接线通过。
 
-`--check` 只为两个 grant 组合、profile-search、两个回退组合、time-inspector 和 optimization-tree 的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
+`--check` 只为两个 grant 组合、profile-search、两个回退组合、time-inspector、optimization-tree 和 continuous-loop 的独立子进程设置相应的 `MYINFRA_AGENT_TOOLS_PROFILE`。从导出根另行执行时，用命令级变量选择**同一个**组合。主组合和两个旧接线负例不传该变量。
 
 ```sh
 MYINFRA_AGENT_TOOLS_PROFILE=profile-search python3.11 -B -m agent_framework.integration.agent_tools
@@ -191,7 +191,7 @@ python3.11 -I -S -B integration/local_bundle/bundle.py --entry "$ENTRY" --varian
 
 ## 验证与缺口
 
-普通用户核验期间临时移除组合根、Python 包与测试目录的写权限，退出时恢复，防止子进程缓存污染源码。仍检查忽略文件。除 time-inspector 和 optimization-tree 专项外，`--check` 还会调用方法库自身的严格完整性检查，见 `skills.log`。在组合根复跑专项检查可用以下命令。
+普通用户核验期间临时移除组合根、Python 包与测试目录的写权限，退出时恢复，防止子进程缓存污染源码。仍检查忽略文件。除 time-inspector、optimization-tree 和 continuous-loop 专项外，`--check` 还会调用方法库自身的严格完整性检查，见 `skills.log`。在组合根复跑专项检查可用以下命令。
 
 ```sh
 python3.11 -B -m agent_framework.integration.measurements
@@ -332,14 +332,16 @@ MYINFRA_AGENT_TOOLS_PROFILE=profile-search "$PY" -B -m tests.test_integration_ag
 
 ## continuous-loop 集成候选
 
-本组只交源码与隔离 CPU 复验。**不可启动实际任务。** #42 的这次接线仍导入旧演练辅助模块，纯 repos 任务与宿主建树的 configs 读取不兼容，缺站点资格和丢回执原号查账。不得将测试应答、手工续批、旧单批树或预检无误当作实际持续运行。
+本组只交源码与隔离 CPU 复验。**禁止将本候选用于实际任务。** 仅专责运行方可决定部署。断联排空时，固定核心尚无暂停派发接口。API 版对部分拒绝仍返回 pending，未决保留原号，不能重发、推定退款或判作恢复成功。
 
-从 optimization-tree 只更新 #31、#34、#46 与 #42，其他来源不变。入口先核两个基点的 254 份累计文件，再按明确选择核对第二份清单。摘要覆盖文件路径、模块、模式、blob 和内容，固定在 versions.json。两组均排除其他测试和旧控制器脚本，保留 A0 冻结核验所需文件。筛选后的独立快照不额外载入试点提交。
+首版入口固定在 `034ed9ac1aee46653ecb233fc8d06dc8c2d46847`，对应 #42 `6a3d422860f28d164185e80554e0c78d5b755f51`。该版运行投影仍导入旧演练模块，只有 repos 时在读取 configs 处阻断。重现首版须从该提交提取入口和清单。本版仅更新 #42 为 `7a3a5d777620c61b7c09d913f66b6fea9218ef21`。保持此前十组及其他来源不变。不得在已运行的目录中切换。
+
+先核两个基点的 255 份累计文件，再核明确选择的投影。摘要覆盖路径、模块、模式、blob 和内容，固定在 versions.json。两组均排除其他测试和旧控制器脚本，保留 A0 冻结核验所需文件。筛选后的独立快照不额外载入试点提交。
 
 | --projection | 总数 | #31 | #42 | 用途 |
 | --- | ---: | ---: | ---: | --- |
-| runtime | 162 | 17 | 12 | 运行源码核查，不能证明部署就绪 |
-| entry | 166 | 20 | 13 | 另加三份 API 测试脚本和宿主持续模式专测 |
+| runtime | 158 | 17 | 8 | 直接调用同版 preflight()，不含宿主演练模块与测试入口 |
+| entry | 167 | 20 | 14 | 另加三份 API 测试脚本、宿主持续模式专测与五份离线辅助文件 |
 
 在有批准对象的项目根，使用本次外部固定的 ENTRY、对应 projection 和各自的 MANIFEST_SHA256。下面仅做独立预检与 A0。预检须有 13 份匹配来源，缺真实部署仍拒绝。只读版本另按前文的只读导出命令增加相同的 --projection，不带 --check。
 
@@ -367,9 +369,14 @@ ROOT=$(python3.11 -IBS integration/local_bundle/bundle.py --entry "${ENTRY:?}" \
       MYINFRA_AGENT_TOOLS_PROFILE=continuous-loop "$PY" -EsB "$@"
   }
   run_loop_check -m unittest -v tests.test_integration_agent_tools_loop
+  for mode in boundaries reconnect rejected; do
+    run_loop_check -m tests.test_integration_agent_tools_loop "--$mode" > "$WORK/$mode.json"
+  done
   run_loop_check -m tests.test_integration_agent_tools_loop > "$WORK/basic.json"
   run_loop_check -m tests.test_integration_agent_tools_loop --read > "$WORK/read.json"
 )
 ```
 
-两条演练各自单次启动并重开终态。分别核根封存、首批两个同父节点、分支失败与兄弟进程的时间窗、两次耗尽后补充、真实派发和开算、按号读回以及模型请求与预约。读专项须同时核准父版本和领取号。保留各自的首次快照上界和原始分页，不固定抽样帧数。两项使用测试 Session、脚本应答、合成工作量和真实本机 CPU 进程，不证明由 Deployment 处理断联重派、实际项目授权、正式取证或站点加载。
+边界检查分列站点授权、根未封存与执行回执查账。断联和拒绝两项经同版 main 与 Deployment，替换传输和站点边界，使用原控制器、MCP 服务及合成仓库。核对同树恢复是否实际新增派发、原预约是否只结算一次。拒绝专项须核原账本、未决领取、兄弟释放和零重发。测试命令退出 0 只说明相应断言成立，合成拒绝不能解释实际 HTTP 状态或费用。
+
+基础与读专项各自单次启动并重开终态。分别核根封存、首批两个同父节点、分支失败与兄弟进程的时间窗、两次耗尽后补充、真实派发和开算、按号读回以及模型请求与预约。读专项须同时核准父版本和领取号。保留各自的首次快照上界和原始分页，不固定抽样帧数。两项使用测试 Session、脚本应答、合成工作量和真实本机 CPU 进程，不证明由 Deployment 处理断联重派、实际项目授权、正式取证或站点加载。

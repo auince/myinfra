@@ -132,7 +132,7 @@ EXTRA_FILES = {
             "continuous.py", "loop-contract.md", "loop-continuation.md", "loop-examples.json",
             "loop-host.md")) + ("tests/test_optimization_tree_loop.py",),
         "agent_tools": tuple("agent_framework/integration/agent_tools/" + path for path in (
-            "__init__.py", "_loop_controller.py", "_loop_host.py", "_loop_proxy.py", "loop.py",
+            "__init__.py", "_loop_controller.py", "_loop_host.py", "_loop_proxy.py", "_shared.py", "loop.py",
         )) + (LOOP_TEST,),
     },
 }
@@ -417,8 +417,14 @@ def loop_path(path, owner, projection):
                 or (name.startswith("src/") and name.endswith(".js") and name.count("/") == 1)
                 or (projection == "entry" and name in LOOP_SCRIPTS))
     if owner == "agent_tools":
-        return ((path.startswith("agent_framework/") and path.endswith(".py"))
-                or (projection == "entry" and path == LOOP_TEST))
+        host = "agent_framework/integration/agent_tools/"
+        runtime = {"__init__.py", "_loop_controller.py", "_loop_host.py", "_loop_proxy.py",
+                   "_shared.py", "local.py", "loop.py", "observations.py"}
+        offline = {"__main__.py", "_tree_cpu.py", "_tree_review.py", "inspector.py", "tree.py"}
+        if projection == "entry" and path == LOOP_TEST:
+            return True
+        return path.startswith(host) and path[len(host):] in (
+            runtime | offline if projection == "entry" else runtime)
     if owner in ("optimizer_tools", "optimization_tree"):
         return ((path.startswith("agent_framework/") and path.endswith(".py"))
                 or path.endswith(("/examples/codex.toml", "/examples/pi-mcp.json")))
@@ -574,8 +580,14 @@ def check(root, versions):
     inspector = versions["variant"] == "time-inspector"
     python = [sys.executable, "-B"] + (["-S"] if inspector else [])
     if "search" in VARIANTS[versions["variant"]]:
+        command = ["-m", "agent_framework.integration.agent_tools"]
+        if versions.get("projection") == "runtime":
+            # The runtime manifest excludes the offline CLI. Call the same pinned preflight.
+            command = ["-c", "import json; from agent_framework.integration.agent_tools import preflight; "
+                       "r = preflight(); print(json.dumps(r, allow_nan=False)); exit_code = 0 if r['ok'] else 2; "
+                       "raise SystemExit(exit_code)"]
         result = subprocess.run(
-            [*python, "-m", "agent_framework.integration.agent_tools"],
+            [*python, *command],
             cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
         )
         with (root.parent / "preflight.json").open("xb") as output:
