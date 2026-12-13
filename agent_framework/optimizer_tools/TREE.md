@@ -2,7 +2,38 @@
 
 `optimization-tree-v1` 使用原来的 stdio 协议、错误信封和任务身份。API Agent 和原生 Codex 都从 `tools/list` 发现参数。所有变更通过同一个 `agent_framework.optimization_tree` 实例或重开同一持久化树的绑定执行。服务不创建队列、不执行变更、不调用模型。
 
-## 受信宿主
+## 持续模式 continuous-v1
+
+当前仅限隔离、离线、无业务含义的框架测试。实际优化冻结。下方的旧版会话和示例不能用来启动持续模式。
+
+宿主先核验专用通道对端确为当前任务的内部 API 控制器。用调度核心的 `Continuous(api_actor_id=api_id)` 创建树，同参重开。根任务由宿主执行器经同一树封存，不预填分数。宿主与控制器分别保留原账本，不将 MCP 管理通道透传给模型。
+
+```python
+from agent_framework.optimizer_tools.__main__ import serve
+from agent_framework.optimizer_tools.tree import TreeGrant
+
+async def serve_controller(path, identity, tree, api_id, reader=None):
+    bound = tree.bind(actor_id=api_id, scopes={"read", "propose", "analyze"})
+    grant = TreeGrant(**identity, tree_id=bound.tree_id, bound=bound,
+                      api_actor_id=api_id, source_reader=reader)
+    try:
+        await serve(path, tree_grant=grant)
+    finally:
+        grant.revoke()
+```
+
+这里的 identity 只有 task_id、run_id、attempt_id 和独占的绝对 state_dir。Python 宿主也可直接传给 `Service(path, tree_grant=grant)`。首次启动用新目录，后续沿用，禁止与旧式服务或执行器复用。树 ID 和持续模式写入尝试绑定。降级重开、换树、跨尝试均拒绝。运营撤权先通过独立控制绑定停树，再撤销各会话授权，核对已发请求。撤销单个通道不会撤销已经提交的事务。
+
+- 五项工具名和外层版本保留。授权时共发现 26 项。以 `task_status` 的 capabilities 判断权限，`tree_status.loop.version` 必须为 continuous-v1。持续树不装载普通后端，即使配置列出，也无法直接写源码、运行构建、测量、比较或恢复旧回执。
+- API 配置列出 task_status、tree_status、tree_propose、tree_claim_analysis、tree_submit_analysis。三项写入须同时列出，且 bound.continuous、bound.api_authorized 均为真，宿主 api_actor_id 与绑定主体相同，启动和实时均具备 propose 和 analyze。没有任何客户端参数、caller 标签、配置标记或 SDK 名称能获得这些权限。
+- 原生客户端和监控用另一主体和 read，仅授 task_status、tree_status，不传 api_actor_id。仅可轮询公开状态、原因、余量、未决计数和事件，不能取领取上下文。运维另授 control，API 不授 tree_control。对账由宿主处理。
+- 控制器使用 tree_claim_analysis 领取 planning 或 analysis。空领看 loop.phase、retry_at 和 snapshot_cursor，下一次使用新 request_id。规划按获准父版回传 planning_id、context_digest、outcome 和 proposals。分析保留 analysis_id、node_id、result_digest 与 analysis。两者的已知空响应、格式错误和暂时失败分别用 empty、invalid、temporary 及空 proposals，失败分析省略 analysis。未确认传输保留原领取供对账。
+- 首次非空领取仅预留一次传输。确认前次已返回且确需再传时，控制器用新 request_id、原 continue_id（planning_id 或 analysis_id）和从 2 连续递增的 call_index 调 tree_claim_analysis。核对原树、主体、父版、期限和序号，只有 claim 为 null 且 continuation.granted 为 true 才可发送。额度拒绝后不得发送或结算。最终提交回填末次有效序号，单次省略。重放使用原工具、原请求号和原参数，由调度核心检查幂等、过期、冲突和停止。重放不提供新的传输权。控制器持久关联每次模型请求和 MCP 请求。
+- 可选 source_read、source_list 还须列入白名单、配置 repos，且显式注入同任务 reader。控制器在原参数中添加 continue_id 与 revision_id，模型不填写这两个字段。宿主的 `reader.call(name, args)` 须在读取前后核验本地授权及 `tree.authorize_source(task_id=..., tree_id=..., actor_id=..., continue_id=..., revision_id=..., repo_id=...)`，限定父版与安全文件。仅在转交指定源码后端前移除 continue_id。返回 v1 信封，成功 data 要附 continue_id、repo_id、revision_id 及 content 或 entries。服务逐项复核，撤权、同父不同领取、缺失或错配均不返回正文。没有此映射时禁止读取。
+
+专测 `python -B -m unittest discover -s tests -p 'test_optimizer_tools_loop*.py' -v`。独立模块使用合成向量测试两种真实 stdio 客户端，不验证调度行为、模型、设备或终审。
+
+## 旧版独立会话的受信宿主
 
 宿主负责创建或重开唯一的树，单独管理 `Runtime(tree, execute=..., lease=..., analyze=None)` 和资源。外部 Agent 领取分析时关闭核心内置分析回调。Agent 无权设置执行器、资源、租约、状态目录、工作量、角色、预算、分数或证据。使用已安装的调度核心和本模块 [requirements.txt](requirements.txt)，让可信启动器调用下列函数。启动器、服务解释器、私有配置与树数据库均放在会话文件权限之外。
 
@@ -25,7 +56,7 @@ async def run_session(config_path, identity, tree, actor_id):
 - 缺核心、缺有效宿主授权或配置未列出任何获准树操作时，仍发现原 21 项。仅提供 JSON、直接运行原命令行均无法开启扩展。有有效授权时发现 26 项。以 `task_status.data.capabilities[name].available` 核实各项，服务取白名单、启动及当前授权的交集。撤销宿主授权后拒绝继续访问，已在核心提交的工作交由宿主核对，不能假定取消请求等于撤销执行。
 - 两端均将原 [Codex](examples/codex.toml) 或 [Pi](examples/pi-mcp.json) 会话样例中的 `-m agent_framework.optimizer_tools --config ...` 换成宿主提供的**固定入口**。例如两端同用 `["-EsB", "-m", "operator_session"]` 作为已安装的受信 Python 解释器参数，`operator_session` 由部署方实现上述绑定。不要把示例模块名当作本库随附启动器。其余环境白名单、只读沙箱、禁用 shell、空会话目录等限制照旧，禁止修改全局配置。
 
-## 原生会话
+## 旧版独立原生会话
 
 可将以下任务说明放入一次性会话。使用服务发现的工具名，原生客户端可能添加服务器前缀。
 

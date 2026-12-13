@@ -65,9 +65,14 @@ class Journal:
                 raise TimeoutError
             time.sleep(0.02)
 
-    def bind(self, db, config):
+    def bind(self, db, config, *, continuous_tree=None):
         # Authorization is rechecked on replay. It may be narrower on reconnect.
-        binding = canonical_digest({k: config[k] for k in (*IDENTITY, "repos", "runtime", "workload_ids")})
+        owner = {k: config[k] for k in (*IDENTITY, "repos", "runtime", "workload_ids")}
+        if continuous_tree is not None:
+            # Reject a legacy launcher or a missing grant on a loop directory,
+            # even when the old launcher has broader access to local backends.
+            owner["continuous_tree"] = continuous_tree
+        binding = canonical_digest(owner)
         db.executescript("""
             CREATE TABLE IF NOT EXISTS owner (
                 id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT, identity TEXT);

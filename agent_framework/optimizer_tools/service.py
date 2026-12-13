@@ -18,7 +18,7 @@ from .journal import AdmissionCancelled, Journal
 from .knowledge import PREFIX, Experience
 from .receipts import failure, project, success
 from .registry import TOOLS, TREE_NAMES, valid_id
-from .tree import TREE_TOOLS, TreeAccess
+from .tree import LOOP_READS, TreeAccess, TreeGrant
 
 
 _stop = ContextVar("optimizer_stop", default=None)
@@ -43,12 +43,25 @@ class Service:
             self.journal = Journal(self.config)
             self.problem = "Attempt directory unavailable or bound to another configuration."
             with self.journal.session() as db:
-                self.journal.bind(db, self.config)
-                self._compose()
+                continuous = isinstance(tree_grant, TreeGrant) and tree_grant.continuous
                 tree = TreeAccess.bind(tree_grant, self.config)
-                if tree and self.journal.bind_tree(db, tree.grant.tree_id):
+                if continuous:
+                    if not tree or not tree.continuous:
+                        return
+                    self.journal.bind(db, self.config, continuous_tree=tree.grant.tree_id)
+                    # A loop never installs the ordinary execution backends,
+                    # even if a legacy configuration or runtime grant is reused.
+                    self.config["allow_tools"] = [k for k in self.config["allow_tools"]
+                                                  if k in TREE_NAMES or k in LOOP_READS or k == "task_status"]
+                    self.tools.update(LOOP_READS)
+                else:
+                    if tree and tree.continuous:
+                        return
+                    self.journal.bind(db, self.config)
+                    self._compose()
+                if tree and (tree.continuous or self.journal.bind_tree(db, tree.grant.tree_id)):
                     self.tree = tree
-                    self.tools.update(TREE_TOOLS)
+                    self.tools.update(tree.tools)
                 self.problem = None
         except Exception:
             # No config diagnostics, import paths or backend exceptions on the wire.
@@ -110,6 +123,10 @@ class Service:
         if name in TREE_NAMES:
             if not self.tree or not self.tree.permitted(name):
                 return "Missing tree binding or operation grant."
+            return None
+        if self.tree and self.tree.continuous and name in LOOP_READS:
+            if not self.config["repos"] or not self.tree.permitted(name):
+                return "Missing API binding or lease-scoped source reader."
             return None
         kind = TOOLS[name].backend
         if kind == "runtime":
@@ -187,7 +204,7 @@ class Service:
 
         if name not in TOOLS:
             return record(failure("unavailable", "Unknown tool."))
-        spec = TOOLS[name]
+        spec = self.tools[name]
         if not spec.valid(args):
             return record(failure("invalid_arguments"))
         reason = self.reason(name)
@@ -351,6 +368,8 @@ class Service:
     def _dispatch(self, db, name, args):
         if name == "task_status":
             return self._status(db)
+        if self.tree and self.tree.continuous and name in LOOP_READS:
+            return self.tree.read(name, args, self.config["repos"])
         spec = TOOLS[name]
         if name in ("source_search", "source_diff"):
             return self._inspect_file(name, args)
