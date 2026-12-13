@@ -4,7 +4,7 @@
 
 ## 持续模式 continuous-v1
 
-当前仅限隔离、离线、无业务含义的框架测试。实际优化冻结。下方的旧版会话和示例不能用来启动持续模式。
+正式持续模式只由项目指定的受信控制端通过内部 API Agent 启动。工具服务不启动任务、不分配设备、不加载凭据。开发与复验使用独立目录和无业务含义的离线合成输入，勿连接运行中的树或覆盖其代码。下方的旧版会话和示例不能用来启动持续模式。
 
 宿主先核验专用通道对端确为当前任务的内部 API 控制器。用调度核心的 `Continuous(api_actor_id=api_id)` 创建树，同参重开。根任务由宿主执行器经同一树封存，不预填分数。宿主与控制器分别保留原账本，不将 MCP 管理通道透传给模型。
 
@@ -31,7 +31,21 @@ async def serve_controller(path, identity, tree, api_id, reader=None):
 - 首次非空领取仅预留一次传输。确认前次已返回且确需再传时，控制器用新 request_id、原 continue_id（planning_id 或 analysis_id）和从 2 连续递增的 call_index 调 tree_claim_analysis。核对原树、主体、父版、期限和序号，只有 claim 为 null 且 continuation.granted 为 true 才可发送。额度拒绝后不得发送或结算。最终提交回填末次有效序号，单次省略。重放使用原工具、原请求号和原参数，由调度核心检查幂等、过期、冲突和停止。重放不提供新的传输权。控制器持久关联每次模型请求和 MCP 请求。
 - 可选 source_read、source_list 还须列入白名单、配置 repos，且显式注入同任务 reader。控制器在原参数中添加 continue_id 与 revision_id，模型不填写这两个字段。宿主的 `reader.call(name, args)` 须在读取前后核验本地授权及 `tree.authorize_source(task_id=..., tree_id=..., actor_id=..., continue_id=..., revision_id=..., repo_id=...)`，限定父版与安全文件。仅在转交指定源码后端前移除 continue_id。返回 v1 信封，成功 data 要附 continue_id、repo_id、revision_id 及 content 或 entries。服务逐项复核，撤权、同父不同领取、缺失或错配均不返回正文。没有此映射时禁止读取。
 
-专测 `python -B -m unittest discover -s tests -p 'test_optimizer_tools_loop*.py' -v`。独立模块使用合成向量测试两种真实 stdio 客户端，不验证调度行为、模型、设备或终审。
+在受信控制进程内，先核对 `service.problem is None`、`service.tree` 已绑定且其 continuous 为真。每项操作可用 `service.reason(name) is None` 检查。通过 task_status 核对三项身份和授权，通过 tree_status 核对树 ID、loop、未决计数和快照游标。只有已授权控制程序可以据此执行下一步。监控使用宿主输出的脱敏快照。不要为了诊断而另启进程访问运行中的目录。
+
+### 离线复验
+
+在隔离副本的根目录、安装本模块依赖后执行。真实宿主和运行副本均不加载测试入口。
+
+```sh
+python -B -m unittest discover -s tests -p 'test_optimizer_tools_loop*.py' -v
+```
+
+- 独立模块用固定向量验证官方 MCP 客户端和独立 JSON-RPC 客户端。两者都使用真实 stdio。
+- 另组合持续版 optimization_tree 和 source_revisions 时，LoopCore 使用真实调度、重开、Git 和同一临时数据库。合成根和两个失败兄弟只用测试回调。检查额度不足、并发领取、原号重放、同父各自核权和读取中停树。缺模块时跳过。
+- 若同一隔离副本还含 agents/api-optimizer 和按锁安装的离线依赖，可为上述测试命令单独设置 `MYINFRA_LOOP_TEST_NODE` 为已核验的 Node 24 绝对路径，启用 ControllerLoopback。它只运行 test/loop-loopback.js 和脚本传输。核对两次队列耗尽后的补充、同一领取中读取后续调以及三种丢回执恢复。合成目标与脚本回答使用独立字符串，避免把原始任务目标回显给控制器。
+
+这些测试未调用真实模型、设备、站点执行器或终审，不代表正式结果或上线许可。
 
 ## 旧版独立会话的受信宿主
 
