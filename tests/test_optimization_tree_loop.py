@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
+from math import inf, nextafter
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Lock
 import time
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from agent_framework.optimization_tree import Budget, Continuous, Runtime, Tree, TreeError, site_lease
@@ -143,19 +145,22 @@ class ContinuousTest(unittest.TestCase):
         self.assertIsNone(self.claim())
         self.assertEqual(self.status()["budget"]["model_calls"], 16)
 
+    def competing_claims(self, tag):
+        gate = Barrier(4)
+
+        def competing(i):
+            t = Tree(self.path, **self.options)
+            actor = t.bind(actor_id="api", scopes={"analyze", "propose"})
+            gate.wait(timeout=3)
+            return actor.call("tree_claim_analysis", {"request_id": f"{tag}-{i}"})["claim"]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return list(pool.map(competing, range(4)))
+
     def test_initial_and_refill_compete_across_connections(self):
         self.ready()
         for turn in (1, 2, 3):
-            gate = Barrier(4)
-
-            def competing(i):
-                t = Tree(self.path, **self.options)
-                actor = t.bind(actor_id="api", scopes={"analyze", "propose"})
-                gate.wait(timeout=3)
-                return actor.call("tree_claim_analysis", {"request_id": f"turn{turn}-{i}"})["claim"]
-
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                claims = list(pool.map(competing, range(4)))
+            claims = self.competing_claims(f"turn{turn}")
             self.assertEqual(claims.count(None), 3)
             plan = next(c for c in claims if c)
             self.assertEqual(plan["round"], turn)
@@ -202,29 +207,94 @@ class ContinuousTest(unittest.TestCase):
                 self.call("tree_propose", dict(batch(c, "A"), **bad))
         self.assertEqual(len(self.status()["nodes"]), 1)
 
-    def test_known_failures_back_off_but_do_not_complete(self):
+    @patch("agent_framework.optimization_tree.ledger.time")
+    def test_known_failures_back_off_but_do_not_complete(self, clock):
+        clock.time.return_value = 1_800_000_000.0
         self.ready()
         self.call("tree_propose", batch(self.claim(), "A"))
         self.seal(self.take())
         self.call("tree_submit_analysis", review(self.claim()))
-        for reason, labels in (("empty", ""), ("invalid", ""), ("temporary", ""),
-                               ("rejected", "X"), ("duplicate", "A")):
+        for reason, labels, delay in (("empty", "", 0.03), ("invalid", "", 0.06), ("temporary", "", 0.12),
+                                      ("rejected", "X", 0.24), ("duplicate", "A", 0.48)):
             c = self.claim()
             args = batch(c, labels, outcome="proposed" if labels else reason)
+            clock.time.return_value += 1  # Settle later than the claim.
+            deadline = clock.time.return_value + delay
             reply = self.call("tree_propose", args)
             s = self.status()
             self.assertEqual((s["state"], s["loop"]["phase"], s["loop"]["reason"]),
                              ("running", "backoff", reason))
-            self.assertIsNone(self.claim())
+            self.assertEqual(s["loop"]["retry_at"], deadline)
+            clock.time.return_value = nextafter(deadline, -inf)
             self.open()
+            self.assertIsNone(self.claim())
+            self.assertIsNone(self.take())
             self.assertEqual(self.call("tree_propose", args), reply)
-            self.assertEqual(self.status()["loop"]["round"], c["round"] + 1)
-            time.sleep(max(0, s["loop"]["retry_at"] - time.time()) + 0.003)
+            self.assertEqual(self.status()["loop"], s["loop"])
+            clock.time.return_value = deadline
+            due = self.status()
+            self.assertEqual(due["loop"]["round"], c["round"] + 1)
+            self.assertEqual(due["loop"]["phase"], "planning_pending")
+            self.assertIsNone(due["loop"]["retry_at"])
+            self.assertEqual(due["budget"]["model_calls"], s["budget"]["model_calls"])
         c = self.claim()
         self.assertEqual([i["status"] for i in c["context"]["feedback"]], ["rejected", "duplicate"])
         self.assertEqual(c["context"]["budget"]["model_calls"], 8)
         self.call("tree_propose", batch(c, "B"))
         self.assertEqual(self.take()["proposal"]["proposal_id"], "B")
+
+    @patch("agent_framework.optimization_tree.ledger.time")
+    def test_empty_retry_has_one_claim_one_charge_and_one_dispatch(self, clock):
+        settled = 1_800_000_001.0
+        for first_read_ms in (29, 31):
+            with self.subTest(first_read_ms=first_read_ms):
+                self.path = self.path.with_name(f"retry-{first_read_ms}")
+                clock.time.return_value = settled - 1
+                self.ready()
+                empty = batch(self.claim(), outcome="empty")
+                clock.time.return_value = settled
+                reply = self.call("tree_propose", empty)
+                clock.time.return_value = settled + first_read_ms / 1000
+                if first_read_ms == 29:
+                    before = self.status()
+                    self.assertEqual(before["loop"]["phase"], "backoff")
+                    self.assertEqual(before["loop"]["retry_at"], settled + 0.03)
+                    self.assertEqual(self.competing_claims("early"), [None] * 4)
+                    self.assertIsNone(self.take())
+                    self.assertEqual(self.status(), before)
+                    clock.time.return_value = settled + 0.03
+
+                # A first observation after expiry may never see backoff.
+                due = self.status()
+                self.assertEqual(due["loop"]["phase"], "planning_pending")
+                self.assertIsNone(due["loop"]["retry_at"])
+                self.assertEqual(due["budget"]["model_calls"], 15)
+                self.assertEqual(due["budget"]["nodes"], 4)
+                self.assertIsNone(self.take())
+                claims = self.competing_claims("due")
+                self.assertEqual(claims.count(None), 3)
+                plan = next(c for c in claims if c)
+                self.assertEqual((plan["kind"], plan["round"]), ("planning", 2))
+                self.assertEqual(self.claim(f"due-{claims.index(plan)}"), plan)
+                clock.time.return_value = settled + 0.04
+                self.assertEqual(self.competing_claims("again"), [None] * 4)
+                self.assertEqual(self.call("tree_propose", empty), reply)
+                self.assertIsNone(self.take())
+                held = self.status()
+                self.assertEqual(held["loop"]["phase"], "planning_claimed")
+                self.assertEqual(held["snapshot_cursor"], due["snapshot_cursor"] + 1)
+                self.assertEqual(held["budget"]["model_calls"], 14)
+                args = batch(plan, "B")
+                result = self.call("tree_propose", args)
+                self.open()
+                self.assertEqual(self.call("tree_propose", args), result)
+                job = self.take()
+                self.assertEqual(job["proposal"]["proposal_id"], "B")
+                self.assertIsNone(self.take())
+                self.seal(job)
+                final = self.status()
+                self.assertEqual(final["budget"]["model_calls"], 14)
+                self.assertEqual(final["budget"]["nodes"], 3)
 
     def test_read_binding_multiple_transmissions_and_ack_loss(self):
         self.ready()
@@ -415,7 +485,9 @@ class ContinuousTest(unittest.TestCase):
         self.assertEqual(self.status()["budget"]["model_calls"], 15)
         self.assertNotEqual(self.claim()["planning_id"], c["planning_id"])
 
-    def test_same_parent_two_claims_independently_authorized_and_backoff_is_local(self):
+    @patch("agent_framework.optimization_tree.ledger.time")
+    def test_same_parent_two_claims_independently_authorized_and_backoff_is_local(self, clock):
+        clock.time.return_value = 1_800_000_000.0
         self.ready(continuous=Continuous("api", 0.3))
         self.call("tree_propose", batch(self.claim(), "ABC"))
         for _ in range(2):
@@ -439,7 +511,7 @@ class ContinuousTest(unittest.TestCase):
         self.assertEqual(state["loop"]["phase"], "backoff")
         self.assertEqual(state["loop"]["round"], 1)
         self.open()
-        time.sleep(max(0, state["loop"]["retry_at"] - time.time()) + 0.01)
+        clock.time.return_value = state["loop"]["retry_at"]
         retry = self.claim()
         self.assertEqual(retry["result_digest"], a["result_digest"])
         self.assertNotEqual(retry["analysis_id"], a["analysis_id"])
