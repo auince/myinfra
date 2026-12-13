@@ -318,12 +318,17 @@ function treeData(raw, { taskId }) {
   } };
 }
 
+export function olderTree(incoming, prior) {
+  return incoming.snapshot < prior.snapshot || (incoming.snapshot === prior.snapshot &&
+    (incoming.detailRevision ?? 0) < (prior.detailRevision ?? 0));
+}
+
 export function nextTree(previous, incoming, versions) {
   if (!incoming) return incoming;
   if (previous) check(previous.key === incoming.key, '优化树绑定已变化，请重新展开任务。', { mismatch: true });
   const { key, snapshot, detailRevision = 0 } = incoming;
   const prior = previous ?? versions?.get(key);
-  if (prior && (snapshot < prior.snapshot || (snapshot === prior.snapshot && detailRevision < prior.detailRevision))) {
+  if (prior && olderTree(incoming, prior)) {
     check(previous, '收到过期的优化树，请重新读取。');
     return previous;
   }
@@ -346,7 +351,7 @@ function refreshBindings(previous, incoming) {
     const updated = JSON.stringify(node.detail) !== JSON.stringify(fresh.detail);
     // Plans and measured details can be published independently in either
     // order. A current, complete GET with no detail clears the old content.
-    if (updated && node.detail && fresh.detail) {
+    if (updated && previous.detailRevision === incoming.detailRevision && node.detail && fresh.detail) {
       for (const key of Object.keys(node.detail)) {
         const old = node.detail[key], next = fresh.detail[key];
         check(old == null || next == null || JSON.stringify(old) === JSON.stringify(next), '同一快照的节点明细不一致。');

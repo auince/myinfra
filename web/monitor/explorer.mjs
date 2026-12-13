@@ -74,7 +74,8 @@ function inspector(node, label, detailHref, actions) {
   const failure = info?.failure && named(failures, info.failure);
   const target = node.rollback;
   const fields = [
-    ['优化点', info?.point], ['实际改动', info?.change],
+    ...(info?.point ? [['优化点', info.point]] : []),
+    ...(node.parentId || info?.change ? [['实际改动', info?.change]] : []),
     ['结论', info?.conclusion && named(RESULT, info.conclusion)],
     ['节点分值', measurement(info?.score) ?? node.score], ['测量', measurement(info?.measurement)],
     ['相对父版变化', signedChange(info?.parent)], ['相对原版变化', signedChange(info?.root)],
@@ -93,7 +94,7 @@ function inspector(node, label, detailHref, actions) {
     el('dl', { class: 'info-facts' }, fact('运行', named(EXECUTION, node.execution)),
       fields.filter(([, v]) => v != null && v !== false).map(([name, value]) => fact(name, value))),
     node.runs.length > 0 && el('ul', { class: 'branch-runs' }, node.runs.map(run => runReference(node, run, detailHref))),
-    !info?.point && el('p', { class: 'muted info-missing' }, '优化点未提供。'),
+    node.parentId && !info?.point && !info?.plan && el('p', { class: 'muted info-missing' }, '优化点未提供。'),
     omitted.length > 0 && el('details', { class: 'node-ids' },
       el('summary', { 'data-control': 'missing' }, '未提供的字段（' + omitted.length + '）'),
       el('p', { class: 'muted' }, omitted.join('、'))),
@@ -312,7 +313,7 @@ export function explorer(detailHref, initial, signal) {
     summary.replaceChildren(tree.loop ? loopStatus(tree, true) : el('strong', {}, '全树状态 · ' + named(TREE, tree.state)),
       el('span', { class: 'muted' }, '快照 ' + tree.snapshot));
     more.replaceChildren(el('summary', { 'data-control': 'meta' }, tree.loop ? '预算、对账与树编号' : '树编号'),
-      tree.loop && loopStatus(tree), el('p', { class: 'measured' }, tree.id));
+      ...(tree.loop ? [loopStatus(tree)] : []), el('p', { class: 'measured' }, tree.id));
     more.open = same && restore.more;
     bad.hidden = !detached.length;
     bad.replaceChildren(el('summary', {}, detached.length + ' 个节点无法确认关系，未连线'),

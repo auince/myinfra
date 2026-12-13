@@ -307,6 +307,17 @@ test('tree detail withdrawals survive lower revisions, navigation and same-versi
   assert.equal(updated.snapshot, 4);
   assert.equal(nextTree(updated, advanced), updated);
   assert.equal(nextTree(null, original, new Map()), original);
+  // A new detail revision replaces the complete projection, even when the
+  // tree itself has not advanced. Never carry a missing field across.
+  node.detail = { measurement: { value: 0, unit: 'ms' }, conclusion: 'unevaluated' };
+  tree.detail_revision = 1;
+  const measured = nextTree(updated, await read(), versions);
+  tree.detail_revision = 2;
+  node.detail = { measurement: { value: 1, unit: 'ms' } };
+  const replaced = nextTree(measured, await read(), versions);
+  assert.equal(replaced.nodes[0].detail.measurement.value, 1);
+  assert.equal(replaced.nodes[0].detail.conclusion, null);
+  assert.equal(nextTree(replaced, measured, versions), replaced);
 });
 
 test('continuous tree separates branch stop, pending counts and budget without free text', async () => {

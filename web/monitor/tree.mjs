@@ -1,4 +1,4 @@
-import { nextTree } from './data.mjs';
+import { nextTree, olderTree } from './data.mjs';
 import { button, el, link, time } from './view.mjs';
 
 export const EXECUTION = {
@@ -223,16 +223,35 @@ export function treePanel(taskId, signal, returning, detailHref, diagram, denied
   let trusted;
   let reading = false;
   let unsupported = false;
+  let generation = 0;
+  let expired = false;
   function clear() {
+    generation++;
+    expired = false;
     trusted = undefined;
     diagram?.update(null);
     body.replaceChildren();
     element.hidden = true;
   }
 
+  function expire() {
+    generation++;
+    if (!trusted || expired) return;
+    expired = true;
+    // Keep only public tree facts. A successful task list request alone
+    // cannot revalidate a plan or measurement on the tree.
+    if (trusted.nodes.some(node => node.detail)) {
+      trusted = { ...trusted, nodes: trusted.nodes.map(node => ({ ...node, detail: null })) };
+      diagram?.update(trusted);
+    }
+    status.textContent = '快照可能已过期，重新读取前暂不展示节点明细。';
+    status.hidden = false;
+  }
+
   async function refresh(client) {
     if (reading || unsupported || signal.aborted) return;
     reading = true;
+    const request = generation;
     const loading = setTimeout(() => {
       if (trusted || signal.aborted || !element.isConnected) return;
       status.textContent = '正在读取优化分支…';
@@ -240,11 +259,13 @@ export function treePanel(taskId, signal, returning, detailHref, diagram, denied
     }, 300);
     try {
       const packet = await client.tree(taskId, signal);
-      if (signal.aborted || !element.isConnected) return;
+      if (signal.aborted || !element.isConnected || request !== generation) return;
       // A fresh, identity-checked task GET may point at a replacement tree.
       if (!versionsByClient.has(client)) versionsByClient.set(client, new Map());
       const prior = diagram && trusted?.key !== packet.tree?.key ? null : trusted;
       const next = nextTree(prior, packet.tree, versionsByClient.get(client));
+      if (expired && prior && packet.tree && olderTree(packet.tree, prior)) return;
+      expired = false;
       unsupported = packet.unsupported;
       body.hidden = false;
       status.hidden = true;
@@ -262,17 +283,22 @@ export function treePanel(taskId, signal, returning, detailHref, diagram, denied
       returning = null;
     } catch (error) {
       if (signal.aborted || !element.isConnected) return;
-      if (error.status === 404 || error.mismatch || error.status === 401 || error.status === 403) clear();
-      if (denied?.(error)) return;
+      if (error.status === 401 || error.status === 403) {
+        clear();
+        if (denied?.(error)) return;
+      } else if (request !== generation) return;
+      else if (error.status === 404 || error.mismatch) clear();
+      else if (diagram) expire();
       if (error.mismatch) body.hidden = true;
       const retry = button('重试分支');
       retry.addEventListener('click', () => refresh(client));
-      status.replaceChildren('优化分支读取失败。', error.message, trusted && !body.hidden ? ' 显示上次读取的快照，可能已过期。' : '', retry);
+      const stale = expired ? ' 上次快照可能已过期，重新读取前暂不展示节点明细。' : ' 显示上次读取的快照，可能已过期。';
+      status.replaceChildren('优化分支读取失败。', error.message, trusted && !body.hidden ? stale : '', retry);
       element.hidden = status.hidden = false;
     } finally {
       clearTimeout(loading);
       reading = false;
     }
   }
-  return { element, refresh, clear };
+  return { element, refresh, clear, expire };
 }

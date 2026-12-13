@@ -275,6 +275,7 @@ function openRounds(session, container, row, options) {
       }
     } catch (error) {
       if (!current() || session.denied(error)) return;
+      if (transient(error)) session.expire?.();
       if (error.status === 410 && route.roundsCursor) { move(null, 1); return; }
       const retry = button('重试轮次', { id: 'round-retry' });
       retry.addEventListener('click', load);
@@ -308,6 +309,7 @@ function openTask(session) {
   const detailHref = run => href({ ...route, run: run.runId, attempt: run.attemptId });
   const diagram = session.diagram = explorer(detailHref, initial, signal);
   const branches = treePanel(route.subject, signal, null, detailHref, diagram, session.denied);
+  session.expire = branches.expire;
   const empty = panelMessage('暂无优化树', '该任务尚无可显示的分支。');
   let last;
   let historyVersion;
@@ -369,6 +371,7 @@ function openTask(session) {
       session.plan(load, 10_000);
     } catch (error) {
       if (!session.alive || session.denied(error)) return;
+      if (transient(error)) branches.expire();
       if (error.mismatch || error.status === 404) {
         branches.clear();
         last = null;
@@ -770,7 +773,10 @@ document.addEventListener('click', (event) => {
 
 sourceSelect.addEventListener('change', () => navigate({ source: sourceSelect.value }, { focus: null }));
 window.addEventListener('popstate', () => mount({ focus: 'title', restore: history.state?.restore }));
-window.addEventListener('offline', browserStatus);
+window.addEventListener('offline', () => {
+  browserStatus();
+  active?.expire?.();
+});
 window.addEventListener('online', () => {
   browserStatus();
   if (active?.route.source === 'api') active.request?.();
