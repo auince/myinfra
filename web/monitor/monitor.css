@@ -356,6 +356,13 @@ summary { cursor: pointer; }
 /* Optimization branches share the task disclosure and the run table's type scale. */
 .optimization-tree { margin-block: var(--space-sm) var(--space-lg); font-size: var(--text-sm); }
 .branch-caption { margin-block-end: var(--space-xs); }
+.loop-status { display: grid; gap: var(--space-xs); padding-block: var(--space-sm);
+  border-block-start: 1px solid var(--color-rule); font-variant-numeric: tabular-nums; }
+.loop-facts, .loop-budget { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-xs) var(--space-lg); }
+.loop-facts > div { display: flex; flex-wrap: wrap; gap: 0 var(--space-xs); align-items: baseline; }
+.loop-facts dt { color: var(--color-muted); }
+.loop-facts dd { font-weight: 500; }
+.loop-budget { padding-block-start: var(--space-xs); }
 .branch-list, .branch-runs { list-style: none; padding: 0; margin: 0; }
 .branch-list > li { min-width: 0; }
 .branch-item { padding-block-start: var(--space-sm); border-block-start: 1px solid var(--color-rule); }

@@ -10,6 +10,20 @@ const ANALYSIS = {
 const ADOPTION = { baseline: '原始基线', trial: '仅试跑' };
 const SUGGESTION = { explore: '继续探索', stop: '停止扩展', diagnose: '排查原因' };
 const TREE = { running: '进行中', stopped: '已停止', completed: '已结束', exhausted: '预算已用尽' };
+const PHASE = {
+  planning_pending: '等待领取规划', planning_claimed: '规划已领取', working: '处理中', backoff: '退避等待',
+  reconcile: '待对账', stopped: '已停止', completed: '已完成', exhausted: '已终止',
+};
+const REASON = {
+  initial: '首次规划', drained: '队列已空，补充规划', empty: '响应为空', invalid: '响应无效',
+  temporary: '暂时不可用', rejected: '全部被拒绝', duplicate: '全部重复', stopped: '已停止',
+  target: '已达目标', node_limit: '达到节点上限', model_limit: '达到模型调用上限',
+  gpu_limit: '达到 GPU 用时上限', wall_limit: '达到墙钟时间上限', baseline_failed: '基线失败',
+};
+const BUDGET = {
+  nodes: '节点', depth: '深度', parallel: '并发', analyses: '分析', model_calls: '模型调用',
+  gpu_seconds: 'GPU 时间', wall_seconds: '墙钟时间',
+};
 const named = (names, key) => Object.hasOwn(names, key) ? names[key] : '未知';
 const text = value => typeof value === 'string' && value.trim() ? value : null;
 
@@ -50,6 +64,26 @@ function fact(label, value) {
   return el('div', {}, el('dt', {}, label), el('dd', {}, value));
 }
 
+function loopStatus({ state, loop }) {
+  const { phase, reason, round, retryAt, unresolvedRuns, unresolvedCalls, budget } = loop;
+  // A startup round is only a compatibility value until planning is explicit.
+  const planning = phase === 'planning_pending' || phase === 'planning_claimed';
+  const balances = Object.entries(BUDGET).filter(([key]) => budget[key] != null);
+  return el('div', { class: 'loop-status', role: 'status' },
+    el('dl', { class: 'loop-facts' },
+      fact('全树状态', el('strong', {}, state === 'exhausted' ? '已终止' : named(TREE, state))),
+      fact('持续阶段', el('span', { class: phase === 'reconcile' ? 'state warning' : 'state strong' }, named(PHASE, phase))),
+      reason != null && fact('原因', named(REASON, reason)),
+      planning && round != null && fact('规划机会', '第 ' + round + ' 次'),
+      phase === 'backoff' && retryAt && fact('可重试时间（UTC）', time(retryAt))),
+    (phase === 'reconcile' || unresolvedRuns != null || unresolvedCalls != null) &&
+      el('dl', { class: 'loop-facts' }, fact('待核对执行尝试', unresolvedRuns ?? '未知'),
+        fact('待核对模型请求', unresolvedCalls ?? '未知')),
+    balances.length > 0 && el('div', { class: 'loop-budget' }, el('strong', {}, '剩余预算'),
+      el('dl', { class: 'loop-facts' }, balances.map(([key, label]) =>
+        fact(label, String(budget[key]) + (key.endsWith('_seconds') ? ' 秒' : ''))))));
+}
+
 function note(label, value) {
   return text(value) && el('p', {}, el('span', { class: 'muted' }, label + ' '), value);
 }
@@ -62,7 +96,7 @@ function runReference(node, run, detailHref) {
   }) : el('span', { class: 'measured' }, label));
 }
 
-function nodeDetails(node, detailHref) {
+function nodeDetails(node, detailHref, continuous) {
   const runs = node.runs ?? [];
   const label = runs.length ? '节点依据与运行（' + runs.length + '）' : '节点依据';
   return el('details', { class: 'branch-details' },
@@ -70,7 +104,7 @@ function nodeDetails(node, detailHref) {
     el('div', { class: 'branch-notes' },
       note('节点 ID', node.id), note('版本', node.revision),
       note('父节点', node.parentId), note('父版', node.parentRevision),
-      note('来源节点', node.sourceId), note('改动摘要', node.change ?? '未知'), note('假设', node.hypothesis),
+      note('来源节点', node.sourceId), !continuous && note('改动摘要', node.change ?? '未知'), note('假设', node.hypothesis),
       node.score != null && note('可比分值', String(node.score)),
       note('分析发现', node.findings),
       node.decision && note('分析建议', named(SUGGESTION, node.decision)),
@@ -84,7 +118,7 @@ function nodeDetails(node, detailHref) {
 
 function branchRow(node, tree, depth, toggle) {
   const root = node.id === tree.rootId;
-  const best = node.id === tree.bestId;
+  const best = node.id === tree.bestId && (!tree.loop || (node.execution === 'succeeded' && node.score != null));
   const label = node.change ?? node.hypothesis;
   const execution = node.execution;
   return el('div', { class: 'branch-row' },
@@ -109,7 +143,9 @@ function branchRow(node, tree, depth, toggle) {
     el('dl', { class: 'branch-gains' },
       fact('相对原版', gainText(node.vsRoot)),
       fact('相对父版', gainText(node.vsParent))),
-    el('dl', { class: 'branch-next' }, fact('后续方向', node.next ?? '未知')));
+    tree.loop
+      ? node.stopped && el('dl', { class: 'branch-next' }, fact('本分支', '已结束'))
+      : el('dl', { class: 'branch-next' }, fact('后续方向', node.next ?? '未知')));
 }
 
 export function treeView(tree, { detailHref } = {}) {
@@ -131,13 +167,14 @@ export function treeView(tree, { detailHref } = {}) {
     const parent = depth === 0 ? list : groups.get(node.parentId);
     parent.append(el('li', { 'data-node-id': node.id },
       el('div', { class: 'branch-item level-' + Math.min(depth, 3) },
-        branchRow(node, tree, depth, toggle), nodeDetails(node, detailHref)), nested));
+        branchRow(node, tree, depth, toggle), nodeDetails(node, detailHref, !!tree.loop)), nested));
   }
   return el('section', { class: 'optimization-tree', 'aria-label': '优化分支', 'data-tree-key': tree.key },
     el('div', { class: 'section-heading' }, el('h3', {}, '优化分支'),
-      el('span', { class: 'muted' }, named(TREE, tree.state))),
+      !tree.loop && el('span', { class: 'muted' }, named(TREE, tree.state))),
     el('p', { class: 'branch-caption muted' }, '树 ID ', el('span', { class: 'measured' }, tree.id),
       tree.snapshot != null && [' · 快照 ', String(tree.snapshot)]),
+    tree.loop && loopStatus(tree),
     !tree.nodes.length && el('p', { class: 'inline-status' }, '当前树尚无节点。'),
     detached.length ? el('details', { class: 'branch-detached' },
       el('summary', {}, '有 ' + detached.length + ' 条记录无法确认父子关系，未纳入分支。'),
@@ -197,6 +234,7 @@ export function treePanel(taskId, signal, returning, detailHref) {
       if (signal.aborted || !element.isConnected) return;
       const next = nextTree(trusted, packet.tree);
       unsupported = packet.unsupported;
+      body.hidden = false;
       status.hidden = true;
       element.hidden = !next;
       if (trusted !== next) {
@@ -212,9 +250,10 @@ export function treePanel(taskId, signal, returning, detailHref) {
         trusted = null;
         body.replaceChildren();
       }
+      if (error.mismatch) body.hidden = true;
       const retry = button('重试分支');
       retry.addEventListener('click', () => refresh(client));
-      status.replaceChildren('优化分支读取失败。', error.message, trusted ? ' 显示上次读取的快照。' : '', retry);
+      status.replaceChildren('优化分支读取失败。', error.message, trusted && !body.hidden ? ' 显示上次读取的快照。' : '', retry);
       element.hidden = status.hidden = false;
     } finally {
       clearTimeout(loading);

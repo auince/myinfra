@@ -266,6 +266,73 @@ test('only the snapshot boundary advances a whole tree, independent of the event
   assert.throws(() => nextTree(current, foreign), /绑定已变化/);
 });
 
+test('continuous tree separates branch stop, pending counts and budget without free text', async () => {
+  const loop = { version: 'continuous-v1', phase: 'reconcile', reason: 'unknown', round: 1,
+    unresolved_runs: 0, unresolved_model_calls: 2, private: 'UNLISTED' };
+  const node = { node_id: 'point', analysis: { decision: 'stop', findings: 'UNLISTED', next_steps: 'UNLISTED' },
+    hypothesis: 'UNLISTED', change_summary: 'UNLISTED', failure_reason: 'UNLISTED' };
+  const tree = { version: 'optimization-tree-v1', tree_id: 'tree', snapshot_cursor: 2, state: 'stopped',
+    loop, nodes: [node], budget: { nodes: 0, wall_seconds: 3.5, extra: 'UNLISTED' } };
+  const client = createClient(async () => response({
+    schema_version: 'v0', data_kind: 'simulated', task_id: 'subject', has_tree: true, tree,
+  }));
+  const read = async () => (await client.tree('subject')).tree;
+  const first = await read();
+  assert.doesNotMatch(JSON.stringify(first), /UNLISTED/);
+  assert.equal(first.nodes[0].stopped, true);
+  assert.equal(first.loop.unresolvedRuns, 0);
+  assert.equal(first.loop.unresolvedCalls, 2);
+  assert.equal(first.loop.budget.nodes, 0);
+  assert.equal(first.loop.budget.model_calls, null);
+  Object.assign(loop, { unresolved_runs: -1, unresolved_model_calls: null, phase: 'UNLISTED', reason: 'UNLISTED' });
+  const unknown = await read();
+  assert.equal(unknown.loop.unresolvedRuns, null);
+  assert.equal(unknown.loop.unresolvedCalls, null);
+  assert.equal(unknown.loop.phase, 'unknown');
+  assert.equal(unknown.loop.reason, 'unknown');
+  loop.version = 'unsupported';
+  await assert.rejects(read(), /持续状态版本/);
+});
+
+test('continuous snapshots retain the first wall observation on relink and reject stale state', async () => {
+  const node = { node_id: 'point' };
+  const tree = { version: 'optimization-tree-v1', tree_id: 'tree', snapshot_cursor: 1, state: 'running',
+    loop: { version: 'continuous-v1', phase: 'working' }, nodes: [node], budget: { wall_seconds: 10 } };
+  const client = createClient(async () => response({
+    schema_version: 'v0', data_kind: 'simulated', task_id: 'subject', has_tree: true, tree,
+  }));
+  const read = async () => (await client.tree('subject')).tree;
+  const older = await read();
+  tree.snapshot_cursor++;
+  tree.state = 'stopped';
+  Object.assign(tree.loop, { phase: 'reconcile', unresolved_runs: 1 });
+  const stopped = nextTree(older, await read());
+  assert.equal(nextTree(stopped, older), stopped);
+  tree.budget.wall_seconds = 0;
+  assert.equal(nextTree(stopped, await read()), stopped);
+  Object.assign(node, { run_id: 'run', attempt_id: 'attempt' });
+  const bound = nextTree(stopped, await read());
+  assert.equal(bound.nodes[0].runs.length, 1);
+  assert.equal(bound.loop, stopped.loop);
+  assert.equal(bound.loop.budget.wall_seconds, 10);
+  tree.budget.model_calls = 0;
+  const conflict = await read();
+  assert.throws(() => nextTree(stopped, conflict), /同一快照/);
+  delete tree.budget.model_calls;
+  tree.loop.unresolved_runs = 0;
+  const changed = await read();
+  assert.throws(() => nextTree(bound, changed), /同一快照/);
+  tree.snapshot_cursor++;
+  tree.loop.phase = 'stopped';
+  const cleared = nextTree(bound, await read());
+  assert.equal(cleared.state, 'stopped');
+  assert.equal(cleared.loop.unresolvedRuns, 0);
+  tree.snapshot_cursor++;
+  tree.state = 'running';
+  tree.loop.phase = 'working';
+  assert.equal(nextTree(cleared, await read()).state, 'running');
+});
+
 test('no tree and unsupported API preserve rounds, unknown tasks fail, late responses abort', async () => {
   const header = { schema_version: 'v0', data_kind: 'simulated' };
   const read = (payload, status) => createClient(async () => response({ ...header, ...payload }, status),

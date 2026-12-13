@@ -8,12 +8,13 @@ const modalities = new Set(['text', 'vision']);
 const modes = new Set(['trial_batch', 'formal_serving', 'training', 'final_judge']);
 
 export class MonitorError extends Error {
-  constructor(message, { status, firstAvailable, lastSeq, protocol = false } = {}) {
+  constructor(message, { status, firstAvailable, lastSeq, protocol = false, mismatch = false } = {}) {
     super(message);
     this.status = status;
     this.firstAvailable = firstAvailable;
     this.lastSeq = lastSeq;
     this.protocol = protocol;
+    this.mismatch = mismatch;
   }
 }
 
@@ -28,8 +29,8 @@ const utc = (item) => typeof item === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2
   && Number.isFinite(Date.parse(item)) ? item : null;
 const allowed = (set, item, fallback = 'unknown') => set.has(item) ? item : fallback;
 
-function check(condition, message = '接口返回的数据格式不符合 v0 约定。') {
-  if (!condition) throw new MonitorError(message, { protocol: true });
+function check(condition, message = '接口返回的数据格式不符合 v0 约定。', options) {
+  if (!condition) throw new MonitorError(message, { protocol: true, ...options });
 }
 
 function outcome(value, row) {
@@ -214,7 +215,30 @@ function unixTime(seconds) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
-function branchNode(raw) {
+const loopPhases = new Set(['planning_pending', 'planning_claimed', 'backoff', 'working', 'reconcile',
+  'stopped', 'completed', 'exhausted']);
+const loopReasons = new Set(['initial', 'drained', 'empty', 'invalid', 'temporary', 'rejected', 'duplicate',
+  'unknown', 'stopped', 'target', 'node_limit', 'model_limit', 'gpu_limit', 'wall_limit', 'baseline_failed']);
+
+function loopData(tree) {
+  if (tree.loop == null) return null;
+  const loop = obj(tree.loop);
+  check(loop.version === 'continuous-v1', '持续状态版本无效。');
+  const budget = obj(tree.budget);
+  const seconds = n => Number.isFinite(n) && n >= 0 ? n : null;
+  return {
+    phase: allowed(loopPhases, loop.phase), reason: loop.reason == null ? null : allowed(loopReasons, loop.reason),
+    round: seq(loop.round), retryAt: unixTime(loop.retry_at),
+    unresolvedRuns: uint(loop.unresolved_runs), unresolvedCalls: uint(loop.unresolved_model_calls),
+    budget: {
+      nodes: uint(budget.nodes), depth: uint(budget.depth), parallel: uint(budget.parallel),
+      analyses: uint(budget.analyses), model_calls: uint(budget.model_calls),
+      gpu_seconds: seconds(budget.gpu_seconds), wall_seconds: seconds(budget.wall_seconds),
+    },
+  };
+}
+
+function branchNode(raw, continuous) {
   const row = obj(raw);
   const analysis = obj(row.analysis);
   const rollback = obj(row.rollback);
@@ -224,9 +248,12 @@ function branchNode(raw) {
   return {
     id: str(row.node_id), parentId: row.parent_node_id === null ? null : str(row.parent_node_id) || undefined,
     revision: str(row.revision_id), parentRevision: str(row.parent_revision_id), sourceId: str(row.source_node_id),
-    hypothesis: str(row.hypothesis), change: str(row.change_summary), failure: str(row.failure_reason),
     execution: str(row.execution_state), analysis: str(row.analysis_state), adoption: str(row.adoption),
-    decision: str(analysis.decision), findings: str(analysis.findings), next: str(analysis.next_steps),
+    // Continuous snapshots expose a branch stop signal, never proposal or analysis text.
+    ...(continuous ? { stopped: analysis.decision === 'stop' } : {
+      hypothesis: str(row.hypothesis), change: str(row.change_summary), failure: str(row.failure_reason),
+      decision: str(analysis.decision), findings: str(analysis.findings), next: str(analysis.next_steps),
+    }),
     rollback: str(rollback.node_id) && str(rollback.revision_id)
       ? { id: rollback.node_id, revision: rollback.revision_id } : null,
     vsRoot: ratio ? num(row.gain_vs_root) : null, vsParent: ratio ? num(row.gain_vs_parent) : null,
@@ -237,29 +264,34 @@ function branchNode(raw) {
 }
 
 function treeData(raw, { taskId }) {
-  check(raw.task_id === taskId, '优化树与所选任务不匹配。');
+  check(raw.task_id === taskId, '优化树与所选任务不匹配。', { mismatch: true });
   if (raw.has_tree === false && raw.tree === null) return { tree: null };
   const tree = obj(raw.tree);
   check(raw.has_tree === true && tree.version === 'optimization-tree-v1' && str(tree.tree_id)
     && Array.isArray(tree.nodes), '优化树版本或内容无效。');
   check(uint(tree.snapshot_cursor) !== null, '缺少有效的整树快照版本。');
+  const loop = loopData(tree);
   return { tree: {
     key: JSON.stringify([raw.data_kind, taskId, tree.version, tree.tree_id]),
     id: tree.tree_id, rootId: str(tree.root_node_id), bestId: str(tree.best_node_id),
-    snapshot: tree.snapshot_cursor, state: str(tree.state), nodes: tree.nodes.map(branchNode),
+    snapshot: tree.snapshot_cursor, state: str(tree.state), loop, nodes: tree.nodes.map(row => branchNode(row, !!loop)),
   } };
 }
 
 export function nextTree(previous, incoming) {
   if (!previous || !incoming) return incoming;
-  check(previous.key === incoming.key, '优化树绑定已变化，请重新展开任务。');
+  check(previous.key === incoming.key, '优化树绑定已变化，请重新展开任务。', { mismatch: true });
   if (incoming.snapshot !== previous.snapshot) return incoming.snapshot > previous.snapshot ? incoming : previous;
-  // The service verifies links at read time. Runs may arrive after the snapshot.
-  const bindings = tree => tree.nodes.flatMap(node =>
-    node.runs.map(run => JSON.stringify([node.id, run.runId, run.attemptId]))).sort();
-  const before = bindings(previous);
-  const after = bindings(incoming);
-  return before.length === after.length && before.every((value, i) => value === after[i]) ? previous : incoming;
+  // The service verifies bindings at read time. Keep the first wall-clock
+  // observation and require all other snapshot facts to agree before relinking.
+  const facts = tree => JSON.stringify(tree, (key, value) =>
+    key === 'runs' || key === 'wall_seconds' ? undefined : value);
+  check(facts(previous) === facts(incoming), '同一快照版本的数据不一致。');
+  const changed = incoming.nodes.some((node, i) => {
+    const prior = previous.nodes[i].runs[0];
+    return node.runs[0]?.runId !== prior?.runId || node.runs[0]?.attemptId !== prior?.attemptId;
+  });
+  return changed ? { ...previous, nodes: incoming.nodes } : previous;
 }
 
 export function createClient(transport = sameOrigin, initialKind = null) {
@@ -280,7 +312,7 @@ export function createClient(transport = sameOrigin, initialKind = null) {
         const error = obj(await response.json().catch(() => null));
         signal?.throwIfAborted();
         if (error.schema_version === 'v0' && kinds.has(error.data_kind) && error.error?.code === 'route_not_found') {
-          check(kind === null || kind === error.data_kind, '接口返回的数据来源不一致。请重载页面重新确认来源。');
+          check(kind === null || kind === error.data_kind, '接口返回的数据来源不一致。请重载页面重新确认来源。', { mismatch: true });
           kind = error.data_kind;
           return { kind, tree: null, unsupported: true };
         }
@@ -299,7 +331,7 @@ export function createClient(transport = sameOrigin, initialKind = null) {
     const raw = obj(await response.json().catch(() => null));
     signal?.throwIfAborted();
     check(raw.schema_version === 'v0' && kinds.has(raw.data_kind), '接口版本或数据来源无效。');
-    check(kind === null || kind === raw.data_kind, '接口返回的数据来源不一致。请重载页面重新确认来源。');
+    check(kind === null || kind === raw.data_kind, '接口返回的数据来源不一致。请重载页面重新确认来源。', { mismatch: true });
     const value = decode(raw, target);
     kind = raw.data_kind;
     return { kind, acceptanceEligible: kind === 'live' && raw.acceptance_eligible !== false, ...value };
