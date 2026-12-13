@@ -8,6 +8,8 @@ import { initial } from "./runtime.js";
 import { credential, httpDiagnostic } from "./responses.js";
 import { digest, Fault, requireThat, validateTask } from "./policy.js";
 
+export { readProposalPlan } from "./proposal-plan.js";
+
 const resumable = new Set(["running", "cancelled", "failed_retryable", "reconciliation_required"]);
 const stopped = new Set(["wall_limit", "rounds_limit", "no_gain", "model_calls_limit",
   "tool_calls_limit", "tokens_limit", "context_limit", "search_stopped"]);

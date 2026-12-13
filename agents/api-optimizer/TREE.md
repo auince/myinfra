@@ -11,6 +11,20 @@
 
 专项使用 `node --test test/loop-tree.test.js` 和 `node --test --test-name-pattern="continuous CLI" test/cli.test.js`。后者使用真实 CLI、Pi 和回环 HTTPS 脚本端点，核验实际请求与非根父版绑定。测试 stdio 服务只模拟协议回执。合成宿主联调用 `node test/loop-loopback.js < input.json`，输入含 task、stateDir、mode，选填 read（单一合成文件的 repo_id 和 path）。顶层 drop 可指定 continuation、tree_propose 或 tree_submit_analysis 模拟丢失第一次成功回执，恢复时去掉 drop。输出包含脱敏报告及脚本模型的时间和摘要。该脚本只供四种合成标记的测试环境使用。
 
+### 私有提案计划
+
+持续模式可在同一次模型回复的每条提案内附 `plan`。模型独立选择 `stage`、`change`、`purpose` 三项精确展示词，分别表示环节、拟改动和目的。词表见 [proposal-plan.js](src/proposal-plan.js)。仅用于描述计划，不限制实际提案。三项必须来自同条提案，不拼接、不提取其他正文。词表放不下时省略说明接口，避免挤掉分支上下文。缺失、越界或含额外字段时不留说明。模型响应中的说明先从参数剥离，不进入 Pi 执行动作、MCP、普通报告或后续模型输入，不另发模型请求。
+
+仅获授权的本地宿主可运行 `node cli.js proposal-plan --state STATE < binding.json` 或调用 `readProposalPlan(stateDir, binding)`。读取不写状态。绑定精确包含以下字段。
+
+- 原任务的 `task_id`、`task_run_id`、`task_attempt_id` 和 `tree_id`。后两个任务编号取 API 任务的 run_id 和 attempt_id，不能用节点的执行编号代替。
+- 同一树的真实节点 `node_id`、`proposal_id`、`parent_node_id`、`parent_revision_id`。
+- 该节点原始领取的 `kind`、`continue_id`、`claim_request_id`、`submit_request_id`、`call_index`、`continuation_request_ids`。首调索引 1，续订数组为空。原主体、读权和当前快照由宿主独立核实。
+
+校验回执逐项位置与提案号后，只登记 `queued`。丢回执先用原号和原参数重开核实。缺失、错绑、旧记录或非唯一节点返回 JSON null。有效返回仅有 `version=api-proposal-plan-v1`、`phase=planned`、`binding_sha256`、`plan`。摘要取绑定按键排序、紧凑 UTF-8 JSON 的 SHA-256。说明保留在本次尝试的私有检查点，丢弃意图时清除未提交说明。换任务或失权立即停读并清除派生缓存。该接口不提供公开权限、实装证明、测量成绩或验收结论，公开筛选须另行独立批准。
+
+专项复跑用 `node --test --test-name-pattern="proposal plan" test/cli.test.js test/loop-tree.test.js`，只用合成回环。
+
 ## 旧单批入口
 
 沿用 [#20 的任务与显式路由](README.md)，在原任务顶层增加以下字段。每次尝试独占一个状态目录，不能与单线或其他任务混用。

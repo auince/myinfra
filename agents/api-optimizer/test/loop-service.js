@@ -71,7 +71,7 @@ function reply(name, args, c) {
     if (s.claim || !key) return { claim: null };
     const context = { root, best: root, rules: "Synthetic rules", goal: "Fixture scope", acceptance: "Match",
       policy_version: "v1", workload: "work-1", budget };
-    const expires_at = Date.now() / 1000 + 45;
+    const expires_at = Date.now() / 1000 + (c.slowStartup ? 800 : 45);
     s.models++;
     if (key === "P") {
       s.round++;
@@ -99,6 +99,13 @@ function reply(name, args, c) {
       node.analysis_state = "submitted";
       s.slots.shift();
     } else node.analysis_state = "pending";
+    if (c.acceptChild && key === "B" && proposals.length === 1) {
+      const { proposal_id, parent_node_id, parent_revision_id } = proposals[0];
+      s.nodes.C = { node_id: "C", proposal_id, parent_node_id, parent_revision_id,
+        execution_state: "succeeded", analysis_state: "pending", score: 1, revision_id: "rC" };
+      s.slots = ["C"];
+      return { node_id: key, analysis_id, items: [{ proposal_id, node_id: "C", status: "queued", reason: null }] };
+    }
     return { node_id: key, analysis_id, items: [] };
   }
   const problem = outcome !== "proposed" ? outcome : c.problems?.[s.round - 1];

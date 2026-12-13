@@ -22,7 +22,7 @@ function certificate(root) {
   return { cert, key };
 }
 
-async function cliFixture(t, handler, configure = () => {}) {
+async function cliFixture(t, handler, configure = () => {}, timeout = 25000) {
   const f = fixture(t, { decisions: ["revert", "keep"] });
   f.task.budget.rounds = 2;
   configure(f);
@@ -43,7 +43,7 @@ async function cliFixture(t, handler, configure = () => {}) {
     MYINFRA_API_KEY: "local-test-credential", OPENAI_API_KEY: "unrelated-credential",
     OTHER_PRIVATE: "canary" };
   const cli = (mode, extra = []) => promisify(execFile)(process.execPath,
-    ["cli.js", mode, "--state", f.root, ...extra], { env, timeout: 25000 });
+    ["cli.js", mode, "--state", f.root, ...extra], { env, timeout });
   const crash = () => promisify(execFile)(process.execPath,
     ["test/crash-owner.js", f.root, task, provider], { env, timeout: 20000 });
   return { ...f, cli, crash, run: (mode = "run") => cli(mode, ["--task", task, "--api-config", provider, "--events"]) };
@@ -380,3 +380,56 @@ for (const [http_status, http_kind, reason] of [
     assert.deepEqual(ids, [request_id]);
   });
 }
+
+test("CLI keeps the optional proposal plan from this analysis response private and bound to its child", async t => {
+  const { fileURLToPath } = await import("node:url");
+  const { scripted } = await import("./loop-script.js");
+  const plan = { stage: "输入整理", change: "调整顺序", purpose: "减少等待" };
+  let count = 0;
+  const f = await cliFixture(t, async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    const facts = JSON.parse(body.input[0].content);
+    const action = scripted(body);
+    const schema = body.tools.find(x => x.name === action[0]).parameters.properties.proposals.items;
+    assert.deepEqual(schema.properties.plan.required, ["stage", "change", "purpose"]);
+    assert.doesNotMatch(JSON.stringify(body.input), /输入整理|调整顺序|减少等待/);
+    if (facts.current.node_id === "B") {
+      action[1].analysis.decision = "explore";
+      action[1].proposals.push({ hypothesis: "Synthetic marker", expected: "Fixture", risk: "Fixture",
+        validation: "Fixture", priority: 1, change: { kind: "config", key: "symbol", value: "C" }, plan });
+    }
+    res.end(JSON.stringify(response(action, ++count)));
+  }, f => {
+    f.task.goal = "Fixture scope";
+    f.task.mcp.args[0] = fileURLToPath(new URL("./loop-service.js", import.meta.url));
+    f.task.tree = { continuous: true, tree_id: "tree1", acceptance: ["Match"],
+      analysis_concurrency: 1, configs: { symbol: ["A", "B", "C", "D"] } };
+    f.task.budget.tool_calls = 160;
+    Object.assign(f.task.budget, { wall_ms: 900000, timeout_ms: 90000 });
+    f.configure({ acceptChild: true, slowStartup: true });
+  }, 600000);
+  const { stdout, stderr } = await f.run();
+  const report = JSON.parse(stdout);
+  assert.equal(report.reason, "tree_node_limit");
+  assert.equal(count, 4);
+  const { calls, nodes } = f.tools();
+  const claim = calls.filter(c => c.name === "tree_claim_analysis")[2];
+  const submit = calls.find(c => c.name === "tree_submit_analysis" && c.args.node_id === "B");
+  const { node_id, proposal_id, parent_node_id, parent_revision_id } = nodes.C;
+  assert.deepEqual([parent_node_id, parent_revision_id], ["B", "rB"]);
+  const binding = { task_id: f.task.task_id, task_run_id: f.task.run_id, task_attempt_id: f.task.attempt_id,
+    tree_id: f.task.tree.tree_id, node_id, proposal_id, parent_node_id, parent_revision_id,
+    kind: "analysis", continue_id: submit.args.analysis_id, call_index: 1, continuation_request_ids: [],
+    claim_request_id: claim.args.request_id, submit_request_id: submit.args.request_id };
+  const { readProposalPlan } = await import("../src/proposal-plan.js");
+  const result = readProposalPlan(f.root, binding);
+  assert.deepEqual(result?.plan, plan);
+  assert.equal(result.phase, "planned");
+  assert.equal(readProposalPlan(f.root, { ...binding, node_id: "B" }), null);
+  assert.doesNotMatch(JSON.stringify(result), /Synthetic|Fixture|proposal_id|evidence|claim_id|task_id/);
+  const artifacts = ["FINAL.json", "WORK_LOG.md"].map(p => readFileSync(join(f.root, "api-optimizer", p), "utf8"));
+  assert.doesNotMatch(stdout + stderr + artifacts.join("") + JSON.stringify(calls),
+    /输入整理|调整顺序|减少等待|"plan":/);
+});

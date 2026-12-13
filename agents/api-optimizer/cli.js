@@ -2,8 +2,7 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Fault, requireThat } from "./src/policy.js";
-import { route } from "./src/responses.js";
-import { optimize, status, stop, steer } from "./src/index.js";
+import { readProposalPlan } from "./src/proposal-plan.js";
 
 async function main() {
   const { values, positionals } = parseArgs({
@@ -16,8 +15,13 @@ async function main() {
   });
   const [mode] = positionals;
   requireThat(positionals.length === 1 && values.state, "invalid_arguments");
+  requireThat(mode === "status" || values["request-id"] === undefined, "invalid_arguments");
+  if (mode === "proposal-plan") {
+    try { return readProposalPlan(values.state, JSON.parse(readFileSync(0, "utf8"))); }
+    catch { return null; }
+  }
+  const { optimize, status, stop, steer } = await import("./src/index.js");
   if (mode === "status") return status(values.state, values["request-id"]);
-  requireThat(values["request-id"] === undefined, "invalid_arguments");
   if (mode === "stop") return stop(values.state);
   if (mode === "steer") {
     return steer(values.state, JSON.parse(readFileSync(values.change === "-" ? 0 : values.change, "utf8")));
@@ -30,6 +34,7 @@ async function main() {
   if (values.continuous || task.tree?.continuous) {
     requireThat(task.tree?.continuous === true && config && !values.model, "continuous_required");
   }
+  const { route } = await import("./src/responses.js");
   const target = route(values.model, config === undefined ? undefined
     : readFileSync(config === "-" ? 0 : config, "utf8"));
   const controller = new AbortController();
@@ -42,7 +47,7 @@ async function main() {
 try {
   const result = await main();
   console.log(JSON.stringify(result));
-  if (["failed_fatal", "failed_retryable", "reconciliation_required"].includes(result.status)) {
+  if (["failed_fatal", "failed_retryable", "reconciliation_required"].includes(result?.status)) {
     process.exitCode = 1;
   }
 } catch (error) {

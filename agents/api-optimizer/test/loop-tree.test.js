@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { optimize, status } from "../src/index.js";
+import { optimize, status, readProposalPlan } from "../src/index.js";
+import { Tools } from "../src/mcp.js";
+import { itemsFor } from "../src/tree-wire.js";
 import { digest, Fault } from "../src/policy.js";
 import { route } from "../src/responses.js";
 import { fixture, response } from "./fixture.js";
@@ -12,6 +16,7 @@ import { scripted } from "./loop-script.js";
 const read = { repo_id: "fixture", path: "marker.py" };
 function setup(t, variant = {}, script = body => scripted(body)) {
   const f = fixture(t, variant);
+  if (variant.slowStartup) Object.assign(f.task.budget, { wall_ms: 900000, timeout_ms: 90000 });
   f.task.goal = "Fixture scope";
   f.task.budget.tool_calls = 240;
   f.task.budget.model_calls = 20;
@@ -32,7 +37,7 @@ function setup(t, variant = {}, script = body => scripted(body)) {
   f.child = (mode, drop) => {
     const child = spawnSync(process.execPath, ["test/loop-loopback.js"], {
       input: JSON.stringify({ mode, task: f.task, stateDir: f.root, read, drop }),
-      encoding: "utf8", timeout: 25000, env: { HOME: f.root },
+      encoding: "utf8", timeout: variant.slowStartup ? 600000 : 25000, env: { HOME: f.root },
     });
     assert.equal(child.status, 0);
     return JSON.parse(child.stdout);
@@ -193,4 +198,135 @@ test("cannot read a parent then submit against another parent", async t => {
   assert.deepEqual(attempt.args.proposals, []);
   assert.equal(attempt.args.parent_revision_id, "r0");
   assert.equal(result.reason, "tree_node_limit");
+});
+
+const labels = [
+  { stage: "输入整理", change: "调整顺序", purpose: "减少等待" },
+  { stage: "输出整理", change: "调整粒度", purpose: "减少重复工作" },
+];
+
+test("private proposal plan requires receipt proposal_id at the same position before binding", () => {
+  const proposals = [{ proposal_id: "left" }, { proposal_id: "right" }];
+  const items = proposals.map((p, i) => ({ ...p, status: "queued", reason: null, node_id: "n" + i }));
+  for (const identity of [{ planning_id: "plan", round: 1 }, { analysis_id: "analysis", node_id: "parent" }]) {
+    const job = { ...identity, pending: { args: { proposals } } };
+    assert.deepEqual(itemsFor(job, { ...identity, items }), items);
+    assert.throws(() => itemsFor(job, { ...identity, items: [...items].reverse() }), { code: "receipt_mismatch" });
+    assert.throws(() => itemsFor(job, { ...identity, items: [items[1], items[1]] }), { code: "receipt_mismatch" });
+  }
+});
+
+function planBinding(result, round, index) {
+  const { proposal_id, node_id } = round.items[index];
+  return { task_id: result.task_id, task_run_id: result.run_id, task_attempt_id: result.attempt_id,
+    tree_id: result.tree.tree_id, node_id, proposal_id, kind: round.kind,
+    continue_id: round.planning_id ?? round.analysis_id, claim_request_id: round.claim_request_id,
+    submit_request_id: round.request_id, call_index: round.reservations.length,
+    continuation_request_ids: round.reservations.slice(1).map(r => r.request_id),
+    parent_node_id: round.parent_node_id, parent_revision_id: round.parent_revision_id };
+}
+
+function planCLI(f, binding) {
+  const result = spawnSync(process.execPath, ["cli.js", "proposal-plan", "--state", f.root],
+    { input: JSON.stringify(binding), encoding: "utf8", env: { HOME: f.root } });
+  assert.equal(result.status, 0);
+  return JSON.parse(result.stdout);
+}
+
+test("private proposal plan follows the exact queued sibling after lost receipt and process restart", async t => {
+  const f = setup(t, { slowStartup: true }, body => {
+    const action = scripted(body, read);
+    if (action[0] === "tree_propose") {
+      action[1].proposals.forEach((p, i) => { p.plan = labels[i]; });
+    }
+    return action;
+  });
+  class Drop extends Tools {
+    async call(name, args, options) {
+      const receipt = await super.call(name, args, options);
+      if (name === "tree_propose") throw new Error("synthetic disconnect");
+      return receipt;
+    }
+  }
+  f.options.tools = new Drop();
+  const first = await f.run();
+  assert.equal(first.status, "reconciliation_required");
+  assert.equal(f.requests.length, 2);
+  const path = join(f.root, "api-optimizer", "checkpoint.json");
+  const before = readFileSync(path, "utf8");
+  const saved = JSON.parse(before);
+  const [job] = saved.privateState.tree.jobs;
+  const received = f.tools().receipts[job.pending.args.request_id];
+  const pending = planBinding(first, { ...job, items: received.items, claim_request_id: job.claim_id,
+    request_id: job.pending.args.request_id, parent_node_id: job.parent.node_id,
+    parent_revision_id: job.parent.revision_id }, 0);
+  assert.equal(planCLI(f, pending), null);
+  assert.equal(readFileSync(path, "utf8"), before);
+  const { report, model } = f.child("resume");
+  assert.equal(model.length + f.requests.length, report.used.model_calls);
+  assert.equal(report.used.model_calls, 10);
+  const calls = f.tools().calls.filter(c => c.name === "tree_propose");
+  assert.deepEqual(calls[0].args, calls[1].args);
+  assert.doesNotMatch(JSON.stringify([calls, first, report]), /输入整理|输出整理|调整顺序|"plan":/);
+  const round = report.rounds[0];
+  const a = planBinding(report, round, 0);
+  const b = planBinding(report, round, 1);
+  assert.deepEqual(a, pending);
+  assert.equal(a.call_index, 2);
+  assert.deepEqual(planCLI(f, a), { version: "api-proposal-plan-v1", phase: "planned",
+    binding_sha256: digest(Object.fromEntries(Object.keys(a).sort().map(k => [k, a[k]]))), plan: labels[0] });
+  assert.deepEqual(readProposalPlan(f.root, b).plan, labels[1]);
+  for (const k of Object.keys(a)) {
+    const changed = k === "call_index" ? 1 : k === "continuation_request_ids" ? [] : "other";
+    assert.equal(readProposalPlan(f.root, { ...a, [k]: changed }), null, k);
+  }
+  assert.equal(readProposalPlan(f.root, { ...a, node_id: b.node_id }), null);
+  assert.equal(readProposalPlan(f.root, { ...a, proposal_id: b.proposal_id }), null);
+  assert.equal(readProposalPlan(f.root, { ...a, actor_id: "other" }), null);
+  assert.equal(readProposalPlan(f.root, planBinding(report, report.rounds.find(r => r.planning_id === "plan-2"), 0)), null);
+  const checkpoint = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(checkpoint.privateState.tree.jobs.length, 0);
+  assert.equal(Object.keys(checkpoint.privateState.tree.plans).length, 2);
+  const swapped = structuredClone(checkpoint);
+  const plans = swapped.privateState.tree.plans;
+  const [x, y] = Object.keys(plans);
+  [plans[x], plans[y]] = [plans[y], plans[x]];
+  writeFileSync(path, JSON.stringify(swapped));
+  assert.equal(readProposalPlan(f.root, a), null);
+  assert.equal(readProposalPlan(f.root, b), null);
+  const altered = structuredClone(checkpoint);
+  altered.rounds[0].items[1].node_id = a.node_id;
+  writeFileSync(path, JSON.stringify(altered));
+  assert.equal(readProposalPlan(f.root, a), null);
+  delete checkpoint.privateState.tree.plans;
+  writeFileSync(path, JSON.stringify(checkpoint));
+  assert.equal(readProposalPlan(f.root, a), null);
+});
+
+test("private proposal plan ignores rejection, duplication, unsafe and absent labels without extra calls", async t => {
+  const invalid = [
+    { ...labels[0], stage: "path-canary/old.txt" },
+    { ...labels[1], extra: "text-canary" }, "analysis-canary", { purpose: labels[0].purpose },
+  ];
+  const f = setup(t, { slowStartup: true, problems: ["rejected", "duplicate"] }, (body, n) => {
+    const action = scripted(body);
+    const items = action[1].proposals;
+    if (items.length) {
+      const schema = body.tools.find(x => x.name === action[0]).parameters.properties.proposals.items;
+      assert.ok(schema.properties.plan);
+      assert.ok(!schema.required.includes("plan"));
+    }
+    items.forEach((p, i) => { p.plan = n <= 2 ? labels[i] : invalid.shift(); });
+    return action;
+  });
+  const result = await f.run();
+  assert.equal(result.reason, "tree_node_limit");
+  assert.equal(f.requests.length, 9);
+  assert.deepEqual(result.rounds.slice(0, 3).map(r => r.items[0].status), ["rejected", "duplicate", "queued"]);
+  for (const round of result.rounds) {
+    for (const i of round.items.keys()) assert.equal(readProposalPlan(f.root, planBinding(result, round, i)), null);
+  }
+  const checkpoint = readFileSync(join(f.root, "api-optimizer", "checkpoint.json"), "utf8");
+  assert.doesNotMatch(checkpoint + JSON.stringify(f.tools().calls),
+    /path-canary|analysis-canary|text-canary|输入整理|调整顺序|减少等待|输出整理|调整粒度|减少重复工作/);
 });

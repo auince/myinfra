@@ -6,6 +6,7 @@ import { observation } from "./mcp.js";
 import { search } from "./pi.js";
 import { digest, Fault, record, relative, requireThat, safeText, sourceFile } from "./policy.js";
 import { Runtime } from "./runtime.js";
+import { commitPlans, extractPlans, stagePlans } from "./proposal-plan.js";
 import { projectTree } from "./tree-context.js";
 import { bound, frameFor, identifier, itemsFor, snapshot, submission, treeTools, version } from "./tree-wire.js";
 
@@ -178,6 +179,7 @@ class TreeClient extends Runtime {
       request_id: job.pending.args.request_id, decision: job.intent.analysis?.decision ?? job.intent.outcome ?? "propose",
       evidence_ids: job.intent.analysis?.evidence_ids, guidance_revision: job.guidance };
     this.state.rounds.push(entry);
+    if (job.kind) commitPlans(this.state, job, entry);
     delete job.pending;
     delete job.intent;
     if (job.root && !job.kind && items.every(item => item.status === "rejected")) {
@@ -224,6 +226,8 @@ class TreeClient extends Runtime {
     while (this.local.jobs.includes(job)) {
       if (job.intent && job.guidance !== this.state.guidance_revision) delete job.intent;
       if (!job.intent) {
+        delete job.planBatch;
+        let batch;
         const session = this.session ?? search;
         try {
           await session({
@@ -244,7 +248,10 @@ class TreeClient extends Runtime {
               if (job.kind && (result == null || (Array.isArray(result.output) && !result.output.length))) {
                 throw new Fault("empty_response");
               }
-              return result;
+              if (!job.kind) return result;
+              const extracted = extractPlans(result);
+              batch = extracted.batch;
+              return extracted.response;
             },
             act: async (name, args, callId) => {
               delete job.model;
@@ -268,6 +275,7 @@ class TreeClient extends Runtime {
               }
               requireThat(name === (job.root ? "tree_propose" : "tree_submit_analysis"), "invalid_action");
               job.intent = submission(this, job, frame, args, job.reads.filter(r => r.name === "source_read").map(r => r.args));
+              if (job.kind) stagePlans(this.state, job, batch, name, args, callId);
               delete job.answerPending;
               this.save();
               return { terminate: true, output: { prepared: true } };
@@ -275,6 +283,7 @@ class TreeClient extends Runtime {
           });
         } catch (error) {
           if (!job.kind || !frame) throw error;
+          delete job.planBatch;
           job.intent = failedIntent(this, job, frame, error);
           delete job.answerPending;
           delete job.model;
@@ -285,6 +294,7 @@ class TreeClient extends Runtime {
       frame = await fresh();
       if (job.guidance !== this.state.guidance_revision) {
         delete job.intent;
+        delete job.planBatch;
         this.save();
         continue;
       }

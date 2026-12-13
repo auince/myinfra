@@ -1,4 +1,5 @@
 import { digest, requireThat } from "./policy.js";
+import { offerPlans } from "./proposal-plan.js";
 
 const bytes = value => Buffer.byteLength(JSON.stringify(value));
 const policy = [
@@ -62,6 +63,11 @@ export function projectTree(loop, job, frame, body, pairs) {
   if (bytes(request) > limit && frame.current.change) {
     facts.current = { ...frame.current, change: { ref: digest(frame.current.change) } };
     omit("change_body", [frame.current.change]);
+  }
+  // Optional labels must never displace branch context or force another call.
+  if (job.kind) {
+    const extended = offerPlans(request);
+    if (bytes(extended) <= limit) request = extended;
   }
   const size = bytes(request);
   requireThat(size <= limit, limit < window - output - 256 ? "tokens_limit" : "context_limit");
