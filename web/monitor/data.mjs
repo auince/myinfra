@@ -193,6 +193,8 @@ function eventsData(raw, { runId, attemptId }) {
 
 const errorMessages = {
   400: '接口拒绝了请求参数，请检查筛选条件或回到运行列表。',
+  401: '需登录后查看此内容。',
+  403: '无访问权限。',
   404: '接口没有找到匹配的资源，请核对服务或运行标识。',
   410: '游标已过期。',
 };
@@ -238,6 +240,41 @@ function loopData(tree) {
   };
 }
 
+const publicReasons = new Set(['进程退出', 'process_exit', 'timeout', 'out_of_memory', 'preempted', 'node_failure', 'invalid_input']);
+const detailUnits = new Set(['%', '1', 'MiB', 'W', 'bytes', 'examples/s', 'images', 'images/s', 'ms', 'ratio',
+  'requests', 's', 'samples', 'samples/s', 'steps/s', 'token/s', '°C']);
+const planTerms = {
+  stage: new Set(['输入整理', '输出整理', '数据加载', '批次构建', '任务调度', '内存管理', '设备传输', '采样',
+    '前向计算', '反向计算', '梯度同步', '参数更新', '结果汇总']),
+  change: new Set(['调整顺序', '调整粒度', '调整布局', '调整批次', '合并操作', '拆分操作', '复用缓冲区',
+    '减少复制', '调整并发', '调整同步', '调整计算方式']),
+  purpose: new Set(['减少等待', '减少重复工作', '降低内存占用', '减少数据传输', '降低调度开销', '降低延迟', '提高吞吐']),
+};
+
+function nodeDetail(row) {
+  if (!row.detail) return null;
+  const detail = obj(row.detail);
+  const line = value => str(value)?.trim() && !/^withheld$/i.test(value.trim()) && !/[\n\r]/.test(value) ? value : null;
+  const reading = field => {
+    const { value, unit } = obj(field);
+    return num(value) !== null && detailUnits.has(unit) ? { value, unit } : null;
+  };
+  const score = reading(detail.score);
+  const plan = obj(detail.plan);
+  // The service attests the combination. Accept only the intact public
+  // projection on this node, never complete a partial plan across reads.
+  const planned = str(row.parent_node_id) && plan.phase === 'planned' && Object.keys(plan).length === 4
+    && Object.entries(planTerms).every(([field, terms]) => terms.has(plan[field]));
+  return {
+    plan: planned ? { stage: plan.stage, change: plan.change, purpose: plan.purpose } : null,
+    point: line(detail.optimization_point), change: line(detail.change_summary),
+    conclusion: outcomes.has(detail.conclusion) ? detail.conclusion : null,
+    failure: row.execution_state === 'failed' && publicReasons.has(detail.failure_reason) ? detail.failure_reason : null,
+    score: score?.value === row.score ? score : null, measurement: reading(detail.measurement),
+    parent: reading(detail.change_vs_parent), root: reading(detail.change_vs_root),
+  };
+}
+
 function branchNode(raw, continuous) {
   const row = obj(raw);
   const analysis = obj(row.analysis);
@@ -257,7 +294,7 @@ function branchNode(raw, continuous) {
     rollback: str(rollback.node_id) && str(rollback.revision_id)
       ? { id: rollback.node_id, revision: rollback.revision_id } : null,
     vsRoot: ratio ? num(row.gain_vs_root) : null, vsParent: ratio ? num(row.gain_vs_parent) : null,
-    score: num(row.score), created: unixTime(row.created_at), updated: unixTime(row.updated_at),
+    score: num(row.score), detail: nodeDetail(row), created: unixTime(row.created_at), updated: unixTime(row.updated_at),
     // Only the monitoring projection can attest a binding. Never join to the latest round.
     runs: runId && attemptId ? [{ runId, attemptId, linked: true }] : [],
   };
@@ -285,22 +322,31 @@ export function nextTree(previous, incoming) {
   // The service verifies bindings at read time. Keep the first wall-clock
   // observation and require all other snapshot facts to agree before relinking.
   const facts = tree => JSON.stringify(tree, (key, value) =>
-    key === 'runs' || key === 'wall_seconds' ? undefined : value);
+    key === 'runs' || key === 'wall_seconds' || key === 'detail' ? undefined : value);
   check(facts(previous) === facts(incoming), '同一快照版本的数据不一致。');
   // A delayed pre-registration response cannot revoke a verified pair.
-  let added = false;
+  let changed = false;
   const nodes = previous.nodes.map((node, i) => {
-    const prior = node.runs[0];
-    const binding = incoming.nodes[i].runs[0];
-    if (!binding) return node;
-    if (prior) {
-      check(prior.runId === binding.runId && prior.attemptId === binding.attemptId, '同一快照的运行绑定不一致。');
-      return node;
+    const fresh = incoming.nodes[i];
+    const updated = JSON.stringify(node.detail) !== JSON.stringify(fresh.detail);
+    // Plans and measured details can be published independently in either
+    // order. A current, complete GET with no detail clears the old content.
+    if (updated && node.detail && fresh.detail) {
+      for (const key of Object.keys(node.detail)) {
+        const old = node.detail[key], next = fresh.detail[key];
+        check(old == null || next == null || JSON.stringify(old) === JSON.stringify(next), '同一快照的节点明细不一致。');
+      }
     }
-    added = true;
-    return incoming.nodes[i];
+    const prior = node.runs[0];
+    const binding = fresh.runs[0];
+    if (prior && binding) {
+      check(prior.runId === binding.runId && prior.attemptId === binding.attemptId, '同一快照的运行绑定不一致。');
+    }
+    if (!updated && (!binding || prior)) return node;
+    changed = true;
+    return binding ? fresh : { ...fresh, runs: node.runs };
   });
-  return added ? { ...previous, nodes } : previous;
+  return changed ? { ...previous, nodes } : previous;
 }
 
 export function createClient(transport = sameOrigin, initialKind = null) {
@@ -347,6 +393,28 @@ export function createClient(transport = sameOrigin, initialKind = null) {
   }
 
   return {
+    async task(taskId, signal) {
+      if (!groupedOnly) {
+        const packet = await get('/tasks', { task_id: taskId }, taskData, null, signal);
+        if (!packet.unsupported) {
+          check(!packet.next && packet.rows.length <= 1 && packet.rows.every(row => row.taskId === taskId),
+            '任务响应与地址不一致。', { mismatch: true });
+          return { ...packet, row: packet.rows[0] };
+        }
+        groupedOnly = true;
+      }
+      // Legacy grouped pages have no exact lookup. Match only the complete key.
+      let cursor = '';
+      const seen = new Set();
+      while (!seen.has(cursor) && seen.size < 200) {
+        seen.add(cursor);
+        const packet = await this.list({ groupBy: 'task', cursor }, signal);
+        const row = packet.rows.find(item => item.taskId === taskId);
+        if (row || !packet.next) return { ...packet, row };
+        cursor = packet.next;
+      }
+      throw new MonitorError('旧版服务无法定位该任务，请返回列表。', { protocol: true });
+    },
     tree: (taskId, signal) =>
       get(`/tasks/${segment(taskId)}/optimization-tree`, null, treeData, { taskId }, signal),
     list: async ({ q = '', type = '', status = '', freshness = '', sort = '-updated_at', cursor = '',

@@ -171,7 +171,7 @@ function runIdentifier(row, { detailHref, grouped, rounds }) {
     : [run, attempt];
 }
 
-export function runTable(rows, { sort, detailHref, sortHref, grouped, expandedKey, toggleTask, rounds }) {
+export function runTable(rows, { sort, detailHref, taskHref, sortHref, grouped, expandedKey, toggleTask, rounds }) {
   const timeHeader = {
     title: '最近更新', className: 'time-cell', sort: sort === 'updated_at' ? 'ascending' : 'descending',
     content: sortHref ? link(['最近更新', el('span', { 'aria-hidden': 'true', class: 'sort-arrow' }, sort === 'updated_at' ? '↑' : '↓')],
@@ -198,12 +198,16 @@ export function runTable(rows, { sort, detailHref, sortHref, grouped, expandedKe
       const isExpanded = key === expandedKey;
       const toggle = button([
         el('span', { 'aria-hidden': 'true', class: 'toggle-symbol' }, isExpanded ? '−' : '+'),
-        el('span', { class: row.taskName ? null : 'compact-id' }, task),
+        el('span', { class: 'sr-only' }, '轮次与分支 · ', task),
       ], { class: 'task-toggle', 'data-task-key': key, 'aria-expanded': String(isExpanded),
         'aria-description': row.taskId && row.taskId !== task ? `任务 ID ${row.taskId}` : null,
         'aria-controls': isExpanded ? 'task-rounds' : null });
       toggle.addEventListener('click', () => toggleTask(key));
-      return [toggle, el('small', { class: 'task-count' }, `${row.runCount ?? 1} 轮`)];
+      const title = row.taskId && taskHref
+        ? link(task, taskHref(row), { class: 'task-link' + (row.taskName ? '' : ' compact-id'),
+          'data-task-id': row.taskId, 'aria-description': row.taskId !== task ? row.taskId : null })
+        : el('span', { class: 'compact-id' }, task);
+      return el('div', { class: 'task-entry' }, toggle, title, el('small', { class: 'task-count' }, `${row.runCount ?? 1} 轮`));
     })()] : []),
     ...(grouped && row.runCount === 0 ? [
       el('span', { class: 'no-runs muted' }, '暂无运行'), ...Array(8).fill('—'),

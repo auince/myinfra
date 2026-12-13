@@ -7,7 +7,7 @@ const root = new URL('./', import.meta.url);
 const assets = new Map([
   ['index.html', 'text/html; charset=utf-8'], ['mark.svg', 'image/svg+xml'],
   ['monitor.css', 'text/css; charset=utf-8'],
-  ...['monitor', 'data', 'view', 'charts', 'tree', 'fixtures'].map((name) => [name + '.mjs', 'text/javascript; charset=utf-8']),
+  ...['monitor', 'data', 'view', 'charts', 'tree', 'explorer', 'fixtures'].map((name) => [name + '.mjs', 'text/javascript; charset=utf-8']),
 ]);
 
 export function createLocalServer({ api } = {}) {

@@ -1,15 +1,15 @@
 import { nextTree } from './data.mjs';
 import { button, el, link, time } from './view.mjs';
 
-const EXECUTION = {
+export const EXECUTION = {
   queued: '排队中', running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已取消',
 };
-const ANALYSIS = {
+export const ANALYSIS = {
   none: '无分析', pending: '待分析', claimed: '分析中', submitted: '已提交', skipped: '已跳过',
 };
-const ADOPTION = { baseline: '原始基线', trial: '仅试跑' };
+export const ADOPTION = { baseline: '原始基线', trial: '仅试跑' };
 const SUGGESTION = { explore: '继续探索', stop: '停止扩展', diagnose: '排查原因' };
-const TREE = { running: '进行中', stopped: '已停止', completed: '已结束', exhausted: '预算已用尽' };
+export const TREE = { running: '进行中', stopped: '已停止', completed: '已结束', exhausted: '预算已用尽' };
 const PHASE = {
   planning_pending: '等待领取规划', planning_claimed: '规划已领取', working: '处理中', backoff: '退避等待',
   reconcile: '待对账', stopped: '已停止', completed: '已完成', exhausted: '已终止',
@@ -24,7 +24,7 @@ const BUDGET = {
   nodes: '节点', depth: '深度', parallel: '并发', analyses: '分析', model_calls: '模型调用',
   gpu_seconds: 'GPU 时间', wall_seconds: '墙钟时间',
 };
-const named = (names, key) => Object.hasOwn(names, key) ? names[key] : '未知';
+export const named = (names, key) => Object.hasOwn(names, key) ? names[key] : '未知';
 const text = value => typeof value === 'string' && value.trim() ? value : null;
 
 // Only unique, explicitly rooted nodes can form a lineage. Quarantine duplicates,
@@ -60,11 +60,11 @@ const percent = new Intl.NumberFormat('zh-CN', {
 });
 export const gainText = ratio => Number.isFinite(ratio) ? percent.format(ratio) : '未知';
 
-function fact(label, value) {
+export function fact(label, value) {
   return el('div', {}, el('dt', {}, label), el('dd', {}, value));
 }
 
-function loopStatus({ state, loop }) {
+export function loopStatus({ state, loop }, compact = false) {
   const { phase, reason, round, retryAt, unresolvedRuns, unresolvedCalls, budget } = loop;
   // A startup round is only a compatibility value until planning is explicit.
   const hasOpportunity = round > 1 || phase === 'planning_pending' || phase === 'planning_claimed';
@@ -76,10 +76,11 @@ function loopStatus({ state, loop }) {
       reason != null && fact('原因', named(REASON, reason)),
       hasOpportunity && round != null && fact('规划机会', '第 ' + round + ' 次'),
       phase === 'backoff' && retryAt && fact('可重试时间（UTC）', time(retryAt))),
+    (!compact || phase === 'reconcile' || unresolvedRuns > 0 || unresolvedCalls > 0) &&
     (phase === 'reconcile' || unresolvedRuns != null || unresolvedCalls != null) &&
       el('dl', { class: 'loop-facts' }, fact('待核对执行尝试', unresolvedRuns ?? '未知'),
         fact('待核对模型请求', unresolvedCalls ?? '未知')),
-    balances.length > 0 && el('div', { class: 'loop-budget' }, el('strong', {}, '剩余预算'),
+    !compact && balances.length > 0 && el('div', { class: 'loop-budget' }, el('strong', {}, '剩余预算'),
       el('dl', { class: 'loop-facts' }, balances.map(([key, label]) =>
         fact(label, String(budget[key]) + (key.endsWith('_seconds') ? ' 秒' : ''))))));
 }
@@ -88,7 +89,7 @@ function note(label, value) {
   return text(value) && el('p', {}, el('span', { class: 'muted' }, label + ' '), value);
 }
 
-function runReference(node, run, detailHref) {
+export function runReference(node, run, detailHref) {
   const label = ['运行 ', run.runId ?? '未知', ' / 尝试 ', run.attemptId ?? '未知'];
   const href = run.linked && run.runId && run.attemptId && detailHref?.(run);
   return el('li', {}, href ? link(label, href, {
@@ -213,13 +214,19 @@ function restoreBranches(root, state) {
 }
 
 // A panel lives for one expanded task. Poll with the list and share its abort signal.
-export function treePanel(taskId, signal, returning, detailHref) {
+export function treePanel(taskId, signal, returning, detailHref, diagram, denied) {
   const status = el('div', { class: 'inline-status', role: 'status', hidden: true });
   const body = el('div');
   const element = el('div', { hidden: true }, status, body);
   let trusted;
   let reading = false;
   let unsupported = false;
+  function clear() {
+    trusted = undefined;
+    diagram?.update(null);
+    body.replaceChildren();
+    element.hidden = true;
+  }
 
   async function refresh(client) {
     if (reading || unsupported || signal.aborted) return;
@@ -232,12 +239,17 @@ export function treePanel(taskId, signal, returning, detailHref) {
     try {
       const packet = await client.tree(taskId, signal);
       if (signal.aborted || !element.isConnected) return;
-      const next = nextTree(trusted, packet.tree);
+      // A fresh, identity-checked task GET may point at a replacement tree.
+      const next = nextTree(diagram && trusted?.key !== packet.tree?.key ? null : trusted, packet.tree);
       unsupported = packet.unsupported;
       body.hidden = false;
       status.hidden = true;
-      element.hidden = !next;
-      if (trusted !== next) {
+      element.hidden = !next && !diagram;
+      if (diagram && trusted !== next) {
+        if (!body.contains(diagram.element)) body.replaceChildren(diagram.element);
+        diagram.update(next);
+        trusted = next;
+      } else if (trusted !== next) {
         const state = returning ?? branchState(body.firstElementChild);
         trusted = next;
         body.replaceChildren(...(next ? [treeView(next, { detailHref })] : []));
@@ -246,19 +258,17 @@ export function treePanel(taskId, signal, returning, detailHref) {
       returning = null;
     } catch (error) {
       if (signal.aborted || !element.isConnected) return;
-      if (error.status === 404) {
-        trusted = null;
-        body.replaceChildren();
-      }
+      if (error.status === 404 || error.mismatch || error.status === 401 || error.status === 403) clear();
+      if (denied?.(error)) return;
       if (error.mismatch) body.hidden = true;
       const retry = button('重试分支');
       retry.addEventListener('click', () => refresh(client));
-      status.replaceChildren('优化分支读取失败。', error.message, trusted && !body.hidden ? ' 显示上次读取的快照。' : '', retry);
+      status.replaceChildren('优化分支读取失败。', error.message, trusted && !body.hidden ? ' 显示上次读取的快照，可能已过期。' : '', retry);
       element.hidden = status.hidden = false;
     } finally {
       clearTimeout(loading);
       reading = false;
     }
   }
-  return { element, refresh };
+  return { element, refresh, clear };
 }

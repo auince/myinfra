@@ -4,6 +4,7 @@ import { createClient, createLedger, groupKey, nextTree, simulatedFreshness } fr
 import { axisLabels, chartSegments, chartSeries } from './charts.mjs';
 import { phaseName, statDetails, statScope } from './view.mjs';
 import { fixtureReply } from './fixtures.mjs';
+import { layout } from './explorer.mjs';
 import { gainText, hierarchy } from './tree.mjs';
 
 const response = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -406,4 +407,105 @@ test('only an explicit unsupported task route permits grouped fallback, never a 
   answer = unsupported();
   assert.ok((await read()).rows.length);
   assert.match(paths.at(-1), /runs\?.*group_by=task/);
+});
+
+test('direct task lookup uses the full public key independently of display and list filters', async () => {
+  const id = '~public:%2F / 实验';
+  const item = { task_id: id, task_name: '同名', data_kind: 'simulated', run_count: 0, has_tree: true, latest_run: null };
+  const body = { schema_version: 'v0', data_kind: 'simulated', items: [item], next_cursor: null };
+  const client = createClient(async path => {
+    assert.equal(path, '/api/v1/tasks?' + new URLSearchParams({ task_id: id }));
+    return response(body);
+  });
+  assert.equal((await client.task(id)).row.taskId, id);
+  body.items = [];
+  assert.equal((await client.task(id)).row, undefined);
+  body.items = [{ ...item, task_id: 'different' }];
+  await assert.rejects(client.task(id), /地址不一致/);
+  const old = createClient(mock());
+  assert.equal((await old.task('vision-fixture')).row.taskId, 'vision-fixture');
+  assert.equal((await old.task('同名')).row, undefined);
+});
+
+test('bounded tree levels allow paging, folding and keeping the selected path visible', () => {
+  const root = { id: 'base' };
+  const peers = Array.from({ length: 25 }, (_, i) => ({ id: String(i) }));
+  const children = new Map([[root.id, peers], ['17', [{ id: 'last' }]]]);
+  const path = new Set([root.id, '17', 'last']);
+  for (let slots = 1; slots <= 6; slots++) {
+    const visible = layout(root, children, slots, new Set(), new Map(), path);
+    assert.equal(visible[2][0].node.id, 'last');
+    for (const row of visible) {
+      assert.ok(row.length <= slots);
+      assert.ok(row.every(({ left, span }) => left >= 0 && span >= 1 && left + span <= slots));
+    }
+    const found = new Set();
+    for (let i = 0; i < peers.length; i += slots) {
+      const pages = new Map([[root.id, peers[i].id]]);
+      layout(root, children, slots, new Set(), pages, new Set())[1].forEach(item => found.add(item.node));
+    }
+    assert.equal(found.size, peers.length);
+  }
+  assert.equal(layout(root, children, 3, new Set([root.id]), new Map(), path).length, 1);
+});
+
+test('reviewed node detail may arrive later but cannot migrate between snapshots', async () => {
+  const node = { node_id: 'item', score: 2, execution_state: 'succeeded' };
+  const tree = { version: 'optimization-tree-v1', tree_id: 'tree', snapshot_cursor: 7, nodes: [node] };
+  const client = createClient(async () => response({
+    schema_version: 'v0', data_kind: 'simulated', task_id: 'task', has_tree: true, tree,
+  }));
+  const read = async () => (await client.tree('task')).tree;
+  const base = await read();
+  node.detail = { optimization_point: '公开字段', change_summary: 'Withheld', conclusion: 'unevaluated',
+    score: { value: 3, unit: 'ms' }, measurement: { value: 0, unit: 'ms' },
+    change_vs_parent: { value: 1 }, failure_reason: 'PRIVATE_FIELD_SENTINEL', private: 'PRIVATE_FIELD_SENTINEL' };
+  const late = nextTree(base, await read());
+  const detail = late.nodes[0].detail;
+  assert.equal(detail.point, '公开字段');
+  assert.equal(detail.change, null);
+  assert.equal(detail.score, null);
+  assert.deepEqual(detail.measurement, { value: 0, unit: 'ms' });
+  assert.equal(detail.parent, null);
+  assert.doesNotMatch(JSON.stringify(late), /PRIVATE_FIELD_SENTINEL/);
+  node.detail.optimization_point = '不同明细';
+  const conflict = await read();
+  assert.throws(() => nextTree(late, conflict), /节点明细不一致/);
+  node.detail = null;
+  assert.equal(nextTree(late, await read()).nodes[0].detail, null);
+  node.execution_state = 'failed';
+  node.parent_node_id = 'base';
+  node.detail = {
+    plan: { phase: 'planned', stage: '结果汇总', change: '拆分操作', purpose: '降低延迟' },
+    measurement: { value: 1, unit: 'PRIVATE_FIELD_SENTINEL' }, failure_reason: 'below_speedup_threshold',
+  };
+  const planned = await read();
+  assert.equal(planned.nodes[0].detail.failure, null);
+  assert.doesNotMatch(JSON.stringify(planned), /PRIVATE_FIELD_SENTINEL/);
+  const plan = node.detail.plan;
+  const score = { value: 2, unit: '1' };
+  node.detail = { score };
+  const scored = await read();
+  node.detail = { plan, score };
+  const both = await read();
+  for (const first of [planned, scored]) {
+    const current = nextTree(first, both).nodes[0].detail;
+    assert.deepEqual(current.score, score);
+    assert.equal(current.plan.purpose, plan.purpose);
+  }
+  for (const invalid of [{ stage: null }, { phase: 'applied' }, { purpose: [plan.purpose] },
+    { stage: plan.stage + ' ' }, { change: plan.stage }, { extra: true }]) {
+    node.detail.plan = { ...plan, ...invalid };
+    const rejected = (await read()).nodes[0].detail;
+    assert.equal(rejected.plan, null);
+    assert.deepEqual(rejected.score, score);
+  }
+  node.detail.plan = plan;
+  node.parent_node_id = null;
+  assert.equal((await read()).nodes[0].detail.plan, null);
+  tree.snapshot_cursor++;
+  delete node.detail;
+  const current = nextTree(late, await read());
+  assert.equal(current.nodes[0].detail, null);
+  assert.equal(nextTree(current, late), current);
 });

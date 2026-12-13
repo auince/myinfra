@@ -5,6 +5,7 @@ import {
 } from './view.mjs';
 import { training } from './charts.mjs';
 import { branchState, treePanel } from './tree.mjs';
+import { explorer } from './explorer.mjs';
 
 const view = document.querySelector('#view');
 const sourceSelect = document.querySelector('#source-select');
@@ -39,6 +40,7 @@ function readRoute() {
     sort: params.get('sort') === 'updated_at' ? 'updated_at' : defaultSort,
     cursor, taskCursor: Boolean(taskCursor), page: cursor ? Number.isSafeInteger(page) && page >= 2 ? page : 2 : 1,
     legacy, task: legacy ? null : params.get('task') || null,
+    subject: legacy ? null : params.get('task_id') || null,
     roundsCursor, roundsPage: roundsCursor && Number.isSafeInteger(roundsPage) && roundsPage >= 2 ? roundsPage : 1,
     run: params.get('run') || null,
     attempt: params.get('attempt') || null,
@@ -56,8 +58,9 @@ function href(route) {
   if (route.sort && route.sort !== defaultSort) params.set('sort', route.sort);
   if (route.cursor && route.page > 1) params.set('page', route.page);
   if (route.legacy) params.set('view', 'runs');
-  if (route.task && !route.legacy) {
-    params.set('task', route.task);
+  if ((route.task || route.subject) && !route.legacy) {
+    if (route.subject) params.set('task_id', route.subject);
+    if (route.task) params.set('task', route.task);
     if (route.roundsCursor) {
       params.set('round_cursor', route.roundsCursor);
       params.set('round_page', route.roundsPage);
@@ -98,8 +101,8 @@ function browserStatus() {
   networkStatus.textContent = navigator.onLine ? '' : '浏览器已离线，采集状态仍以接口记录为准。';
 }
 
-function navigate(route, { replace = false, restore = null, focus = 'title', note = null } = {}) {
-  history[replace ? 'replaceState' : 'pushState']({ restore }, '', href(route));
+function navigate(route, { replace = false, restore = null, focus = 'title', note = null, from = history.state?.from } = {}) {
+  history[replace ? 'replaceState' : 'pushState']({ restore, from }, '', href(route));
   mount({ focus, restore, note });
 }
 
@@ -109,6 +112,9 @@ function restorable({ restore, focus }, target) {
       const selector = restore.viaRound ? '[data-round-list] [data-run-id]' : '[data-run-id]';
       const row = [...view.querySelectorAll(selector)].find((item) => item.dataset.runId === restore.run);
       (row ?? target)?.focus({ preventScroll: true });
+    } else if (restore.subject) {
+      const item = [...view.querySelectorAll('.task-link')].find(a => a.dataset.taskId === restore.subject);
+      (item ?? target)?.focus({ preventScroll: true });
     } else if (restore.task) {
       const toggle = [...view.querySelectorAll('[data-task-key]')].find((item) => item.dataset.taskKey === restore.task);
       toggle?.focus({ preventScroll: true });
@@ -126,9 +132,13 @@ function restorable({ restore, focus }, target) {
 function focusReplacement(container, content) {
   const focused = container.contains(document.activeElement) ? document.activeElement : null;
   const runId = focused?.dataset.runId;
+  const taskId = focused?.dataset.taskId;
+  const taskKey = focused?.dataset.taskKey;
   const id = focused?.id;
   container.replaceChildren(content);
   if (id) document.getElementById(id)?.focus({ preventScroll: true });
+  if (taskId || taskKey) [...container.querySelectorAll('.task-link, .task-toggle')]
+    .find(item => taskId ? item.dataset.taskId === taskId : item.dataset.taskKey === taskKey)?.focus({ preventScroll: true });
   if (runId) [...container.querySelectorAll('[data-run-id]')]
     .find((row) => row.dataset.runId === runId)?.focus({ preventScroll: true });
 }
@@ -143,6 +153,19 @@ function mount(options = {}) {
   const session = {
     route, signal, cleanup, options, request: null,
     get alive() { return !signal.aborted; },
+    denied(error) {
+      if (error.status !== 401 && error.status !== 403) return false;
+      // End this page's read lifetime, including concurrent rounds and trees.
+      session.close();
+      session.diagram?.update(null);
+      active = null;
+      document.title = '运行监控 | myInfra';
+      const retry = button('重试');
+      retry.addEventListener('click', () => mount({ focus: 'title' }));
+      view.replaceChildren(panelMessage('无法访问', error.message, retry));
+      retry.focus();
+      return true;
+    },
     plan(retry, delay) {
       clearTimeout(tick);
       if (!signal.aborted) tick = setTimeout(retry, delay);
@@ -160,6 +183,7 @@ function mount(options = {}) {
   browserStatus();
   document.title = route.run ? `${route.run} | myInfra 运行详情` : '运行监控 | myInfra';
   if (route.run) openDetail(session);
+  else if (route.subject) openTask(session);
   else openList(session);
 }
 
@@ -197,7 +221,8 @@ function pageControls({ session, packet, query, page, trail, move, prefix = '' }
     let cursor;
     try {
       cursor = await previousCursor(session, query, page, trail);
-    } catch {
+    } catch (error) {
+      if (session.alive && session.denied(error)) return;
       cursor = null;
     }
     if (session.alive) move(cursor, Math.max(1, page - 1), prev.id);
@@ -229,7 +254,8 @@ function openRounds(session, container, row, options) {
     ...route, roundsCursor: cursor ?? '', roundsPage: cursor ? page : 1,
   }, {
     focus: null,
-    restore: { id: cursor === null ? null : id, task: cursor === null ? route.task : null, scroll: window.scrollY },
+    restore: { id: cursor === null ? null : id, task: cursor === null ? route.task : null, scroll: window.scrollY,
+      diagram: session.diagram?.remember() },
     note: cursor === null ? '轮次游标已过期，已重新加载该任务的首页。' : null,
   });
 
@@ -248,7 +274,7 @@ function openRounds(session, container, row, options) {
         options.restore = null;
       }
     } catch (error) {
-      if (!current()) return;
+      if (!current() || session.denied(error)) return;
       if (error.status === 410 && route.roundsCursor) { move(null, 1); return; }
       const retry = button('重试轮次', { id: 'round-retry' });
       retry.addEventListener('click', load);
@@ -256,6 +282,115 @@ function openRounds(session, container, row, options) {
     }
   }
 
+  load();
+}
+
+const taskList = route => ({ ...route, subject: null, roundsCursor: '', roundsPage: 1 });
+
+function openTask(session) {
+  const { route, signal, options } = session;
+  const from = history.state?.from;
+  const back = link('试验任务', href(from?.route ?? taskList(route)), { class: 'back-link', id: 'task-back' });
+  const title = el('h1', { id: 'view-title', tabindex: '-1' }, '任务详情');
+  const refresh = button('刷新', { id: 'task-refresh' });
+  const count = el('span', { class: 'muted' });
+  const heading = el('div', { class: 'task-heading' }, title, count, refresh);
+  const status = el('div', { class: 'inline-status', role: 'status', hidden: true });
+  const content = el('div', {}, skeleton('detail'));
+  const historyBox = el('details', { class: 'task-history' });
+  const rounds = el('div', { id: 'task-rounds', class: 'rounds', 'data-round-list': '' });
+  const label = el('summary');
+  historyBox.append(label, rounds);
+  view.replaceChildren(el('nav', { class: 'crumbs', 'aria-label': '位置' }, back,
+    el('span', { 'aria-hidden': 'true' }, '/'), el('span', { 'aria-current': 'page' }, '任务详情')),
+  heading, status, content);
+  const initial = options.restore?.diagram;
+  const detailHref = run => href({ ...route, run: run.runId, attempt: run.attemptId });
+  const diagram = session.diagram = explorer(detailHref, initial, signal);
+  const branches = treePanel(route.subject, signal, null, detailHref, diagram, session.denied);
+  const empty = panelMessage('暂无优化树', '该任务尚无可显示的分支。');
+  let last;
+  let historyVersion;
+  let reading = false;
+  async function load() {
+    if (reading || !session.alive) return;
+    reading = true;
+    refresh.setAttribute('aria-busy', 'true');
+    try {
+      const client = await cachedClient(route);
+      const packet = await client.task(route.subject, signal);
+      if (!session.alive) return;
+      sourceDisplay(route, packet);
+      status.hidden = true;
+      const row = packet.row;
+      if (!row) {
+        branches.clear();
+        title.textContent = '未找到任务';
+        document.title = title.textContent + ' | myInfra';
+        count.textContent = '';
+        content.replaceChildren(panelMessage('无法定位该任务', '请检查任务编号与数据来源，或返回任务列表。'));
+        last = null;
+        return;
+      }
+      title.textContent = row.taskName ?? (row.taskId.length <= 24 ? row.taskId : '任务详情');
+      document.title = title.textContent + ' | myInfra';
+      count.textContent = row.runCount + ' 轮';
+      if (!last || last.hasTree !== row.hasTree) {
+        content.replaceChildren(row.hasTree === false ? empty : branches.element, historyBox);
+        if (row.hasTree === false) branches.clear();
+        historyBox.open = !!route.roundsCursor || !!options.restore?.viaRound || !!options.restore?.id?.startsWith('round-');
+      }
+      if (!last || row.runCount !== last.runCount) {
+        label.textContent = '历史轮次与任务编号（' + row.runCount + ' 轮）';
+      }
+      // Do not replace an active round link, copy field or page control on
+      // a poll. Catch up when focus leaves this part of the task page.
+      const version = JSON.stringify([row.updatedAt, row.runCount]);
+      if (!last || (version !== historyVersion && !rounds.contains(document.activeElement))) {
+        historyVersion = version;
+        historyBox.ontoggle = () => {
+          if (historyBox.open && !rounds.querySelector('.round-body')) showRounds();
+        };
+        function showRounds() {
+          const inner = el('div', { class: 'round-body' });
+          rounds.replaceChildren(inner);
+          openRounds(session, inner, row, options);
+        }
+        if (historyBox.open) showRounds();
+        else rounds.replaceChildren();
+      }
+      const first = !last;
+      last = row;
+      if (row.hasTree !== false) await branches.refresh(client);
+      if (!session.alive) return;
+      if (first && !initial && !options.restore?.viaRound && !options.restore?.id?.startsWith('round-')) {
+        restorable(options, title);
+      }
+      session.plan(load, 10_000);
+    } catch (error) {
+      if (!session.alive || session.denied(error)) return;
+      if (error.mismatch || error.status === 404) {
+        branches.clear();
+        last = null;
+        title.textContent = '任务详情';
+        document.title = title.textContent + ' | myInfra';
+        count.textContent = '';
+      }
+      const retry = button('重试', { id: 'task-retry' });
+      retry.addEventListener('click', load);
+      if (!last) content.replaceChildren(panelMessage('任务读取失败', error.message, retry));
+      else {
+        status.replaceChildren('任务刷新失败，显示上次读取的快照，可能已过期。', error.message, retry);
+        status.hidden = false;
+      }
+      if (transient(error)) session.plan(load, 4_000);
+    } finally {
+      refresh.removeAttribute('aria-busy');
+      reading = false;
+    }
+  }
+  refresh.addEventListener('click', load);
+  session.request = load;
   load();
 }
 
@@ -321,6 +456,7 @@ function openList(session) {
       const focusedBranch = branches?.element.contains(document.activeElement) && document.activeElement;
       focusReplacement(results, runTable(packet.rows, {
         sort: route.sort, detailHref: (run) => href({ ...route, run: run.runId }),
+        taskHref: row => href({ ...route, subject: row.taskId, task: null, roundsCursor: '', roundsPage: 1 }),
         sortHref,
         grouped: !route.legacy, expandedKey: route.task,
         toggleTask: (key) => navigate({ ...route, task: route.task === key ? null : key, roundsCursor: '', roundsPage: 1 },
@@ -332,7 +468,7 @@ function openList(session) {
         openRounds(session, holder, row, options);
         if (route.source === 'api' && row.taskId && row.hasTree !== false) {
           branches ??= treePanel(row.taskId, signal, branchReturn,
-            (run) => href({ ...route, run: run.runId, attempt: run.attemptId }));
+            (run) => href({ ...route, run: run.runId, attempt: run.attemptId }), null, session.denied);
           holder.prepend(branches.element);
           if (focusedBranch) focusedBranch.focus({ preventScroll: true });
         } else {
@@ -380,7 +516,7 @@ function openList(session) {
       }
       session.plan(load, 10_000);
     } catch (error) {
-      if (!session.alive) return;
+      if (!session.alive || session.denied(error)) return;
       if (error.status === 410 && route.cursor) {
         navigate(firstPage(route), { replace: true, note: '列表游标已过期，已重新加载首页。' });
         return;
@@ -409,7 +545,8 @@ function openDetail(session) {
   const { route, signal, options } = session;
   const header = el('div', { id: 'run-header' }, skeleton('detail'));
   const region = el('div', { id: 'event-region' });
-  const back = link(route.legacy ? '运行记录' : '试验任务', href(listRoute(route)), { class: 'back-link', id: 'back-link' });
+  const back = link(route.subject ? '任务详情' : route.legacy ? '运行记录' : '试验任务', href(listRoute(route)),
+    { class: 'back-link', id: 'back-link' });
   const taskCrumb = el('span', { class: 'task-crumb', hidden: true });
   view.replaceChildren(el('nav', { class: 'crumbs', 'aria-label': '位置' }, back,
     el('span', { 'aria-hidden': 'true' }, '/'), taskCrumb, el('span', { 'aria-current': 'page' }, '运行详情')), header, region);
@@ -502,7 +639,7 @@ function openDetail(session) {
       restorable({ focus: options.focus, restore: null }, header.querySelector('h1'));
       return true;
     } catch (error) {
-      if (!session.alive) return false;
+      if (!session.alive || session.denied(error)) return false;
       if (quiet) {
         summaryWarning = `摘要更新失败，保留上次记录。 ${error.message}`;
         summaryTime = Date.now();
@@ -573,7 +710,7 @@ function openDetail(session) {
       drawData(done);
       if (!done) session.plan(readEvents, batch.more && advanced ? 30 : 3_000);
     } catch (error) {
-      if (!session.alive) return;
+      if (!session.alive || session.denied(error)) return;
       blocked = !transient(error);
       streamStatus(blocked ? error.message : '连接中断，正在重连', [trustedTime(), blocked ? '' : error.message, recoveryNotice].filter(Boolean).join(' '));
       if (lastRendered.count < 0) content.replaceChildren(panelMessage('暂时无法读取事件',
@@ -603,19 +740,31 @@ document.addEventListener('click', (event) => {
   if (!anchor || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
   if (anchor.origin !== location.origin) return;
   event.preventDefault();
-  const current = active.route;
+  const current = active?.route ?? readRoute();
+  if (anchor.id === 'task-back') {
+    const from = history.state?.from;
+    navigate(from?.route ?? taskList(current), { restore: from?.restore, from: null });
+    return;
+  }
   if (anchor.id === 'back-link') {
     navigate(listRoute(current), { restore: history.state?.restore ?? { run: current.run, scroll: 0 } });
     return;
   }
   let restore;
-  if (anchor.dataset.branchId) {
+  let from = history.state?.from;
+  if (anchor.dataset.taskId) {
+    from = { route: current, restore: { subject: anchor.dataset.taskId, scroll: window.scrollY } };
+    history.replaceState({ restore: from.restore }, '', location.href);
+  } else if (anchor.dataset.branchId && active.diagram) {
+    restore = { diagram: active.diagram.remember(anchor), scroll: window.scrollY };
+  } else if (anchor.dataset.branchId) {
     restore = { branch: branchState(anchor.closest('.optimization-tree'), anchor) };
   } else if (anchor.dataset.runId) {
-    restore = { run: anchor.dataset.runId, scroll: window.scrollY, viaRound: Boolean(anchor.closest('[data-round-list]')) };
+    restore = { run: anchor.dataset.runId, scroll: window.scrollY, viaRound: Boolean(anchor.closest('[data-round-list]')),
+      diagram: active.diagram?.remember() };
   }
-  if (restore) history.replaceState({ restore }, '', location.href);
-  history.pushState({ restore }, '', anchor.href);
+  if (restore) history.replaceState({ restore, from }, '', location.href);
+  history.pushState({ restore, from: anchor.id === 'home' ? null : from }, '', anchor.href);
   mount({ focus: 'title', restore });
 });
 
@@ -624,7 +773,7 @@ window.addEventListener('popstate', () => mount({ focus: 'title', restore: histo
 window.addEventListener('offline', browserStatus);
 window.addEventListener('online', () => {
   browserStatus();
-  if (active.route.source === 'api') active.request?.();
+  if (active?.route.source === 'api') active.request?.();
 });
 history.scrollRestoration = 'manual';
 mount();
