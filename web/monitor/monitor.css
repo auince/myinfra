@@ -199,6 +199,7 @@ summary { cursor: pointer; }
   .group-table .task-cell { width: 18%; }
   .group-table .model-cell, .round-table .model-cell { width: 9%; }
   .round-table .id-cell { width: 22%; }
+  :is(.group-table, .round-table) .number-cell .cell-value { min-inline-size: 9ch; }
 }
 @media (width > 70rem) {
   .group-table .task-cell { width: 22%; }
