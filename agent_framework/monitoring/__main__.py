@@ -28,7 +28,7 @@ def main(argv=None):
     tree_import.add_argument("--task-id", required=True, help="task ID returned by the monitoring list")
     tree_import.add_argument("--task-source", required=True, help="registered source namespace for this task")
     tree_import.add_argument("--tree-id", required=True, help="tree ID explicitly bound by the trusted exporter")
-    tree_import.add_argument("--reviewed-text", action="store_true", help="assert host review of model-derived text")
+    tree_import.add_argument("--reviewed-text", action="store_true", help="legacy compatibility flag; advice is no longer published")
     tree_import.add_argument("--register-task", action="store_true", help="explicitly bind a task before its runs exist")
     serve = subcommands.add_parser("serve", help="start the read-only server at 127.0.0.1")
     serve.add_argument("--db", required=True)

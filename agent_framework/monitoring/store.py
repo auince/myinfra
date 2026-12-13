@@ -188,7 +188,7 @@ def monitor_task(db, task_id):
     raise schema.MonitorError("task_not_found", 404)
 
 
-def save_tree_snapshot(db, task_id, origin, source_task_id, body):
+def save_tree_snapshot(db, task_id, origin, source_task_id, body, *, signature):
     existing = db.execute("SELECT * FROM monitor_trees WHERE task_id=?", (task_id,)).fetchone()
     payload = schema.dumps(body)
     if existing is not None:
@@ -198,7 +198,7 @@ def save_tree_snapshot(db, task_id, origin, source_task_id, body):
         if body["snapshot_cursor"] < existing["snapshot_cursor"]:
             return False
         if body["snapshot_cursor"] == existing["snapshot_cursor"]:
-            schema.require(existing["payload"] == payload, "tree_snapshot_conflict")
+            schema.require(signature(schema.loads(existing["payload"])) == signature(body), "tree_snapshot_conflict")
             return False
     db.execute(
         """INSERT INTO monitor_trees VALUES (?,?,?,?,?,?)

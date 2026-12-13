@@ -158,18 +158,123 @@ class TreeTests(unittest.TestCase):
         self.assertEqual((winner["gain_vs_root"], winner["gain_vs_parent"], winner["score"], winner["adoption"]),
                          (0.100000001, 0, 110, "trial"))
         self.assertEqual((winner["score_unit"], winner["gain_unit"]), (None, "ratio"))
-        self.assertEqual(winner["analysis"], {"decision": "explore", "findings": "A safe finding", "next_steps": None})
-        self.assertEqual(winner["change_summary"], "Verified safe change")
+        self.assertEqual(winner["analysis"], {"decision": None, "findings": None, "next_steps": None})
+        self.assertIsNone(winner["change_summary"])
         self.assertIsNone(winner["failure_reason"])
         self.assertIsNone(failed["hypothesis"])
         self.assertEqual(failed["source_node_id"], "node-a")
         self.assertEqual(failed["rollback"], {"node_id": "root", "revision_id": "r0"})
-        self.assertEqual(failed["failure_reason"], "Validation failed")
+        self.assertIsNone(failed["failure_reason"])
         with store.database(self.db) as (db, _):
             stored = db.execute("SELECT payload FROM monitor_trees").fetchone()[0]
         for marker in ("private-rollback-key", "private-context", "private-patch", "private-evidence-key",
-                       "example-secret", "/private/arbitrary"):
+                       "example-secret", "/private/arbitrary", "A safe finding", "Verified safe change"):
             self.assertNotIn(marker, json.dumps(saved) + stored)
+
+    def test_loop_projection_keeps_branch_status_separate_and_filters_private_fields(self):
+        value = status(
+            loop={"version": "continuous-v1", "phase": "working", "reason": None, "round": 2,
+                  "retry_at": None, "history": "hidden-history", "feedback": "hidden-feedback"},
+            budget={"nodes": 0, "depth": 3, "parallel": 1, "analyses": 1, "wall_seconds": 59.5,
+                    "gpu_seconds": 0, "model_calls": 2, "credentials": "hidden-creds"},
+        )
+        value["nodes"][1].update(execution_state="succeeded", analysis_state="submitted",
+                                 analysis={"decision": "stop", "findings": "hidden-finding"})
+        value["nodes"][2].update(execution_state="running", analysis_state="pending")
+        self.ingest(value, reviewed=True)
+        port = self.start()
+        _, response = self.http(port, "/api/v1/tasks/task-demo/optimization-tree")
+        saved = response["tree"]
+        self.assertEqual((saved["state"], saved["nodes"][1]["analysis"]["decision"]), ("running", "stop"))
+        self.assertEqual((saved["nodes"][2]["execution_state"], saved["nodes"][2]["analysis_state"]),
+                         ("running", "pending"))
+        self.assertEqual(saved["loop"], {"version": "continuous-v1", "phase": "working", "reason": None,
+                                         "round": 2, "retry_at": None, "unresolved_runs": None,
+                                         "unresolved_model_calls": None})
+        self.assertEqual(saved["budget"]["nodes"], 0)
+        self.assertEqual(saved["budget"]["gpu_seconds"], 0)
+        self.assertNotIn("hidden-", json.dumps(saved))
+
+    def test_loop_version_pins_wall_clock_and_conflicts_on_other_balances(self):
+        first = status(loop={"version": "continuous-v1", "phase": "backoff", "reason": "temporary",
+                             "round": 2, "retry_at": 1700000010.25},
+                       budget={"model_calls": 2, "wall_seconds": 59.5})
+        self.assertTrue(self.ingest(first)["accepted"])
+        replay = copy.deepcopy(first)
+        replay["budget"]["wall_seconds"] = 40
+        self.assertFalse(self.ingest(replay)["accepted"])
+        self.assertEqual(self.current()["tree"]["budget"]["wall_seconds"], 59.5)
+        changed = copy.deepcopy(replay)
+        changed["budget"]["model_calls"] = 1
+        with self.assertRaisesRegex(schema.MonitorError, "tree_snapshot_conflict"):
+            self.ingest(changed)
+        changed["snapshot_cursor"] = 4
+        self.assertTrue(self.ingest(changed)["accepted"])
+        self.assertFalse(self.ingest(first)["accepted"])
+        self.assertEqual(self.current()["tree"]["budget"]["model_calls"], 1)
+        self.assertIsNone(self.current()["tree"]["budget"]["nodes"])
+
+    def test_loop_planning_and_stopped_reconciliation_are_explicit(self):
+        first = status(loop={"version": "continuous-v1", "phase": "planning_pending", "reason": "initial",
+                             "round": 1, "retry_at": None})
+        first["events"][0]["kind"] = "planning_pending"
+        invalid = copy.deepcopy(first)
+        invalid["events"][0]["run_id"] = "forged-run"
+        with self.assertRaisesRegex(schema.MonitorError, "invalid_tree_events"):
+            self.ingest(invalid)
+        bad_version = copy.deepcopy(first)
+        bad_version["loop"]["version"] = "other"
+        with self.assertRaisesRegex(schema.MonitorError, "unsupported_tree_loop_version"):
+            self.ingest(bad_version)
+        self.assertTrue(self.ingest(first)["accepted"])
+        stopped = copy.deepcopy(first)
+        stopped.update(snapshot_cursor=4, state="stopped", budget=None)
+        stopped["loop"].update(phase="reconcile", reason="unknown", unresolved_runs=1, unresolved_model_calls=0, pending_count=4, billing="unknown")
+        self.assertTrue(self.ingest(stopped)["accepted"])
+        saved = self.current()["tree"]
+        self.assertEqual((saved["state"], saved["loop"]["phase"], saved["loop"]["reason"]),
+                         ("stopped", "reconcile", "unknown"))
+        self.assertEqual((saved["loop"]["unresolved_runs"], saved["loop"]["unresolved_model_calls"]), (1, 0))
+        self.assertNotIn("pending_count", saved["loop"])
+        self.assertNotIn("billing", saved["loop"])
+        self.assertIsNone(saved["budget"])
+
+    def test_unmeasured_root_is_not_projected_as_best(self):
+        waiting = status(nodes=[node("root", score=None, execution_state="queued")],
+                         loop={"version": "continuous-v1", "phase": "working", "reason": None,
+                               "round": 1, "retry_at": None, "unresolved_runs": 0,
+                               "unresolved_model_calls": 0})
+        self.ingest(waiting)
+        initial = self.current()["tree"]
+        self.assertEqual(initial["root_node_id"], "root")
+        self.assertIsNone(initial["best_node_id"])
+        self.assertEqual(initial["loop"]["phase"], "working")
+        waiting.update(state="exhausted", snapshot_cursor=4)
+        waiting["loop"].update(phase="exhausted", reason="baseline_failed")
+        waiting["nodes"][0]["execution_state"] = "failed"
+        self.ingest(waiting)
+        failed = self.current()["tree"]
+        self.assertIsNone(failed["best_node_id"])
+        self.assertEqual(failed["loop"]["reason"], "baseline_failed")
+
+    def test_legacy_stored_reviewed_text_is_redacted_without_rewriting_snapshot(self):
+        value = status()
+        value["nodes"][1]["analysis"] = {"decision": "explore", "findings": "Public at the older version"}
+        self.ingest(value)
+        stored = self.current()["tree"]
+        stored["nodes"][1].update(hypothesis="Old hypothesis", proposal_id="prior-proposal",
+                                  analysis={"decision": "explore", "findings": "Older finding", "next_steps": "Old advice"})
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE monitor_trees SET payload=?", (json.dumps(stored),))
+            db.commit()
+        before = self.db.read_bytes()
+        visible = self.current()["tree"]
+        self.assertNotIn("loop", visible)
+        self.assertNotIn("budget", visible)
+        self.assertIsNone(visible["nodes"][1]["analysis"]["findings"])
+        self.assertIsNone(visible["nodes"][1]["proposal_id"])
+        self.assertFalse(self.ingest(value)["accepted"])
+        self.assertEqual(self.db.read_bytes(), before)
 
     def test_rejects_mixed_pages_invalid_tree_and_unproved_rollback(self):
         wrong = status()
