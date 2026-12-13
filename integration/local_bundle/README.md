@@ -329,3 +329,47 @@ MYINFRA_AGENT_TOOLS_PROFILE=profile-search "$PY" -B -m tests.test_integration_ag
 八个场景中只有 valid 进入搜索。测试宿主把合成轨迹的 7 次调用、50 微秒累计内核时长投影为 `count=7`、`duration_ms=0.05`。该时长与微型 CPU 进程的往返耗时分别记录。原始字段被过滤、无授权、缺记录、读失败等场景各自保留停点。脚本模型和原生配置协议探针只验证离线流程，不能证明真实模型、设备性能或正式验收。
 
 设置 `VARIANT=host` 或 `VARIANT=host-selection` 复跑来源不符的对照。完整依赖命令遇到跳过会退出非零。可在对应副本的同一环境单独运行 `"$PY" -B -m unittest discover -s tests -p test_optimizer_tools_host.py -v` 以及 `(cd agents/api-optimizer && "$NODE" --test test/*.test.js)`，分别核对授权与 API 包。不要把这些分项重复加入完整回归总数。
+
+## continuous-loop 集成候选
+
+本组只交源码与隔离 CPU 复验。**不可启动实际任务。** #42 的这次接线仍导入旧演练辅助模块，纯 repos 任务与宿主建树的 configs 读取不兼容，缺站点资格和丢回执原号查账。不得将测试应答、手工续批、旧单批树或预检无误当作实际持续运行。
+
+从 optimization-tree 只更新 #31、#34、#46 与 #42，其他来源不变。入口先核两个基点的 254 份累计文件，再按明确选择核对第二份清单。摘要覆盖文件路径、模块、模式、blob 和内容，固定在 versions.json。两组均排除其他测试和旧控制器脚本，保留 A0 冻结核验所需文件。筛选后的独立快照不额外载入试点提交。
+
+| --projection | 总数 | #31 | #42 | 用途 |
+| --- | ---: | ---: | ---: | --- |
+| runtime | 162 | 17 | 12 | 运行源码核查，不能证明部署就绪 |
+| entry | 166 | 20 | 13 | 另加三份 API 测试脚本和宿主持续模式专测 |
+
+在有批准对象的项目根，使用本次外部固定的 ENTRY、对应 projection 和各自的 MANIFEST_SHA256。下面仅做独立预检与 A0。预检须有 13 份匹配来源，缺真实部署仍拒绝。只读版本另按前文的只读导出命令增加相同的 --projection，不带 --check。
+
+```sh
+ROOT=$(python3.11 -IBS integration/local_bundle/bundle.py --entry "${ENTRY:?}" \
+  --variant continuous-loop --projection "${PROJECTION:?}" \
+  --expect-manifest-sha256 "${MANIFEST_SHA256:?}" --check) || exit 1
+```
+
+下列命令只在全新可写 entry 副本执行。使用前文离线流程在独立 venv 安装已核的 Python 3.11、MCP 2.3.0 和 jsonschema，使用 Node 24、npm 11 和 #31 原锁。每次使用新的空 HOME、临时目录、空配置和已核公开包缓存副本。PY、NODE、NPM_CLI 为绝对路径，BIN 只含固定 Node 可执行文件或其链接。禁止继承控制端环境。不要在只读版本、实际站点或运行状态中安装或复验。
+
+```sh
+(
+  set -eu
+  test "$PROJECTION" = entry
+  cd "$ROOT/agents/api-optimizer"
+  env -i HOME="$WORK/home" TMPDIR="$WORK/tmp" PATH="$BIN:/usr/bin:/bin" \
+    NPM_CONFIG_USERCONFIG="$WORK/empty-user" NPM_CONFIG_GLOBALCONFIG="$WORK/empty-global" \
+    "$NODE" "$NPM_CLI" ci --cache="$WORK/cache" --offline --ignore-scripts \
+    --no-audit --no-fund --no-update-notifier --logs-max=0
+  cd "$ROOT"
+  run_loop_check() {
+    env -i HOME="$WORK/home" TMPDIR="$WORK/tmp" PATH="$BIN:/usr/bin:/bin" \
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL='' \
+      MYINFRA_AGENT_TOOLS_PROFILE=continuous-loop "$PY" -EsB "$@"
+  }
+  run_loop_check -m unittest -v tests.test_integration_agent_tools_loop
+  run_loop_check -m tests.test_integration_agent_tools_loop > "$WORK/basic.json"
+  run_loop_check -m tests.test_integration_agent_tools_loop --read > "$WORK/read.json"
+)
+```
+
+两条演练各自单次启动并重开终态。分别核根封存、首批两个同父节点、分支失败与兄弟进程的时间窗、两次耗尽后补充、真实派发和开算、按号读回以及模型请求与预约。读专项须同时核准父版本和领取号。保留各自的首次快照上界和原始分页，不固定抽样帧数。两项使用测试 Session、脚本应答、合成工作量和真实本机 CPU 进程，不证明由 Deployment 处理断联重派、实际项目授权、正式取证或站点加载。

@@ -60,6 +60,9 @@ SCOPES = {
 }
 ADAPTERS = ("measurements", "agent_tools")
 ROLLBACK_TEST = "tests/test_integration_agent_tools_rollback.py"
+LOOP = "continuous-loop"
+LOOP_TEST = "tests/test_integration_agent_tools_loop.py"
+LOOP_SCRIPTS = {"test/fixture.js", "test/loop-script.js", "test/loop-loopback.js"}
 VARIANTS = {
     "primary": (),
     "host": ("host",),
@@ -71,6 +74,7 @@ VARIANTS = {
     "edit-rollback-confirmed": ("host", "wiring", "search", "rollback", "confirmed"),
     "time-inspector": ("host", "wiring", "search", "rollback", "confirmed", "inspector"),
     "optimization-tree": ("host", "wiring", "search", "rollback", "confirmed", "inspector", "tree"),
+    LOOP: ("host", "wiring", "search", "rollback", "confirmed", "inspector", "tree", "loop"),
 }
 # Exact files required only by the independently approved comparison commits.
 EXTRA_FILES = {
@@ -118,6 +122,18 @@ EXTRA_FILES = {
                         "agent_framework/integration/agent_tools/_tree_cpu.py",
                         "agent_framework/integration/agent_tools/_tree_review.py",
                         "tests/test_integration_agent_tools_tree.py"),
+    },
+    "loop": {
+        "api_agent": tuple("agents/api-optimizer/" + path for path in (
+            "cli.js", "src/continuous.js", "test/loop-script.js", "test/loop-loopback.js")),
+        "optimizer_tools": ("agent_framework/optimizer_tools/tree.py",
+                            "tests/test_optimizer_tools_loop.py"),
+        "optimization_tree": tuple("agent_framework/optimization_tree/" + path for path in (
+            "continuous.py", "loop-contract.md", "loop-continuation.md", "loop-examples.json",
+            "loop-host.md")) + ("tests/test_optimization_tree_loop.py",),
+        "agent_tools": tuple("agent_framework/integration/agent_tools/" + path for path in (
+            "__init__.py", "_loop_controller.py", "_loop_host.py", "_loop_proxy.py", "loop.py",
+        )) + (LOOP_TEST,),
     },
 }
 SEARCH_SOURCES = {
@@ -173,7 +189,8 @@ def require_commit(repo, name, sha, base=None):
         raise BundleError(f"{name} {sha}: missing local commit or invalid ancestry: {exc}") from exc
 
 
-def read_versions(repo, entry, expected, variant="primary", *, require_rollback_test=False):
+def read_versions(repo, entry, expected, variant="primary", *, require_rollback_test=False,
+                  projection=None):
     require_commit(repo, "entry", entry)
     prefix = entry + ":integration/local_bundle/"
     if Path(__file__).read_bytes() != git(repo, "cat-file", "blob", prefix + "bundle.py"):
@@ -188,6 +205,17 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
         raise BundleError("--require-rollback-test requires --variant edit-rollback or edit-rollback-confirmed")
     comparisons = versions.pop("comparisons")
     digests = versions.pop("tree_files_sha256", None)
+    loop_pins = versions.pop("loop_inventory_sha256", None)
+    if variant == LOOP:
+        if projection not in ("runtime", "entry"):
+            raise BundleError("continuous-loop requires --projection runtime or entry")
+        if (not isinstance(loop_pins, dict) or set(loop_pins) != {"all", "runtime", "entry"}
+                or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
+                           for v in loop_pins.values()) or len(set(loop_pins.values())) != 3):
+            raise BundleError("continuous-loop requires three distinct inventory pins")
+        versions.update(projection=projection, loop_inventory_sha256=loop_pins)
+    elif projection is not None:
+        raise BundleError("--projection requires continuous-loop")
     if variant == "optimization-tree":
         if not isinstance(digests, dict) or digests.keys() != EXTRA_FILES["tree"].keys():
             raise BundleError("optimization-tree requires all five cumulative file digests")
@@ -207,7 +235,7 @@ def read_versions(repo, entry, expected, variant="primary", *, require_rollback_
                 if require_rollback_test:
                     raise BundleError(f"edit-rollback unavailable: missing required test {ROLLBACK_TEST}")
                 versions["pending_tests"] = [ROLLBACK_TEST]
-        if group in ("confirmed", "inspector", "tree"):
+        if group in ("confirmed", "inspector", "tree", "loop"):
             # Check changed files against the preceding composition, or main for the new core.
             for name, sha in pins.items():
                 previous = modules.get(name, versions["independent_base"])
@@ -287,8 +315,8 @@ def plan(repo, versions):
     files = original.copy()
     owners = dict.fromkeys(original, "base")
     scopes = SCOPES
-    if versions["variant"] == "optimization-tree":
-        # Only this selection includes the core, with exactly the reviewed paths.
+    if "tree" in VARIANTS[versions["variant"]]:
+        # Tree selections include the core, with exactly the reviewed paths.
         scopes = {**SCOPES, "optimization_tree": ()}
     for name, scope in scopes.items():
         rules = scope + tuple(path for group in VARIANTS[versions["variant"]]
@@ -381,6 +409,36 @@ def encode(value):
     return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
 
 
+def loop_path(path, owner, projection):
+    """Keep controller test code out of the runtime source projection."""
+    if owner == "api_agent":
+        name = path.removeprefix("agents/api-optimizer/")
+        return (name in {"cli.js", "package.json", "package-lock.json"}
+                or (name.startswith("src/") and name.endswith(".js") and name.count("/") == 1)
+                or (projection == "entry" and name in LOOP_SCRIPTS))
+    if owner == "agent_tools":
+        return ((path.startswith("agent_framework/") and path.endswith(".py"))
+                or (projection == "entry" and path == LOOP_TEST))
+    if owner in ("optimizer_tools", "optimization_tree"):
+        return ((path.startswith("agent_framework/") and path.endswith(".py"))
+                or path.endswith(("/examples/codex.toml", "/examples/pi-mcp.json")))
+    return path.startswith(("agent_framework/", "skills/"))
+
+
+def loop_projection(repo, files, owners, versions):
+    # Validate the entire cross-base inventory, including excluded tests, before filtering.
+    rows = {}
+    for path, (mode, oid) in files.items():
+        content = git(repo, "cat-file", "blob", oid)
+        rows[path] = dict(owner=owners[path], mode=mode, blob=oid,
+                          sha256=hashlib.sha256(content).hexdigest())
+    pins = versions["loop_inventory_sha256"]
+    if hashlib.sha256(encode(rows)).hexdigest() != pins["all"]:
+        raise BundleError("continuous-loop cumulative inventory mismatch")
+    return {p: item for p, item in files.items()
+            if loop_path(p, owners[p], versions["projection"])}
+
+
 def verify_tree_files(inventory, digests):
     """Verify all cumulative module files, including tests outside the runtime preflight."""
     for module in EXTRA_FILES["tree"]:
@@ -427,6 +485,8 @@ def export(repo, versions, *, expect_manifest_sha256=None, read_only_parent=None
     if parent.is_relative_to(repo.resolve()):
         raise BundleError("temporary directory must be outside the source repository")
     files, owners = plan(repo, versions)
+    if versions["variant"] == LOOP:
+        files = loop_projection(repo, files, owners, versions)
     run = Path(tempfile.mkdtemp(prefix="myinfra-bundle-", dir=parent))
     root = run / "src"
     root.mkdir(mode=0o700)
@@ -444,9 +504,12 @@ def export(repo, versions, *, expect_manifest_sha256=None, read_only_parent=None
                            "sha256": hashlib.sha256(data).hexdigest()}
     if versions["variant"] == "optimization-tree":
         verify_tree_files(inventory, versions["tree_files_sha256"])
+    inventory_sha = hashlib.sha256(encode(inventory)).hexdigest()
+    if versions["variant"] == LOOP and inventory_sha != versions["loop_inventory_sha256"][versions["projection"]]:
+        raise BundleError("continuous-loop projection inventory mismatch")
     manifest = {"versions": versions, "files": inventory, "local_snapshot": snapshot(root, files),
-                "inventory_sha256": hashlib.sha256(encode(inventory)).hexdigest()}
-    if versions["modules"]["vllm"] and versions["modules"]["grpo"]:
+                "inventory_sha256": inventory_sha}
+    if versions["variant"] != LOOP and versions["modules"]["vllm"] and versions["modules"]["grpo"]:
         manifest["pilot_objects"] = include_pilot_objects(repo, root, versions["modules"])
     data = encode(manifest)
     if expect_manifest_sha256 is not None and hashlib.sha256(data).hexdigest() != expect_manifest_sha256:
@@ -494,7 +557,7 @@ def check_search_sources(report, versions):
         raise BundleError(f"expected a blocked {variant} preflight")
     observed = report.get("modules")
     sources = SEARCH_SOURCES
-    if variant == "optimization-tree":
+    if "tree" in VARIANTS[variant]:
         sources = {**sources, "optimization_tree": "optimization_tree"}
     if not isinstance(observed, dict) or set(observed) != set(sources):
         raise BundleError(f"unexpected {variant} sources")
@@ -527,7 +590,7 @@ def check(root, versions):
     if inspector:
         # The pinned entry runs only the refusal case and exits nonzero on a skip.
         checks = {"time-inspector": ["-m", "tests.test_integration_agent_tools_host"]}
-    elif versions["variant"] == "optimization-tree":
+    elif "tree" in VARIANTS[versions["variant"]]:
         # Installation and the single host launch run separately in a disposable copy.
         checks = {"a0": checks["a0"]}
     elif versions["modules"]["profile"]:
@@ -563,6 +626,8 @@ def main():
                         help="export a locked read-only copy into a fresh private directory without state")
     parser.add_argument("--variant", choices=VARIANTS,
                         help="select one locked composition (default: primary)")
+    parser.add_argument("--projection", choices=("runtime", "entry"),
+                        help="continuous-loop only: runtime sources or isolated offline test entry")
     parser.add_argument("--check", action="store_true",
                         help="tree: preflight and A0, time-inspector: refusal, otherwise tests and audits")
     parser.add_argument("--require-rollback-test", action="store_true",
@@ -581,7 +646,8 @@ def main():
         if not (repo / ".git").exists():
             raise BundleError("run from the project Git root")
         versions = read_versions(repo, args.entry, {k: getattr(args, k) for k in ADAPTERS},
-                                 args.variant or "primary", require_rollback_test=args.require_rollback_test)
+                                 args.variant or "primary", require_rollback_test=args.require_rollback_test,
+                                 projection=args.projection)
         if versions.get("pending_tests"):
             print("compatibility only, pending tests:", *versions["pending_tests"], file=sys.stderr)
         if versions["pending"]:

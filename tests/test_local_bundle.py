@@ -264,6 +264,8 @@ class LocalBundleTest(unittest.TestCase):
                     parent = lock["comparisons"][source][name]
                 if group == "inspector" and name == "agent_tools":
                     parent = lock["comparisons"]["confirmed"][name]
+                if group == "loop":
+                    parent = lock["comparisons"]["tree"][name]
                 lock["comparisons"][group][name] = self.commit(
                     parent, {file: group.encode() for file in paths})
         return lock
@@ -495,13 +497,50 @@ class LocalBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(bundle.BundleError, "unexpected optimization-tree"):
             bundle.check_search_sources(report, selected)
 
+    def test_continuous_lock_is_explicit_and_rejects_mixed_sources(self):
+        lock = self.comparison_fixture()
+        path = "integration/local_bundle/versions.json"
+        entry = self.commit(self.entry, {path: bundle.encode(lock)})
+        old = bundle.read_versions(self.repo, entry, {}, "optimization-tree")
+        self.assertNotIn("loop_inventory_sha256", old)
+        self.assertNotIn("projection", old)
+        with self.assertRaisesRegex(bundle.BundleError, "requires --projection"):
+            bundle.read_versions(self.repo, entry, {}, bundle.LOOP)
+        with self.assertRaisesRegex(bundle.BundleError, "requires continuous-loop"):
+            bundle.read_versions(self.repo, entry, {}, "optimization-tree", projection="entry")
+        pins = lock["comparisons"]["loop"]
+        for key in pins:
+            with self.subTest(key=key), patch.dict(pins, {key: old["modules"][key]}):
+                wrong = self.commit(entry, {path: bundle.encode(lock)})
+                with self.assertRaisesRegex(bundle.BundleError, "requires updated " + key):
+                    bundle.read_versions(self.repo, wrong, {}, bundle.LOOP, projection="runtime")
+        selected = bundle.read_versions(self.repo, entry, {}, bundle.LOOP, projection="entry")
+        self.assertEqual(selected["modules"], {**old["modules"], **pins})
+        with self.assertRaisesRegex(bundle.BundleError, "cumulative inventory"):
+            bundle.export(self.repo, selected)
+        selected["modules"]["agent_tools"] = self.commit(pins["agent_tools"], {bundle.LOOP_TEST: None})
+        with self.assertRaisesRegex(bundle.BundleError, "missing required paths"):
+            bundle.plan(self.repo, selected)
+
+    def test_loop_projections_differ_only_by_dedicated_tests(self):
+        api = "agents/api-optimizer/"
+        allowed = {api + s for s in ("test/fixture.js", "test/loop-script.js", "test/loop-loopback.js")}
+        for name in (*allowed, api + "test/tree-loopback.js", api + "test/loop-service.js"):
+            self.assertFalse(bundle.loop_path(name, "api_agent", "runtime"))
+            self.assertEqual(bundle.loop_path(name, "api_agent", "entry"), name in allowed)
+        for kind in ("entry", "runtime"):
+            self.assertTrue(bundle.loop_path(api + "src/continuous.js", "api_agent", kind))
+            self.assertEqual(bundle.loop_path(bundle.LOOP_TEST, "agent_tools", kind), kind == "entry")
+            self.assertFalse(bundle.loop_path("tests/test_optimizer_tools_loop.py", "optimizer_tools", kind))
+
     def test_profile_is_confined_to_the_requested_check(self):
         key = "MYINFRA_AGENT_TOOLS_PROFILE"
         with patch.dict(os.environ, {key: "untrusted"}):
             for name in bundle.VARIANTS:
                 env = bundle.check_environment(self.repo, name)
                 enabled = name in ("grant-count", "grant-select", "profile-search", "edit-rollback",
-                                   "edit-rollback-confirmed", "time-inspector", "optimization-tree")
+                                   "edit-rollback-confirmed", "time-inspector", "optimization-tree",
+                                   "continuous-loop")
                 self.assertEqual(env.get(key), name if enabled else None)
                 self.assertEqual(os.environ[key], "untrusted")
                 self.assertNotIn(key, bundle.OFFLINE)

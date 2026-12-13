@@ -49,6 +49,12 @@
       "source_revisions": "6dc5a9a68be09756e57ed53132d6c2cc3bedf500",
       "optimization_tree": "40d24df6ba99890a3faa06c261a3c8b8374ab7dc",
       "agent_tools": "58fb5db29850a787888af6f5d1b9aa681201bc9f"
+    },
+    "loop": {
+      "api_agent": "55d88c9c04a648e83328192fb00e0e384d5621a0",
+      "optimizer_tools": "e2a871bbc1923d5d8fab2f4d8daf52eca477feb8",
+      "optimization_tree": "9c4bc90ccd2afd8c3b909caa8819f9d0af9f0201",
+      "agent_tools": "6a3d422860f28d164185e80554e0c78d5b755f51"
     }
   },
   "pending": [],
@@ -59,5 +65,10 @@
     "source_revisions": "dc7c251a5004826cf7c980400ffb69d6b8db448d2a9600b70260ad91b31a2c8b",
     "optimization_tree": "49cd02d6bd764da87e98c1b6a8949787b6ee90a54262726792e06fba72360bbc",
     "agent_tools": "2e22a2f8d9228cc75bba01a8ce40e2f570ac151f54f25b323bb8eadbab33a684"
+  },
+  "loop_inventory_sha256": {
+    "all": "88737094eff055b917970efc27d20e827bd8b6be6438f235ad98701d7080e29e",
+    "runtime": "07345067c759edd9a058cc3497ace5f24570e0a08242dc5b0a3bbdcb1e3fa542",
+    "entry": "ec06a78f21fd86e5d2c451220dd129fab20001c29adaef2c8f9137245ec86401"
   }
 }
