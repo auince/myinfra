@@ -11,6 +11,8 @@ NODE_BINDING = ("revision_id", "parent_revision_id", "run_id", "attempt_id")
 NODE_KEYS = {"node_id", "detail", *NODE_BINDING}
 QUANTITIES = ("score", "measurement", "change_vs_parent", "change_vs_root")
 DETAIL_KEYS = {"optimization_point", "change_summary", "conclusion", "failure_reason", "rollback", *QUANTITIES}
+PLAN_KEYS = {"phase", "stage", "change", "purpose"}
+PLAN_TERMS = {("输入整理", "调整顺序", "减少等待")}
 UNITS = {"ratio", "s"}.union(*schema.METRIC_UNITS.values())
 FAILURE_REASONS = {"进程退出", "process_exit", "timeout", "out_of_memory", "preempted", "node_failure", "invalid_input"}
 PUBLIC_LABEL = re.compile(r"[\w][\w .,%+()\-，。；、！（）]{0,159}")
@@ -35,6 +37,14 @@ def public_label(value):
     if value.strip().casefold() in {"withheld", "[withheld]", "<withheld>"}:
         return None
     schema.require(PUBLIC_LABEL.fullmatch(value) and not PRIVATE_LABEL.search(value), "invalid_tree_detail_text")
+    return value
+
+
+def public_plan(value):
+    value = fields(value, PLAN_KEYS, exact=True)
+    terms = tuple(value[key] for key in ("stage", "change", "purpose"))
+    schema.require(value["phase"] == "planned" and all(isinstance(term, str) for term in terms) and
+                   terms in PLAN_TERMS, "invalid_public_plan")
     return value
 
 
@@ -100,6 +110,7 @@ def import_details(db_path, path, data_kind, task_id, task_source, tree_id, deta
         schema.require(body["version"] == packet["tree_version"], "unsupported_tree_detail_version")
         nodes = {node["node_id"]: node for node in body["nodes"]}
         reviewed = {}
+        plan_packet = None
         for value in raw_nodes:
             value = fields(value, NODE_KEYS, exact=True)
             node_id = tree.tree_id(value["node_id"])
@@ -108,6 +119,17 @@ def import_details(db_path, path, data_kind, task_id, task_source, tree_id, deta
             binding = tuple(schema.optional(value[key], tree.tree_id) for key in NODE_BINDING)
             schema.require(any(item is not None for item in binding[:2]) and
                            binding == tuple(node.get(key) for key in NODE_BINDING), "tree_detail_binding_mismatch")
-            reviewed[node_id] = public_detail(value["detail"], node)
-        accepted = store.save_tree_details(db, task_id, tree_id, cursor, detail_source, reviewed)
+            detail = schema.object_value(value["detail"])
+            includes_plan = "plan" in detail
+            schema.require(plan_packet is None or plan_packet == includes_plan, "mixed_tree_detail_packet")
+            plan_packet = includes_plan
+            if includes_plan:
+                fields(detail, {"plan"}, exact=True)
+                schema.require(node["parent_node_id"] is not None, "tree_detail_plan_mismatch")
+                reviewed[node_id] = public_plan(detail["plan"])
+            else:
+                reviewed[node_id] = public_detail(detail, node)
+        accepted = bool(reviewed) and store.save_tree_details(
+            db, task_id, tree_id, cursor, detail_source, reviewed, plans=bool(plan_packet)
+        )
     return {"accepted": accepted, "task_id": task_id, "tree_id": tree_id, "snapshot_cursor": cursor}

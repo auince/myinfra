@@ -163,6 +163,10 @@ python3.11 -B -m agent_framework.monitoring import-tree-details \
 
 同一整树版本可晚到一份明细，内容相同重放幂等，签名相异或绑定不符时报错。新整树到达后，之前版本的明细立即不可见。轮询时使用同一公共任务的整份新响应，以便同游标补全明细和精确运行链接；切换任务或已有更新游标时丢弃迟到请求。输入不接收内部证据、原日志、分析正文、提案、补丁、配置、路径或凭据。
 
+受信宿主可在独立的开发适配中使用 `detail_approval.TrialScoreApproval(frame, *, source, detail_source, read_registration)`。独立验收或发布方提供只读 `read_registration(binding_sha256)`。宿主分别调用 `read_approval(binding)`、`verify_approval(binding, record, approval)`。首版核对十键身份、整树当次成功、同轮完整 `site-verified-v1` 事实摘要、试跑标志和源分值。仅严格通过后，宿主可提取 `approval["detail"]` 的 `score`（`token/s`）。该分值只代表固定试跑的整组有效训练吞吐。没有独立登记时留空。监控服务不调用此适配，不连接站点或读取事实登记。
+
+同一游标的计划与试跑分值可分别抵达。计划文件每个节点只带 `detail.plan`，且来源须与树和原明细来源各异。当前公开计划结构是 `{phase:"planned",stage,change,purpose}`，只接受固定的 `输入整理 / 调整顺序 / 减少等待` 组合。根无计划，其他节点的计划不代表执行或实装。受信宿主可用 `detail_approval.ProposalPlanApproval` 的 `read_plan_approval(binding, plan_binding)` 和 `verify_plan_approval(binding, plan_binding, record, approval)`，配合由独立发布方按两个绑定摘要读取的登记核对原提案事实。独立验证后仅导出 `approval["detail"]`。旧版、未登记或无词表时不发布计划。两种文件分别检查同游标签名。新整树游标同时淘汰旧计划与旧分值。目前没有同游标撤回协议。
+
 ## 验证
 
 ```sh

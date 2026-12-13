@@ -223,8 +223,13 @@ def public_tree(db, task_id):
         saved = status_only(saved)
         links = store.task_attempt_links(db, task_id)
         details = store.tree_details(db, task_id, saved["tree_id"], saved["snapshot_cursor"])
+        plans = store.tree_details(db, task_id, saved["tree_id"], saved["snapshot_cursor"], plans=True)
         for node in saved["nodes"]:
-            node["detail"] = details.get(node["node_id"])
+            detail = details.get(node["node_id"])
+            plan = plans.get(node["node_id"])
+            if plan is not None:
+                detail = dict(detail or {}, plan=plan)
+            node["detail"] = detail
             if (node["run_id"], node["attempt_id"]) not in links:
                 node["run_id"] = node["attempt_id"] = None
     return {

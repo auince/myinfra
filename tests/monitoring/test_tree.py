@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote
 
+from agent_framework.monitoring import detail_approval as approval
 from agent_framework.monitoring import details, importer, schema, store, tree
 from agent_framework.monitoring.server import MonitoringHTTPServer
 
@@ -258,6 +259,208 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(self.db.read_bytes(), before)
         self.assertTrue(self.import_details(self.detail_packet(conclusion="failed"))["accepted"])
         self.assertEqual(self.current()["tree"]["nodes"][1]["detail"]["conclusion"], "failed")
+
+
+    def test_independent_trial_approval_only_emits_score_for_an_exact_same_snapshot(self):
+        fixture = self.detail_status()
+        packet = self.detail_packet()
+        self.ingest(fixture)
+        binding, record, registration = self.trial_documents()
+        registry = {registration["binding_sha256"]: registration}
+        policy = approval.TrialScoreApproval(fixture, source="main-source", detail_source="public-review",
+                                             read_registration=registry.get)
+        approved = policy.read_approval(binding)
+        self.assertTrue(policy.verify_approval(binding, record, approved))
+        self.assertEqual(approved["detail"], {"score": {"value": 110, "unit": "token/s"}})
+        packet["nodes"][0]["detail"] = approved["detail"]
+        self.import_details(packet)
+        visible = self.current()
+        node = visible["tree"]["nodes"][1]
+        self.assertEqual(node["detail"]["score"], approved["detail"]["score"])
+        self.assertIsNone(node["detail"]["conclusion"])
+        self.assertIsNone(node["run_id"])
+        for private in ("site_record_sha256", "binding_sha256", "private_internal_identifier", "trl_single_module"):
+            self.assertNotIn(private, json.dumps(visible))
+        registry.clear()
+        self.assertIsNone(policy.read_approval(binding))
+        self.assertFalse(policy.verify_approval(binding, record, approved))
+
+    def trial_documents(self, **fact_changes):
+        binding = {
+            "source": "main-source", "detail_source": "public-review", "task_id": "task-demo", "tree_id": "tree-demo",
+            "snapshot_cursor": 3, "node_id": "node-a", "revision_id": "rA", "parent_revision_id": "r0",
+            "run_id": "late-run", "attempt_id": "A1",
+        }
+        key = approval.canonical_sha256(binding)
+        facts = dict({
+            "status": "succeeded", "trial_only": True, "formal": False, "score": {"value": 110, "unit": "token/s"},
+            "scope": "trl_single_module", "build_verified": True, "load_verified": True, "failure_stage": None,
+        }, **fact_changes)
+        record = {"version": "site-verified-v1", "binding_sha256": key, "facts": facts,
+                  "private_internal_identifier": "synthetic fixture"}
+        registration = {"version": approval.VERSION, "binding_sha256": key,
+                        "site_record_sha256": approval.canonical_sha256(record),
+                        "detail": {"score": {"value": 110, "unit": "token/s"}}}
+        return binding, record, registration
+
+    def test_trial_approval_refuses_mismatched_bindings_and_forged_registration(self):
+        binding, record, registration = self.trial_documents()
+        policy = approval.TrialScoreApproval(self.detail_status(), source="main-source", detail_source="public-review",
+                                             read_registration=lambda _: registration)
+        for field, wrong in (
+            ("source", "secondary-source"), ("detail_source", "self-approved"), ("task_id", "other"),
+            ("tree_id", "other"), ("snapshot_cursor", 2), ("node_id", "node-b"), ("run_id", "other"),
+            ("attempt_id", "A2"), ("revision_id", "rB"), ("parent_revision_id", "unknown"),
+        ):
+            with self.subTest(field=field):
+                wrong_binding = dict(binding, **{field: wrong})
+                self.assertIsNone(policy.read_approval(wrong_binding))
+                self.assertFalse(policy.verify_approval(wrong_binding, record, registration))
+        saved = policy.read_approval(binding)
+        self.assertIsNotNone(saved)
+        self.assertFalse(policy.verify_approval(binding, dict(record, private_internal_identifier="changed"), saved))
+        self.assertFalse(policy.verify_approval(binding, record, dict(saved, detail={"conclusion": "passed"})))
+        registration["detail"]["measurement"] = {"value": 110, "unit": "token/s"}
+        self.assertIsNone(policy.read_approval(binding))
+        no_registration = approval.TrialScoreApproval(
+            self.detail_status(), source="main-source", detail_source="public-review",
+            read_registration=lambda _: None,
+        )
+        self.assertFalse(no_registration.verify_approval(binding, record, saved))
+
+    def test_trial_approval_requires_completed_trial_facts_and_matching_source_score(self):
+        for facts in (
+            {"status": "unknown"}, {"status": "failed"}, {"trial_only": 1}, {"trial_only": False}, {"formal": True},
+            {"failure_stage": "synthetic"}, {"load_verified": False}, {"build_verified": None}, {"scope": "original"},
+            {"score": {"value": 111, "unit": "token/s"}}, {"score": {"value": 110, "unit": "ms"}},
+        ):
+            with self.subTest(facts=facts):
+                binding, record, registration = self.trial_documents(**facts)
+                policy = approval.TrialScoreApproval(
+                    self.detail_status(), source="main-source", detail_source="public-review",
+                    read_registration=lambda _: registration,
+                )
+                self.assertFalse(policy.verify_approval(binding, record, policy.read_approval(binding)))
+        fixture = self.detail_status()
+        fixture["nodes"][1]["execution_state"] = "running"
+        binding, record, registration = self.trial_documents()
+        policy = approval.TrialScoreApproval(fixture, source="main-source", detail_source="public-review",
+                                             read_registration=lambda _: registration)
+        self.assertIsNone(policy.read_approval(binding))
+        self.assertFalse(policy.verify_approval(binding, record, registration))
+
+
+    def plan_documents(self):
+        binding, _, _ = self.trial_documents()
+        binding["detail_source"] = "plan-review"
+        key = approval.canonical_sha256(binding)
+        private = {
+            "task_id": "task-demo", "tree_id": "tree-demo", "task_run_id": "task-execution",
+            "task_attempt_id": "task-attempt", "kind": "planning", "continue_id": "continue",
+            "claim_request_id": "claim", "submit_request_id": "submit", "call_index": 1,
+            "continuation_request_ids": [], "parent_node_id": "root", "parent_revision_id": "r0",
+            "proposal_id": "private-proposal", "node_id": "node-a",
+        }
+        plan_key = approval.canonical_sha256(private)
+        terms = {"stage": "输入整理", "change": "调整顺序", "purpose": "减少等待"}
+        record = {"version": approval.API_PLAN_VERSION, "binding_sha256": plan_key, "phase": "planned", "plan": terms}
+        registered = {"version": approval.PLAN_VERSION, "binding_sha256": key, "plan_binding_sha256": plan_key,
+                      "api_record_sha256": approval.canonical_sha256(record),
+                      "detail": {"plan": dict(terms, phase="planned")}}
+        return binding, private, record, registered
+
+    def test_declared_plan_approval_is_independent_and_never_means_applied(self):
+        binding, private, record, registered = self.plan_documents()
+        fixture = self.detail_status()
+        node_a = fixture["nodes"][1]
+        node_a["proposal_id"] = "private-proposal"
+        registry = {(registered["binding_sha256"], registered["plan_binding_sha256"]): registered}
+        for status in ("queued", "failed", "succeeded"):
+            with self.subTest(status=status):
+                node_a["execution_state"] = status
+                policy = approval.ProposalPlanApproval(
+                    fixture, source="main-source", detail_source="plan-review",
+                    read_registration=lambda *keys: registry.get(keys),
+                )
+                allowed = policy.read_plan_approval(binding, private)
+                self.assertEqual(allowed["detail"], registered["detail"])
+                self.assertTrue(policy.verify_plan_approval(binding, private, record, allowed))
+        for wrong in (
+            dict(private, proposal_id="other"), dict(private, task_attempt_id="other"),
+            dict(private, call_index=0), dict(private, continuation_request_ids=["not-first"]),
+            dict(private, claim_request_id="other"),
+        ):
+            self.assertIsNone(policy.read_plan_approval(binding, wrong))
+            self.assertFalse(policy.verify_plan_approval(binding, wrong, record, allowed))
+        self.assertIsNone(policy.read_plan_approval(dict(binding, snapshot_cursor=4), private))
+        self.assertFalse(policy.verify_plan_approval(binding, private, dict(record, phase="applied"), allowed))
+        self.assertFalse(policy.verify_plan_approval(binding, private, record, dict(allowed, detail={"score": 110})))
+        registry.clear()
+        self.assertFalse(policy.verify_plan_approval(binding, private, record, allowed))
+
+    def test_plan_score_import_order_and_refresh_preserve_both_approvals(self):
+        plan = self.plan_documents()[-1]["detail"]["plan"]
+        score = self.detail_packet(score={"value": 110, "unit": "token/s"})
+        packet = self.detail_packet(plan=plan)
+        packet["detail_source"] = "plan-review"
+        for plan_first in (False, True):
+            with self.subTest(plan_first=plan_first):
+                self.db = self.folder / f"plan-order-{plan_first}.sqlite"
+                self.seed("first", "main-source", "task-demo")
+                self.ingest(self.detail_status())
+                steps = [(packet, {"detail_source": "plan-review"}, "plan"), (score, {}, "score")]
+                if not plan_first:
+                    steps.reverse()
+                first, second = steps
+                self.assertTrue(self.import_details(first[0], **first[1])["accepted"])
+                first_view = self.current()["tree"]["nodes"][1]["detail"]
+                self.assertIn(first[2], first_view)
+                self.assertIsNone(first_view.get(second[2]))
+                self.assertTrue(self.import_details(second[0], **second[1])["accepted"])
+                self.assertFalse(self.import_details(first[0], **first[1])["accepted"])
+                self.assertFalse(self.import_details(second[0], **second[1])["accepted"])
+                tree_view = self.current()["tree"]
+                joined = tree_view["nodes"][1]["detail"]
+                self.assertEqual(tree_view["snapshot_cursor"], 3)
+                self.assertEqual(joined["plan"], plan)
+                self.assertEqual(joined["score"], {"value": 110, "unit": "token/s"})
+                conflict = copy.deepcopy(score)
+                conflict["nodes"][0]["detail"]["score"]["unit"] = "1"
+                with self.assertRaisesRegex(schema.MonitorError, "tree_detail_conflict"):
+                    self.import_details(conflict)
+                with self.assertRaisesRegex(schema.MonitorError, "tree_detail_source_mismatch"):
+                    self.import_details(dict(packet, detail_source="public-review"))
+                self.assertEqual(self.current()["tree"], tree_view)
+                self.assertTrue(self.ingest(self.detail_status(snapshot_cursor=4))["accepted"])
+                self.assertIsNone(self.current()["tree"]["nodes"][1]["detail"])
+                for record, args, _field in steps:
+                    with self.assertRaisesRegex(schema.MonitorError, "tree_detail_snapshot_mismatch"):
+                        self.import_details(record, **args)
+
+    def test_plan_import_rejects_root_arbitrary_terms_and_combining_approval_sources(self):
+        self.ingest(self.detail_status())
+        plan = self.plan_documents()[-1]["detail"]["plan"]
+        for plan_change, code in (({"stage": "Withheld"}, "invalid_public_plan"),
+                                  ({"phase": "applied"}, "invalid_public_plan"),
+                                  ({"text": "Unapproved prose"}, "invalid_tree_detail_fields")):
+            packet = self.detail_packet(plan=dict(plan, **plan_change))
+            with self.assertRaisesRegex(schema.MonitorError, code):
+                self.import_details(packet)
+        with self.assertRaisesRegex(schema.MonitorError, "invalid_tree_detail_fields"):
+            self.import_details(self.detail_packet(plan=plan, score={"value": 110, "unit": "token/s"}))
+        root = self.detail_packet(plan=plan)
+        root["nodes"][0].update(node_id="root", revision_id="r0", parent_revision_id=None,
+                                run_id=None, attempt_id=None)
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_plan_mismatch"):
+            self.import_details(root)
+        packet = self.detail_packet(plan=plan)
+        self.assertTrue(self.import_details(packet)["accepted"])
+        conflict = copy.deepcopy(packet)
+        conflict["nodes"].append({"node_id": "node-b", "revision_id": None, "parent_revision_id": "r0",
+                                  "run_id": None, "attempt_id": None, "detail": {"plan": plan}})
+        with self.assertRaisesRegex(schema.MonitorError, "tree_detail_conflict"):
+            self.import_details(conflict)
+        self.assertIsNone(self.current()["tree"]["nodes"][2]["detail"])
 
     def test_version_uses_whole_tree_not_event_page_or_budget(self):
         first = status()
