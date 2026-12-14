@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import nullcontext
 from itertools import islice
 from pathlib import Path
@@ -517,20 +517,38 @@ def run(
     seen = Seen()
     from .warm_pool import WarmPool
 
-    warmer = WarmPool() if prefetch else nullcontext()
+    warmer = WarmPool(stop_file=dest / "STOP") if prefetch else nullcontext()
     sampler = ResourceMonitor([site.device for site in sites]) if adaptive else nullcontext()
     with (
         sampler as monitor,
         warmer as cache_pool,
         Ledger(dest / "tree.db", dest.name, limits={"calls": 5 * budget + len(LAYERS)}) as ledger,
     ):
+        hints = {}
         if cache_pool is not None:
-            hints = [cache_pool.submit(s.root, s.observation) for s in sites]
-            for site_id, hint in enumerate(hints):
+            for site_id, site in enumerate(sites):
                 try:
-                    event(dest, "cache.prefetch", site=site_id, **hint.result())
+                    hints[site_id] = cache_pool.submit(site.root, site.observation)
+                except RuntimeError:
+                    event(dest, "cache.unavailable", site=site_id)
+
+        def finish_prefetch():
+            # Only the dispatcher records hints. Cancel unfinished reads before
+            # the first real device handoff, even if other sites are still idle.
+            if not hints:
+                return
+            cache_pool.close()
+            for site_id, hint in hints.items():
+                try:
+                    result = hint.result()
+                except CancelledError:
+                    event(dest, "cache.cancelled", site=site_id)
                 except ValueError:
                     event(dest, "cache.unavailable", site=site_id)
+                else:
+                    event(dest, "cache.prefetch", site=site_id, **result)
+            hints.clear()
+
         ledger.add(
             "root",
             optimizer="myinfra",
@@ -594,6 +612,7 @@ def run(
             try:
                 directives = consult(dest, cfg, state, director)
             except (CapacityTimeout, TransportError, ValueError) as exc:
+                finish_prefetch()
                 reason = "director_failed"
                 event(dest, "director.failed", epoch=epoch, reason=type(exc).__name__)
                 break
@@ -734,6 +753,8 @@ def run(
             queued_keys = set()
 
             def queue_entry(answer):
+                if len(answer) == 4:
+                    finish_prefetch()
                 key, work, decision = answer[:3]
                 decision_id, order = assignments[key]
                 ledger.add(
@@ -888,6 +909,7 @@ def run(
                 event(dest, "queue.cancelled", nodes=[key for _, key, _ in unstarted])
                 reason = "operator"
                 break
+        finish_prefetch()
         save(
             dest / "summary.json",
             dict(

@@ -75,15 +75,18 @@ def _layout(root, observation):
     return cache / "pyc" / pkg.relative_to("/"), pin
 
 
-def _files(prefix):
+def _files(prefix, check):
     """Consider shallow imports first. Never follow links into a checkout."""
     folders = deque(prefix / name for name in ("torch", "vllm") if (prefix / name).exists())
     scanned = 0
     while folders and scanned < 4096:
+        check()
         folder = folders.popleft()
         if folder.resolve(strict=True) != folder or not folder.is_dir():
             raise ValueError("invalid cache directory")
         for child in sorted(islice(folder.iterdir(), 4096 - scanned)):
+            if scanned % 64 == 0:
+                check()
             scanned += 1
             if child.is_symlink():
                 raise ValueError("linked cache entry")
@@ -99,7 +102,7 @@ def _files(prefix):
 class WarmPool:
     """One bounded queue per controller. Only the previous hint identity survives."""
 
-    def __init__(self, *, mib=32, mib_per_second=8):
+    def __init__(self, *, mib=32, mib_per_second=8, stop_file=None):
         if any(type(i) is not int for i in (mib, mib_per_second)) or not (
             1 <= mib <= 128 and 1 <= mib_per_second <= 32
         ):
@@ -107,6 +110,7 @@ class WarmPool:
         self._limit = mib * _MIB
         self._rate = mib_per_second * _MIB
         self._stop = threading.Event()
+        self._stop_file = stop_file
         self._slots = threading.BoundedSemaphore(_SLOTS)
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="myinfra-prefetch")
         self._last = None
@@ -115,8 +119,19 @@ class WarmPool:
         return self
 
     def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        """Interrupt rate limiting and join the reader before any device handoff."""
         self._stop.set()
         self._worker.shutdown(wait=True, cancel_futures=True)
+
+    def _check_stop(self):
+        if self._stop.is_set() or (
+            self._stop_file is not None and os.path.lexists(self._stop_file)
+        ):
+            self._stop.set()
+            raise CancelledError
 
     def submit(self, root, observation):
         if not self._slots.acquire(blocking=False):
@@ -132,7 +147,9 @@ class WarmPool:
     def _prepare(self, root, observation):
         begin = time.monotonic_ns()
         try:
+            self._check_stop()
             prefix, pin = _layout(root, observation)
+            self._check_stop()
             duplicate = self._last == (prefix, pin)
             files, size = (0, 0) if duplicate else self._read(prefix)
         except (ValueError, TypeError, KeyError, OSError, SyntaxError, RecursionError):
@@ -147,9 +164,8 @@ class WarmPool:
 
     def _read(self, prefix):
         size = files = 0
-        for path in _files(prefix):
-            if self._stop.is_set():
-                raise CancelledError
+        for path in _files(prefix, self._check_stop):
+            self._check_stop()
             length = path.stat().st_size
             if length > self._limit - size:
                 continue
@@ -161,6 +177,7 @@ class WarmPool:
                     part = min(remaining, 128 * 1024)
                     if self._stop.wait(part / self._rate):
                         raise CancelledError
+                    self._check_stop()
                     block = f.read(part)
                     if len(block) != part or (
                         remaining == length and not block.startswith(_HEADER)
