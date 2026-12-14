@@ -156,7 +156,7 @@ def _pins(profile):
         # The tree and MCP commits only add tests/docs. Their source digests stay pinned.
         pins["optimization_tree"] = ("07b6848664e9f30db9ae538aa35c362f321e87e3",
                                      *pins["optimization_tree"][1:])
-        pins["mcp_service"] = ("704c9aeaf83544ede4da0bfeb5bef477e15d403d",
+        pins["mcp_service"] = ("2c10bdcc9070e23b45c987c3bacf41cc5e7925b0",
                                *pins["mcp_service"][1:])
         pins["api_agent"] = (
             "b3238e1c0a1a0a9216580fb47efb679b369c2f42", pins["api_agent"][1],

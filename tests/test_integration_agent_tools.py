@@ -60,6 +60,7 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual({k for k in synced if synced[k] != diagnostic[k]},
                          {"api_agent", "experience", "mcp_service", "optimization_tree"})
         self.assertEqual(synced["api_agent"]["pin"], "b3238e1c0a1a0a9216580fb47efb679b369c2f42")
+        self.assertEqual(synced["mcp_service"]["pin"], "2c10bdcc9070e23b45c987c3bacf41cc5e7925b0")
         for name in ("mcp_service", "optimization_tree"):
             self.assertEqual(synced[name]["files"], diagnostic[name]["files"])
         for left, right in ((paused, diagnostic), (loop, paused), (tree, loop), (legacy, count), (count, select), (count, search),
