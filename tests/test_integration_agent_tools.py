@@ -34,8 +34,10 @@ def call(name, result, **args):
 class PreflightTests(unittest.TestCase):
     def test_only_explicit_complete_profile_changes_the_pins(self):
         (legacy, count, select, search, rollback, confirmed, timing, tree, loop, paused,
-         diagnostic, synced) = [
+         diagnostic, synced, parallel) = [
             preflight(profile=p)["modules"] for p in agent_tools.PROFILES]
+        self.assertEqual({k for k in parallel if parallel[k] != synced[k]}, {"api_agent"})
+        self.assertEqual(parallel["api_agent"]["pin"], "d7c4e4588a4778f148fbaf8d47b0708dc954aaf4")
         self.assertEqual(rollback, search)
         self.assertEqual(preflight(profile="edit-rollback")["profile"], "edit-rollback")
         self.assertEqual({k for k in legacy if legacy[k]["pin"] != count[k]["pin"]},

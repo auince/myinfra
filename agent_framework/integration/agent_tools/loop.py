@@ -16,7 +16,7 @@ import sys
 from threading import Event
 from typing import Callable
 
-from . import DIAGNOSTIC_PROFILE, PAUSE_PROFILE, PROFILE_ENV, SYNC_PROFILE, preflight
+from . import DIAGNOSTIC_PROFILE, PAUSE_PROFILE, PARALLEL_PROFILE, PROFILE_ENV, SYNC_PROFILE, preflight
 from ._loop_controller import endpoint, invoke, transport
 from ._loop_host import Session
 from ._shared import ROOT, digest, require
@@ -24,7 +24,7 @@ from ._shared import ROOT, digest, require
 API = ROOT / "agents/api-optimizer"
 # Choose once at process start. Never infer the lock from the installed files.
 PROFILE = os.environ.get(PROFILE_ENV)
-ISOLATED_PROFILES = (DIAGNOSTIC_PROFILE, SYNC_PROFILE)
+ISOLATED_PROFILES = (DIAGNOSTIC_PROFILE, SYNC_PROFILE, PARALLEL_PROFILE)
 if PROFILE not in (PAUSE_PROFILE, *ISOLATED_PROFILES):
     PROFILE = None
 

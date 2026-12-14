@@ -298,6 +298,7 @@ def check_packages():
     expected = {
         loop.PAUSE_PROFILE: "de66365db4d7d610106486546b032ac7b7d4131ebf0c02d39bb62f1aed0df245",
         loop.DIAGNOSTIC_PROFILE: "aea4db412bc2b696cee3fe686933329f02ee46dc58c5e25051448b0647e058a1",
+        loop.PARALLEL_PROFILE: "960751663c9b3d7c3fd39647fe32305e17b2df55362b4d62aa44d11c1c58cd58",
         loop.SYNC_PROFILE: "072e45e736b8a972c4ffa6643608ce6c4566d87799d6e2cac94a0a9db2db6e86",
     }[loop.PROFILE]
     require(_files((*_LOOP["api_agent"][1], *scripts), expected) == "match", "wrong offline scripts")
