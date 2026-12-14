@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import socket
 import subprocess
+import time
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Callable
@@ -141,19 +143,8 @@ _DRIVER = "agent_framework.pilots.grpo_loop.bench_driver"
 
 
 def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
-    if len(spec.devices) > 1 and spec.mode == "grpo-trainer":
-        launcher = Path(spec.python_bin).with_name("torchrun")
-        command = [
-            str(launcher),
-            "--standalone",
-            f"--nproc_per_node={len(spec.devices)}",
-            "-m",
-            _DRIVER,
-        ]
-    else:
-        command = [spec.python_bin, "-B", "-m", _DRIVER]
-
-    return command + [
+    return [
+        spec.python_bin, "-B", "-m", _DRIVER,
         "--mode", spec.mode,
         "--kernel", spec.kernel,
         "--model-dir", spec.model_dir,
@@ -164,6 +155,48 @@ def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
         "--max-completion-length", str(spec.max_completion_length),
         "--out", str(out),
     ]
+
+
+def _run_local_ranks(command, env, work_dir, world, timeout):
+    # Direct workers use env:// rendezvous without torchrun's libuv store.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    shared = dict(env, WORLD_SIZE=str(world), LOCAL_WORLD_SIZE=str(world),
+                  MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    deadline = time.monotonic() + timeout
+    workers = []
+    try:
+        for rank in range(world):
+            rank_env = dict(shared, RANK=str(rank), LOCAL_RANK=str(rank))
+            with (work_dir / f"driver_rank{rank}.log").open("w", encoding="utf-8") as log:
+                workers.append(subprocess.Popen(
+                    command, env=rank_env, stdout=log, stderr=subprocess.STDOUT,
+                ))
+
+        # A failed peer can leave rank zero blocked in a collective.
+        while True:
+            codes = [worker.poll() for worker in workers]
+            for code in codes:
+                if code:
+                    raise subprocess.CalledProcessError(code, command)
+            if None not in codes:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            time.sleep(min(0.05, remaining))
+    finally:
+        pending = [worker for worker in workers if worker.poll() is None]
+        for worker in pending:
+            worker.terminate()
+        grace = time.monotonic() + 5
+        for worker in pending:
+            try:
+                worker.wait(timeout=max(0, grace - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait()
 
 
 def run_trl_subprocess(
@@ -184,6 +217,8 @@ def run_trl_subprocess(
     env = dict(
         os.environ,
         CUDA_VISIBLE_DEVICES=",".join(spec.devices),
+        USE_LIBUV="0",
+        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
         NCCL_CUMEM_HOST_ENABLE="0",
         NCCL_CUMEM_ENABLE="0",
         NCCL_IB_DISABLE="1",
@@ -191,15 +226,15 @@ def run_trl_subprocess(
         PYTHONUNBUFFERED="1",
         PYTHONPATH=os.pathsep.join(roots),
     )
-    with (work_dir / "driver.log").open("w", encoding="utf-8") as log:
-        subprocess.run(
-            _driver_command(spec, out),
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            check=True,
-            timeout=spec.timeout_s,
-        )
+    command = _driver_command(spec, out)
+    if len(spec.devices) > 1 and spec.mode == "grpo-trainer":
+        _run_local_ranks(command, env, work_dir, len(spec.devices), spec.timeout_s)
+    else:
+        with (work_dir / "driver.log").open("w", encoding="utf-8") as log:
+            subprocess.run(
+                command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                check=True, timeout=spec.timeout_s,
+            )
     metrics = json.loads(out.read_text(encoding="utf-8"))
     return GrpoMeasurement(**{
         field.name: metrics[field.name]

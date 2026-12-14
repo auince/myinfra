@@ -6,10 +6,69 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from agent_framework.pilots.grpo_loop import (
-    GrpoMeasurement, GrpoWorkloadSpec, bench_driver, evaluate_grpo_bcb,
+    GrpoMeasurement, GrpoWorkloadSpec, bench_driver, evaluate_grpo_bcb, evaluator,
 )
+
+
+class GrpoWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.spec = GrpoWorkloadSpec("model", "train", "trl", sys.executable,
+                                     mode="grpo-trainer", devices=("2", "5"))
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path.cwd())))
+        socket_factory = self.enterContext(patch.object(evaluator.socket, "socket"))
+        self.sock = socket_factory.return_value.__enter__.return_value
+        self.sock.getsockname.return_value = ("127.0.0.1", 48123)
+        self.popen = self.enterContext(patch.object(subprocess, "Popen"))
+
+    def test_direct_workers_share_rendezvous(self):
+        def launch(command, **kwargs):
+            if kwargs["env"]["RANK"] == "0":
+                (self.work / "metrics.json").write_text(json.dumps(vars(
+                    GrpoMeasurement(100, 10, 100, 1.0, [1.0], 4)
+                )), encoding="utf-8")
+            return Mock(**{"poll.return_value": 0})
+
+        self.popen.side_effect = launch
+        measurement = evaluator.run_trl_subprocess(self.spec, self.work)
+        self.assertEqual(measurement.steps_completed, 4)
+        self.assertEqual(self.popen.call_count, 2)
+        self.sock.bind.assert_called_once_with(("127.0.0.1", 0))
+        for rank, call in enumerate(self.popen.call_args_list):
+            self.assertEqual(call.args[0][:4], [sys.executable, "-B", "-m", evaluator._DRIVER])
+            env = call.kwargs["env"]
+            self.assertEqual(env["RANK"], str(rank))
+            self.assertEqual(env["LOCAL_RANK"], str(rank))
+            self.assertEqual(env["WORLD_SIZE"], "2")
+            self.assertEqual(env["LOCAL_WORLD_SIZE"], "2")
+            self.assertEqual(env["MASTER_ADDR"], "127.0.0.1")
+            self.assertEqual(env["MASTER_PORT"], "48123")
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "2,5")
+            self.assertEqual(env["USE_LIBUV"], "0")
+            self.assertEqual(env["PYTORCH_CUDA_ALLOC_CONF"], "expandable_segments:True")
+            self.assertEqual(Path(call.kwargs["stdout"].name), self.work / f"driver_rank{rank}.log")
+
+    def test_failed_peer_stops_blocked_rank(self):
+        blocked = Mock(**{"poll.return_value": None})
+        blocked.wait.side_effect = [subprocess.TimeoutExpired("worker", 5), -9]
+        self.popen.side_effect = [blocked, Mock(**{"poll.return_value": 7})]
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            evaluator.run_trl_subprocess(self.spec, self.work)
+        self.assertEqual(error.exception.returncode, 7)
+        blocked.terminate.assert_called_once()
+        blocked.kill.assert_called_once()
+        self.assertEqual(blocked.wait.call_count, 2)
+
+    def test_timeout_reaps_both_workers(self):
+        workers = [Mock(**{"poll.return_value": None}) for _ in range(2)]
+        self.popen.side_effect = workers
+        with self.assertRaises(subprocess.TimeoutExpired):
+            evaluator.run_trl_subprocess(replace(self.spec, timeout_s=0), self.work)
+        for worker in workers:
+            worker.terminate.assert_called_once()
+            worker.wait.assert_called_once()
 
 
 class GrpoGuardTests(unittest.TestCase):
