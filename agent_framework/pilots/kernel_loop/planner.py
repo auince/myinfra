@@ -170,9 +170,9 @@ _SENSITIVE = re.compile(
     r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bbearer\s+[\w.+/=-]+"
     r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
     r"|(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|client_secret|"
-    r"authorization|private[_-]?key)['\" ]*\s*[:=]\s*['\"]?[^\s,'\"]+"
-    r"|://[^/\s:@]+:[^/\s@]+@|(?:^|[^\w./])/(?:home|Users|root|data|private|etc)/"
-    r"|(?:\.ssh/|\.config/myinfra/))"
+    r"authorization|private[_-]?key)['\"]?\s*[:=]\s*['\"]?[^\s,'\"]+"
+    r"|://[^/\s:@]+:[^/\s@]+@|(?:^|[^\w./])/(?:home|Users|root|data|private|etc|tmp|mnt|srv|var)/"
+    r"|(?:\.ssh/|\.config/myinfra/|file://|[A-Z]:\\Users\\))"
 )
 
 
