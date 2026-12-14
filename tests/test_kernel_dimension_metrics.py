@@ -335,3 +335,77 @@ class Dimensions(unittest.TestCase):
         del self.window["metrics"]["window_s"]
         result = self.check(throughput="MISSING")
         self.assertEqual(result["throughput"]["missing_roles"], ["c"])
+
+    def test_missing_clock_or_aggregate_preserves_full_token_and_latency_evidence(self):
+        baseline = self.check()
+        for section, key in (
+            ("metrics", "window_s"),
+            ("metrics", "output_tok_s"),
+            ("metrics", "output_tokens"),
+            ("metrics", "offered_requests"),
+            ("metrics", "successful_requests"),
+            ("raw", "clock"),
+            ("raw", "start_ns"),
+            ("raw", "end_ns"),
+            (None, "start_ns"),
+            (None, "end_ns"),
+            (None, "metrics"),
+        ):
+            with self.subTest(section=section, key=key):
+                obj = self.window[section] if section else self.window
+                value = obj.pop(key)
+                report = self.check(throughput="MISSING")
+                obj[key] = value
+                self.assertEqual(report["correctness"], baseline["correctness"])
+                self.assertEqual(report["latency"], baseline["latency"])
+                self.assertEqual(report["throughput"]["missing_roles"], ["c"])
+                metrics = report["throughput"]["metrics"]
+                self.assertEqual(metrics["runs"]["c"]["windows"], 4)
+                self.assertNotIn("candidate_tps", metrics)
+                self.assertNotIn("speedup", metrics)
+
+    def test_no_window_clock_does_not_reconstruct_throughput_or_hide_wrong_answers(self):
+        for window in self.c["windows"]:
+            for obj in (window, window["raw"]):
+                del obj["start_ns"], obj["end_ns"]
+            del window["raw"]["clock"]
+        self.window["ids"][0][0] = 123
+        report = self.check("REJECT", "MISSING")
+        self.assertNotIn("c", report["throughput"]["metrics"]["runs"])
+        self.assertEqual(report["correctness"]["metrics"]["mismatched_requests"], 1)
+        self.assertEqual(report["latency"]["metrics"]["runs"]["c"]["timed_requests"], 320)
+
+    def test_missing_start_does_not_hide_conflicting_end_and_wrong_clock(self):
+        del self.window["raw"]["start_ns"]
+        self.window["end_ns"] -= 1
+        self.check("INVALID", "INVALID", "INVALID")
+        self.window["end_ns"] += 1
+        self.window["raw"]["clock"] = "wrong"
+        self.check("INVALID", "INVALID", "INVALID")
+
+    def test_partial_clock_still_bounds_requests_and_neighboring_windows(self):
+        first, second = self.c["windows"][:2]
+        for obj in (first, first["raw"]):
+            del obj["end_ns"]
+        second["start_ns"] = second["raw"]["start_ns"] = self.request["end_ns"] - 1
+        self.check("INVALID", "INVALID", "INVALID")
+        second["start_ns"] = second["raw"]["start_ns"] = second["raw"]["requests"][0]["arrival_ns"]
+        self.request["arrival_ns"] = self.c["start_ns"] - 1
+        self.check("INVALID", "INVALID", "INVALID")
+
+    def test_missing_counter_and_clock_preserve_stream_faults(self):
+        del self.window["metrics"]["window_s"]
+        del self.window["raw"]["start_ns"]
+        self.window["metrics"]["coalesced_requests"] = 1
+        report = self.check("PASS", "MISSING", "MISSING")
+        self.assertEqual(report["latency"]["reasons"], ["missing_token_timestamps"])
+        self.request["request_sha256"] = PRIVATE
+        self.check("INVALID", "INVALID", "INVALID")
+
+    def test_partial_rate_never_hides_a_contradiction(self):
+        del self.window["metrics"]["window_s"]
+        self.window["metrics"]["output_tok_s"] = 123
+        self.check(throughput="INVALID")
+        self.window["metrics"]["window_s"] = 2
+        del self.window["end_ns"]
+        self.check(throughput="INVALID")

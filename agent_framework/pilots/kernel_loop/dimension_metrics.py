@@ -98,13 +98,15 @@ def _common(window, expected):
         "invalid_concurrency",
     )
     raw = _need(window.get("raw"), "missing_window")
-    metrics = _need(window.get("metrics"), "missing_window")
-    _check(type(raw) is dict and type(metrics) is dict, "invalid_window")
+    metrics = window.get("metrics")
+    _check(type(raw) is dict and (metrics is None or type(metrics) is dict), "invalid_window")
+    metrics = metrics or {}
     requests = _need(raw.get("requests"), "missing_requests")
     _check(type(requests) is list and len(requests) == _REQUESTS, "request_conservation")
     for key in ("offered_requests", "successful_requests"):
-        value = _need(metrics.get(key), "missing_request_counters")
-        _check(_integer(value) and value == len(requests), "request_conservation")
+        value = metrics.get(key)
+        if value is not None:
+            _check(_integer(value) and value == len(requests), "request_conservation")
     for key in (
         "failed_requests",
         "timed_out_requests",
@@ -147,31 +149,45 @@ def _range(record):
     return start, end
 
 
+def _bound(window, key):
+    """Every available copy constrains timing. A missing copy cannot certify a rate."""
+    values = [_clock(row[key]) for row in (window, window["raw"]) if row.get(key) is not None]
+    _check(len(set(values)) <= 1, "clock_mismatch")
+    return (values[0] if values else None), len(values) == 2
+
+
 def _span(window, previous, end, requests):
-    raw = window["raw"]
-    start, stop = _range(raw)
-    _check(
-        _range(window) == (start, stop)
-        and previous <= start < stop <= end
-        and raw.get("clock") == "time.monotonic_ns",
-        "clock_mismatch",
-    )
+    clock = window["raw"].get("clock")
+    _check(clock is None or clock == "time.monotonic_ns", "clock_mismatch")
+    left, both_left = _bound(window, "start_ns")
+    right, both_right = _bound(window, "end_ns")
+    # Process and neighbor bounds still validate individual requests when a
+    # window boundary is unavailable. Never use them as the window duration.
+    start = left if left is not None else previous
+    stop = right if right is not None else end
+    _check(previous <= start < stop <= end, "clock_mismatch")
+    latest = right if right is not None else start
     pairs = []
     for r in requests:
-        left, right = r.get("arrival_ns"), r.get("end_ns")
-        if left is not None and right is not None:
-            _check(start <= _clock(left) < _clock(right) <= stop, "clock_mismatch")
-            pairs.append((left, right))
+        arrival, finish = r.get("arrival_ns"), r.get("end_ns")
+        for stamp in (arrival, finish):
+            if stamp is not None:
+                _check(start <= _clock(stamp) <= stop, "clock_mismatch")
+                latest = max(latest, stamp)
+        if arrival is not None and finish is not None:
+            _check(arrival < finish, "clock_mismatch")
+            pairs.append((arrival, finish))
     active = []
     peak = 0
-    for left, right in sorted(pairs):
-        active = [x for x in active if x > left] + [right]
+    for arrival, finish in sorted(pairs):
+        active = [x for x in active if x > arrival] + [finish]
         peak = max(peak, len(active))
     _check(
         peak <= _CONCURRENCY and (len(pairs) < len(requests) or peak == _CONCURRENCY),
         "invalid_concurrency",
     )
-    return start, stop
+    span = (start, stop) if both_left and both_right and clock is not None else None
+    return span, latest
 
 
 def _ids(ids, n):
@@ -225,17 +241,29 @@ def _correct(window, requests, reference, role, axis):
 
 
 def _rate(window, tokens, span):
-    metrics = window["metrics"]
-    count = _need(metrics.get("output_tokens"), "missing_throughput")
-    _check(_integer(count) and count == tokens, "throughput_mismatch")
+    metrics = window.get("metrics") or {}
+    count = metrics.get("output_tokens")
+    if count is not None:
+        _check(_integer(count) and count == tokens, "throughput_mismatch")
+    duration = metrics.get("window_s")
+    reported = metrics.get("output_tok_s")
+    for value in (duration, reported):
+        if value is not None:
+            _check(type(value) in (float, int) and 0 < value < 2**63, "throughput_mismatch")
+    if span is None:
+        if duration is not None and reported is not None:
+            _check(math.isclose(duration * reported, tokens), "throughput_mismatch")
+        raise _Fault("missing_clock", "MISSING")
     elapsed = span[1] - span[0]
     rate = Fraction(tokens * _NS, elapsed)
-    for key, expected in (("window_s", elapsed / _NS), ("output_tok_s", float(rate))):
-        value = _need(metrics.get(key), "missing_throughput")
-        _check(
-            type(value) in (float, int) and 0 < value < 2**63 and math.isclose(value, expected),
-            "throughput_mismatch",
-        )
+    if duration is not None:
+        _check(math.isclose(duration, elapsed / _NS), "throughput_mismatch")
+    if reported is not None:
+        _check(math.isclose(reported, float(rate)), "throughput_mismatch")
+    if any(metrics.get(key) is None for key in ("offered_requests", "successful_requests")):
+        raise _Fault("missing_request_counters", "MISSING")
+    if count is None or duration is None or reported is None:
+        raise _Fault("missing_throughput", "MISSING")
     return rate
 
 
@@ -267,7 +295,7 @@ def _request_times(request):
 def _latency(window, requests, role, axis, samples):
     flagged = 0
     for key in ("coalesced_requests", "empty_stream_requests"):
-        counter = window["metrics"].get(key, 0)
+        counter = (window.get("metrics") or {}).get(key, 0)
         _check(_integer(counter) and counter <= len(requests), "invalid_stream_counters")
         flagged = max(flagged, counter)
     measured = []
@@ -421,8 +449,7 @@ def evaluate(runs, fixtures, *, replay_roles=()):
         for window in windows:
             try:
                 requests, size = _common(_need(window, "missing_window"), expected)
-                span = _span(window, previous, end, requests)
-                previous = span[1]
+                span, previous = _span(window, previous, end, requests)
             except _Fault as exc:
                 _fail(axes.values(), role, exc)
                 continue
