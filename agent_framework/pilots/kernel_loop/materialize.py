@@ -356,6 +356,11 @@ def explain_preflight(before: str, edits, *, guard=_guard) -> tuple[str, str] | 
     except SyntaxError:
         return "invalid Python syntax", "invalid Python syntax"
     except (TypeError, RecursionError, OverflowError, ValueError) as exc:
+        if type(exc) is ValueError and exc.args == ("unsafe state change",):
+            return "unsafe state change", (
+                "unsafe state change: do not use del, global, or nonlocal statements; "
+                "let local variables go out of scope naturally"
+            )
         if type(exc) is not ValueError or not hasattr(exc, "token"):
             return "static validation failed", "static validation failed"
         reason, token = str(exc), exc.token
