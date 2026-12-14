@@ -43,14 +43,12 @@ def choose(
     opts = {}
     if "admission" in snapshot:
         routing = snapshot["admission"]
-        if (
-            type(routing) is not dict
-            or set(routing) != {"version", "opening"}
-            or routing["version"] != 1
-        ):
-            raise ValueError("bad admission policy")
+        if bool(assigned) != ("progress" in snapshot):
+            raise ValueError("bad admission phase")
+        admission.version(routing, supplement=bool(assigned))
         policy = admission.window
         opts["opening"] = routing["opening"]
+        opts["approved"] = routing.get("approved")
     limit = policy(
         **opts,
         remaining=snapshot["remaining"] + assigned,
@@ -70,6 +68,8 @@ def choose(
     pacing = {
         k: limit[k] for k in ("hardware_state", "held", "inflight_limit", "wave_limit", "reason")
     }
+    if opts.get("approved") is not None:
+        pacing["opening_approved"] = opts["approved"]
     return dict(
         snapshot,
         slots=allowed,
@@ -100,7 +100,7 @@ def project(snapshot):
     q = snapshot.get("queue", {})
     if "nsight" in snapshot:
         result["nsight"] = traces(snapshot["nsight"], q.get("devices"))
-    if "pacing" in snapshot or "hardware" in snapshot:
+    if "pacing" in snapshot or "hardware" in snapshot or "admission" in snapshot:
         p = snapshot.get("pacing")
         if (
             not isinstance(p, dict)

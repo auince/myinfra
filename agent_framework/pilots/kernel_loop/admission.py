@@ -1,4 +1,4 @@
-"""Version 1 rolling admission for an adaptive council with lookahead.
+"""Versioned rolling admission for an adaptive council with lookahead.
 
 Run only after the opening standby list is empty. The dispatcher owns call
 capacity, completion-prefix freshness, failure/deferral fences and the final
@@ -6,6 +6,25 @@ lookahead bound. This pure calculation can also run on archived snapshots.
 """
 
 from . import pacing
+
+CURRENT_VERSION = 2
+
+
+def version(routing, *, supplement=False):
+    """V1 required a full opening. V2 seals its actual size on supplements."""
+    if type(routing) is not dict:
+        raise ValueError("bad admission policy")
+    value = routing.get("version")
+    keys = {"version", "opening"}
+    if type(value) is not int or value not in (1, 2):
+        raise ValueError("bad admission version")
+    if value == 2 and supplement:
+        keys.add("approved")
+        if type(routing.get("approved")) is not int:
+            raise ValueError("invalid opening approval")
+    if set(routing) != keys:
+        raise ValueError("bad admission policy")
+    return value
 
 
 def window(
@@ -15,6 +34,7 @@ def window(
     width,
     reserve,
     devices,
+    approved=None,
     hardware=None,
     assigned=0,
     completed=0,
@@ -24,8 +44,8 @@ def window(
 ):
     """Bound one consultation using the original queue and a fresh sample.
 
-    Opening is the exact queue from the initial pacing decision. Even if
-    telemetry later becomes more favorable, the seed never grows. Every
+    Opening is the exact queue from the initial pacing decision. Only
+    approved opening assignments count toward the frozen seed. Every
     strong verdict earns one replacement. At low water at most one extra
     device round may be outstanding against future strong verdicts.
     """
@@ -50,12 +70,14 @@ def window(
         or opening["reserve"] > reserve
         or opening["width"] + opening["reserve"] != opening["target"]
         or opening["target"] > plan["wave_limit"]
-        or (assigned and assigned < opening["target"])
-        or (not assigned and opening != plan["queue"])
+        or (not assigned and (approved is not None or opening != plan["queue"]))
     ):
         raise ValueError("invalid opening queue")
     if not assigned:
         return plan
+    seed = opening["target"] if approved is None else approved
+    if type(seed) is not int or not 1 <= seed <= min(assigned, opening["target"]):
+        raise ValueError("invalid opening approval")
 
     def offer(slots, reason):
         plan.update(slots=slots, reason=reason)
@@ -77,7 +99,7 @@ def window(
     if room <= 0:
         return offer(0, plan["reason"] if not plan["slots"] else "planner_limit")
 
-    credit = opening["target"] + valid - assigned
+    credit = seed + valid - assigned
     ordinary = min(room, plan["slots"], max(0, credit))
     # queued includes running jobs. Below two rounds we lack a complete
     # waiting round to cover another director + optimizer request.

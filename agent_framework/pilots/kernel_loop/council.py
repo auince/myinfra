@@ -14,7 +14,7 @@ from pathlib import Path
 from statistics import mean
 
 from ..qwen3_loop.transport import TransportError, complete
-from . import feedback, nsys_probe
+from . import admission, feedback, nsys_probe
 from .audit import audit, replay
 from .build_window import wait_to_clone
 from .coordinator import Ledger
@@ -422,7 +422,9 @@ def run(
 
         if not all(capable(s.root) for s in sites):
             raise ValueError("site does not support atomic candidate bundles")
-    if low_water and (not lookahead or not reserve or not (adaptive or nsys)):
+    if type(low_water) is not bool or (
+        low_water and (not lookahead or not reserve or not (adaptive or nsys))
+    ):
         raise ValueError("low water needs adaptive rolling admission")
     if not memory and (histories or recall):
         raise ValueError("history disabled")
@@ -567,7 +569,10 @@ def run(
                     state, hardware=monitor.snapshot(), width=width, reserve=reserve
                 )
             if low_water:
-                state["admission"] = {"version": 1, "opening": dict(state["queue"])}
+                state["admission"] = {
+                    "version": admission.CURRENT_VERSION,
+                    "opening": dict(state["queue"]),
+                }
             wave_width = state["queue"]["width"]
             if lookahead and reserve:
                 state.update(lookahead=lookahead, defer_interval=len(sites))
@@ -768,7 +773,7 @@ def run(
                     event(dest, "refill", epoch=epoch, nodes=[k for _, k, _ in more])
                 return more
 
-            def refill(room):
+            def refill(room, *, opening=jobs):
                 nonlocal consultations, next_result
                 if (dest / "STOP").exists():
                     return []
@@ -791,8 +796,8 @@ def run(
                     return []
                 number = consultations + 1
                 if lookahead:
-                    extra = rolling(state, wave, completed, number)
-                elif not consultations and len(queued_keys) == len(jobs):
+                    extra = rolling(state, wave, completed, number, approved=len(opening))
+                elif not consultations and len(queued_keys) == len(opening):
                     extra = supplement(state, directives, completed)
                 else:
                     return []
@@ -894,7 +899,11 @@ def run(
                     lookahead=lookahead,
                     budget=budget,
                     **({"attest": True} if attest else {}),
-                    **({"low_water": True} if low_water else {}),
+                    **(
+                        {"low_water": True, "admission_version": admission.CURRENT_VERSION}
+                        if low_water
+                        else {}
+                    ),
                     **({"max_files": max_files} if max_files > 1 else {}),
                     devices=len(sites),
                 ),

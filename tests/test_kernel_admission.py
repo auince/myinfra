@@ -4,7 +4,7 @@ import unittest
 
 from test_kernel_pacing import sample
 
-from agent_framework.pilots.kernel_loop import admission, pacing
+from agent_framework.pilots.kernel_loop import admission, pacing, topup
 
 BUDGET = {"remaining": 48, "width": 16, "reserve": 8, "devices": 2}
 OPENING = pacing.window(**BUDGET)["queue"]
@@ -35,6 +35,27 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(offer(device_results=3)["slots"], 0)
         self.assertEqual(offer(device_results=3, valid=1)["slots"], 1)
         self.assertEqual(offer(device_results=3, valid=1, queued=2)["slots"], 0)
+
+    def test_partial_opening_cannot_spend_the_unused_slots_as_receipts(self):
+        # Six of eight proposed slots were approved. A four-job queue needs
+        # no speculative bridge, so only fresh receipts may add new work.
+        self.assertEqual(offer(approved=6, assigned=6, completed=2, queued=4)["slots"], 0)
+        for assigned in (6, 7, 8):
+            spent = assigned - 6
+            state = {"approved": 6, "assigned": assigned, "completed": assigned - 4, "queued": 4}
+            self.assertEqual(offer(**state, device_results=spent, valid=spent)["slots"], 0)
+            self.assertEqual(offer(**state, device_results=spent + 1, valid=spent + 1)["slots"], 1)
+
+    def test_version_one_still_requires_a_full_opening(self):
+        state = {"queue": OPENING, "lookahead": 4, "remaining": 48}
+        orders = {"d1-1": {"count": 6}}
+        self.assertIsNone(topup.rolling(state, orders, [], 1, approved=6))
+        state["admission"] = {"version": 1, "opening": OPENING}
+        self.assertIsNone(topup.rolling(state, orders, [], 1, approved=6))
+        state["admission"]["version"] = 2
+        for count in (None, True, 0, 7, 6.0):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                topup.rolling(state, orders, [], 1, approved=count)
 
     def test_only_fresh_capacity_can_justify_speculation(self):
         for hw in (None, {}, sample(0, 0, samples=2), sample(0, 0, used=9800), sample(99, 99)):

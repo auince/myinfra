@@ -7,7 +7,7 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-from . import feedback, nsys_probe
+from . import admission, feedback, nsys_probe
 from .coordinator import Ledger
 from .dispatch import Site
 from .layers import LAYERS, annotate, stage_view
@@ -162,6 +162,7 @@ def _orders(folder, data, own, index):
                 prior["decisions"].append(decision)
 
         register(batch)
+        opening_count = sum(item["count"] for item in batch)
         last_count = -1
         next_device_count = 0
         number = 1
@@ -184,7 +185,7 @@ def _orders(folder, data, own, index):
             )
             _require(last_count < count <= len(finished))
             if "lookahead" in snapshot:
-                expected = rolling(snapshot, wave, finished[:count], number)
+                expected = rolling(snapshot, wave, finished[:count], number, approved=opening_count)
             else:
                 _require(number == 1)
                 expected = supplement(snapshot, batch, finished[:count])
@@ -328,14 +329,27 @@ def _recover_control(sites, controls, row, key):
 def _guidance(folder, sites):
     settings = _load(folder / "summary.json")
     binding = settings.get("guidance")
+    scheduling = settings.get("scheduling", {})
+    _require(type(scheduling) is dict)
+    low_water = scheduling.get("low_water", False)
+    _require(type(low_water) is bool)
+    # V1 histories predate the summary version. All later summaries pin it.
+    version = scheduling.get("admission_version", 1)
+    _require(type(version) is int and version in (1, 2))
+    _require(low_water or "admission_version" not in scheduling)
     samples = [
         row
         for row in map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines())
         if row["event"] == "director.resources"
     ]
     if binding is None:
-        _require(not samples and not (folder / "nsight.json").exists())
-        _require(all("pacing" not in _load(f) for f in folder.glob("director*/snapshot.json")))
+        _require(not low_water and not samples and not (folder / "nsight.json").exists())
+        _require(
+            all(
+                {"pacing", "admission", "hardware"}.isdisjoint(_load(f))
+                for f in folder.glob("director*/snapshot.json")
+            )
+        )
         return None
     records = None
     if binding["capture"] is not None:
@@ -363,10 +377,12 @@ def _guidance(folder, sites):
             row["epoch"] == snap["round"] and row["consultation"] == snap.get("consultation", 0)
         )
         _require(all(row[k] == v for k, v in pace.items()))
-        _require(("admission" in snap) == settings["scheduling"].get("low_water", False))
+        _require(("admission" in snap) == low_water)
+        if low_water:
+            _require(admission.version(snap["admission"], supplement="progress" in snap) == version)
         _require(snap.get("nsight") == records)
-        _require(pace["max_width"] == settings["scheduling"]["width"])
-        _require(pace["max_reserve"] == settings["scheduling"]["reserve"])
+        _require(pace["max_width"] == scheduling["width"])
+        _require(pace["max_reserve"] == scheduling["reserve"])
         _require(snap["queue"]["devices"] == len(sites))
         feedback.project(snap)
     return records

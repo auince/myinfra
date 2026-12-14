@@ -2,6 +2,7 @@
 
 from collections import Counter
 
+from . import admission
 from .dispatch import MAX_API
 
 OUTCOMES = ("PASS", "REJECT", "INVALID", "BUILD_REJECT")
@@ -34,7 +35,7 @@ def extra_suffix(number):
     return "-extra" if number == 1 else f"-extra{number}"
 
 
-def rolling(snapshot, orders, completed, number):
+def rolling(snapshot, orders, completed, number, *, approved=None):
     """Reconstruct a consultation using the entire prior wave and a sealed prefix.
 
     Ask as soon as a device-sized group of slots opens. No later request may
@@ -47,8 +48,12 @@ def rolling(snapshot, orders, completed, number):
     remaining = snapshot["remaining"] - assigned
     limit = min(q["reserve"], q["width"], 2 * q["devices"], remaining, MAX_API - assigned)
     room = q["width"] + snapshot["lookahead"] - active
+    routing = snapshot.get("admission")
+    actual = "admission" in snapshot and admission.version(routing) == 2
+    if actual and (type(approved) is not int or not 1 <= approved <= min(assigned, q["target"])):
+        raise ValueError("invalid opening approval")
     if (
-        assigned < q["target"]
+        (not actual and assigned < q["target"])
         or active < 1
         or limit < 1
         or room < (1 if "admission" in snapshot else min(q["devices"], limit))
@@ -56,6 +61,9 @@ def rolling(snapshot, orders, completed, number):
         return None
     extra = _window(snapshot, orders, completed, min(room, limit), remaining, active)
     extra["consultation"] = number
+    if actual:
+        # Leave the initial snapshot unchanged for subsequent consultations.
+        extra["admission"] = dict(routing, approved=approved)
     return extra
 
 
