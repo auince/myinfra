@@ -76,6 +76,12 @@ _IMPORTS = {
     "triton.language",
     "triton.language.extra",
     "triton.language.extra.cuda",
+    "vllm._custom_ops",
+    "vllm.model_executor.layers.activation",
+    "vllm.model_executor.layers.layernorm",
+    "vllm.model_executor.layers.linear",
+    "vllm.model_executor.layers.rotary_embedding",
+    "vllm.model_executor.layers.rotary_embedding.base",
     "vllm.triton_utils",
     "torch.utils.cpp_extension",
 }
