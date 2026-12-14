@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import random
+import tempfile
 import time
 from pathlib import Path
 
@@ -18,6 +19,13 @@ def load_deterministic_prompts(train_file: Path, count: int) -> list[str]:
             row = json.loads(line)
             for key in ("prompt", "question", "problem"):
                 value = row.get(key)
+                if isinstance(value, list):
+                    value = "\n".join(
+                        content for message in value
+                        if isinstance(message, dict)
+                        and isinstance(content := message.get("content"), str)
+                        and content.strip()
+                    )
                 if isinstance(value, str) and value.strip():
                     prompts.append(value)
                     break
@@ -146,6 +154,12 @@ def format_reward(completions, **kwargs):
 
 
 def grpo_trainer(args):
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.out.parent, prefix="grpo-") as output_dir:
+        return _train_grpo(args, output_dir)
+
+
+def _train_grpo(args, output_dir):
     import torch
     import trl
     from datasets import Dataset
@@ -155,8 +169,9 @@ def grpo_trainer(args):
         Path(args.train_file), args.max_steps * args.batch_size * world
     )
     config = trl.GRPOConfig(
-        output_dir=str(args.out.parent), bf16=True, fp16=False,
-        model_init_kwargs={"torch_dtype": torch.bfloat16},
+        output_dir=output_dir, bf16=True, fp16=False,
+        model_init_kwargs={"dtype": torch.bfloat16},
+        gradient_checkpointing=True, optim="adafactor", beta=0.0,
         max_steps=args.max_steps, per_device_train_batch_size=args.batch_size,
         gradient_accumulation_steps=1, num_generations=args.num_generations,
         max_completion_length=args.max_completion_length, seed=args.seed,

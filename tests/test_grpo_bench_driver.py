@@ -20,6 +20,41 @@ class TestGrpoBenchDriver(unittest.TestCase):
             self.assertEqual(bench_driver.load_deterministic_prompts(path, 8),
                              ["A", "B", "C", "A", "B", "C", "A", "B"])
 
+    def test_chat_prompts_join_usable_messages_in_order(self):
+        rows = [
+            {"prompt": [{"role": "system", "content": "Be brief"},
+                        {"role": "user", "content": "  "},
+                        {"role": "assistant", "content": None},
+                        {"role": "user", "content": "Why?"}]},
+            {"prompt": [{"role": "user", "content": ""}], "question": "Fallback"},
+            {"prompt": " Plain "},
+        ]
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "train_mixed.jsonl"
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            self.assertEqual(bench_driver.load_deterministic_prompts(path, 3),
+                             ["Be brief\nWhy?", "Fallback", " Plain "])
+
+    def test_trainer_memory_config_and_output_cleanup(self):
+        torch, trl = MagicMock(), MagicMock()
+        trl.GRPOTrainer.return_value.is_world_process_zero.return_value = False
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "train.jsonl"
+            path.write_text('{"prompt":"Hello"}', encoding="utf-8")
+            args = bench_driver.parse_args([
+                "--mode", "grpo-trainer", "--train-file", str(path),
+                "--model-dir", "model", "--out", str(path.parent / "metrics.json"),
+            ])
+            with patch.dict(sys.modules, torch=torch, trl=trl, datasets=MagicMock()):
+                bench_driver.grpo_trainer(args)
+            config = trl.GRPOConfig.call_args.kwargs
+            self.assertEqual(config["model_init_kwargs"], {"dtype": torch.bfloat16})
+            self.assertTrue(config["gradient_checkpointing"])
+            self.assertEqual(config["optim"], "adafactor")
+            self.assertEqual(config["beta"], 0.0)
+            self.assertFalse(Path(config["output_dir"]).exists())
+            self.assertTrue(path.exists())
+
     def test_synthetic_mode_writes_valid_schema_json(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "result.json"
