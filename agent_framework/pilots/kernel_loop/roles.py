@@ -144,6 +144,13 @@ def _node(node):
         raise ValueError("invalid node fields")
     row["files"] = [_text(name) for name in files if type(name) is str and _FILE.fullmatch(name)]
     row["reasons"] = [_text(reason) for reason in reasons]
+    if "dimension_status" in node:
+        from .dimension_review import project as dimension_status
+
+        states = dimension_status({"status": node["dimension_status"]})
+        if states is None:
+            raise ValueError("invalid dimension status")
+        row["dimension_status"] = states
     row["metrics"] = _metrics(node.get("metrics"), _METRICS)
     return row
 

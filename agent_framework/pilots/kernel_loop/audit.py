@@ -75,6 +75,9 @@ def validate_saved(root, work, entry, turn, first, device=None):
     task = f"UC{name}R{turn}"
     if entry["label"] != label or entry["status"] not in {"PASS", "REJECT", "INVALID"}:
         raise ValueError("wrong trial")
+    from .dimension_review import verify_saved
+
+    verify_saved(root, work, entry, turn, first, device)
     if entry["status"] == "INVALID":
         if entry["control"] not in (first, rollback):
             raise ValueError("wrong control")

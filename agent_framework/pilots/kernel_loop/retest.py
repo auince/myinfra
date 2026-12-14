@@ -120,7 +120,17 @@ def record(folder, root, label, tasks, device, observation, *, stops=(), execute
     requested = queue.enqueue(folder, original)
     merged = None
     if requested and execute:
-        merged = consume(folder, root, label, tasks, device, observation, stops=stops)
+        try:
+            merged = consume(folder, root, label, tasks, device, observation, stops=stops)
+        except (ValueError, v._Invalid, KeyError, TypeError):
+            event(folder, "dimension.unverified")
+            # Only keep the original if its complete binding still matches.
+            fresh = dimensions.assess(root, label, *tasks, device)
+            _verify_ticket(folder, fresh)
+            _check(
+                v._digest(original) == v._digest(fresh)
+                and not os.path.lexists(folder / "dimensions-final.json")
+            )
     stats = merged or original
     return dict(
         status={k: stats["dimensions"][k]["status"] for k in dimensions.KEYS},
@@ -166,7 +176,11 @@ def backfill(runs, sites, output, *, limit=0):
         for root, work, label, tasks, device in iter_trials(tree, list(sites)):
             folder = parent / work.name
             folder.mkdir(mode=0o700)
-            status = record(folder, root, label, tasks, device, sites[root], execute=False)
+            try:
+                status = record(folder, root, label, tasks, device, sites[root], execute=False)
+            except (ValueError, v._Invalid):
+                counts["assessment_unavailable"] += 1
+                continue
             counts["assessed"] += 1
             for k, decision in status["status"].items():
                 counts[k + "_" + decision] += 1

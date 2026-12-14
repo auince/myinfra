@@ -132,6 +132,9 @@ def run_one(root, work, turn, first, prepared, device, run=launch, judge=verify)
     run(root, rollback)
     event(work, "verifier.start", turn=turn, ids=[first, candidate, rollback])
     result.update(judge(root, label, first, candidate, rollback, device))
+    from .dimension_review import attach
+
+    attach(result, root, work, turn, first, device)
     return result, rollback
 
 

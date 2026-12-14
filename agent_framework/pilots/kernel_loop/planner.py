@@ -271,6 +271,12 @@ def _feedback(entry, index):
                 or re.fullmatch(r"(?:SyntaxError|IndentationError) on line [0-9]{1,7}", s)
             )
         ]
+    if "dimension_review" in entry:
+        from .dimension_review import project
+
+        states = project(entry["dimension_review"])
+        if states is not None:
+            row["dimension_status"] = states
     runs = entry.get("runs")
     if isinstance(runs, dict):
         row["runs"] = {

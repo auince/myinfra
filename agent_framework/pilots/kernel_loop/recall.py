@@ -438,6 +438,11 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
                     _require(digest == patches[parent]["sha256"])
             rollback = "UR" + work.name + "R1"
             recovered = _recover_control(sites, controls, row, key)
+            if "dimension_review" in row or (work / "dimensions.json").exists():
+                from .dimension_review import verify_saved
+
+                (bound,) = [s for s in sites if (s.root / "scratch" / rollback).is_dir()]
+                verify_saved(bound.root, work, row, 1, controls[bound.root], bound.device)
             if node["status"] in ("PASS", "REJECT"):
                 (site,) = [s for s in sites if (s.root / ("proof-" + key)).exists()]
                 _require(recovered is None or recovered == site.root)

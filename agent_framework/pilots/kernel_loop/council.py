@@ -578,6 +578,7 @@ def run(
         recovery_spent = False
         used = 0
         reason = "budget"
+        dimension_status = {}
         if monitor is not None and not (dest / "STOP").exists():
             monitor.prime()
         for epoch in range(1, budget + len(LAYERS) + 1):
@@ -596,6 +597,9 @@ def run(
                 devices=len(sites),
                 target=target,
             )
+            for node in state["nodes"]:
+                if node["node_id"] in dimension_status:
+                    node["dimension_status"] = dimension_status[node["node_id"]]
             if evidence is not None:
                 state["nsight"] = evidence
             if monitor is not None:
@@ -790,6 +794,8 @@ def run(
                 nonlocal device_results
                 key, work, decision, root, row = answer
                 save(work / "outcome.json", row)
+                if "dimension_review" in row:
+                    dimension_status[key] = row["dimension_review"]["status"]
                 ledger.finish(key, **checked_trial(root, row))
                 if row["status"] in ("PASS", "REJECT"):
                     parents[key] = patch_record(root, key)
@@ -995,6 +1001,7 @@ def run(
                     else {}
                 ),
                 memory=policy,
+                **({"dimension_status": dimension_status} if dimension_status else {}),
                 used=used,
             ),
         )
