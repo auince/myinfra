@@ -151,6 +151,7 @@ def _role(root, task, role, device, meta, parts, workload, window_hash):
                 k in data and v._digest(data[k]) == v._digest(value)
                 for k, value in record.items()
                 if k not in ("metrics", "start_ns", "end_ns")
+                and (k in data or k in ("workload_sha256", "concurrency", "run_id", "warmup"))
             )
         )
         _check(

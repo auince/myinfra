@@ -5,17 +5,19 @@ import json
 import os
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from .dispatch import Site
 from .phases import _jobs
 from .startup import _ERRORS, _check, _collisions, _directory, _locate, _Missing
-from .verifier import _load, _read, _unique
+from .verifier import _digest, _load, _read, _sha, _unique
 
 _AXES = ("correctness", "throughput", "latency")
 _COUNTS = {"PASS": "passed", "REJECT": "rejected", "INVALID": "invalid", "MISSING": "missing"}
 _FROZEN = ("PASS", "REJECT", "INVALID", "UNKNOWN")
+_ASSESS_ERRORS = _ERRORS + (ArithmeticError, AttributeError, ImportError, IndexError)
+_RECEIPTS = ("retest-started.json", "supplemental.json", "dimensions-final.json")
 
 
 def _inputs(directory, sites):
@@ -206,10 +208,83 @@ def _statuses(record):
     return counts
 
 
-def _destination(path, run, sites):
+def _sources(run, sites, supplements):
+    """Index only committed or started supplements. An unclaimed ticket is not a run."""
+    trees = [run]
+    protected = [run, *sites]
+    if supplements is not None:
+        parent = Path(supplements).absolute()
+        if parent.resolve(strict=True) != parent or any(
+            parent.is_relative_to(p) or p.is_relative_to(parent) for p in protected
+        ):
+            raise ValueError("unsafe supplement directory")
+        trees.append(_directory(parent / run.name))
+        protected.append(parent)
+    sources = defaultdict(list)
+    for tree in trees:
+        for work in tree.iterdir():
+            if not re.fullmatch(rf"{run.name}[0-9]{{5}}", work.name):
+                continue
+            if work.is_symlink() or any(os.path.lexists(work / name) for name in _RECEIPTS):
+                sources[work.name].append(work)
+    return sources, protected
+
+
+def _recheck(sources, trial, original, seen):
+    from .dimension_queue import plan
+    from .retest import replay
+
+    _check(len(sources) == 1, "supplement_conflict")
+    folder = sources[0]
+    _check(folder.is_dir() and folder.resolve(strict=True) == folder, "unsafe_supplement")
+    for name in (*_RECEIPTS, "dimensions.json", "dimension-retest.json"):
+        path = folder / name
+        if os.path.lexists(path):
+            _check(
+                path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1,
+                "unsafe_supplement",
+            )
+    final = folder / "dimensions-final.json"
+    _check(final.is_file(), "incomplete_supplement")
+    site, _, label, ids, device = trial
+    merged = replay(folder, site, label, ids, device)
+    _check(
+        merged["original_evidence_sha256"] == original["evidence_sha256"]
+        and merged["binding_sha256"] == original["binding_sha256"]
+        and merged["requested"] == plan(original)
+        and _digest(merged) == _digest(_load(final)),
+        "unbound_supplement",
+    )
+    started = folder / "retest-started.json"
+    if os.path.lexists(started):
+        claim = {
+            "requested": merged["requested"],
+            "ticket_sha256": _sha(folder / "dimension-retest.json"),
+        }
+        _check(_digest(_load(started)) == _digest(claim), "unbound_supplement")
+    # replay recomputes the joined report and all raw hashes. Keep a separate
+    # cross-job guard so no supplemental evidence can count twice.
+    key = merged["supplemental_evidence_sha256"]
+    _check(key not in seen, "duplicate_supplement")
+    counts = {k: _COUNTS[merged["dimensions"][k]["status"]] for k in _AXES}
+    seen.add(key)
+    return merged, counts
+
+
+def _axes():
+    return {k: dict.fromkeys(("measured", *_COUNTS.values()), 0) for k in _AXES}
+
+
+def _tally(axes, counts):
+    for name, count in counts.items():
+        axes[name][count] += 1
+        axes[name]["measured"] += count in ("passed", "rejected")
+
+
+def _destination(path, protected):
     target = Path(path)
     target = target.parent.resolve(strict=True) / target.name
-    if target.name in ("", "..") or any(target.is_relative_to(r) for r in (run, *sites)):
+    if target.name in ("", "..") or any(target.is_relative_to(r) for r in protected):
         raise ValueError("output overlaps history")
     target.mkdir(mode=0o700)
     return target
@@ -221,37 +296,70 @@ def _save(path, data):
         json.dump(data, stream, allow_nan=False, sort_keys=True)
 
 
-def report(directory, sites, *, output=None):
+def report(directory, sites, *, output=None, supplements=None):
     """Count frozen outcomes separately from independent read-only dimension checks."""
     run, sites = _inputs(directory, sites)
-    dest = _destination(output, run, sites) if output is not None else None
+    sources, protected = _sources(run, sites, supplements)
+    dest = _destination(output, protected) if output is not None else None
+    seen, problems = set(), Counter()
+    after = {
+        "dimensions": _axes(),
+        "replayed": 0,
+        "roles": 0,
+        "retested": dict.fromkeys(_AXES, 0),
+        "unresolved": dict.fromkeys(_AXES, 0),
+    }
     summary = {
         "version": 1,
         "formal": False,
         "acceptance_eligible": False,
         "frozen": dict.fromkeys(_FROZEN, 0),
-        "dimensions": {k: dict.fromkeys(("measured", *_COUNTS.values()), 0) for k in _AXES},
+        "dimensions": _axes(),
+        "after_retest": after,
         "retest": dict.fromkeys(_AXES, 0),
     }
     assessed = 0
-    for (site, work, label, ids, device), frozen in _trials(run, sites, summary):
+    for trial, frozen in _trials(run, sites, summary):
+        site, work, label, ids, device = trial
+        candidates = sources.pop(work.name, [])
         summary["frozen"][frozen] += 1
         try:
             record = _assess(site, label, *ids, device)
             counts = _statuses(record)
-        except _ERRORS + (ArithmeticError, AttributeError, ImportError, IndexError):
+        except _ASSESS_ERRORS:
             # A failed reader has no dimension result and cannot authorize a retest.
             issues = summary["issues"]
             issues["assessment_unavailable"] = issues.get("assessment_unavailable", 0) + 1
+            if candidates:
+                problems["assessment_unavailable"] += 1
             continue
-        if dest is not None:
-            _save(dest / (work.name + ".json"), {"frozen": frozen, "assessment": record})
         assessed += 1
-        for name, count in counts.items():
-            row = summary["dimensions"][name]
-            row[count] += 1
-            row["measured"] += count in ("passed", "rejected")
-            summary["retest"][name] += count == "missing"
+        _tally(summary["dimensions"], counts)
+        for name in record["retest"]:
+            summary["retest"][name] += 1
+        private = {"frozen": frozen, "assessment": record}
+        # Only a complete, bound replay can replace a missing first measurement.
+        if candidates:
+            try:
+                merged, counts = _recheck(candidates, trial, record, seen)
+            except _Missing as exc:
+                problems[str(exc)] += 1
+            except _ASSESS_ERRORS:
+                problems["supplement_unverified"] += 1
+            else:
+                private["after_retest"] = merged
+                after["replayed"] += 1
+                after["roles"] += len(merged["requested"])
+                for name in record["retest"]:
+                    after["retested"][name] += 1
+                    after["unresolved"][name] += counts[name] == "missing"
+        _tally(after["dimensions"], counts)
+        if dest is not None:
+            _save(dest / (work.name + ".json"), private)
+    if sources:
+        problems["unmatched_supplement"] += len(sources)
+    after["issues"] = dict(problems)
+    after["unverified"] = sum(problems.values())
     summary["jobs"]["assessed"] = assessed
     summary["unmatched"] = dict(summary["unmatched"])
     if dest is not None:
@@ -264,9 +372,19 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--site", type=Path, action="append", required=True)
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--supplements", type=Path, action="append", help="external backfill directory"
+    )
     args = parser.parse_args()
+    if args.supplements and len(args.supplements) != 1:
+        parser.error("expected a single supplement directory")
     try:
-        data = report(args.directory, args.site, output=args.output)
+        data = report(
+            args.directory,
+            args.site,
+            output=args.output,
+            supplements=args.supplements[0] if args.supplements else None,
+        )
     except _ERRORS:
         parser.error("dimension report unavailable")
     print(json.dumps(data, sort_keys=True, allow_nan=False))

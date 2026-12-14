@@ -1,5 +1,6 @@
 """Offline identity reconstruction and aggregate-only diagnostics over council journals."""
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import call, patch
 
+from agent_framework.pilots.kernel_loop import dimension_queue, dimensions, retest
 from agent_framework.pilots.kernel_loop import dimension_report as dr
 from agent_framework.pilots.kernel_loop.dispatch import Site
 
@@ -38,6 +40,7 @@ def outcome(correctness="PASS", throughput="REJECT", latency="MISSING"):
         "dimensions": dimensions,
         "evidence_sha256": "1" * 64,
         "binding_sha256": "2" * 64,
+        "task_sha256": {"b1": "3" * 64, "c": "4" * 64, "b2": "5" * 64},
         "retest": [name for name, row in dimensions.items() if row["status"] == "MISSING"],
     }
 
@@ -293,3 +296,172 @@ class DimensionReport(unittest.TestCase):
             dr.main()
         self.assert_public(errors.getvalue())
         self.assess.assert_called_once()
+
+    def supplemental(self, folder, *, result="PASS", original=None):
+        """Produce real queue records. Only simulated read-only role measurements are stubbed."""
+        base = original or outcome()
+        self.assess.return_value = base
+        folder.mkdir(parents=True, exist_ok=True)
+        jobs = dimension_queue.enqueue(folder, base)
+        ticket = folder / "dimension-retest.json"
+        claim = {
+            "requested": jobs,
+            "ticket_sha256": hashlib.sha256(ticket.read_bytes()).hexdigest(),
+        }
+        (folder / "retest-started.json").write_text(json.dumps(claim))
+        extra = outcome("REJECT", "PASS", result)
+        extra["evidence_sha256"] = "6" * 64
+        extra["requested"] = jobs
+        for role in jobs:
+            extra["task_sha256"][role] = "7" * 64
+        merged = dimension_queue.merge(base, extra, jobs)
+        (folder / "supplemental.json").write_text(json.dumps(extra))
+        (folder / "dimensions-final.json").write_text(json.dumps(merged))
+        reader = self.enterContext(patch.object(dimensions, "assess"))
+        reader.side_effect = lambda *args, replacements=None: extra if replacements else base
+        return merged
+
+    def test_inline_real_replay_and_preserve_unrelated_first_results(self):
+        site, work, key, ids, dev = self.job(1)
+        merged = self.supplemental(work)
+        before = snapshot(self.run)
+        dest = self.home / "private-output"
+        with patch.object(retest, "replay", wraps=retest.replay) as replay:
+            result = dr.report(self.run, self.sites, output=dest)
+            replay.assert_called_once_with(work, site, key, ids, dev)
+        self.assertEqual(before, snapshot(self.run))
+        self.assert_public(json.dumps(result))
+        self.assertEqual(result["frozen"]["INVALID"], 1)
+        self.assertEqual(result["dimensions"]["latency"]["missing"], 1)
+        self.assertEqual(result["retest"]["latency"], 1)
+        after = result["after_retest"]
+        self.assertEqual(after["replayed"], 1)
+        self.assertEqual(after["roles"], 1)
+        self.assertEqual(after["issues"], {})
+        self.assertEqual(after["dimensions"]["correctness"]["passed"], 1)
+        self.assertEqual(after["dimensions"]["throughput"]["rejected"], 1)
+        self.assertEqual(after["dimensions"]["latency"]["passed"], 1)
+        self.assertEqual(after["dimensions"]["latency"]["missing"], 0)
+        saved = json.loads((dest / (work.name + ".json")).read_bytes())
+        self.assertEqual(saved["assessment"], outcome())
+        self.assertEqual(saved["after_retest"], merged)
+
+    def test_external_cli_partial_replay_and_role_coalescing(self):
+        site, work, key, ids, dev = self.job(1)
+        supplements = self.home / PRIVATE
+        folder = supplements / self.run.name / work.name
+        base = outcome("PASS", "MISSING", "MISSING")
+        base["dimensions"]["latency"]["missing_roles"] = ["c", "b2"]
+        self.supplemental(folder, result="MISSING", original=base)
+        before = snapshot(self.home)
+        argv = [
+            "report",
+            self.run,
+            "--site",
+            self.left,
+            "--site",
+            self.right,
+            "--supplements",
+            supplements,
+        ]
+        stdout = StringIO()
+        with (
+            patch.object(retest, "replay", wraps=retest.replay) as replay,
+            patch("sys.argv", list(map(str, argv))),
+            redirect_stdout(stdout),
+        ):
+            dr.main()
+            replay.assert_called_once_with(folder, site, key, ids, dev)
+        self.assert_public(stdout.getvalue())
+        data = json.loads(stdout.getvalue())
+        after = data["after_retest"]
+        self.assertEqual(after["roles"], 2)
+        self.assertEqual(after["replayed"], 1)
+        self.assertEqual(after["retested"], {"latency": 1, "throughput": 1, "correctness": 0})
+        self.assertEqual(after["unresolved"], {"latency": 1, "throughput": 0, "correctness": 0})
+        self.assertEqual(after["dimensions"]["throughput"]["measured"], 1)
+        self.assertEqual(after["dimensions"]["latency"]["missing"], 1)
+        self.assertEqual(data["dimensions"]["throughput"]["measured"], 0)
+        self.assertEqual(snapshot(self.home), before)
+        with self.assertRaises(ValueError):
+            dr.report(self.run, self.sites, supplements=supplements, output=supplements / "new")
+        with (
+            patch("sys.argv", list(map(str, argv + argv[-2:]))),
+            redirect_stderr(StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            dr.main()
+
+    def test_tamper_any_record_or_stale_original_falls_back_to_first(self):
+        work = self.job(1)[1]
+        self.supplemental(work)
+        for name in (
+            "dimensions.json",
+            "dimension-retest.json",
+            "supplemental.json",
+            "dimensions-final.json",
+            "retest-started.json",
+        ):
+            path = work / name
+            original = path.read_bytes()
+            path.write_text(json.dumps({"private": PRIVATE}))
+            before = snapshot(self.home)
+            result = dr.report(self.run, self.sites)
+            self.assertEqual(result["after_retest"]["dimensions"], result["dimensions"])
+            self.assertEqual(result["after_retest"]["replayed"], 0)
+            self.assertEqual(result["after_retest"]["unverified"], 1)
+            self.assert_public(json.dumps(result))
+            self.assertEqual(snapshot(self.home), before)
+            path.write_bytes(original)
+        self.assess.return_value = {**outcome(), "evidence_sha256": "f" * 64}
+        after = dr.report(self.run, self.sites)["after_retest"]
+        self.assertEqual(after["issues"], {"unbound_supplement": 1})
+        self.assertEqual(after["dimensions"]["latency"]["missing"], 1)
+
+    def test_source_conflict_links_and_incomplete_backfill(self):
+        work = self.job(1)[1]
+        supplements = self.home / PRIVATE
+        folder = supplements / self.run.name / work.name
+        self.supplemental(folder)
+        target = folder / "dimensions-final.json"
+        inline = work / target.name
+
+        def rejected(code):
+            with patch.object(retest, "replay") as replay:
+                data = dr.report(self.run, self.sites, supplements=supplements)
+            replay.assert_not_called()
+            self.assertEqual(data["after_retest"]["issues"], {code: 1})
+            self.assertEqual(data["after_retest"]["dimensions"], data["dimensions"])
+
+        inline.write_bytes(target.read_bytes())
+        rejected("supplement_conflict")
+        inline.unlink()
+        real = self.home / "other"
+        target.rename(real)
+        target.symlink_to(real)
+        rejected("unsafe_supplement")
+        target.unlink()
+        target.hardlink_to(real)
+        rejected("unsafe_supplement")
+        target.unlink()
+        rejected("incomplete_supplement")
+        renamed = folder.rename(self.home / "elsewhere")
+        folder.symlink_to(renamed, target_is_directory=True)
+        rejected("unsafe_supplement")
+        alias = self.home / "linked"
+        alias.symlink_to(supplements, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            dr.report(self.run, self.sites, supplements=alias)
+
+    def test_duplicate_replayed_evidence_and_orphan_supplements(self):
+        a = self.job(1)
+        b = self.job(2, first=a[3][2])
+        orphan = self.job(3, first=b[3][2], closed=False)
+        for trial in (a, b, orphan):
+            self.supplemental(trial[1])
+        data = dr.report(self.run, self.sites)
+        after = data["after_retest"]
+        self.assertEqual(after["issues"], {"duplicate_supplement": 1, "unmatched_supplement": 1})
+        self.assertEqual(after["replayed"], 1)
+        self.assertEqual(after["dimensions"]["latency"]["passed"], 1)
+        self.assertEqual(after["dimensions"]["latency"]["missing"], 1)
