@@ -5,6 +5,7 @@ import json
 import math
 import re
 
+from . import source_windows
 from .materialize import _apply, _check_changes, _guard
 from .observe import event, sha
 
@@ -31,6 +32,13 @@ PLAN = """Select your next experiment. Return {"action":"read","diagnosis":"..."
 "files":["exact .py path",...]} requesting up to 3 catalog files. You may stop after a real
 run if further work is unwarranted with {"action":"stop","diagnosis":"...","rationale":"..."}.
 Avoid unchanged repeats.\n"""
+_FOCUS = (
+    'Prefer small reads. Optionally add "focus":{"exact .py path":["literal text"]} '
+    "for paths in files. Up to 3 literals/path, 6 total, 96 chars each. First 2 matching "
+    "lines per literal with context, 24000 chars total. Other files are sent whole. "
+    "Each read replaces all previous views.\n"
+)
+_WINDOW_EDIT = "Each old must fit one visible window and be unique in the full file.\n"
 _EDIT_FORMAT = """Implement in supplied source. Return {"action":"edit","diagnosis":"...",
 "rationale":"...","file":"exact path","edits":[{"old":"exact unique substring from original",
 "new":"replacement"}]}. Exact JSON-escaped text including indentation and newlines.
@@ -180,6 +188,7 @@ _PREFLIGHT_REASONS = frozenset(
         "invalid Python syntax",
         "static validation failed",
         "anchor must occur exactly once",
+        source_windows.OUTSIDE,
         "overlapping anchors",
         "invalid edit count",
         "invalid edit keys",
@@ -306,6 +315,24 @@ def _preflight(original, edits):
     return None
 
 
+def _read_sources(source, index, decision, adaptive):
+    names = decision.get("files")
+    if "focus" in decision:
+        if not adaptive:
+            raise ValueError("invalid agent decision")
+        source_windows.validate(names, decision["focus"])
+        # Individual catalog entries are bounded. The smaller combined wire budget
+        # below allows several large attested modules to be inspected together.
+        original = {name: fetch(source, index, [name])[name] for name in names}
+    else:
+        original = fetch(source, index, names)
+    for text in original.values():
+        _check_disclosure(text)
+    if "focus" in decision:
+        return original, source_windows.project(original, decision["focus"])
+    return original, original
+
+
 def propose(
     work,
     source,
@@ -353,6 +380,7 @@ def propose(
         catalog=sorted(index),
         feedback=[_feedback(entry, index) for entry in history[-3:]],
     )
+    originals = {}
     final_reason = "agent decision budget exhausted"
     for step in range(1, 5):
         req = work / f"round{turn}-call{step}"
@@ -363,6 +391,10 @@ def propose(
                 if not state.get("source"):
                     break
                 protocol = final_edit + final_hint
+            else:
+                protocol += _FOCUS
+            if any(isinstance(v, dict) for v in state.get("source", {}).values()):
+                protocol += _WINDOW_EDIT
             protocol += (
                 "calls_left includes this response. Edit as soon as sufficient evidence is available. "
                 "Reserve the last response for an edit. If an error is reported, submit a fresh "
@@ -395,9 +427,22 @@ def propose(
             if action == "read":
                 if adaptive and step == 4:
                     break
-                files = fetch(source, index, decision.get("files"))
-                for text in files.values():
-                    _check_disclosure(text)
+                if adaptive:
+                    # Re-selection revokes the previous view even when fetching fails.
+                    originals = {}
+                    state.pop("source", None)
+                    state.pop("plan", None)
+                originals, files = _read_sources(source, index, decision, adaptive)
+                if "focus" in decision:
+                    event(
+                        work,
+                        "agent.source_windows",
+                        turn=turn,
+                        step=step,
+                        files=len(originals),
+                        source_chars=sum(map(len, originals.values())),
+                        **source_windows.stats(files),
+                    )
                 plan = {k: decision[k] for k in ("action", "diagnosis", "rationale")}
                 for text in plan.values():
                     _check_disclosure(text)
@@ -413,7 +458,11 @@ def propose(
                 raise ValueError("read a catalog file before editing")
             if adaptive:
                 for item in changes:
-                    reason = _preflight(state["source"][item["file"]], item.get("edits"))
+                    name, edits = item["file"], item.get("edits")
+                    if not source_windows.visible(state["source"][name], edits):
+                        reason = source_windows.OUTSIDE
+                        break
+                    reason = _preflight(originals[name], edits)
                     if reason:
                         break
                 if reason:
@@ -430,6 +479,9 @@ def propose(
                 "unattested source",
                 "source drift",
                 "source request too large",
+                source_windows.INVALID,
+                source_windows.NO_MATCH,
+                source_windows.TOO_LARGE,
                 "missing agent decision fields",
             )
             state["error"] = str(error) if str(error) in known else "invalid agent decision"
