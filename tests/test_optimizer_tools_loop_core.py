@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import nullcontext
+from hashlib import sha256
 from importlib.util import find_spec
 import json
 import os
@@ -104,9 +105,27 @@ def serve_core():
 def synthetic_job(job, cancelled):
     # A synthetic root and two failed siblings with the exact same readable parent.
     root = job["node_id"] == "root"
+    # Child attempts can begin with the controller's private ID "attempt-1".
+    # Keep citations in a separate namespace, preserving the host-issued root ID.
+    evidence = (job["evidence_id"] if root else
+                "evidence-" + sha256(job["attempt_id"].encode()).hexdigest())
     return dict(status="succeeded" if root else "failed", revision_id=job["revision_id"] if root else None,
-                score=1 if root else None, evidence_ids=[job.get("evidence_id", job["attempt_id"])],
+                score=1 if root else None, evidence_ids=[evidence],
                 summary="offline fixture", gpu_seconds=0)
+
+
+class FixtureEvidenceTests(unittest.TestCase):
+    def test_citations_do_not_echo_private_attempts(self):
+        def cite(attempt):
+            return synthetic_job(dict(node_id="child", attempt_id=attempt), None)["evidence_ids"][0]
+
+        # Deterministically cover the prefix collision even in a checkout without Node.
+        first = "attempt-1" + "a" * 31
+        self.assertNotIn("attempt-1", cite(first))
+        self.assertEqual(cite(first), cite(first))
+        self.assertNotEqual(cite(first), cite("attempt-1" + "b" * 31))
+        root = dict(node_id="root", revision_id="r", attempt_id=first, evidence_id="e-root")
+        self.assertEqual(synthetic_job(root, None)["evidence_ids"], ["e-root"])
 
 
 async def until(call, ready):
