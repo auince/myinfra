@@ -104,8 +104,11 @@ def stage_view(data, index, *, start_layer: str | None = None):
         for r in local
         if r["status"] in ("PASS", "REJECT")
         and r.get("review")
-        and r["review"].get("replayed") is True
         and r["review"].get("status") == r["status"]
+        and (
+            r["review"].get("replayed") is True
+            or (r["status"] == "REJECT" and r["review"].get("fast_rejected") is True)
+        )
     ]
     # Queue order may differ from completion order on parallel devices.
     good.sort(key=lambda row: row.get("outcome_seq", 0))
