@@ -6,7 +6,7 @@ import math
 import re
 
 from . import source_windows
-from .materialize import _apply, _check_changes, _guard
+from .materialize import _check_changes, _guard, explain_preflight
 from .observe import event, sha
 
 _INTRO = """You are the autonomous MyInfra performance agent on NVIDIA L40 SM89.
@@ -306,19 +306,13 @@ class PreflightError(ValueError):
 
 def _preflight(original, edits):
     """Check in memory only. The isolated build repeats all checks against its own clone."""
-    try:
-        edited = _apply(original, edits)
-        _guard(original, edited)
-    except SyntaxError:
-        return "invalid Python syntax"
-    except ValueError as exc:
-        # Never send exception messages, source snippets, or an invalid proposal back.
-        if type(exc) is ValueError and str(exc) in _PREFLIGHT_REASONS:
-            return str(exc)
-        return "static validation failed"
-    except (TypeError, RecursionError, OverflowError):
-        return "static validation failed"
-    return None
+    detail = explain_preflight(original, edits, guard=_guard)
+    if detail is None:
+        return None
+    reason, hint = detail
+    if reason not in _PREFLIGHT_REASONS:
+        return "static validation failed", "static validation failed"
+    return reason, reason if _SENSITIVE.search(hint) else hint
 
 
 def _read_sources(source, index, decision, adaptive):
@@ -407,6 +401,7 @@ def propose(
                 "compliant proposal against the unchanged source. All checks remain mandatory.\n"
             )
         prompt = goal + protocol + json.dumps(state, ensure_ascii=False, allow_nan=False)
+        state.pop("hint", None)
         _check_disclosure(prompt)
         req.mkdir(mode=0o700)
         event(
@@ -463,17 +458,24 @@ def propose(
             ):
                 raise ValueError("read a catalog file before editing")
             if adaptive:
+                detail = None
                 for item in changes:
                     name, edits = item["file"], item.get("edits")
                     if not source_windows.visible(state["source"][name], edits):
-                        reason = source_windows.OUTSIDE
+                        detail = (source_windows.OUTSIDE, source_windows.OUTSIDE)
                         break
-                    reason = _preflight(originals[name], edits)
-                    if reason:
+                    detail = _preflight(originals[name], edits)
+                    if detail:
                         break
-                if reason:
+                if detail:
+                    reason, hint = detail
                     event(work, "agent.preflight_rejected", turn=turn, step=step, reason=reason)
-                    state["error"] = reason
+                    # Existing prompt consumers match these two errors verbatim.
+                    if reason in ("unsupported import", "anchor must occur exactly once"):
+                        state["error"] = reason
+                        state["hint"] = hint
+                    else:
+                        state["error"] = hint
                     if step == 4:
                         final_reason = reason
                     continue
