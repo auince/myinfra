@@ -5,15 +5,78 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from .audit import validate_saved, winner
 from .evidence import artifacts
-from .materialize import materialize, materialize_many
+from .materialize import _check_path, materialize, materialize_many
 from .observe import TrialFailed, collect, event, launch, save, sha
 from .plan_stage import generate
 from .planner import decode, load
 from .verifier import inspect_baseline, verify
+
+
+def _checkout(source, repo, decision):
+    """Private Git objects and full index, only the overlay inputs on disk.
+
+    The launcher reads the tracked diff and mounts the changed files individually.
+    Literal anchored paths avoid checking out unrelated modules in every worker.
+    No linked worktree, shared object directory or candidate state is reused.
+    """
+    changes = decision.get("changes", [decision])
+    paths = []
+    for change in changes:
+        path = change.get("file")
+        _check_path(path)
+        paths.append(path)
+    if not 1 <= len(paths) <= 3 or len({p.lower() for p in paths}) != len(paths):
+        raise ValueError("invalid checkout scope")
+    if os.path.lexists(repo) or not Path(source).is_dir():
+        raise ValueError("expected a fresh checkout from a local source")
+    env = {
+        "PATH": os.defpath,
+        "HOME": os.devnull,
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    subprocess.run(
+        [
+            *git,
+            "clone",
+            "--local",
+            "--single-branch",
+            "--no-tags",
+            "--no-hardlinks",
+            "--no-checkout",
+            "--quiet",
+            "-c",
+            "core.sparseCheckout=true",
+            "-c",
+            "core.sparseCheckoutCone=false",
+            "--",
+            str(Path(source).absolute()),
+            str(repo),
+        ],
+        check=True,
+        timeout=90,
+        env=env,
+    )
+    # Do not use 'git sparse-checkout set': it creates worktree-specific
+    # configuration, which the materializer deliberately rejects.
+    info = repo / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    if info.resolve(strict=True) != info or os.path.lexists(repo / ".git/objects/info/alternates"):
+        raise ValueError("non-independent clone")
+    with (info / "sparse-checkout").open("x", encoding="ascii") as out:
+        out.writelines("/" + path + "\n" for path in sorted(paths))
+    subprocess.run([*git, "read-tree", "-mu", "HEAD"], cwd=repo, check=True, timeout=90, env=env)
+    return len(paths)
 
 
 def prepare(root, source, work, turn, config, history, *, index=None, max_files=1):
@@ -39,29 +102,9 @@ def prepare(root, source, work, turn, config, history, *, index=None, max_files=
     build = root / ("build-" + label)
     with (root / (label + ".json")).open("xb") as out:
         out.write(raw.read_bytes())
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "clone",
-            "--local",
-            "--single-branch",
-            "--no-tags",
-            "--no-hardlinks",
-            "--quiet",
-            str(source),
-            str(repo),
-        ],
-        check=True,
-        timeout=90,
-        env={
-            "PATH": os.defpath,
-            "HOME": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-        },
-    )
+    begin = time.monotonic_ns()
+    checked = _checkout(source, repo, decision)
+    checkout_ns = time.monotonic_ns() - begin
     if "changes" in decision:
         meta = materialize_many(repo, decision["changes"], build, index=index)
     else:
@@ -75,6 +118,9 @@ def prepare(root, source, work, turn, config, history, *, index=None, max_files=
     event(
         work,
         "build.ready",
+        checkout_files=checked,
+        checkout_ns=checkout_ns,
+        prepare_ns=time.monotonic_ns() - begin,
         turn=turn,
         label=label,
         **(
