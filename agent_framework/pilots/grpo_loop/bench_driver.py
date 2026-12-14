@@ -1,8 +1,6 @@
 """Standalone GRPO benchmark. Keep imports lightweight for synthetic CI runs."""
 
 import argparse
-import importlib
-import inspect
 import json
 import os
 import random
@@ -30,11 +28,11 @@ def load_deterministic_prompts(train_file: Path, count: int) -> list[str]:
     return [prompts[i % len(prompts)] for i in range(count)]
 
 
-def metrics(losses, steps, tokens, seconds, memory, trl_file, world_size, device):
+def metrics(losses, steps, tokens, seconds, memory, trl_file, world_size, device, kernel_used):
     return dict(tokens_per_s=tokens / seconds, step_time_ms=1000 * seconds / steps,
                 peak_mem_mib=memory, final_loss=losses[-1], loss_curve=losses,
                 steps_completed=steps, trl_file=trl_file, world_size=world_size,
-                device=str(device))
+                device=str(device), kernel_used=kernel_used)
 
 
 def synthetic(args):
@@ -42,31 +40,38 @@ def synthetic(args):
     steps = args.max_steps
     tokens = steps * args.batch_size * args.num_generations * args.max_completion_length
     losses = [1 / (i + 1) + rng.random() * 0.01 for i in range(steps)]
-    return metrics(losses, steps, tokens, steps * 0.05, 128.0, "", 1, "cpu")
+    return metrics(losses, steps, tokens, steps * 0.05, 128.0, "", 1, "cpu", "synthetic")
 
 
-def find_logprob():
-    """Use TRL when it exposes a logits/indices kernel with a compatible API."""
-    for module in ("chunked_logprob", "logprob_entropy", "chunked_divergence"):
+def select_kernels(kernel, cuda):
+    chunked = selective = None
+    if kernel in ("auto", "chunked_logprob", "both"):
         try:
-            kernels = importlib.import_module(f"trl.kernels.{module}")
+            from trl.kernels.chunked_logprob import ChunkedLogProbFunction
         except ImportError:
-            continue
-        for name in ("chunked_logprob", "logprob_entropy", "selective_log_softmax"):
-            fn = getattr(kernels, name, None)
-            if not callable(fn):
-                continue
-            try:
-                signature = inspect.signature(fn)
-                signature.bind(None, None)
-            except (TypeError, ValueError):
-                continue
-            if len(signature.parameters) < 2:
-                continue
-            first, second = list(signature.parameters)[:2]
-            if first == "logits" and second in ("labels", "targets", "index", "indices"):
-                return fn
-    return None
+            if kernel != "auto":
+                raise
+        else:
+            chunked = ChunkedLogProbFunction.apply
+
+    if kernel in ("logprob_entropy", "both") or (kernel == "auto" and cuda and chunked is None):
+        try:
+            from trl.kernels.logprob_entropy import selective_log_softmax_and_entropy
+        except ImportError:
+            if kernel == "logprob_entropy" or (kernel == "both" and cuda):
+                raise
+        else:
+            selective = selective_log_softmax_and_entropy
+
+    if kernel == "both":
+        used = "both" if selective is not None else "ChunkedLogProbFunction+torch_fallback"
+    elif chunked is not None:
+        used = "ChunkedLogProbFunction"
+    elif selective is not None:
+        used = "selective_log_softmax_and_entropy"
+    else:
+        used = "torch_fallback"
+    return chunked, selective, used
 
 
 def kernel_bench(args):
@@ -80,8 +85,9 @@ def kernel_bench(args):
     batch = args.batch_size * args.num_generations
     seq = args.max_completion_length
     torch.manual_seed(args.seed)
-    logprob = find_logprob() if cuda else None
-    print("Logprob kernel:", logprob if logprob is not None else "PyTorch fallback")
+    chunked, selective, kernel_used = select_kernels(args.kernel, cuda)
+    chunk_size = 4096 if cuda else 128
+    print("Logprob kernel:", kernel_used)
     head = torch.nn.Linear(hidden, vocab, bias=False, device=device, dtype=dtype)
     x = torch.randn(batch, seq, hidden, device=device, dtype=dtype, requires_grad=True)
     labels = torch.randint(vocab, (batch, seq), device=device)
@@ -90,14 +96,23 @@ def kernel_bench(args):
         head.zero_grad(set_to_none=True)
         x.grad = None
         total = torch.zeros((), device=device)
+        if chunked is not None:
+            logps, *_ = chunked(
+                x.reshape(-1, hidden), head.weight, None, labels.reshape(-1), 1.0, chunk_size
+            )
+            loss = -logps.float().mean()
+            loss.backward()
+            total += loss.detach()
+            if args.kernel != "both":
+                return total
+
         for start in range(0, seq, 32):
             logits = head(x[:, start:start + 32])
             ids = labels[:, start:start + 32].contiguous()
-            if logprob is None:
+            if selective is None:
                 logps = logits.float().log_softmax(-1).gather(-1, ids.unsqueeze(-1)).squeeze(-1)
             else:
-                result = logprob(logits, ids)
-                logps = result[0] if isinstance(result, tuple) else result
+                logps, _ = selective(logits, ids, 1.0)
             loss = -logps.float().sum() / labels.numel()
             loss.backward()
             total += loss.detach()
@@ -114,7 +129,7 @@ def kernel_bench(args):
     elapsed = time.perf_counter() - start
     memory = torch.cuda.max_memory_allocated() / 2**20 if cuda else 0.0
     return metrics([v.item() for v in losses], len(losses), labels.numel() * len(losses),
-                   elapsed, memory, trl.__file__, 1, device)
+                   elapsed, memory, trl.__file__, 1, device, kernel_used)
 
 
 def format_reward(completions, **kwargs):
@@ -170,27 +185,36 @@ def grpo_trainer(args):
     if not tokens:
         raise RuntimeError("TRL did not report token counts or completion lengths")
     return metrics(losses or [float(result.training_loss)], trainer.state.global_step,
-                   tokens, elapsed, memory, trl.__file__, world, device)
+                   tokens, elapsed, memory, trl.__file__, world, device, "grpo-trainer")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    modes = {"kernel-bench": kernel_bench, "grpo-trainer": grpo_trainer, "synthetic": synthetic}
-    parser.add_argument("--mode", choices=tuple(modes), default="kernel-bench")
+MODES = {"kernel-bench": kernel_bench, "grpo-trainer": grpo_trainer, "synthetic": synthetic}
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--kernel", default="auto",
+                        choices=("auto", "chunked_logprob", "logprob_entropy", "both", "torch"))
+    parser.add_argument("--mode", choices=tuple(MODES), default="kernel-bench")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--model-dir", default="")
     parser.add_argument("--train-file", default="")
     parser.add_argument("--max-steps", type=int, default=4)
-    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--batch-size", "--per-device-batch-size", dest="batch_size", type=int, default=2)
     parser.add_argument("--num-generations", type=int, default=4)
     parser.add_argument("--max-completion-length", type=int, default=128)
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if min(args.max_steps, args.batch_size, args.num_generations, args.max_completion_length) < 1:
         parser.error("step, batch, generation and length arguments must be positive")
     if args.mode == "grpo-trainer" and not (args.model_dir and args.train_file):
         parser.error("grpo-trainer requires --model-dir and --train-file")
-    result = modes[args.mode](args)
+    return args
+
+
+def main():
+    args = parse_args()
+    result = MODES[args.mode](args)
     if result is not None and int(os.environ.get("RANK", "0")) == 0:
         payload = {"schema": "grpo-bench/v1", "mode": args.mode, **result}
         args.out.parent.mkdir(parents=True, exist_ok=True)

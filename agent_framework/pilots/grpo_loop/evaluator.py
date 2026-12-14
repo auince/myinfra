@@ -27,6 +27,7 @@ class GrpoWorkloadSpec:
     max_loss_rel_diff: float = 0.05
     max_baseline_drift: float = 0.15
     timeout_s: float = 420.0
+    kernel: str = "auto"
 
 
 @dataclass
@@ -126,6 +127,7 @@ def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
 
     return command + [
         "--mode", spec.mode,
+        "--kernel", spec.kernel,
         "--model-dir", spec.model_dir,
         "--train-file", spec.train_file,
         "--max-steps", str(spec.max_steps),
@@ -158,14 +160,18 @@ def run_trl_subprocess(
         NCCL_CUMEM_ENABLE="0",
         NCCL_IB_DISABLE="1",
         PYTHONDONTWRITEBYTECODE="1",
+        PYTHONUNBUFFERED="1",
         PYTHONPATH=os.pathsep.join(roots),
     )
-    subprocess.run(
-        _driver_command(spec, out),
-        env=env,
-        check=True,
-        timeout=spec.timeout_s,
-    )
+    with (work_dir / "driver.log").open("w", encoding="utf-8") as log:
+        subprocess.run(
+            _driver_command(spec, out),
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            check=True,
+            timeout=spec.timeout_s,
+        )
     metrics = json.loads(out.read_text(encoding="utf-8"))
     return GrpoMeasurement(**{
         field.name: metrics[field.name]
