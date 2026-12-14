@@ -65,7 +65,7 @@ class LayerGates(unittest.TestCase):
     def test_cli_has_enough_default_budget_to_traverse_every_layer(self):
         base = ["council", "C4", "--site", "site", "dev", "F1", "--config", "cfg"]
         for flags, expected in [
-            ([], 2 * len(KEYS)),
+            ([], 8 * len(KEYS)),
             (["--flat"], 4),
             (["--budget", "3"], 3),
             (["--budget", "0"], 0),
@@ -230,7 +230,7 @@ class LayeredCouncil(unittest.TestCase):
         save(out / "proposal.json", {"text": json.dumps(data)})
         return json.dumps(data)
 
-    def evaluate(self, site, job, config, history, seen):
+    def evaluate(self, site, job):
         key, work, decision = job
         self.jobs.append(key)
         # Supply synthetic site artifacts. The production replay and patch binding still run.
@@ -275,6 +275,7 @@ class LayeredCouncil(unittest.TestCase):
             patch.object(council, "complete", side_effect=self.respond),
             patch.object(council, "inspect_baseline", return_value={"status": "READY", "tps": 100}),
             patch.object(council, "catalog", return_value=self.index),
+            patch.object(council, "prebuild", side_effect=lambda item, *a: item),
             patch.object(council, "evaluate", side_effect=self.evaluate),
             patch.object(audit, "JUDGE_SHA256", sha(self.judge)),
         ):

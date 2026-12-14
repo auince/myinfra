@@ -9,12 +9,13 @@ from pathlib import Path
 from agent_framework.skills_loader import _verified
 
 from .layers import gate
+from .topup import OUTCOMES
 
 # These are private to the pilot, never installed in the frozen method catalog.
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
-    "director": "7a11f0383e6e8606a62e239c60e7b2db9a948b8f2472524f4b5c35bd65957021",
-    "optimizer": "0407594eb380000d5143cde3e7e397343769d74420609bde2bf2d56f2a4cc373",
+    "director": "14510ec5b621523d805b725c9c38c14e6be7bf0bb484d03bff684405540482bb",
+    "optimizer": "026dd3adaeff5789479069b59b959f8e09607635e9da4e5063bde625a48e84e9",
 }
 _PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}
 _CONTROL = ("advance", "stop")
@@ -156,6 +157,29 @@ def _snapshot(snapshot):
         raise ValueError("duplicate node ID")
     budget = {k: _number(snapshot.get(k)) for k in _BUDGET}
     state = dict(budget, nodes=nodes, profile=_metrics(snapshot.get("profile"), _FAMILIES))
+    if "queue" in snapshot:
+        q = snapshot["queue"]
+        if type(q) is not dict:
+            raise ValueError("bad queue")
+        state["queue"] = {k: _number(q.get(k)) for k in ("width", "reserve", "devices", "target")}
+        if (
+            not 1 <= q["width"] <= q["target"]
+            or q["devices"] < 1
+            or q["width"] + q["reserve"] != q["target"]
+            or not 1 <= q["target"] <= min(200, budget["slots"], budget["remaining"])
+        ):
+            raise ValueError("bad planning target")
+    if "progress" in snapshot:
+        groups = snapshot["progress"]
+        if type(groups) is not list or not 1 <= len(groups) <= 200 or "queue" not in state:
+            raise ValueError("invalid wave progress")
+        state["progress"] = []
+        for group in groups:
+            item = _assignment(group)
+            counts = {k: _number(group.get(k)) for k in (*OUTCOMES, "pending")}
+            if item["action"] in _CONTROL or sum(counts.values()) != item["count"]:
+                raise ValueError("invalid progress counts")
+            state["progress"].append(dict(item, **counts))
     if "stage" in snapshot:
         stage = _stage(snapshot["stage"])
         measured = {
@@ -195,6 +219,8 @@ def _assignment(data):
 
 def _check_batch(batch, snapshot):
     state = _snapshot(snapshot)
+    if "progress" in state and any(d["action"] in _CONTROL for d in batch):
+        raise ValueError("wave still pending")
     if len(batch) > 1 and any(d["action"] in _CONTROL for d in batch):
         raise ValueError("advance or stop must be the only directive")
     stage = state.get("stage")
@@ -260,6 +286,9 @@ def parse_batch(text: str, snapshot: dict) -> list[dict]:
     """Validate the entire reply against one snapshot before any work can be queued."""
     value = _decode(text, 8 * 1024 * 1024)
     items = value if isinstance(value, list) else [value]
+    if not items and "progress" in snapshot:
+        _snapshot(snapshot)
+        return []
     if not 1 <= len(items) <= 200:
         raise ValueError("invalid batch size")
     batch = [validate_directive(item) for item in items]

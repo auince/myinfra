@@ -4,41 +4,60 @@ import argparse
 import json
 import os
 import re
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from pathlib import Path
 from statistics import mean
 
-from ..qwen3_loop.transport import complete
+from ..qwen3_loop.transport import TransportError, complete
 from .audit import audit, replay
 from .coordinator import Ledger
-from .dispatch import MAX_API, Seen, Site, capacity, dispatch
+from .dispatch import MAX_API, CapacityTimeout, Seen, Site, capacity, dispatch
 from .layers import LAYERS, annotate, stage_view
 from .library import Library
 from .memory import bound_change, deliveries
 from .observe import collect, event, save, sha
-from .planner import _check_disclosure, catalog, load, propose
+from .planner import PreflightError, _check_disclosure, catalog, load, propose
 from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
 from .runner import prepare, run_one
+from .topup import supplement
 from .verifier import inspect_baseline
 
 _reserve = threading.Lock()
+_build_slots = threading.BoundedSemaphore(4)
+DEFAULT_WIDTH = 16
+
+
+class OperatorStop(RuntimeError):
+    """Do not send more requests after a human stop."""
 
 
 def send(config, role, prompt, dest, delivery=None):
     _check_disclosure(prompt)
     tree = dest.parent if role == "director" else dest.parent.parent
-    if (tree / "STOP").exists():
-        raise RuntimeError("dispatch stopped")
-    with capacity(config / "kernel-api-slots"):
+
+    def check():
+        if (tree / "STOP").exists():
+            raise OperatorStop("dispatch stopped")
+
+    check()
+    with capacity(config / "kernel-api-slots", check=check):
         with _reserve, Ledger(tree / "tree.db", tree.name) as charges:
+            check()
             charges.charge(dest.relative_to(tree).as_posix().replace("/", ":"), calls=1)
         receipt = dict(role=role, skill_sha256=skill_sha256(role))
         if delivery:
             save(dest / "memory.json", delivery.read(role))
             receipt["memory"] = delivery.receipt()
         save(dest / "role.json", receipt)
-        return complete(config, prompt, dest)
+        request = dest.relative_to(tree).as_posix()
+        event(tree, "api.start", request=request, role=role)
+        try:
+            return complete(config, prompt, dest)
+        finally:
+            event(tree, "api.end", request=request, role=role)
 
 
 def checked_trial(root, row):
@@ -143,7 +162,8 @@ def overview(ledger, profile, slots, remaining, epoch, index=None):
 
 
 def consult(root, config, snapshot, delivery=None):
-    folder = root / ("director%d" % snapshot["round"])
+    suffix = "-extra" if "progress" in snapshot else ""
+    folder = root / ("director%d%s" % (snapshot["round"], suffix))
     folder.mkdir(mode=0o700)
     save(folder / "snapshot.json", snapshot)
     return parse_batch(
@@ -187,8 +207,19 @@ def plan_job(
 
     try:
         decision, req = propose(
-            work, source, index, baseline, trace, [], 1, ask, staged=stage is not None
+            work,
+            source,
+            index,
+            baseline,
+            trace,
+            [],
+            1,
+            ask,
+            staged=stage is not None,
+            adaptive=True,
         )
+    except PreflightError:
+        raise
     except ValueError:
         return key, work, {}
     save(
@@ -198,29 +229,72 @@ def plan_job(
     return key, work, decision
 
 
-def evaluate(site, job, config, history, seen):
+def prebuild(job, source, config, history, seen):
+    """Check and build before reserving a GPU. Keep each clone private until handoff."""
     key, work, decision = job
-    root = site.root
     try:
         if not decision or decision.get("action") != "edit":
             raise ValueError("no valid proposal")
-        prepared = prepare(root, root.parents[1] / "vllm", work, 1, config, history)
+        with _build_slots:
+            if (work.parent / "STOP").exists():
+                return key, work, decision, None, dict(status="INVALID", reasons=["operator_stop"])
+            prepared = prepare(work, source, work, 1, config, history)
         seen.reserve(prepared[2]["source_sha256"])
     except (ValueError, SyntaxError, KeyError, TypeError) as exc:
         failure = str(exc)[:100] if type(exc) is ValueError else type(exc).__name__
-        return key, work, decision, root, dict(status="BUILD_REJECT", reasons=[failure])
+        return key, work, decision, None, dict(status="BUILD_REJECT", reasons=[failure])
+    return key, work, decision, prepared
+
+
+def evaluate(site, job):
+    key, work, decision, prepared = job
+    root = site.root
     if (work.parent / "STOP").exists():
         return key, work, decision, root, dict(status="INVALID", reasons=["operator_stop"])
-    event(work.parent, "device.start", node=key, observation=site.observation)
-    row, site.first = run_one(root, work, 1, site.first, prepared, site.device)
+    label, repo, meta = prepared
+    targets = [repo.name, "build-" + label, label + ".json"]
+    if any(os.path.lexists(root / name) for name in targets):
+        raise ValueError("occupied site slot")
+    for name in targets:
+        shutil.move(work / name, root / name)
+    if (work.parent / "STOP").exists():
+        return key, work, decision, root, dict(status="INVALID", reasons=["operator_stop"])
+    event(work.parent, "device.start", node=key, device=site.device, observation=site.observation)
+    try:
+        row, site.first = run_one(
+            root, work, 1, site.first, (label, root / repo.name, meta), site.device
+        )
+    finally:
+        event(work.parent, "device.end", node=key, device=site.device)
     return key, work, decision, root, row
 
 
-def run(dest, sites, cfg, histories, width, budget, *, layered=True, memory=True, recall=()):
+def run(
+    dest,
+    sites,
+    cfg,
+    histories,
+    width,
+    budget,
+    *,
+    layered=True,
+    memory=True,
+    recall=(),
+    reserve=None,
+):
+    if (
+        type(width) is not int
+        or type(budget) is not int
+        or not 1 <= width <= MAX_API
+        or not 1 <= budget <= 10000
+    ):
+        raise ValueError("budget")
+    if reserve is None:
+        reserve = min(MAX_API - width, width // 2)
+    if type(reserve) is not int or not 0 <= reserve <= MAX_API - width:
+        raise ValueError("invalid reserve")
     if not memory and (histories or recall):
         raise ValueError("history disabled")
-    if not 1 <= width <= MAX_API or not 1 <= budget <= 10000:
-        raise ValueError("budget")
     if not re.fullmatch("[A-Z][0-9]{1,4}", dest.name):
         raise ValueError("bad identifier")
     if (
@@ -315,7 +389,16 @@ def run(dest, sites, cfg, histories, width, budget, *, layered=True, memory=True
                 break
             if used >= budget:
                 break
-            state = overview(ledger, trace, width, budget - used, epoch, index if layered else None)
+            target = min(width + reserve, budget - used)
+            state = overview(
+                ledger, trace, target, budget - used, epoch, index if layered else None
+            )
+            state["queue"] = dict(
+                width=min(width, target),
+                reserve=max(0, target - width),
+                devices=len(sites),
+                target=target,
+            )
             stage = state.get("stage")
             event(dest, "director.request", epoch=epoch)
             director = optimizer = None
@@ -331,28 +414,42 @@ def run(dest, sites, cfg, histories, width, budget, *, layered=True, memory=True
                     director=director.receipt(),
                     optimizer=optimizer.receipt(),
                 )
-            directives = consult(dest, cfg, state, director)
+            try:
+                directives = consult(dest, cfg, state, director)
+            except OperatorStop:
+                reason = "operator"
+                break
+            if (dest / "STOP").exists():
+                reason = "operator"
+                break
             assignments = {}
-            jobs = []
-            for seq, directive in enumerate(directives, 1):
-                did = f"d{epoch}-{seq}"
-                ledger.decide(did, directive)
-                event(
-                    dest,
-                    "directive",
-                    epoch=epoch,
-                    decision=did,
-                    layer=stage["key"] if stage else None,
-                    action=directive["action"],
-                    parents=directive["parents"],
-                    count=directive["count"],
-                )
-                for num in range(1, directive["count"] + 1):
-                    used += 1
-                    tag = dest.name + str(used).zfill(5)
-                    key = tag.lower() + "r1"
-                    assignments[key] = (did, directive)
-                    jobs.append((num, key, dest / tag))
+
+            def allocate(orders, prefix=""):
+                nonlocal used
+                jobs = []
+                for seq, directive in enumerate(orders, 1):
+                    did = f"d{epoch}-{prefix}{seq}"
+                    ledger.decide(did, directive)
+                    event(
+                        dest,
+                        "directive",
+                        epoch=epoch,
+                        decision=did,
+                        layer=stage["key"] if stage else None,
+                        action=directive["action"],
+                        parents=directive["parents"],
+                        count=directive["count"],
+                    )
+                    for num in range(1, directive["count"] + 1):
+                        used += 1
+                        tag = dest.name + str(used).zfill(5)
+                        key = tag.lower() + "r1"
+                        assignments[key] = (did, directive)
+                        jobs.append((num, key, dest / tag))
+                        event(dest, "reserved", node=key, decision=did, epoch=epoch, worker=num)
+                return jobs
+
+            jobs = allocate(directives)
             if directives[0]["action"] == "advance":
                 event(
                     dest,
@@ -368,7 +465,7 @@ def run(dest, sites, cfg, histories, width, budget, *, layered=True, memory=True
                 break
             known = dict(parents)
 
-            def plan(job):
+            def propose_job(job):
                 return plan_job(
                     job,
                     index=index,
@@ -382,8 +479,60 @@ def run(dest, sites, cfg, histories, width, budget, *, layered=True, memory=True
                     delivery=optimizer,
                 )
 
+            def plan(job):
+                _, key, work = job
+                event(dest, "planning.start", node=key)
+                try:
+                    try:
+                        item = propose_job(job)
+                    except OperatorStop:
+                        return (
+                            key,
+                            work,
+                            {},
+                            None,
+                            dict(status="INVALID", reasons=["operator_stop"]),
+                        )
+                    except PreflightError as exc:
+                        return (
+                            key,
+                            work,
+                            {},
+                            None,
+                            dict(status="BUILD_REJECT", reasons=[exc.reason]),
+                        )
+                    except CapacityTimeout:
+                        return (
+                            key,
+                            work,
+                            {},
+                            None,
+                            dict(status="INVALID", reasons=["api_capacity_timeout"]),
+                        )
+                    except TransportError:
+                        return (
+                            key,
+                            work,
+                            {},
+                            None,
+                            dict(status="INVALID", reasons=["provider_request_failed"]),
+                        )
+                    if (dest / "STOP").exists():
+                        return (
+                            key,
+                            work,
+                            item[2],
+                            None,
+                            dict(status="INVALID", reasons=["operator_stop"]),
+                        )
+                    return prebuild(item, source, cfg, dispatched, seen)
+                finally:
+                    event(dest, "planning.end", node=key)
+
+            queued_keys = set()
+
             def queue_entry(answer):
-                key, work, decision = answer
+                key, work, decision = answer[:3]
                 decision_id, order = assignments[key]
                 ledger.add(
                     key,
@@ -392,7 +541,10 @@ def run(dest, sites, cfg, histories, width, budget, *, layered=True, memory=True
                     decision_id=decision_id,
                     **description(decision),
                 )
+                queued_keys.add(key)
                 event(dest, "queued", node=key, decision=decision_id)
+
+            completed = []
 
             def receive(answer):
                 key, work, decision, root, row = answer
@@ -401,27 +553,64 @@ def run(dest, sites, cfg, histories, width, budget, *, layered=True, memory=True
                 if row["status"] in ("PASS", "REJECT"):
                     parents[key] = patch_record(root, key)
                     previous.append(row)
+                completed.append(dict(decision_id=assignments[key][0], status=row["status"]))
                 event(dest, "node.finished", node=key, status=row["status"])
 
             dispatched = list(previous)
+            standby = iter(jobs[width:])
+            checked_extra = False
+
+            def refill(room):
+                nonlocal checked_extra
+                if (dest / "STOP").exists():
+                    return []
+                more = list(islice(standby, room))
+                # Consult once, while GPU workers can drain an already built backlog.
+                # No new parent or phase decision is allowed before the wave seals.
+                if not more and not checked_extra and used < budget and reserve:
+                    extra = supplement(state, directives, completed)
+                    if extra and len(queued_keys) == len(jobs):
+                        checked_extra = True
+                        event(dest, "director.supplement", epoch=epoch, slots=extra["slots"])
+                        try:
+                            orders = consult(dest, cfg, extra, director)
+                        except (CapacityTimeout, TransportError, OperatorStop, ValueError) as exc:
+                            event(dest, "supplement.skipped", reason=type(exc).__name__)
+                            return []
+                        if orders and not (dest / "STOP").exists():
+                            more = allocate(orders, "x")
+                if more:
+                    event(dest, "refill", epoch=epoch, nodes=[k for _, k, _ in more])
+                return more
+
             dispatch(
-                jobs,
+                jobs[:width],
                 sites,
                 width,
                 plan,
-                lambda s, j: evaluate(s, j, cfg, dispatched, seen),
+                evaluate,
                 receive,
                 queue_entry,
+                refill=refill,
+                skip_device=lambda item: len(item) == 5,
             )
             save(
                 dest / f"epoch{epoch}.json",
                 annotate(ledger.snapshot()) if layered else ledger.snapshot(),
             )
+            if (dest / "STOP").exists():
+                # Work reserved but never started consumes no optimizer call.
+                unstarted = list(standby)
+                used -= len(unstarted)
+                event(dest, "queue.cancelled", nodes=[key for _, key, _ in unstarted])
+                reason = "operator"
+                break
         save(
             dest / "summary.json",
             dict(
                 annotate(ledger.snapshot()) if layered else ledger.snapshot(),
                 termination=reason,
+                scheduling=dict(width=width, reserve=reserve, budget=budget, devices=len(sites)),
                 memory=policy,
                 used=used,
             ),
@@ -437,9 +626,16 @@ def main():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--site", nargs=3, action="append", required=True)
     parser.add_argument("--history", nargs=2, action="append", default=[])
-    parser.add_argument("--width", type=int, default=8)
     parser.add_argument(
-        "--budget", type=int, help="total proposals, default 2 per layer pooled or 4 in flat mode"
+        "--width", type=int, default=DEFAULT_WIDTH, help="active optimization nodes, default 16"
+    )
+    parser.add_argument(
+        "--reserve",
+        type=int,
+        help="extra director-approved slots per wave, default half the width, total up to 200",
+    )
+    parser.add_argument(
+        "--budget", type=int, help="total proposals, default 48 in layered mode or 4 in flat mode"
     )
     parser.add_argument("--flat", action="store_true")
     parser.add_argument(
@@ -454,7 +650,7 @@ def main():
     )
     args = parser.parse_args()
     if args.budget is None:
-        args.budget = 4 if args.flat else 2 * len(LAYERS)
+        args.budget = 4 if args.flat else 8 * len(LAYERS)
     os.umask(0o077)
     sites = [Site(Path(p).resolve(), d, n, "") for p, d, n in args.site]
     run(
@@ -467,6 +663,7 @@ def main():
         layered=not args.flat,
         memory=not args.no_memory,
         recall=args.recall,
+        reserve=args.reserve,
     )
 
 

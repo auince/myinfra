@@ -14,6 +14,7 @@ from .materialize import _apply
 from .observe import sha
 from .planner import _feedback, decode, fetch
 from .roles import parse_batch
+from .topup import OUTCOMES, supplement
 from .verifier import JUDGE_SHA256, MAX_JSON, ROLES, _reason, inspect_baseline
 
 
@@ -130,15 +131,34 @@ def _orders(folder, data, own, index):
         stage = stage_view(prior, index) if "current_layer" in data else None
         _require(snapshot["round"] == epoch and snapshot.get("stage") == stage)
         batch = parse_batch(_load(director / "proposal.json")["text"], snapshot)
-        for i, action in enumerate(batch, 1):
-            did = f"d{epoch}-{i}"
-            decision = data["decisions"][len(orders)]
-            _require(
-                decision == dict(action, decision_id=did, layer=stage["key"] if stage else "flat")
+        _require("progress" not in snapshot and batch)
+
+        def register(items, prefix=""):
+            for i, action in enumerate(items, 1):
+                did = f"d{epoch}-{prefix}{i}"
+                decision = data["decisions"][len(orders)]
+                _require(
+                    decision
+                    == dict(action, decision_id=did, layer=stage["key"] if stage else "flat")
+                )
+                _require(groups[did] == action["count"])
+                orders[did] = (action, stage)
+                prior["decisions"].append(decision)
+
+        register(batch)
+        following = data["decisions"][len(orders) : len(orders) + 1]
+        if following and following[0]["decision_id"] == f"d{epoch}-x1":
+            second = folder / f"director{epoch}-extra"
+            extra = _load(second / "snapshot.json")
+            count = sum(g[k] for g in extra["progress"] for k in OUTCOMES)
+            ids = {f"d{epoch}-{i}" for i in range(1, len(batch) + 1)}
+            wave = sorted(
+                (n for n in own if n["decision_id"] in ids), key=lambda n: n["outcome_seq"]
             )
-            _require(groups[did] == action["count"])
-            orders[did] = (action, stage)
-            prior["decisions"].append(decision)
+            _require(extra == supplement(snapshot, batch, wave[:count]))
+            approvals = parse_batch(_load(second / "proposal.json")["text"], extra)
+            _require(approvals)
+            register(approvals, "x")
         prior["nodes"] = [n for n in own if n["decision_id"] in orders]
         epoch += 1
     return orders

@@ -5,6 +5,7 @@ import json
 import math
 import re
 
+from .materialize import _apply, _guard
 from .observe import event, sha
 
 _INTRO = """You are the autonomous MyInfra performance agent on NVIDIA L40 SM89.
@@ -30,10 +31,11 @@ PLAN = """Select your next experiment. Return {"action":"read","diagnosis":"..."
 "files":["exact .py path",...]} requesting up to 3 catalog files. You may stop after a real
 run if further work is unwarranted with {"action":"stop","diagnosis":"...","rationale":"..."}.
 Avoid unchanged repeats.\n"""
-_CHANGE = """Implement in supplied source. Return {"action":"edit","diagnosis":"...",
+_EDIT_FORMAT = """Implement in supplied source. Return {"action":"edit","diagnosis":"...",
 "rationale":"...","file":"exact path","edits":[{"old":"exact unique substring from original",
 "new":"replacement"}]}. Exact JSON-escaped text including indentation and newlines.
-Use short unique anchors. Request other files via read if needed.\n"""
+Use short unique anchors. """
+_CHANGE = _EDIT_FORMAT + "Request other files via read if needed.\n"
 EDIT = _CHANGE + "Write real kernels.\n"
 
 
@@ -153,23 +155,30 @@ invalid_response invalid_holdout workload_mismatch run_or_cleanup_failure
 """.split()
 ) | {
     "CUDA error",
-    "anchor must occur exactly once",
-    "overlapping anchors",
-    "invalid edit count",
-    "invalid edit keys",
-    "invalid text",
-    "oversize or unchanged edit",
-    "no effective edit",
     "duplicate source",
-    "unsafe native operation",
-    "unsupported native directive",
-    "inline arguments must be static",
-    "unsupported import",
-    "unsupported symbol",
-    "unsafe call target",
-    "unsafe compiler flags",
-    "agent decision budget exhausted",
 }
+_PREFLIGHT_REASONS = frozenset(
+    {
+        "invalid Python syntax",
+        "static validation failed",
+        "anchor must occur exactly once",
+        "overlapping anchors",
+        "invalid edit count",
+        "invalid edit keys",
+        "invalid text",
+        "oversize or unchanged edit",
+        "no effective edit",
+        "unsafe native operation",
+        "unsupported native directive",
+        "inline arguments must be static",
+        "unsupported import",
+        "unsupported symbol",
+        "unsafe call target",
+        "unsafe compiler flags",
+        "agent decision budget exhausted",
+    }
+)
+_REASONS = _REASONS | _PREFLIGHT_REASONS
 _SENSITIVE = re.compile(
     r"(?i)(?:\b(?:sk-|gh[pousr]_|github_pat_)[a-z0-9_-]{12,}|\bhf_[a-z0-9]{20,}"
     r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bbearer\s+[\w.+/=-]+"
@@ -250,7 +259,38 @@ def _feedback(entry, index):
     return row
 
 
-def propose(work, source, index, baseline, trace, history, turn, ask, *, staged=False):
+class PreflightError(ValueError):
+    """Terminal adaptive proposal failure. Only the approved reason may enter the ledger."""
+
+    def __init__(self, reason):
+        self.reason = (
+            reason
+            if type(reason) is str and reason in _PREFLIGHT_REASONS
+            else "static validation failed"
+        )
+        super().__init__(self.reason)
+
+
+def _preflight(original, edits):
+    """Check in memory only. The isolated build repeats all checks against its own clone."""
+    try:
+        edited = _apply(original, edits)
+        _guard(original, edited)
+    except SyntaxError:
+        return "invalid Python syntax"
+    except ValueError as exc:
+        # Never send exception messages, source snippets, or an invalid proposal back.
+        if type(exc) is ValueError and str(exc) in _PREFLIGHT_REASONS:
+            return str(exc)
+        return "static validation failed"
+    except (TypeError, RecursionError, OverflowError):
+        return "static validation failed"
+    return None
+
+
+def propose(
+    work, source, index, baseline, trace, history, turn, ask, *, staged=False, adaptive=False
+):
     goal = _INTRO + _LAYER + _INVARIANTS if staged else GOAL
     edit = _CHANGE if staged else EDIT
     for name in index:
@@ -265,13 +305,25 @@ def propose(work, source, index, baseline, trace, history, turn, ask, *, staged=
         catalog=sorted(index),
         feedback=[_feedback(entry, index) for entry in history[-3:]],
     )
+    final_reason = "agent decision budget exhausted"
     for step in range(1, 5):
         req = work / f"round{turn}-call{step}"
-        prompt = (
-            goal
-            + (edit if state.get("source") else PLAN)
-            + json.dumps(state, ensure_ascii=False, allow_nan=False)
-        )
+        protocol = edit if state.get("source") else PLAN
+        if adaptive:
+            state.update(step=step, calls_left=5 - step)
+            if step == 4:
+                if not state.get("source"):
+                    break
+                protocol = (
+                    _EDIT_FORMAT
+                    + "Final call. Only edit a file already supplied. Do not request another read.\n"
+                )
+            protocol += (
+                "calls_left includes this response. Edit as soon as sufficient evidence is available. "
+                "Reserve the last response for an edit. If an error is reported, submit a fresh "
+                "compliant proposal against the unchanged source. All checks remain mandatory.\n"
+            )
+        prompt = goal + protocol + json.dumps(state, ensure_ascii=False, allow_nan=False)
         _check_disclosure(prompt)
         req.mkdir(mode=0o700)
         event(
@@ -293,9 +345,11 @@ def propose(work, source, index, baseline, trace, history, turn, ask, *, staged=
                 action=action if action in ("read", "edit", "stop") else "invalid",
                 response_sha256=sha(req / "proposal.json"),
             )
-            if action == "stop" and any(r.get("launched") for r in history):
+            if action == "stop" and not adaptive and any(r.get("launched") for r in history):
                 return decision, req
             if action == "read":
+                if adaptive and step == 4:
+                    break
                 files = fetch(source, index, decision.get("files"))
                 for text in files.values():
                     _check_disclosure(text)
@@ -306,8 +360,20 @@ def propose(work, source, index, baseline, trace, history, turn, ask, *, staged=
                 state["plan"] = dict(plan, files=list(files))
                 state.pop("error", None)
                 continue
-            if action != "edit" or decision.get("file") not in state.get("source", {}):
+            if (
+                action != "edit"
+                or not isinstance(decision.get("file"), str)
+                or decision["file"] not in state.get("source", {})
+            ):
                 raise ValueError("read a catalog file before editing")
+            if adaptive:
+                reason = _preflight(state["source"][decision["file"]], decision.get("edits"))
+                if reason:
+                    event(work, "agent.preflight_rejected", turn=turn, step=step, reason=reason)
+                    state["error"] = reason
+                    if step == 4:
+                        final_reason = reason
+                    continue
             return decision, req
         except ValueError as error:
             known = (
@@ -319,4 +385,6 @@ def propose(work, source, index, baseline, trace, history, turn, ask, *, staged=
                 "missing agent decision fields",
             )
             state["error"] = str(error) if str(error) in known else "invalid agent decision"
+    if adaptive:
+        raise PreflightError(final_reason)
     raise ValueError("agent decision budget exhausted")

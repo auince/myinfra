@@ -87,7 +87,7 @@ def _reference(folder, scope):
             raise ValueError("missing memory evidence")
         hashes[name] = sha(path)
     summary = load(folder / "summary.json")
-    if type(summary) is not dict:
+    if type(summary) is not dict or summary.get("termination") == "operator":
         raise ValueError("invalid memory summary")
     if "memory" in summary:
         policy = summary["memory"]

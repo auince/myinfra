@@ -59,6 +59,14 @@ class Dispatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             seen.reserve("x")
 
+    def test_wait_for_provider_slot_can_be_stopped(self):
+        folder = self.root / "caps"
+        check = unittest.mock.Mock(side_effect=[None, council.OperatorStop()])
+        with capacity(folder, maximum=1), self.assertRaises(council.OperatorStop):
+            with capacity(folder, maximum=1, timeout=5, check=check):
+                self.fail("overbooked")
+        self.assertEqual(check.call_count, 2)
+
     def test_across_parents_then_stop(self):
         for site in self.sites:
             folder = site.root / site.observation
@@ -118,7 +126,7 @@ class Dispatch(unittest.TestCase):
         source.mkdir()
         (source / "model.py").write_text("a")
 
-        def fake_run(site, job, config, history, seen):
+        def fake_run(site, job):
             key, work, decision = job
             return (
                 key,
@@ -147,6 +155,7 @@ class Dispatch(unittest.TestCase):
             patch.object(council, "complete", side_effect=ask),
             patch.object(council, "inspect_baseline", return_value={"status": "READY", "tps": 1}),
             patch.object(council, "catalog", return_value={"model.py": sha(source / "model.py")}),
+            patch.object(council, "prebuild", side_effect=lambda item, *a: item),
             patch.object(council, "evaluate", side_effect=fake_run),
             patch.object(council, "checked_trial", side_effect=result),
             patch.object(
