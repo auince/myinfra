@@ -135,6 +135,29 @@ def merge(original, supplemental, requested):
         for role in ROLES:
             changed = original["task_sha256"][role] != supplemental["task_sha256"][role]
             _check(changed == (role in jobs))
+    if "dimension_task_sha256" in supplemental:
+        _check("task_sha256" in original)
+        bindings = {}
+        for name in original["retest"]:
+            targets = {r for r in jobs if name in jobs[r]}
+            if targets != set(jobs):
+                bindings[name] = {
+                    r: (supplemental if r in targets else original)["task_sha256"][r] for r in ROLES
+                }
+        _check(bindings and supplemental["dimension_task_sha256"] == bindings)
+        _check(
+            after
+            == hashlib.sha256(
+                _encode(
+                    [
+                        supplemental["binding_sha256"],
+                        supplemental["task_sha256"],
+                        supplemental["dimensions"],
+                        bindings,
+                    ]
+                )
+            ).hexdigest()
+        )
     rows = deepcopy(original["dimensions"])
     sources = dict.fromkeys(_DIMENSIONS, before)
     unresolved = []
@@ -143,6 +166,14 @@ def merge(original, supplemental, requested):
             continue
         replacement = supplemental["dimensions"][name]
         if replacement["status"] in ("PASS", "REJECT"):
+            # Even when reading legacy records, an unrelated supplemental role
+            # cannot change a retained role's measurements in a missing row.
+            previous = rows[name]["metrics"].get("runs", {})
+            current = replacement["metrics"].get("runs", {})
+            _check(type(previous) is dict and type(current) is dict)
+            for role in ROLES:
+                if role not in rows[name]["missing_roles"] and role in previous:
+                    _check(role in current and _encode(previous[role]) == _encode(current[role]))
             rows[name] = deepcopy(replacement)
             sources[name] = after
         else:
@@ -163,5 +194,9 @@ def merge(original, supplemental, requested):
     if "task_sha256" in original:
         merged["task_sha256"] = dict(original["task_sha256"])
         merged["supplemental_task_sha256"] = dict(supplemental["task_sha256"])
+    if "dimension_task_sha256" in supplemental:
+        merged["supplemental_dimension_task_sha256"] = deepcopy(
+            supplemental["dimension_task_sha256"]
+        )
     merged["evidence_sha256"] = hashlib.sha256(_encode(merged)).hexdigest()
     return merged

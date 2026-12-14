@@ -68,7 +68,17 @@ def replay(folder, root, label, tasks, device):
     original = dimensions.assess(root, label, *tasks, device)
     requested = _verify_ticket(folder, original)
     extra = _collect(root, label, tasks, device, requested)
-    _check(v._digest(extra) == v._digest(v._load(folder / "supplemental.json")))
+    saved = v._load(folder / "supplemental.json")
+    if "dimension_task_sha256" in extra and "dimension_task_sha256" not in saved:
+        # Legacy mixed-role receipts have no per-axis hashes. Check the freshly
+        # reconstructed bindings first, then require byte-equivalent scores
+        # under the old digest. Never re-run the old pooled scoring algorithm.
+        queue.merge(original, extra, requested)
+        del extra["dimension_task_sha256"]
+        extra["evidence_sha256"] = v._digest(
+            [extra["binding_sha256"], extra["task_sha256"], extra["dimensions"]]
+        )
+    _check(v._digest(extra) == v._digest(saved))
     merged = queue.merge(original, extra, requested)
     _check(v._digest(merged) == v._digest(v._load(folder / "dimensions-final.json")))
     return merged

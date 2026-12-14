@@ -233,7 +233,7 @@ class ControlReuse(unittest.TestCase):
 
         def replace_after_replay(*args):
             merged = replay(*args)
-            binding.put(self.udl / "unbound.json", {})
+            coalesce(self.udl)
             return merged
 
         with (

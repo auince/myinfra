@@ -46,7 +46,8 @@ def _capture(site, task, *, expected=None):
 def _proof(site, prior, task, base, inspect, *, merged=None):
     _check(re.fullmatch(r"UR[A-Z][0-9]+R1", prior))
     bad = inspect(site.root, prior)
-    _check(bad["status"] == "INVALID" and inspect(site.root, task)["status"] == "READY")
+    _check(bad["status"] == "INVALID")
+    status = inspect(site.root, task)["status"]
     before = merged["task_sha256"]["b2"] if merged is not None else None
     after = merged["supplemental_task_sha256"]["b2"] if merged is not None else None
     previous, _, end, first_digest = _capture(site, prior, expected=before)
@@ -55,6 +56,10 @@ def _proof(site, prior, task, base, inspect, *, merged=None):
     _check(current["framework_commit"] == base)
     for field in ("target", "workload_sha256", "deployment_sha256", "framework_commit"):
         _check(previous[field] == current[field])
+    # Even an unusable supplement must match the replay before UX is allowed.
+    if merged is not None and status == "INVALID":
+        return None
+    _check(status == "READY")
     return {
         "prior": prior,
         "task": task,
@@ -160,9 +165,9 @@ def _supplement(site, work, prior, base, inspect):
     )
     # A faithfully recorded supplemental run may still lack token clocks.
     # Its score, and the candidate's verdict, never enter the choice of control.
-    if inspect(site.root, task)["status"] != "READY":
-        return None
     proof = _proof(site, prior, task, base, inspect, merged=merged)
+    if proof is None:
+        return None
     proof.update(
         kind="supplement",
         evidence_sha256=merged["evidence_sha256"],

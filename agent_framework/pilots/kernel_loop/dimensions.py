@@ -179,9 +179,34 @@ def _role(root, task, role, device, meta, parts, workload, window_hash):
     return value, identity
 
 
-def _assess(root, label, tasks, device, replacements):
+def _scores(runs, fixtures, hashes, replaced):
+    """A shared launch ticket never authorizes replacing a complete role in another axis."""
     from .dimension_metrics import evaluate
 
+    scores = evaluate(runs, fixtures, replay_roles=tuple(replaced))
+    bindings = {}
+    if len(replaced) < 2:
+        return scores, bindings
+    originals = {**runs, **{k: value for k, (value, _) in replaced.items()}}
+    initial = evaluate(originals, fixtures)
+    cache = {}
+    for name in KEYS:
+        roles = tuple(r for r in replaced if r in initial[name]["missing_roles"])
+        if not roles or len(roles) == len(replaced):
+            continue
+        # Compare only the requested supplements with the retained originals,
+        # preserving the actual launch order within each selected set.
+        if roles not in cache:
+            selected = {**originals, **{r: runs[r] for r in roles}}
+            cache[roles] = evaluate(selected, fixtures, replay_roles=roles)
+        scores[name] = cache[roles][name]
+        bindings[name] = {
+            r: replaced[r][1] if r in replaced and r not in roles else hashes[r] for r in v.ROLES
+        }
+    return scores, bindings
+
+
+def _assess(root, label, tasks, device, replacements):
     _check(root.resolve(strict=True) == root and re.fullmatch("[a-z][0-9]{1,9}r[0-9]{1,2}", label))
     _check(tasks[1:] == ("UC" + label.upper(), "UR" + label.upper()))
     _check(
@@ -204,7 +229,7 @@ def _assess(root, label, tasks, device, replacements):
     workload = v._digest(fixtures["requests"])
     _check(stable["input_sha256"] == workload)
     window_hash = v._digest({**stable, "concurrency": 4})
-    runs, identities, hashes = {}, [], {}
+    runs, identities, hashes, replaced = {}, [], {}, {}
     for role, task in (*names.items(), *replacements.items()):
         value, identity = _role(root, task, role, device, meta, parts, workload, window_hash)
         if identities:
@@ -213,6 +238,8 @@ def _assess(root, label, tasks, device, replacements):
                 and identities[0]["deployment"] == identity["deployment"]
             )
         identities.append(identity)
+        if role in runs:
+            replaced[role] = (runs[role], hashes[role])
         runs[role] = value
         hashes[role] = v._digest(
             {
@@ -237,7 +264,7 @@ def _assess(root, label, tasks, device, replacements):
             },
         )
     )
-    scores = evaluate(runs, fixtures, replay_roles=tuple(replacements))
+    scores, bindings = _scores(runs, fixtures, hashes, replaced)
     after = _inputs(root, label, tasks, device)
     if replacements:
         after.update(
@@ -245,14 +272,19 @@ def _assess(root, label, tasks, device, replacements):
         )
     _check(before == after and _build(root, label) == (meta, parts))
     v._pins(root)
+    # Retain the original wire format when all retested axes use the same roles.
+    evidence = [binding, hashes, scores]
+    if bindings:
+        evidence.append(bindings)
     return dict(
         dimensions=scores,
         binding_sha256=binding,
         task_sha256=hashes,
-        evidence_sha256=v._digest([binding, hashes, scores]),
+        evidence_sha256=v._digest(evidence),
         retest=[k for k in KEYS if scores[k]["status"] == "MISSING"],
         formal=False,
         acceptance_eligible=False,
+        **({"dimension_task_sha256": bindings} if bindings else {}),
     )
 
 
