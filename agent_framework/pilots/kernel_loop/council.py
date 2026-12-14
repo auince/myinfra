@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from statistics import mean
@@ -19,7 +20,7 @@ from . import admission, feedback, nsys_probe
 from .artifact_cache import ContentAddressedBuildCache
 from .audit import audit, replay
 from .build_window import wait_to_clone
-from .coordinator import Ledger
+from .coordinator import Ledger, _json, _outcome
 from .dispatch import (
     MAX_API,
     BackgroundRefill,
@@ -29,7 +30,7 @@ from .dispatch import (
     capacity,
     dispatch,
 )
-from .layers import LAYERS, annotate, stage_view
+from .layers import LAYERS, LAYER_KEYS, annotate, layer_index, stage_view
 from .library import Library
 from .memory import bound_change, deliveries
 from .multi_evidence import entries
@@ -84,6 +85,13 @@ def send(config, role, prompt, dest, delivery=None, *, attempt=0):
 
 def checked_trial(root, row):
     status = row["status"]
+    if status == "REJECT" and row.get("fast_rejected") is True:
+        return dict(
+            status=status,
+            metrics={k: row[k] for k in ("baseline_tps", "candidate_tps", "speedup") if k in row},
+            reasons=row["reasons"],
+            review=dict(status=status, replayed=False, fast_rejected=True),
+        )
     review = None
     metrics = {}
     if status in ("PASS", "REJECT"):
@@ -101,6 +109,24 @@ def checked_trial(root, row):
             if measure in verdict.get("latency", {}):
                 metrics[measure + "_p95_ms"] = verdict["latency"][measure]["candidate_ms"]
     return dict(status=status, metrics=metrics, reasons=row["reasons"], review=review)
+
+
+def _finish_trial(ledger, key, settled):
+    if (settled["review"] or {}).get("fast_rejected") is not True:
+        ledger.finish(key, **settled)
+        return
+    # Ledger.finish requires a threshold and verdict hash for measured rejects.
+    # Apply its unverified metric/reason checks and keep the proof column NULL.
+    _outcome(key, "INVALID", settled["metrics"], settled["reasons"], None)
+    data = _json(settled)
+    with ledger._transaction():
+        ledger._db.execute(
+            "INSERT INTO outcomes(node_id, proof, data) VALUES (?, NULL, ?) "
+            "ON CONFLICT(node_id) DO NOTHING",
+            (key, data),
+        )
+        if ledger._db.execute("SELECT data FROM outcomes WHERE node_id=?", (key,)).fetchone() != (data,):
+            raise ValueError("result conflict")
 
 
 def patch_record(root, label):
@@ -163,11 +189,15 @@ def restore_history(ledger, root, run, parents):
         )
 
 
-def overview(ledger, profile, slots, remaining, epoch, index=None):
+def overview(ledger, profile, slots, remaining, epoch, index=None, *, start_layer: str | None = None):
     data = ledger.snapshot()
     stage = None
     if index is not None:
-        stage = stage_view(data, index)
+        stage = stage_view(data, index, start_layer=start_layer)
+    # The director treats every visible REJECT as an eligible patch parent.
+    for node in data["nodes"]:
+        if (node.get("review") or {}).get("fast_rejected"):
+            node["status"] = "INVALID"
     keys = (
         "node_id",
         "optimizer",
@@ -330,7 +360,7 @@ def prebuild(job, source, config, history, seen, roots=(), approval=None, build_
     return key, work, decision, prepared
 
 
-def evaluate(site, job, *, attest=False):
+def evaluate(site, job, *, attest=False, fast_reject_margin: float | None = None):
     key, work, decision, prepared = job
     root = site.root
     if (work.parent / "STOP").exists():
@@ -367,8 +397,11 @@ def evaluate(site, job, *, attest=False):
         if (work.parent / "STOP").exists():
             row = dict(status="INVALID", reasons=["operator_stop"])
         else:
+            options = {}
+            if fast_reject_margin is not None:
+                options["fast_reject_margin"] = fast_reject_margin
             row, site.first = run_one(
-                root, work, 1, site.first, (label, root / repo.name, meta), site.device
+                root, work, 1, site.first, (label, root / repo.name, meta), site.device, **options
             )
         if (
             attest
@@ -399,6 +432,8 @@ def run(
     budget,
     *,
     layered=True,
+    start_layer: str | None = None,
+    fast_reject_margin: float | None = None,
     memory=True,
     cold_memory=False,
     recall=(),
@@ -417,6 +452,13 @@ def run(
     resume_from: Path | None = None,
     _sleep=time.sleep,
 ):
+    if start_layer is not None:
+        layer_index(start_layer)
+    evaluate_job = evaluate
+    if attest:
+        evaluate_job = partial(evaluate_job, attest=True)
+    if fast_reject_margin is not None:
+        evaluate_job = partial(evaluate_job, fast_reject_margin=fast_reject_margin)
     if (
         type(width) is not int
         or type(budget) is not int
@@ -643,7 +685,8 @@ def run(
             epoch = next_epoch
             target = min(width + reserve, budget - used)
             state = overview(
-                ledger, trace, target, budget - used, epoch, index if layered else None
+                ledger, trace, target, budget - used, epoch, index if layered else None,
+                start_layer=start_layer,
             )
             state["queue"] = dict(
                 width=min(width, target),
@@ -676,7 +719,7 @@ def run(
             if library:
                 sealed = ledger.snapshot()
                 if layered:
-                    sealed = annotate(sealed)
+                    sealed = annotate(sealed, start_layer=start_layer)
                 director, optimizer = deliveries(sealed, parents, library.sources, stage, index)
                 event(
                     dest,
@@ -772,7 +815,7 @@ def run(
                     after=stage["next"],
                     evidence=directives[0]["evidence"],
                 )
-                save(dest / f"epoch{epoch}.json", annotate(ledger.snapshot()))
+                save(dest / f"epoch{epoch}.json", annotate(ledger.snapshot(), start_layer=start_layer))
                 if stagnant(()):
                     reason = "stagnation"
                     break
@@ -887,10 +930,10 @@ def run(
                 if "dimension_review" in row:
                     dimension_status[key] = row["dimension_review"]["status"]
                 settled = checked_trial(root, row)
-                ledger.finish(key, **settled)
+                _finish_trial(ledger, key, settled)
                 did, directive = assignments[key]
                 result = {"decision_id":did, "status":row["status"]}
-                if row["status"] in ("PASS", "REJECT"):
+                if row["status"] in ("PASS", "REJECT") and not row.get("fast_rejected"):
                     parents[key] = patch_record(root, key)
                     previous.append(row)
                     if state.get("admission", {}).get("version") == 4:
@@ -1061,7 +1104,7 @@ def run(
                 sites,
                 wave_width,
                 plan,
-                (lambda site, job: evaluate(site, job, attest=True)) if attest else evaluate,
+                evaluate_job,
                 receive,
                 queue_entry,
                 refill=refill,
@@ -1070,7 +1113,7 @@ def run(
             )
             save(
                 dest / f"epoch{epoch}.json",
-                annotate(ledger.snapshot()) if layered else ledger.snapshot(),
+                annotate(ledger.snapshot(), start_layer=start_layer) if layered else ledger.snapshot(),
             )
             if (dest / "STOP").exists():
                 # Work reserved but never started consumes no optimizer call.
@@ -1088,7 +1131,7 @@ def run(
         save(
             dest / "summary.json",
             dict(
-                annotate(ledger.snapshot()) if layered else ledger.snapshot(),
+                annotate(ledger.snapshot(), start_layer=start_layer) if layered else ledger.snapshot(),
                 termination=reason,
                 scheduling=dict(
                     width=width,
@@ -1159,6 +1202,8 @@ def main():
         type=int,
         help="total proposals, default 48 in layered mode or 4 in flat mode",
     )
+    parser.add_argument("--start-layer", choices=LAYER_KEYS, default=None)
+    parser.add_argument("--fast-reject-margin", type=float, default=None)
     parser.add_argument("--flat", action="store_true")
     parser.add_argument(
         "--recall",
@@ -1239,6 +1284,8 @@ def main():
         director_retries=args.director_retries,
         director_backoff_s=args.director_backoff,
         layered=not args.flat,
+        start_layer=args.start_layer,
+        fast_reject_margin=args.fast_reject_margin,
         memory=not args.no_memory,
         cold_memory=args.cold_memory,
         recall=args.recall,

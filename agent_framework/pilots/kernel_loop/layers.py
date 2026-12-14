@@ -62,9 +62,19 @@ LAYERS = (
 )
 
 
-def annotate(data):
-    """Reconstruct layer lineage solely from sealed decisions, also after reopening SQLite."""
-    closed = []
+LAYER_KEYS = tuple(layer.key for layer in LAYERS)
+
+
+def layer_index(key: str) -> int:
+    try:
+        return LAYER_KEYS.index(key)
+    except ValueError:
+        raise ValueError(f"unknown layer: {key}") from None
+
+
+def annotate(data, *, start_layer: str | None = None):
+    """Reconstruct layer lineage from the starting layer and sealed decisions, also after reopening SQLite."""
+    closed = [] if start_layer is None else list(LAYER_KEYS[:layer_index(start_layer)])
     assigned = {}
     for decision in data["decisions"]:
         current = LAYERS[len(closed)]
@@ -81,8 +91,8 @@ def annotate(data):
     return dict(data, current_layer=LAYERS[len(closed)].key, closed_layers=closed)
 
 
-def stage_view(data, index):
-    state = annotate(data)
+def stage_view(data, index, *, start_layer: str | None = None):
+    state = annotate(data, start_layer=start_layer)
     pos = len(state["closed_layers"])
     current = LAYERS[pos]
     eligible = sorted(k for k in index if k.startswith(current.prefixes))
