@@ -16,7 +16,27 @@
 | `weight_transfer.py` | 训练与推理引擎间的权重同步 |
 | `grpo_trainer.py` | 生成、奖励、损失及参数更新的整体耗时 |
 
-## 从仓库根目录运行
+## 从仓库根目录运行优化循环
+
+```bash
+python3 -m agent_framework.pilots.grpo_loop.loop --run artifacts/grpo-01 \
+  --config ~/.config/myinfra --trl-repo /path/to/trl --python /path/to/train/bin/python \
+  --mode kernel-bench --devices 0,1 --kernel auto --max-rounds 6 \
+  --targets trl/kernels/chunked_logprob.py,trl/kernels/logprob_entropy.py
+
+scripts/run_grpo_l40.sh --dry-run artifacts/l40-01
+scripts/run_grpo_l40.sh artifacts/l40-01
+```
+
+启动真实 Astra 请求的 Python 需支持 `tomllib`（Python 3.11+）。每次使用新目录。运行结束时打印 JSON 摘要并写入 `summary.json`，每次 Astra 请求的提案或错误类型保存在 `traces/`。
+`--targets` 限制发送和可修改的文件，省略时使用所有存在的允许文件。
+`--kernel` 提示 Astra 优化方向，评测器支持该字段时也会收到此参数。离线演示可单独用 `--demo`。
+
+L40 脚本默认只评测上述两个内核文件。省略目录时自动生成带时间戳的路径。
+`--dry-run` 只打印命令。实际运行前等待所选卡各自显存占用低于 500 MiB。
+可用 `MYINFRA_GRPO_DEVICES`（仅限卡 0、1）、`MYINFRA_GRPO_MODE` 和 `MYINFRA_GRPO_TARGETS` 覆盖默认值。
+
+## 单独运行评测驱动
 
 ```bash
 DRIVER=agent_framework/pilots/grpo_loop/bench_driver.py
