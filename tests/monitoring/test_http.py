@@ -231,6 +231,22 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual([event["timing_scope"] for event in scopes], ["gpu_forward", "end_to_end"])
         self.assertEqual(self.get(port, "/api/v1/runs/Q1")["selected"]["freshness"], "no_telemetry")
 
+    def test_simulated_observations_preserve_phase_and_unreported_values(self):
+        port = self.start()
+        for run, phase in (("V1", "forward"), ("O1", "serve")):
+            page = self.get(port, f"/api/v1/runs/{run}/attempts/A1/events")
+            metrics = [event for event in page["events"] if event["kind"] == "metric"]
+            self.assertEqual([event["phase"] for event in metrics], [phase, phase])
+        for run in ("Q1", "C1", "V1"):
+            selected = self.get(port, f"/api/v1/runs/{run}")["selected"]
+            if run != "V1":
+                self.assertIsNone(selected["started_at"])
+                self.assertIsNone(selected["phase"])
+            self.assertEqual(selected["progress"], {
+                "current": None, "total": None, "unit": None,
+                "current_missing_reason": "未报告", "total_missing_reason": "未报告",
+            })
+
     def test_errors_write_methods_and_static_boundaries(self):
         static = self.root / "dist"
         (static / "assets").mkdir(parents=True)

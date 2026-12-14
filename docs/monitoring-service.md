@@ -29,6 +29,14 @@ curl -fsS 'http://127.0.0.1:8765/api/v1/runs/R7/attempts/A2/events?after_seq=1&l
 - A2 首条事件为续训。从 seq 1 补读得到 seq 2、3，分别是 step 42 的 train loss 0.62、eval loss 0.71，`next_after_seq=3`、`has_more=true`。从 3 补读得到 seq 4，step 43 的 train loss 为 `null`、原因是「未采集」，`sealed=false`。
 - B1 离线批耗时为 120 ms，执行成功，独立模拟优化结论未通过。O1 的在线超时次数为 0、TTFT 为 42 ms，连接记录为 `disconnected`。V1 分别提供 `gpu_forward` 和 `end_to_end`，此时遥测 `stale`。Q1 排队且 `no_telemetry`，C1 已取消并封存。
 
+### 样例中的缺测和零值
+
+- Q1 排队中，C1 在启动前取消。两者都保留 `started_at=null` 和 `phase=null`。取消时间仅写入 `finished_at`。
+- V1 已经运行且有两条图像吞吐观测。两条指标都带 `phase="forward"`，分别记录 `gpu_forward` 和 `end_to_end`。样本数不能用来推算任务进度。V1、Q1 和 C1 都缺少计数，`progress` 的 `current`、`total`、`unit` 均为 `null`，两个计数字段分别携带缺测原因。
+- O1 的进度明确记录为 0/0，当前值与总量都保留为零。总量未知或为零时不计算百分比。两条在线指标带 `phase="serve"`，随后发生采集中断，执行状态仍是运行中。
+
+如果先前已导入缺少指标阶段的旧样例，使用新的临时数据库重放新版样例。原事件流的已提交前缀不能改写。
+
 ## 同源构建目录
 
 停止上面的服务后，在持有相同 `MONITOR_DB` 的终端指定构建产物目录。
