@@ -28,11 +28,12 @@ def load_deterministic_prompts(train_file: Path, count: int) -> list[str]:
     return [prompts[i % len(prompts)] for i in range(count)]
 
 
-def metrics(losses, steps, tokens, seconds, memory, trl_file, world_size, device, kernel_used):
+def metrics(losses, steps, tokens, seconds, memory, trl_file, world_size, device, kernel_used,
+            grad_norm=None):
     return dict(tokens_per_s=tokens / seconds, step_time_ms=1000 * seconds / steps,
                 peak_mem_mib=memory, final_loss=losses[-1], loss_curve=losses,
                 steps_completed=steps, trl_file=trl_file, world_size=world_size,
-                device=str(device), kernel_used=kernel_used)
+                device=str(device), kernel_used=kernel_used, grad_norm=grad_norm)
 
 
 def synthetic(args):
@@ -40,7 +41,8 @@ def synthetic(args):
     steps = args.max_steps
     tokens = steps * args.batch_size * args.num_generations * args.max_completion_length
     losses = [1 / (i + 1) + rng.random() * 0.01 for i in range(steps)]
-    return metrics(losses, steps, tokens, steps * 0.05, 128.0, "", 1, "cpu", "synthetic")
+    return metrics(losses, steps, tokens, steps * 0.05, 128.0, "", 1, "cpu", "synthetic",
+                   grad_norm=1.0)
 
 
 def select_kernels(kernel, cuda):
@@ -128,8 +130,11 @@ def kernel_bench(args):
         torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
     memory = torch.cuda.max_memory_allocated() / 2**20 if cuda else 0.0
+    # Audit the final backward pass outside the timing and peak memory measurements.
+    grads = [g for g in (x.grad, head.weight.grad) if g is not None]
+    grad_norm = sum(g.detach().float().pow(2).sum().item() for g in grads) ** 0.5
     return metrics([v.item() for v in losses], len(losses), labels.numel() * len(losses),
-                   elapsed, memory, trl.__file__, 1, device, kernel_used)
+                   elapsed, memory, trl.__file__, 1, device, kernel_used, grad_norm=grad_norm)
 
 
 def format_reward(completions, **kwargs):
@@ -174,6 +179,11 @@ def grpo_trainer(args):
     if not trainer.is_world_process_zero():
         return None
     history = trainer.state.log_history
+    grad_norm = next(
+        (float(row["grad_norm"]) for row in reversed(history)
+         if type(row.get("grad_norm")) in (int, float)),
+        None,
+    )
     losses = [float(row["loss"]) for row in history if "loss" in row]
     tokens = max((row.get("num_tokens", 0) for row in history), default=0)
     if not tokens:
@@ -185,7 +195,8 @@ def grpo_trainer(args):
     if not tokens:
         raise RuntimeError("TRL did not report token counts or completion lengths")
     return metrics(losses or [float(result.training_loss)], trainer.state.global_step,
-                   tokens, elapsed, memory, trl.__file__, world, device, "grpo-trainer")
+                   tokens, elapsed, memory, trl.__file__, world, device, "grpo-trainer",
+                   grad_norm=grad_norm)
 
 
 MODES = {"kernel-bench": kernel_bench, "grpo-trainer": grpo_trainer, "synthetic": synthetic}
