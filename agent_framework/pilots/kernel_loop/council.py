@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import threading
+import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import nullcontext
 from itertools import islice
@@ -34,6 +35,7 @@ from .multi_evidence import entries
 from .observe import TrialFailed, collect, event, launch, save, sha
 from .planner import PreflightError, _check_disclosure, catalog, load, propose
 from .recovery import recover
+from .resilience import consult_with_retry, save_checkpoint
 from .resources import ResourceMonitor
 from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
 from .runner import prepare, run_one
@@ -49,7 +51,7 @@ class OperatorStop(RuntimeError):
     """Do not send more requests after a human stop."""
 
 
-def send(config, role, prompt, dest, delivery=None):
+def send(config, role, prompt, dest, delivery=None, *, attempt=0):
     _check_disclosure(prompt)
     tree = dest.parent if role == "director" else dest.parent.parent
 
@@ -61,7 +63,10 @@ def send(config, role, prompt, dest, delivery=None):
     with capacity(config / "kernel-api-slots", check=check):
         with _reserve, Ledger(tree / "tree.db", tree.name) as charges:
             check()
-            charges.charge(dest.relative_to(tree).as_posix().replace("/", ":"), calls=1)
+            charge_id = dest.relative_to(tree).as_posix().replace("/", ":")
+            if attempt:
+                charge_id += f":retry{attempt}"
+            charges.charge(charge_id, calls=1)
         receipt = dict(role=role, skill_sha256=skill_sha256(role))
         receipt["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
         if delivery:
@@ -186,12 +191,12 @@ def overview(ledger, profile, slots, remaining, epoch, index=None):
     }
 
 
-def consult(root, config, snapshot, delivery=None):
+def consult(root, config, snapshot, delivery=None, *, attempt=0):
     suffix = extra_suffix(snapshot.get("consultation", 1)) if "progress" in snapshot else ""
     folder = root / ("director%d%s" % (snapshot["round"], suffix))
     folder.mkdir(mode=0o700)
     save(folder / "snapshot.json", snapshot)
-    if "pacing" in snapshot:
+    if "pacing" in snapshot and not attempt:
         event(
             root,
             "director.resources",
@@ -207,6 +212,7 @@ def consult(root, config, snapshot, delivery=None):
             director_prompt(snapshot, delivery=delivery),
             folder,
             delivery,
+            attempt=attempt,
         ),
         snapshot,
     )
@@ -400,6 +406,9 @@ def run(
     prefetch=False,
     attest=False,
     low_water=False,
+    director_retries=0,
+    director_backoff_s=2.0,
+    _sleep=time.sleep,
 ):
     if (
         type(width) is not int
@@ -581,12 +590,23 @@ def run(
         dimension_status = {}
         if monitor is not None and not (dest / "STOP").exists():
             monitor.prime()
-        for epoch in range(1, budget + len(LAYERS) + 1):
+        epoch = 0
+        stage = None
+
+        def checkpoint(termination=None):
+            if director_retries > 0 and dest.exists():
+                save_checkpoint(
+                    dest, epoch=epoch, stage=stage["key"] if stage else None,
+                    used=used, budget=budget, parents=parents, termination=termination,
+                )
+
+        for next_epoch in range(1, budget + len(LAYERS) + 1):
             if (dest / "STOP").exists():
                 reason = "operator"
                 break
             if used >= budget:
                 break
+            epoch = next_epoch
             target = min(width + reserve, budget - used)
             state = overview(
                 ledger, trace, target, budget - used, epoch, index if layered else None
@@ -629,8 +649,30 @@ def run(
                     director=director.receipt(),
                     optimizer=optimizer.receipt(),
                 )
+
+            attempt_number = 0
+
+            def on_retry(attempt, exc, delay_s):
+                nonlocal attempt_number
+                attempt_number = attempt + 1
+                # Each consultation writes exclusive files. Preserve failed evidence.
+                folder = dest / f"director{epoch}"
+                if folder.exists():
+                    folder.rename(dest / f"failed-director{epoch}-{attempt_number}")
+                event(
+                    dest, "director.retry", epoch=epoch, attempt=attempt,
+                    delay_s=delay_s, reason=type(exc).__name__,
+                )
+
             try:
-                directives = consult(dest, cfg, state, director)
+                directives = consult_with_retry(
+                    lambda: consult(dest, cfg, state, director, attempt=attempt_number),
+                    retries=director_retries,
+                    backoff_s=director_backoff_s,
+                    transient_errors=(CapacityTimeout, TransportError),
+                    sleep=_sleep,
+                    on_retry=on_retry,
+                )
             except (CapacityTimeout, TransportError, ValueError) as exc:
                 finish_prefetch()
                 reason = "director_failed"
@@ -695,6 +737,7 @@ def run(
                     evidence=directives[0]["evidence"],
                 )
                 save(dest / f"epoch{epoch}.json", annotate(ledger.snapshot()))
+                checkpoint()
                 continue
             if not jobs:
                 reason = "budget" if used == budget else "director"
@@ -996,6 +1039,8 @@ def run(
                 event(dest, "queue.cancelled", nodes=[key for _, key, _ in unstarted])
                 reason = "operator"
                 break
+            checkpoint()
+        checkpoint(reason)
         finish_prefetch()
         save(
             dest / "summary.json",
@@ -1042,6 +1087,8 @@ def run(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("dest", type=Path)
+    parser.add_argument("--director-retries", type=int, default=0)
+    parser.add_argument("--director-backoff", type=float, default=2.0)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--site", nargs=3, action="append", required=True)
     parser.add_argument("--history", nargs=2, action="append", default=[])
@@ -1140,6 +1187,8 @@ def main():
         [(Path(p).resolve(), n) for p, n in args.history],
         args.width,
         args.budget,
+        director_retries=args.director_retries,
+        director_backoff_s=args.director_backoff,
         layered=not args.flat,
         memory=not args.no_memory,
         cold_memory=args.cold_memory,
