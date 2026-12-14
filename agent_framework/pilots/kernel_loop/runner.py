@@ -6,10 +6,13 @@ import os
 import re
 import subprocess
 import time
+from dataclasses import asdict
 from pathlib import Path
 
+from .artifact_cache import ContentAddressedBuildCache, compute_cache_key
 from .audit import validate_saved, winner
 from .evidence import artifacts
+from .kernel_preflight import PreflightResult, PreflightSpec, run_preflight
 from .materialize import _check_path, materialize, materialize_many
 from .observe import TrialFailed, collect, event, launch, save, sha
 from .plan_stage import generate
@@ -80,6 +83,26 @@ def _checkout(source, repo, decision):
 
 
 def prepare(root, source, work, turn, config, history, *, index=None, max_files=1):
+    return prepare_with_cache(
+        root, source, work, turn, config, history, index=index, max_files=max_files
+    )
+
+
+def gate_with_preflight(work, label, spec: PreflightSpec, *, runner_fn=run_preflight) -> PreflightResult:
+    """Only PROMOTE_TO_E2E should proceed to the launcher."""
+    res = runner_fn(spec)
+    event(
+        work, "preflight.done", label=label, status=res.status, decision=res.decision,
+        speedup=res.speedup, max_abs_err=res.max_abs_err,
+    )
+    save(work / f"preflight-{label}.json", asdict(res))
+    return res
+
+
+def prepare_with_cache(
+    root, source, work, turn, config, history, *,
+    build_cache: ContentAddressedBuildCache | None = None, toolchain=None, index=None, max_files=1,
+):
     plan = work / f"decision{turn}.json"
     if not plan.exists():
         generate(root, source, work, config, history, turn)
@@ -105,10 +128,54 @@ def prepare(root, source, work, turn, config, history, *, index=None, max_files=
     begin = time.monotonic_ns()
     checked = _checkout(source, repo, decision)
     checkout_ns = time.monotonic_ns() - begin
-    if "changes" in decision:
+    hit = False
+    if build_cache is not None:
+        if os.path.lexists(build):
+            raise ValueError("expected fresh build directory")
+
+        def git(*args, data=b""):
+            return subprocess.check_output(
+                ["git", "-c", "core.hooksPath=/dev/null", *args], cwd=repo, input=data,
+                env={"PATH": os.defpath, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+                timeout=90,
+            )
+
+        changes = decision["changes"] if "changes" in decision else [
+            {k: decision[k] for k in ("file", "edits")}
+        ]
+        base = git("rev-parse", "HEAD").strip()
+        sources = {"base": base, "changes": json.dumps(changes, sort_keys=True)}
+        for change in changes:
+            name = change["file"]
+            path = repo / name
+            if path.resolve(strict=True) != path.absolute():
+                raise ValueError("unsafe source path")
+            sources[name] = path.read_bytes()
+            if "changes" in decision and (type(index) is not dict or index.get(name) != sha(path)):
+                raise ValueError("source drift")
+        key = compute_cache_key(sources, toolchain or {})
+        hit = build_cache.export(key, build)
+        pack = build / "candidate.pack"
+    if hit:
+        meta = load(build / "build.json")
+        git("unpack-objects", "-q", data=pack.read_bytes())
+        pack.unlink()
+        git("switch", "-q", "--detach", meta["commit"])
+    elif "changes" in decision:
         meta = materialize_many(repo, decision["changes"], build, index=index)
     else:
         meta = materialize(repo, {k: decision.get(k) for k in ("file", "edits")}, build)
+    if build_cache is not None:
+        if not hit:
+            # The launcher's checkout needs the candidate commit and its new trees/blobs.
+            revisions = meta["commit"].encode() + b"\n^" + base + b"\n"
+            pack.write_bytes(git("pack-objects", "--stdout", "--revs", data=revisions))
+            try:
+                build_cache.put(key, build)
+            finally:
+                pack.unlink()
+        meta["cache_hit"] = hit
+        event(work, "build.cache", hit=hit, key=key, label=label)
     meta.update(
         response_sha256=data["response_sha256"], model=reply["model"], response=reply["response"]
     )
