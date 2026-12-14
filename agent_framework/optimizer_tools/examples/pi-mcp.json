@@ -1,0 +1,17 @@
+{
+  "autoEnableCodemode": false,
+  "mcpServers": {
+    "myinfra": {
+      "type": "stdio",
+      "command": "/usr/bin/env",
+      "args": [
+        "-i", "PATH=/usr/bin:/bin", "HOME=/srv/myinfra/private/service-home", "LANG=C",
+        "/srv/myinfra/venv/bin/python", "-EsB", "-m", "agent_framework.optimizer_tools",
+        "--config", "/srv/myinfra/private/attempt.json"
+      ],
+      "cwd": "/srv/myinfra/control",
+      "exposure": "direct",
+      "timeout": 300
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "task_id": "trial",
+  "run_id": "round-01",
+  "attempt_id": "attempt-01",
+  "state_dir": "/srv/myinfra/private/attempt-01",
+  "repos": {
+    "torch": {
+      "path": "/srv/myinfra/references/torch",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "allow_tools": [
+    "task_status", "request_status", "source_status", "source_list",
+    "source_read", "source_search", "source_diff", "source_apply", "source_rollback"
+  ]
+}
