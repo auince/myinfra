@@ -35,7 +35,7 @@ from .multi_evidence import entries
 from .observe import TrialFailed, collect, event, launch, save, sha
 from .planner import PreflightError, _check_disclosure, catalog, load, propose
 from .recovery import recover
-from .resilience import consult_with_retry, save_checkpoint
+from .resilience import StagnationTracker, consult_with_retry, resume_plan, save_checkpoint
 from .resources import ResourceMonitor
 from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
 from .runner import prepare, run_one
@@ -408,6 +408,8 @@ def run(
     low_water=False,
     director_retries=0,
     director_backoff_s=2.0,
+    max_stagnant_epochs=0,
+    resume_from: Path | None = None,
     _sleep=time.sleep,
 ):
     if (
@@ -457,7 +459,18 @@ def run(
         if not re.fullmatch("[A-Z][0-9]{1,8}", nsys):
             raise ValueError("invalid capture name")
         adaptive = True
+    resume = None
+    if resume_from is not None:
+        resume = resume_plan(resume_from)
+        if resume is None:
+            raise ValueError(f"missing checkpoint in {resume_from}")
+        budget = min(budget, resume["remaining_budget"])
     dest.mkdir(mode=0o700)
+    if resume:
+        event(
+            dest, "director.resumed", from_dir=str(resume_from),
+            previous_epoch=resume["start_epoch"] - 1, remaining_budget=budget,
+        )
     with ThreadPoolExecutor(max_workers=len(sites)) as pool:
         observations = [
             pool.submit(collect, s.root, s.observation)
@@ -590,17 +603,30 @@ def run(
         dimension_status = {}
         if monitor is not None and not (dest / "STOP").exists():
             monitor.prime()
-        epoch = 0
+        tracker = StagnationTracker(max_stagnant_epochs) if max_stagnant_epochs > 0 else None
+        start_epoch = resume["start_epoch"] if resume else 1
+        epoch = start_epoch - 1
         stage = None
 
         def checkpoint(termination=None):
-            if director_retries > 0 and dest.exists():
+            if (director_retries > 0 or tracker or resume) and dest.exists():
                 save_checkpoint(
                     dest, epoch=epoch, stage=stage["key"] if stage else None,
                     used=used, budget=budget, parents=parents, termination=termination,
                 )
 
-        for next_epoch in range(1, budget + len(LAYERS) + 1):
+        def stagnant(results):
+            if tracker is None:
+                return False
+            if not tracker.record_epoch(sum(row["status"] == "PASS" for row in results)):
+                return False
+            event(
+                dest, "director.early_stop", epoch=epoch, reason="stagnation",
+                stagnant_epochs=tracker.stagnant_epochs,
+            )
+            return True
+
+        for next_epoch in range(start_epoch, start_epoch + budget + len(LAYERS)):
             if (dest / "STOP").exists():
                 reason = "operator"
                 break
@@ -634,6 +660,8 @@ def run(
             wave_width = state["queue"]["width"]
             if lookahead and reserve:
                 state.update(lookahead=lookahead, defer_interval=len(sites))
+            if resume:
+                state["resumed_from"] = resume["stage"]
             stage = state.get("stage")
             event(dest, "director.request", epoch=epoch)
             director = optimizer = None
@@ -737,6 +765,9 @@ def run(
                     evidence=directives[0]["evidence"],
                 )
                 save(dest / f"epoch{epoch}.json", annotate(ledger.snapshot()))
+                if stagnant(()):
+                    reason = "stagnation"
+                    break
                 checkpoint()
                 continue
             if not jobs:
@@ -1039,6 +1070,9 @@ def run(
                 event(dest, "queue.cancelled", nodes=[key for _, key, _ in unstarted])
                 reason = "operator"
                 break
+            if stagnant(completed):
+                reason = "stagnation"
+                break
             checkpoint()
         checkpoint(reason)
         finish_prefetch()
@@ -1087,6 +1121,8 @@ def run(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("dest", type=Path)
+    parser.add_argument("--max-stagnant-epochs", type=int, default=0)
+    parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--director-retries", type=int, default=0)
     parser.add_argument("--director-backoff", type=float, default=2.0)
     parser.add_argument("--config", required=True, type=Path)
@@ -1187,6 +1223,8 @@ def main():
         [(Path(p).resolve(), n) for p, n in args.history],
         args.width,
         args.budget,
+        max_stagnant_epochs=args.max_stagnant_epochs,
+        resume_from=args.resume_from,
         director_retries=args.director_retries,
         director_backoff_s=args.director_backoff,
         layered=not args.flat,

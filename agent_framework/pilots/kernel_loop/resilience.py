@@ -32,6 +32,31 @@ def consult_with_retry(
             attempt += 1
 
 
+class StagnationTracker:
+    """Count consecutive epochs without a new PASS."""
+
+    def __init__(self, max_stagnant_epochs: int = 0):
+        self._limit = max_stagnant_epochs
+        self._stagnant_epochs = 0
+
+    @property
+    def stagnant_epochs(self) -> int:
+        return self._stagnant_epochs
+
+    @property
+    def should_stop(self) -> bool:
+        return self._limit > 0 and self._stagnant_epochs >= self._limit
+
+    def record_epoch(self, passed_count: int) -> bool:
+        if self._limit <= 0:
+            return False
+        if passed_count > 0:
+            self._stagnant_epochs = 0
+        else:
+            self._stagnant_epochs += 1
+        return self.should_stop
+
+
 def _validate(data):
     fields = {
         "version", "updated_at_ns", "epoch", "stage", "used", "budget",
@@ -55,7 +80,9 @@ def _validate(data):
         or ids != sorted(set(ids))
     ):
         raise ValueError("invalid checkpoint parent_ids")
-    if data["termination"] not in (None, "director_failed", "operator", "budget", "director"):
+    if data["termination"] not in (
+        None, "director_failed", "operator", "budget", "director", "stagnation",
+    ):
         raise ValueError("invalid checkpoint termination")
     return data
 
@@ -94,3 +121,21 @@ def load_checkpoint(dest):
     except FileNotFoundError:
         return None
     return _validate(data)
+
+
+def resume_plan(dest) -> dict | None:
+    """Return the next epoch and available budget for an interrupted run."""
+    ckpt = load_checkpoint(dest)
+    if ckpt is None:
+        return None
+    if ckpt["termination"] not in (None, "director_failed", "operator"):
+        raise ValueError("checkpoint already completed")
+    if ckpt["used"] >= ckpt["budget"]:
+        raise ValueError("checkpoint budget exhausted")
+    return {
+        "start_epoch": ckpt["epoch"] + 1,
+        "remaining_budget": ckpt["budget"] - ckpt["used"],
+        "stage": ckpt["stage"],
+        "parent_ids": ckpt["parent_ids"],
+        "previous_used": ckpt["used"],
+    }
