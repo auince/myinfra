@@ -1,0 +1,63 @@
+{
+  "site_ref": "l40-frp@r1",
+  "sandbox_mode": "bwrap",
+  "conda_env": "/home/user/miniforge3/envs/myinfra",
+  "cuda_home": "/usr/local/cuda-12.9",
+  "torch_version": "2.13.0+cu129",
+  "devices": [
+    {
+      "index": 0,
+      "uuid": "GPU-313623be-222e-e1ca-f83e-cccbbabff10f",
+      "numa_node": 3,
+      "cpus": "24-31,88-95",
+      "protected": false
+    },
+    {
+      "index": 1,
+      "uuid": "GPU-7e29b8ac-fe34-f9f2-6c64-f53274d8ab35",
+      "numa_node": 2,
+      "cpus": "16-23,80-87",
+      "protected": false
+    },
+    {
+      "index": 2,
+      "uuid": "GPU-398a7a27-8385-fed1-7b00-7c72cdbb0f06",
+      "numa_node": 1,
+      "cpus": "8-15,72-79",
+      "protected": true,
+      "protected_service": "sglang TP2"
+    },
+    {
+      "index": 3,
+      "uuid": "GPU-a04de37a-b29a-32e8-f283-f7b7b730cfea",
+      "numa_node": 0,
+      "cpus": "0-7,64-71",
+      "protected": true,
+      "protected_service": "sglang TP2"
+    }
+  ],
+  "repos": {
+    "vllm": {
+      "path": "/data/lch/Projects/MyInfra/vllm",
+      "commit": "5df63a7203cdb9328d824a27b682e77c7b9928be"
+    },
+    "trl": {
+      "path": "/data/lch/Projects/MyInfra/trl",
+      "commit": "3dc70fbaaf80c3fcf3fa1b2860f30f659dca0e81"
+    }
+  },
+  "readonly_paths": [
+    "/data/lch/Projects/GRPO",
+    "/data/ycj/projects/ckpts",
+    "/home/user/miniforge3/envs/trl_lzq"
+  ],
+  "ccache_dir": "/data/lch/cache/ccache",
+  "max_jobs_default": 8,
+  "disk_min_gb": {
+    "/": 100,
+    "/data/lch": 100
+  },
+  "work_root_default": "/data/lch/worktrees",
+  "local_tmp_default": "/data/lch/tmp",
+  "release_root_default": "/data/lch/Projects/MyInfra"
+}
