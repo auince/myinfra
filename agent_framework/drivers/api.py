@@ -1,19 +1,73 @@
 import asyncio
+from dataclasses import dataclass
 import json
 import os
-from urllib.request import Request, urlopen
+from pathlib import Path
+import sys
+import tomllib
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 TOOL = "run_a0"
 
 
-def request_call(model):
-    key = os.environ.get("OPENAI_API_KEY")
+@dataclass(frozen=True)
+class Target:
+    model: str
+    endpoint: str = "https://api.openai.com/v1/responses"
+    key_env: str = "OPENAI_API_KEY"
+    service_tier: str | None = None
+
+
+def load_target(model, config=None):
+    """Only an explicit, trusted config can select a custom provider."""
+    if config is None:
+        if not model or not model.strip():
+            raise ValueError("api requires --model or --api-config")
+        return Target(model)
+
+    raw = sys.stdin.buffer.read() if config == "-" else Path(config).read_bytes()
+    settings = tomllib.loads(raw.decode("utf-8"))
+    try:
+        provider = settings["model_providers"][settings["model_provider"]]
+        base = provider["base_url"]
+        wire = provider["wire_api"]
+    except (KeyError, TypeError):
+        raise ValueError("Missing Responses provider configuration") from None
+    if wire != "responses":
+        raise ValueError("The A0 driver requires wire_api=responses")
+    model = model or settings.get("model")
+    tier = settings.get("service_tier")
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("Missing API model")
+    if tier is not None and (not isinstance(tier, str) or not tier.strip()):
+        raise ValueError("Invalid service_tier")
+    if not isinstance(base, str) or any(c.isspace() or c in "\\?#" for c in base):
+        raise ValueError("Invalid provider base_url")
+    parts = urlsplit(base)
+    if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+            or parts.port == 0):
+        raise ValueError("Expected an HTTPS base_url without credentials")
+    return Target(model, base.rstrip("/") + "/responses", "MYINFRA_API_KEY", tier)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        # Never forward a Bearer token to a redirect target.
+        return None
+
+
+def prepare_request(target):
+    key = os.environ.get(target.key_env, "").strip()
     if not key:
-        raise RuntimeError("OPENAI_API_KEY is required on the controller")
+        raise RuntimeError(f"{target.key_env} is required on the controller")
+    if not key.isascii() or not key.isprintable() or " " in key:
+        raise ValueError(f"Invalid {target.key_env}")
     schema = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
     body = {
-        "model": model, "store": False,
+        "model": target.model, "store": False,
         "input": "Call run_a0 once with no arguments to execute the frozen diagnostic.",
         "tools": [{"type": "function", "name": TOOL, "strict": True,
                    "description": "Run the frozen L40-FRP GPU 0 BF16 diagnostic.",
@@ -22,22 +76,37 @@ def request_call(model):
         "parallel_tool_calls": False,
         "max_output_tokens": 1024,
     }
-    request = Request("https://api.openai.com/v1/responses", json.dumps(body).encode(),
-                      headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                      method="POST")
-    with urlopen(request, timeout=45) as response:
-        return json.load(response)
+    if target.service_tier is not None:
+        body["service_tier"] = target.service_tier
+    return Request(target.endpoint, json.dumps(body).encode(),
+                   headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                   method="POST")
+
+
+def request_call(request):
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=45) as response:
+            return json.load(response)
+    except HTTPError as error:
+        error.close()
+        raise RuntimeError(f"Responses API returned HTTP {error.code}") from None
 
 
 def validate_call(response):
-    calls = [item for item in response["output"] if item["type"] == "function_call"]
-    if (response["status"] != "completed" or len(calls) != 1 or calls[0]["name"] != TOOL
+    if (not isinstance(response, dict) or response.get("status") != "completed"
+            or not isinstance(response.get("id"), str) or not response["id"].strip()
+            or not isinstance(response.get("output"), list)
+            or not all(isinstance(item, dict) for item in response["output"])):
+        raise ValueError("Invalid Responses API completion")
+    calls = [item for item in response["output"] if item.get("type") == "function_call"]
+    if (len(calls) != 1 or calls[0].get("name") != TOOL
+            or not isinstance(calls[0].get("arguments"), str)
             or json.loads(calls[0]["arguments"]) != {}):
         raise ValueError("Responses API did not request the exact A0 tool")
     return response["id"]
 
 
-async def call_site(command, job_id):
+async def call_site(command, job_id, request):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -45,14 +114,29 @@ async def call_site(command, job_id):
     async with stdio_client(params) as (reader, writer):
         async with ClientSession(reader, writer, read_timeout_seconds=145) as client:
             await client.initialize()
-            result = await client.call_tool(TOOL, {})
-            if result.is_error or not result.structured_content:
-                raise RuntimeError("A0 MCP server returned an error")
-            if result.structured_content["job_id"] != job_id:
-                raise RuntimeError("A0 MCP server returned a mismatched attempt")
+            reservation = await client.call_tool("reserve_a0", {})
+            receipt = reservation.structured_content
+            if (reservation.is_error or not isinstance(receipt, dict)
+                    or receipt.get("job_id") != job_id
+                    or not isinstance(receipt.get("accepted"), bool)):
+                raise RuntimeError("A0 MCP server returned an invalid reservation")
+            if not receipt["accepted"]:
+                return None
+
+            try:
+                session_ref = validate_call(request_call(request))
+            except Exception as error:
+                # Let the owning MCP session close before reporting the request failure.
+                request_failure = error
+            else:
+                result = await client.call_tool(TOOL, {})
+                if result.is_error or not result.structured_content:
+                    raise RuntimeError("A0 MCP server returned an error")
+                if result.structured_content["job_id"] != job_id:
+                    raise RuntimeError("A0 MCP server returned a mismatched attempt")
+                return session_ref
+    raise request_failure
 
 
-def execute(command, job_id, model):
-    response_id = validate_call(request_call(model))
-    asyncio.run(call_site(command, job_id))
-    return response_id
+def run_attempt(command, job_id, request):
+    return asyncio.run(call_site(command, job_id, request))
