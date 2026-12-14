@@ -28,9 +28,11 @@ function emit(name, args, c) {
   }
   if (name === "source_read") return { revision_id: args.revision_id, content: "def hot(): return sum([1,2])" };
   if (name === "tree_status") {
+    const busy = Object.values(nodes).filter(node => node.analysis_state === "claimed").length;
+    const analyses = (c.analysisSlots ?? budget.analyses) - busy;
     return { root_node_id: "root", best_node_id: nodes.A ? "A" : "root",
       state: state.stopped ? "stopped" : state.stage === "end" ? "completed" : "running",
-      nodes: Object.values(nodes), budget, cursor: state.calls.length, events: [] };
+      nodes: Object.values(nodes), budget: { ...budget, analyses }, cursor: state.calls.length, events: [] };
   }
   if (name === "tree_control") {
     state.stopped = args.action === "stop";
