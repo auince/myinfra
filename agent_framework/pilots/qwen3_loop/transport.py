@@ -78,12 +78,42 @@ def _read(stream):
             if event["type"] == "response.completed":
                 return event["response"]
             if event["type"] in ("error", "response.failed", "response.incomplete"):
-                response=event.get("response")
-                fault=response.get("error") if isinstance(response,dict) else event.get("error")
-                category=fault.get("code") if isinstance(fault,dict) else None
-                if category in ("server_error","invalid_request_error","rate_limit_exceeded","context_length_exceeded","insufficient_quota","model_not_found","overloaded","service_unavailable","timeout","upstream_error"):
-                    raise TransportError("provider_failed_"+category)
-                raise TransportError("provider_failed")
+                raise TransportError(_terminal_failure(event))
+
+
+def _terminal_failure(event):
+    """Classify a terminal fault without relaying arbitrary provider content."""
+    allowed = (
+        "server_error", "invalid_request_error", "rate_limit_exceeded",
+        "context_length_exceeded", "insufficient_quota", "model_not_found", "overloaded",
+        "service_unavailable", "timeout", "upstream_error", "stream_incomplete",
+        "stream_disconnected", "response_failed", "request_timeout", "upstream_timeout",
+        "stream_error", "connection_error", "invalid_api_key", "usage_limit_reached",
+        "max_output_tokens", "content_filter", "model_overloaded", "internal_server_error",
+    )
+    response = event.get("response")
+    frames = [event, event.get("error")]
+    if isinstance(response, dict):
+        frames.extend([response.get("error"), response.get("incomplete_details")])
+    for frame in frames:
+        if not isinstance(frame, dict):
+            continue
+        for key in ("code", "type", "reason"):
+            value = frame.get(key)
+            if value in allowed:
+                return "provider_failed_" + value
+        message = frame.get("message")
+        if isinstance(message, str):
+            for phrase, label in (
+                ("stream closed", "disconnected"), ("stream ended", "disconnected"),
+                ("timeout", "timeout"), ("timed out", "timeout"), ("超时", "timeout"),
+                ("overloaded", "overloaded"), ("quota", "quota"), ("余额", "quota"),
+                ("rate limit", "rate_limit"), ("upstream", "upstream"), ("上游","upstream"),
+                ("connection", "connection"), ("未完成", "incomplete"),
+            ):
+                if phrase in message.lower():
+                    return "provider_failed_" + label
+    return "provider_failed"
 
 
 def _text(response, model):

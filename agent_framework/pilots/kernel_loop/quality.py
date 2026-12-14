@@ -156,7 +156,7 @@ def report(directory, *, sites=(), now_ns=None):
         event = row["event"]
         if event == "director.finished":
             end = t
-        elif event == "supplement.skipped":
+        elif event in ("supplement.skipped", "director.failed"):
             director_failures += row.get("reason") == "TransportError"
             director_timeouts += row.get("reason") == "CapacityTimeout"
         elif event in rows:

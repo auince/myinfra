@@ -896,6 +896,7 @@ def run(
         event(dest, "director.finished", jobs=used, reason=reason)
     if library and reason in ("budget", "director") and used:
         library.publish(dest)
+    return reason
 
 
 def main():
@@ -965,7 +966,7 @@ def main():
         args.budget = 4 if args.flat else 8 * len(LAYERS)
     os.umask(0o077)
     sites = [Site(Path(p).resolve(), d, n, "") for p, d, n in args.site]
-    run(
+    termination = run(
         args.dest.resolve(),
         sites,
         args.config,
