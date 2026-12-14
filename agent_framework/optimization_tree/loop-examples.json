@@ -1,0 +1,9 @@
+{
+  "version":"optimization-tree-v1",
+  "loop":{"version":"continuous-v1","phase":"planning_pending","reason":"initial","round":1,"retry_at":null},
+  "tree_claim_analysis":{"request_id":"claim.1"},
+  "tree_propose":{"request_id":"submit.1","planning_id":"planning.1","context_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","parent_node_id":"root","parent_revision_id":"r0","outcome":"proposed","proposals":[{"proposal_id":"P1","hypothesis":"fixture","change":{"kind":"config","key":"symbol","value":"A"},"expected":"fixture","risk":"fixture","validation":"fixture","priority":1}]},
+  "tree_propose_empty":{"request_id":"submit.2","planning_id":"planning.2","context_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","parent_node_id":"root","parent_revision_id":"r0","outcome":"empty","proposals":[]},
+  "tree_submit_analysis":{"request_id":"submit.3","analysis_id":"analysis.1","node_id":"node.1","result_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","analysis":{"findings":"fixture","evidence_ids":["ev1"],"decision":"stop","next_steps":"end"},"proposals":[]},
+  "tree_submit_analysis_temporary":{"request_id":"submit.4","analysis_id":"analysis.2","node_id":"node.2","result_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","outcome":"temporary","proposals":[]}
+}

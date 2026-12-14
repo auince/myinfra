@@ -1,0 +1,14 @@
+{
+  "version": "optimization-tree-v1",
+  "tree_status": {"cursor":0,"wait_ms":0},
+  "tree_propose": {"request_id":"batch1","parent_node_id":"root","parent_revision_id":"r0","proposals":[
+    {"proposal_id":"A","hypothesis":"Reuse cache","change":{"kind":"config","key":"tile","value":16},"expected":"Reduce misses","risk":"Pressure","validation":"Check and time","priority":80},
+    {"proposal_id":"B","hypothesis":"Widen tile","change":{"kind":"config","key":"tile","value":32},"expected":"More throughput","risk":"Memory","validation":"Check and time","priority":70}
+  ]},
+  "tree_claim_analysis":{"request_id":"claim1"},
+  "tree_submit_analysis":{"request_id":"submit1","analysis_id":"analysis1","node_id":"nodeA","result_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","analysis":{"findings":"A faster on trial","evidence_ids":["evA"],"decision":"explore","next_steps":"Try 64"},"proposals":[
+    {"proposal_id":"A1","parent_node_id":"nodeA","parent_revision_id":"rA","hypothesis":"Scale tile","change":{"kind":"config","key":"tile","value":64},"expected":"Improve reuse","risk":"Registers","validation":"Check and time","priority":85}
+  ]},
+  "tree_control":{"request_id":"pause1","action":"stop"},
+  "patch_example":{"kind":"patch","repo_id":"torch","patch":"diff --git a/example.py b/example.py\n--- a/example.py\n+++ b/example.py\n@@ -1 +1 @@\n-tile = 8\n+tile = 16\n"}
+}
