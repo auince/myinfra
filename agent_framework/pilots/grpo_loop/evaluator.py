@@ -28,6 +28,8 @@ class GrpoWorkloadSpec:
     max_baseline_drift: float = 0.15
     timeout_s: float = 420.0
     kernel: str = "auto"
+    max_grad_rel_diff: float = 0.05
+    max_mem_overhead_ratio: float = 1.25
 
 
 @dataclass
@@ -39,6 +41,7 @@ class GrpoMeasurement:
     loss_curve: list[float]
     steps_completed: int
     gpu_util_mean_pct: float | None = None
+    grad_norm: float | None = None
 
 
 @dataclass
@@ -51,6 +54,8 @@ class GrpoVerdict:
     candidate: GrpoMeasurement
     rollback: GrpoMeasurement
     reasons: list[str]
+    grad_rel_diff: float | None = None
+    mem_ratio: float | None = None
 
 
 def _finite_loss(measurement: GrpoMeasurement) -> bool:
@@ -94,13 +99,36 @@ def evaluate_grpo_bcb(
         reasons.append("loss_mismatch")
     if not steps_ok:
         reasons.append("incomplete_steps")
+
+    grad_ok = True
+    grad_rel_diff = None
+    base_grad, candidate_grad = b1.grad_norm, candidate.grad_norm
+    if base_grad is not None or candidate_grad is not None:
+        if (base_grad is None or candidate_grad is None
+                or not math.isfinite(base_grad) or not math.isfinite(candidate_grad)):
+            grad_rel_diff = math.inf
+            grad_ok = False
+        else:
+            grad_rel_diff = abs(candidate_grad - base_grad) / max(abs(base_grad), 1e-6)
+            grad_ok = grad_rel_diff <= spec.max_grad_rel_diff
+        if not grad_ok:
+            reasons.append("grad_mismatch")
+
+    mem_ratio = None
+    if b1.peak_mem_mib > 0 and candidate.peak_mem_mib > 0:
+        mem_ratio = candidate.peak_mem_mib / b1.peak_mem_mib
+        if mem_ratio > spec.max_mem_overhead_ratio:
+            reasons.append("memory_regression")
+
     if speedup < spec.min_speedup:
         reasons.append("insufficient_speedup")
 
     return GrpoVerdict(
         status="INVALID" if invalid else "REJECT" if reasons else "PASS",
         speedup=speedup,
-        correctness_ok=loss_ok and steps_ok,
+        correctness_ok=loss_ok and steps_ok and grad_ok,
+        grad_rel_diff=grad_rel_diff,
+        mem_ratio=mem_ratio,
         loss_rel_diff=loss_rel_diff,
         baseline=b1,
         candidate=candidate,
