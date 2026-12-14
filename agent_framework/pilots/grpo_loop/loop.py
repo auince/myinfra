@@ -1,4 +1,4 @@
-"""Bounded GRPO proposal loop with independent overlays and trial artifacts."""
+"""Bounded GRPO proposal loop with optional best-parent chaining."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .evaluator import GrpoMeasurement, GrpoWorkloadSpec, evaluate_grpo_bcb, run_trl_subprocess
+from .monitor import inspect_grpo_run
 
 GRPO_TARGET_FILES = (
     "trl/kernels/chunked_logprob.py",
@@ -38,6 +39,7 @@ class GrpoLoopConfig:
     max_stagnant_rounds: int = 3
     director_retries: int = 2
     target_files: tuple[str, ...] | None = None
+    chain_best: bool = False
 
     def __post_init__(self):
         for path in self.target_files or ():
@@ -115,6 +117,7 @@ def run_grpo_loop(
     history = []
     counts = dict(PASS=0, REJECT=0, INVALID=0)
     best_name, best_speedup = None, 0.0
+    best_overlay = None
     stagnant = 0
     termination = "max_rounds"
     for idx in range(1, config.max_rounds + 1):
@@ -126,8 +129,15 @@ def run_grpo_loop(
             return run_trl_subprocess(spec, root / next(arms), path)
 
         record = dict(round=idx, proposal=None, verdict=None, overlay_path=None, error=None)
-        row = dict(round=idx, name=None, status="INVALID", speedup=0.0, reasons=[], error=None)
+        row = dict(round=idx, name=None, status="INVALID", speedup=0.0, reasons=[], error=None,
+                   candidate_peak_mem_mib=None, baseline_peak_mem_mib=None)
+        base_repo = repo
         try:
+            if config.chain_best and best_overlay is not None:
+                base_repo = best_overlay
+                set_source_root = getattr(propose_fn, "set_source_root", None)
+                if callable(set_source_root):
+                    set_source_root(base_repo)
             for attempt in range(config.director_retries + 1):
                 try:
                     proposal = propose_fn(idx, history, available)
@@ -145,11 +155,15 @@ def run_grpo_loop(
                     if attempt == config.director_retries:
                         raise
             row.update(name=proposal.name, target_file=proposal.target_file)
-            record["overlay_path"] = str(apply_overlay(repo, proposal, overlay))
+            record["overlay_path"] = str(apply_overlay(base_repo, proposal, overlay))
             verdict = evaluate_grpo_bcb(spec, run_trial_fn or trial, overlay)
             record["verdict"] = asdict(verdict)
             row.update(status=verdict.status, speedup=verdict.speedup, reasons=verdict.reasons,
-                       loss_rel_diff=verdict.loss_rel_diff)
+                       loss_rel_diff=verdict.loss_rel_diff,
+                       candidate_peak_mem_mib=verdict.candidate.peak_mem_mib,
+                       baseline_peak_mem_mib=verdict.baseline.peak_mem_mib)
+            if getattr(verdict, "grad_rel_diff", None) is not None:
+                row["grad_rel_diff"] = verdict.grad_rel_diff
         except Exception as exc:
             # Provider and subprocess exception messages may include credentials.
             record["error"] = row["error"] = type(exc).__name__
@@ -158,11 +172,13 @@ def run_grpo_loop(
         stagnant += 1
         if row["status"] == "PASS" and (best_name is None or row["speedup"] > best_speedup):
             best_name, best_speedup = row["name"], row["speedup"]
+            best_overlay = overlay
             stagnant = 0
         history.append(_safe_json(row))
         _save(trajectories / f"round_{idx:02d}.json", {**record, "status": row["status"]})
         with (work_dir / "journal.jsonl").open("a", encoding="utf-8") as journal:
             journal.write(json.dumps(history[-1], allow_nan=False) + "\n")
+        _save(work_dir / "monitor.json", inspect_grpo_run(work_dir))
         if stagnant >= config.max_stagnant_rounds:
             termination = "max_stagnant_rounds"
             break
@@ -182,13 +198,19 @@ def astra_proposer(
     if trace_dir is not None:
         trace_dir.mkdir(parents=True, exist_ok=True)
 
+    source_root = trl_repo
+
+    def set_source_root(root: Path):
+        nonlocal source_root
+        source_root = root
+
     def request(idx, history, available_files):
-        sources = {f: (trl_repo / f).read_text(encoding="utf-8") for f in available_files}
+        sources = {f: (source_root / f).read_text(encoding="utf-8") for f in available_files}
         prompt = (
             "Optimize Qwen3-4B TRL GRPO throughput on L40 GPUs while preserving loss, "
             "training semantics and measurement integrity. Return only one JSON object with "
             "name, target_file, diagnosis, rationale and edits (array of exact unique old/new "
-            "string pairs). Each candidate starts from original source. Avoid repeated attempts.\n"
+            "string pairs). Edit the supplied sources. Avoid repeated attempts.\n"
             + json.dumps(dict(round=idx, workload=workload_hint, history=history, sources=sources))
         )
         with TemporaryDirectory() as scratch:
@@ -220,17 +242,19 @@ def astra_proposer(
             if trace_dir is not None:
                 _save(trace_dir / f"api_round_{idx:02d}_attempt_{attempt:02d}.json", trace)
 
+    propose.set_source_root = set_source_root
     return propose
 
 
-def _demo(root):
+def _demo(root, chain_best=False):
     target = root / GRPO_TARGET_FILES[0]
     target.parent.mkdir(parents=True)
     target.write_text("tile = 1\n", encoding="utf-8")
     spec = GrpoWorkloadSpec("", "", str(root), sys.executable)
 
     def propose(idx, history, files):
-        return GrpoProposal(f"tile-{idx + 1}", files[0], [{"old": "1", "new": str(idx + 1)}])
+        old = str(idx) if chain_best else "1"
+        return GrpoProposal(f"tile-{idx + 1}", files[0], [{"old": old, "new": str(idx + 1)}])
 
     rates = iter((102, 110, 106))
 
@@ -238,7 +262,7 @@ def _demo(root):
         return GrpoMeasurement(next(rates) if overlay else 100, 10, 0, 1, [1] * 4, 4)
 
     return run_grpo_loop(spec, root / "work", propose, run_trial_fn=trial,
-                         config=GrpoLoopConfig(max_rounds=3))
+                         config=GrpoLoopConfig(max_rounds=3, chain_best=chain_best))
 
 
 def main(argv=None):
@@ -257,6 +281,8 @@ def main(argv=None):
     parser.add_argument("--kernel", default="auto")
     parser.add_argument("--targets", help="comma-separated TRL source paths")
     parser.add_argument("--max-rounds", type=int, default=6)
+    parser.add_argument("--chain-best", action="store_true",
+                        help="Apply proposals on top of the fastest passing overlay")
     parser.add_argument("--max-stagnant-rounds", type=int, default=3)
     parser.add_argument("--max-steps", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=2)
@@ -267,7 +293,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.demo:
         with TemporaryDirectory() as directory:
-            summary = _demo(Path(directory))
+            summary = _demo(Path(directory), chain_best=args.chain_best)
     else:
         if args.config is None:
             parser.error("--run requires --config")
@@ -275,7 +301,7 @@ def main(argv=None):
         try:
             config = GrpoLoopConfig(max_rounds=args.max_rounds,
                                     max_stagnant_rounds=args.max_stagnant_rounds,
-                                    target_files=targets)
+                                    target_files=targets, chain_best=args.chain_best)
         except ValueError as exc:
             parser.error(str(exc))
         options = {}
