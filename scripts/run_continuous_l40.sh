@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Run from the sprint directory (sites/*/UNSYS*.control, config.json).
+# Dry runs show all bindings without checking GPU availability or changing files.
+set -euo pipefail
+shopt -s nullglob
+umask 077
+
+dry=0
+if [[ ${1:-} == --dry-run ]]; then
+    dry=1
+    shift
+fi
+if (( $# )); then
+    echo "Usage: $0 [--dry-run]" >&2
+    exit 2
+fi
+
+python=${MYINFRA_PYTHON:-python3.11}
+sprint=${MYINFRA_SPRINT_DIR:-$PWD}
+code=${MYINFRA_CODE_DIR:-$(cd "$(dirname "$0")/.." && pwd)}
+config=${MYINFRA_CONFIG:-$sprint/config.json}
+vault=${MYINFRA_VAULT:-}
+cache=${MYINFRA_BUILD_CACHE:-}
+budget=${MYINFRA_BUDGET:-48}
+retries=${MYINFRA_RETRIES:-3}
+stagnant=${MYINFRA_MAX_STAGNANT:-0}
+stop=$sprint/STOP_CONTINUOUS
+export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
+
+site_uuid() {
+    local controls=("$1"/UNSYS*.control)
+    (( ${#controls[@]} )) || return 1
+    local ids
+    ids=$(grep -ahEo 'GPU-[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}' "${controls[@]}" | sort -u) || return 1
+    [[ -n $ids && $ids != *$'\n'* ]] || return 1
+    printf '%s\n' "$ids"
+}
+
+idle() {
+    local used apps
+    used=$(nvidia-smi -i "$1" --query-gpu=memory.used --format=csv,noheader,nounits) || return 1
+    [[ $used =~ ^[0-9]+$ ]] && (( 10#$used < 500 )) || return 1
+    apps=$(nvidia-smi -i "$1" --query-compute-apps=pid --format=csv,noheader,nounits) || return 1
+    [[ -z $apps ]]
+}
+
+[[ ! -e $stop ]] || exit 0
+sites=("$sprint"/sites/*/)
+if (( ! ${#sites[@]} )); then
+    sites=("$sprint"/*/)
+fi
+bindings=()
+devices=" "
+for dir in "${sites[@]}"; do
+    site=${dir%/}
+    controls=("$site"/UNSYS*.control)
+    (( ${#controls[@]} )) || continue
+    if ! uuid=$(site_uuid "$site"); then
+        echo "Missing or ambiguous GPU UUID in $site" >&2
+        exit 1
+    fi
+    if [[ $devices == *" $uuid "* ]]; then
+        echo "Duplicate GPU binding for $site" >&2
+        exit 1
+    fi
+    devices+="$uuid "
+    bindings+=("$site" "$uuid")
+done
+if (( ! ${#bindings[@]} )); then
+    echo "No sites with UNSYS controls under $sprint" >&2
+    exit 1
+fi
+
+number=1
+while [[ ! -e $stop ]]; do
+    while [[ -e $sprint/C$number ]]; do
+        ((number+=1))
+    done
+    (( number <= 9999 )) || exit 1
+    cmd=("$python" -B -m agent_framework.pilots.kernel_loop.council "$sprint/C$number"
+         --config "$config" --budget "$budget" --director-retries "$retries")
+    [[ -z $cache ]] || cmd+=(--build-cache-dir "$cache")
+    [[ -z $vault ]] || cmd+=(--trace-archive "$vault")
+    [[ $stagnant == 0 ]] || cmd+=(--max-stagnant-epochs "$stagnant")
+
+    ready=0
+    for ((i=0; i<${#bindings[@]}; i+=2)); do
+        site=${bindings[i]}
+        uuid=${bindings[i+1]}
+        if (( ! dry )); then
+            idle "$uuid" || continue
+            [[ ! -e $stop ]] || exit 0
+            rm -f -- "$site/PAUSED.json"
+        fi
+        cmd+=(--site "$site" "$uuid" "D$number")
+        ready=1
+    done
+    if (( ready )); then
+        printf '%q ' "${cmd[@]}"
+        printf '\n'
+        (( ! dry )) || exit 0
+        [[ ! -e $stop ]] || exit 0
+        start=$SECONDS
+        rc=0
+        "${cmd[@]}" || rc=$?
+        if (( rc != 0 && SECONDS - start < 15 )); then
+            echo "Rapid council failure ($rc), stopping" >&2
+            exit "$rc"
+        fi
+        ((number+=1))
+    fi
+    [[ ! -e $stop ]] || break
+    sleep 10
+done

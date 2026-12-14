@@ -16,6 +16,7 @@ from statistics import mean
 
 from ..qwen3_loop.transport import TransportError, complete
 from . import admission, feedback, nsys_probe
+from .artifact_cache import ContentAddressedBuildCache
 from .audit import audit, replay
 from .build_window import wait_to_clone
 from .coordinator import Ledger
@@ -38,7 +39,7 @@ from .recovery import recover
 from .resilience import StagnationTracker, consult_with_retry, resume_plan, save_checkpoint
 from .resources import ResourceMonitor
 from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
-from .runner import prepare, run_one
+from .runner import prepare, prepare_with_cache, run_one
 from .topup import extra_prefix, extra_suffix, rolling, supplement
 from .verifier import inspect_baseline
 
@@ -294,7 +295,7 @@ def plan_job(
     return key, work, decision
 
 
-def prebuild(job, source, config, history, seen, roots=(), approval=None):
+def prebuild(job, source, config, history, seen, roots=(), approval=None, build_cache=None):
     """Check and build before reserving a GPU. Keep each clone private until handoff."""
     key, work, decision = job
     try:
@@ -310,15 +311,18 @@ def prebuild(job, source, config, history, seen, roots=(), approval=None):
                     None,
                     dict(status="INVALID", reasons=["operator_stop"]),
                 )
+            options = {}
             if "changes" in decision:
                 if approval is None:
                     raise ValueError("multiple files disabled")
                 approved, limit = approval
-                prepared = prepare(
-                    work, source, work, 1, config, history, index=approved, max_files=limit
-                )
+                options = dict(index=approved, max_files=limit)
+            if build_cache is None:
+                prepared = prepare(work, source, work, 1, config, history, **options)
             else:
-                prepared = prepare(work, source, work, 1, config, history)
+                prepared = prepare_with_cache(
+                    work, source, work, 1, config, history, build_cache=build_cache, **options
+                )
         seen.reserve(prepared[2]["source_sha256"])
     except (ValueError, SyntaxError, KeyError, TypeError) as exc:
         failure = str(exc)[:100] if type(exc) is ValueError else type(exc).__name__
@@ -409,6 +413,7 @@ def run(
     director_retries=0,
     director_backoff_s=2.0,
     max_stagnant_epochs=0,
+    build_cache_dir: Path | None = None,
     resume_from: Path | None = None,
     _sleep=time.sleep,
 ):
@@ -466,6 +471,9 @@ def run(
             raise ValueError(f"missing checkpoint in {resume_from}")
         budget = min(budget, resume["remaining_budget"])
     dest.mkdir(mode=0o700)
+    build_cache = (
+        ContentAddressedBuildCache(Path(build_cache_dir)) if build_cache_dir is not None else None
+    )
     if resume:
         event(
             dest, "director.resumed", from_dir=str(resume_from),
@@ -847,6 +855,7 @@ def run(
                         ({k: index[k] for k in stage["eligible_files"]}, max_files)
                         if max_files > 1
                         else None,
+                        build_cache,
                     )
                 finally:
                     event(dest, "planning.end", node=key)
@@ -1122,6 +1131,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("dest", type=Path)
     parser.add_argument("--max-stagnant-epochs", type=int, default=0)
+    parser.add_argument("--build-cache-dir", type=Path, default=None)
     parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--director-retries", type=int, default=0)
     parser.add_argument("--director-backoff", type=float, default=2.0)
@@ -1224,6 +1234,7 @@ def main():
         args.width,
         args.budget,
         max_stagnant_epochs=args.max_stagnant_epochs,
+        build_cache_dir=args.build_cache_dir,
         resume_from=args.resume_from,
         director_retries=args.director_retries,
         director_backoff_s=args.director_backoff,
