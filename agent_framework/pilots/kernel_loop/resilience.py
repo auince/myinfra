@@ -1,0 +1,96 @@
+"""Bounded retries and atomic progress snapshots for the director."""
+
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+
+
+def consult_with_retry(
+    fn,
+    *,
+    retries=0,
+    backoff_s=2.0,
+    max_backoff_s=30.0,
+    sleep=time.sleep,
+    on_retry=None,
+    transient_errors=(),
+):
+    """Retry only explicitly supplied transient exceptions, starting at attempt zero."""
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except transient_errors as exc:
+            if attempt >= retries:
+                raise
+            delay_s = min(max_backoff_s, backoff_s * (2 ** attempt))
+            if on_retry is not None:
+                on_retry(attempt, exc, delay_s)
+            sleep(delay_s)
+            attempt += 1
+
+
+def _validate(data):
+    fields = {
+        "version", "updated_at_ns", "epoch", "stage", "used", "budget",
+        "parent_ids", "termination",
+    }
+    if not isinstance(data, dict) or data.keys() != fields:
+        raise ValueError("invalid checkpoint fields")
+    for key in ("version", "updated_at_ns", "epoch", "used", "budget"):
+        if type(data[key]) is not int or data[key] < 0:
+            raise ValueError(f"invalid checkpoint {key}")
+    if data["version"] != 1:
+        raise ValueError("unsupported checkpoint version")
+    if data["used"] > data["budget"]:
+        raise ValueError("checkpoint exceeds budget")
+    if data["stage"] is not None and not isinstance(data["stage"], str):
+        raise ValueError("invalid checkpoint stage")
+    ids = data["parent_ids"]
+    if (
+        not isinstance(ids, list)
+        or not all(isinstance(key, str) for key in ids)
+        or ids != sorted(set(ids))
+    ):
+        raise ValueError("invalid checkpoint parent_ids")
+    if data["termination"] not in (None, "director_failed", "operator", "budget", "director"):
+        raise ValueError("invalid checkpoint termination")
+    return data
+
+
+def save_checkpoint(dest, *, epoch, stage, used, budget, parents, termination=None):
+    """Publish a complete snapshot, leaving the previous one intact on failure."""
+    data = _validate(
+        dict(
+            version=1,
+            updated_at_ns=time.time_ns(),
+            epoch=epoch,
+            stage=stage,
+            used=used,
+            budget=budget,
+            parent_ids=sorted(parents.keys()),
+            termination=termination,
+        )
+    )
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=dest, prefix=".checkpoint-", delete=False
+    ) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(data, stream, sort_keys=True)
+            stream.close()
+            os.replace(temp, Path(dest) / "checkpoint.json")
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def load_checkpoint(dest):
+    """Return a validated version-one checkpoint, or None before the first save."""
+    try:
+        with (Path(dest) / "checkpoint.json").open(encoding="utf-8") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return None
+    return _validate(data)
