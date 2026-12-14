@@ -13,6 +13,7 @@ from .layers import LAYERS, annotate, stage_view
 from .materialize import _apply
 from .observe import sha
 from .planner import _feedback, decode, fetch
+from .recovery import receipt
 from .roles import parse_batch
 from .topup import OUTCOMES, extra_prefix, extra_suffix, rolling, supplement
 from .verifier import JUDGE_SHA256, MAX_JSON, ROLES, _reason, inspect_baseline
@@ -266,6 +267,21 @@ def _measured(site, first, work, row, node, index):
     return patch_record(root, key)
 
 
+def _recover_control(sites, controls, row, key):
+    task = "UX" + key.upper()
+    attempts = [s for s in sites if (s.root / "scratch" / task).exists()]
+    if not attempts and "recovery" not in row:
+        return None
+    _require(len(attempts) == 1 and row["status"] != "BUILD_REJECT")
+    site = attempts[0]
+    root = site.root
+    base = _load(root / ("build-" + key) / "build.json")["base"]
+    expected = receipt(site, controls[root], key, base, inspect_baseline)
+    _require(row["recovery"] == expected)
+    controls[root] = task
+    return root
+
+
 def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tuple[dict, dict]:
     """Read only this run's own outcomes. Imported ancestors never become new evidence."""
     try:
@@ -293,8 +309,10 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
                 if parent in patches:
                     _require(digest == patches[parent]["sha256"])
             rollback = "UR" + work.name + "R1"
+            recovered = _recover_control(sites, controls, row, key)
             if node["status"] in ("PASS", "REJECT"):
                 (site,) = [s for s in sites if (s.root / ("proof-" + key)).exists()]
+                _require(recovered is None or recovered == site.root)
                 _require(not stage or node["files"][0] in stage["eligible_files"])
                 patches[key] = _measured(site, controls[site.root], work, row, node, index)
                 controls[site.root] = rollback
@@ -303,6 +321,7 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
                 if node["status"] == "INVALID":
                     for site in sites:
                         if (site.root / "scratch" / rollback / "run-context.json").is_file():
+                            _require(recovered is None or recovered == site.root)
                             controls[site.root] = rollback
                 # Only project approved, matching diagnostic codes. Never reuse failed edit text.
                 _require(node["reasons"] == row["reasons"])

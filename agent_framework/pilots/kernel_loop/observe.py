@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 
+from .build_window import launching
 from .profile import rank
 
 
@@ -64,7 +65,7 @@ def launch(root, task, checkout=None):
     if (root / "PAUSED.json").exists():
         raise SiteUnsafe("site paused pending cleanup")
     try:
-        with (root / (task + ".control")).open("xb") as out:
+        with launching(root, task), (root / (task + ".control")).open("xb") as out:
             proc = subprocess.run(
                 cmd,
                 cwd=root,

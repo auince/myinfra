@@ -13,13 +13,15 @@ from statistics import mean
 
 from ..qwen3_loop.transport import TransportError, complete
 from .audit import audit, replay
+from .build_window import wait_to_clone
 from .coordinator import Ledger
 from .dispatch import MAX_API, BackgroundRefill, CapacityTimeout, Seen, Site, capacity, dispatch
 from .layers import LAYERS, annotate, stage_view
 from .library import Library
 from .memory import bound_change, deliveries
-from .observe import collect, event, save, sha
+from .observe import collect, event, launch, save, sha
 from .planner import PreflightError, _check_disclosure, catalog, load, propose
+from .recovery import recover
 from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
 from .runner import prepare, run_one
 from .topup import extra_prefix, extra_suffix, rolling, supplement
@@ -229,13 +231,14 @@ def plan_job(
     return key, work, decision
 
 
-def prebuild(job, source, config, history, seen):
+def prebuild(job, source, config, history, seen, roots=()):
     """Check and build before reserving a GPU. Keep each clone private until handoff."""
     key, work, decision = job
     try:
         if not decision or decision.get("action") != "edit":
             raise ValueError("no valid proposal")
         with _build_slots:
+            wait_to_clone(roots, work.parent / "STOP")
             if (work.parent / "STOP").exists():
                 return key, work, decision, None, dict(status="INVALID", reasons=["operator_stop"])
             prepared = prepare(work, source, work, 1, config, history)
@@ -261,9 +264,15 @@ def evaluate(site, job):
         return key, work, decision, root, dict(status="INVALID", reasons=["operator_stop"])
     event(work.parent, "device.start", node=key, device=site.device, observation=site.observation)
     try:
-        row, site.first = run_one(
-            root, work, 1, site.first, (label, root / repo.name, meta), site.device
-        )
+        recovery = recover(site, work, key, meta.get("base"), inspect_baseline, launch)
+        if (work.parent / "STOP").exists():
+            row = dict(status="INVALID", reasons=["operator_stop"])
+        else:
+            row, site.first = run_one(
+                root, work, 1, site.first, (label, root / repo.name, meta), site.device
+            )
+        if recovery:
+            row["recovery"] = recovery
     finally:
         event(work.parent, "device.end", node=key, device=site.device)
     return key, work, decision, root, row
@@ -534,7 +543,9 @@ def run(
                             None,
                             dict(status="INVALID", reasons=["operator_stop"]),
                         )
-                    return prebuild(item, source, cfg, dispatched, seen)
+                    return prebuild(
+                        item, source, cfg, dispatched, seen, tuple(s.root for s in sites)
+                    )
                 finally:
                     event(dest, "planning.end", node=key)
 
