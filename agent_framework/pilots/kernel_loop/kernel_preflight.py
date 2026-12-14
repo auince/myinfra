@@ -7,6 +7,7 @@ as "(torch.randn(1024, device=device),)". Use Python wrappers for raw GPU kernel
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 import json
 import linecache
@@ -19,6 +20,7 @@ import sys
 import time
 import types
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -62,14 +64,17 @@ def _spec(data):
 
 def run_preflight(spec: PreflightSpec) -> PreflightResult:
     """Return a rejection even if the worker hangs or exits without a report."""
+    return _run_child([sys.executable, __file__, "--worker"], asdict(spec), spec.timeout_s)
+
+
+def _run_child(command, payload, timeout_s):
     try:
         child = subprocess.run(
-            [sys.executable, __file__, "--worker"],
-            input=json.dumps(asdict(spec)).encode(), capture_output=True,
-            timeout=spec.timeout_s,
+            command, input=json.dumps(payload).encode(), capture_output=True,
+            timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
-        return PreflightResult("TIMEOUT", error=f"Exceeded {spec.timeout_s}s")
+        return PreflightResult("TIMEOUT", error=f"Exceeded {timeout_s}s")
     except OSError as exc:
         return PreflightResult("CRASH", error=str(exc))
     if child.returncode == 0:
@@ -79,6 +84,89 @@ def run_preflight(spec: PreflightSpec) -> PreflightResult:
             pass
     detail = child.stderr[-1500:].decode(errors="replace")
     return PreflightResult("CRASH", error=f"Worker exit {child.returncode}: {detail}")
+
+
+def detect_kernel_files(repo: Path, meta: dict) -> list[Path]:
+    """Find modified files containing Triton or inline extension markers."""
+    paths = []
+    for record in meta.get("files") or [meta]:
+        if not record.get("file"):
+            continue
+        path = repo / record["file"]
+        if not path.is_file():
+            continue
+        source = path.read_bytes()
+        if any(marker in source for marker in (b"@triton.jit", b"triton.language", b"load_inline")):
+            paths.append(path)
+    return paths
+
+
+def auto_preflight_candidate(
+    repo: Path, meta: dict, *, spec: PreflightSpec | None = None, timeout_s: float = 30.0,
+) -> PreflightResult:
+    """Statically check detected Python sources, or run an explicit benchmark."""
+    if spec is not None:
+        return run_preflight(spec)
+    try:
+        paths = detect_kernel_files(repo, meta)
+    except OSError as exc:
+        return PreflightResult("CRASH", error=str(exc))
+    if not paths:
+        return PreflightResult("SKIPPED", "PROMOTE_TO_E2E")
+    return _run_child(
+        [sys.executable, "-I", "-S", __file__, "--check-files"],
+        {"repo": str(repo), "files": [str(p.relative_to(repo)) for p in paths]},
+        timeout_s,
+    )
+
+
+def _is_triton_jit(decorator):
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    return (isinstance(target, ast.Attribute) and target.attr == "jit"
+            and isinstance(target.value, ast.Name) and target.value.id == "triton")
+
+
+def _check_kernel_source(source, filename):
+    # Parsing alone misses invalid signatures such as duplicate arguments.
+    compile(source, filename, "exec", dont_inherit=True)
+    tree = ast.parse(source, filename)
+    kernels = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if not any(map(_is_triton_jit, fn.decorator_list)):
+            continue
+        for node in ast.walk(fn):
+            if isinstance(node, ast.AsyncFunctionDef):
+                invalid = "async def"
+            elif isinstance(node, (ast.Yield, ast.YieldFrom)):
+                invalid = "yield"
+            elif node is fn and isinstance(fn, ast.ClassDef):
+                invalid = "class"
+            else:
+                continue
+            raise SyntaxError(f"line {node.lineno}: {invalid} in @triton.jit {fn.name}")
+        kernels.append(fn.name)
+    return kernels
+
+
+def _check_files(repo, files):
+    """Compile without importing or executing candidate modules."""
+    start = time.perf_counter()
+    result = PreflightResult("PASS", "PROMOTE_TO_E2E")
+    for filename in files:
+        row = {"file": filename, "kernels": [], "status": "PASS"}
+        result.case_results.append(row)
+        try:
+            row["kernels"] = _check_kernel_source((Path(repo) / filename).read_bytes(), filename)
+        except (SyntaxError, ValueError, OverflowError, OSError) as exc:
+            result.status = "CRASH" if isinstance(exc, OSError) else "COMPILE_FAIL"
+            result.decision = "REJECT_PREFLIGHT"
+            result.error = f"{filename}: {type(exc).__name__}: {exc}"
+            row.update(status=result.status, error=result.error)
+            break
+    result.compile_ms = (time.perf_counter() - start) * 1000
+    return result
 
 
 def _environment(spec):
@@ -267,8 +355,11 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--spec", help="Inline JSON preflight specification")
     mode.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--check-files", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.worker:
+    if args.check_files:
+        print(json.dumps(asdict(_check_files(**json.load(sys.stdin)))))
+    elif args.worker:
         # Reserve the original stdout for JSON, even if native code prints.
         with os.fdopen(os.dup(1), "w") as report, open(os.devnull, "w") as sink:
             os.dup2(sink.fileno(), 1)
