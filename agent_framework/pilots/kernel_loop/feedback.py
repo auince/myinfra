@@ -54,8 +54,7 @@ def choose(
     else:
         queue = {"width": allowed, "reserve": 0, "devices": devices, "target": allowed}
     pacing = {
-        k: limit[k]
-        for k in ("hardware_state", "held", "inflight_limit", "wave_limit", "reason")
+        k: limit[k] for k in ("hardware_state", "held", "inflight_limit", "wave_limit", "reason")
     }
     return dict(
         snapshot,
@@ -88,20 +87,30 @@ def project(snapshot):
     if "nsight" in snapshot:
         result["nsight"] = traces(snapshot["nsight"], q.get("devices"))
     if "pacing" in snapshot or "hardware" in snapshot:
-        p = snapshot["pacing"]
+        p = snapshot.get("pacing")
+        if (
+            not isinstance(p, dict)
+            or "hardware" not in snapshot
+            or not {
+                "max_width",
+                "max_reserve",
+                "assigned",
+                "completed",
+                "device_results",
+                "valid",
+                "queued",
+            }
+            <= p.keys()
+        ):
+            raise ValueError("incomplete GPU pacing context")
         data = choose(
             snapshot,
             hardware=snapshot["hardware"],
             width=p["max_width"],
             reserve=p["max_reserve"],
-            **{
-                k: p[k]
-                for k in ("assigned", "completed", "device_results", "valid", "queued")
-            },
+            **{k: p[k] for k in ("assigned", "completed", "device_results", "valid", "queued")},
         )
-        if data is None or any(
-            snapshot[k] != data[k] for k in ("queue", "pacing", "slots")
-        ):
+        if data is None or any(snapshot[k] != data[k] for k in ("queue", "pacing", "slots")):
             raise ValueError("invalid GPU pacing context")
         result.update(hardware=data["hardware"], pacing=data["pacing"])
     return result

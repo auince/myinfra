@@ -65,14 +65,22 @@ def _sealed(folder):
         _require(summary[name] == value)
     own = [n for n in data["nodes"] if not n["history"] and n["node_id"] != "root"]
     used = len(own)
-    end = json.loads(_file(folder / "journal.jsonl").read_bytes().splitlines()[-1])
+    journal = _file(folder / "journal.jsonl").read_bytes().splitlines()
+    end = json.loads(journal[-1])
     reason = summary["termination"]
     _require(
         end["event"] == "director.finished"
         and end["jobs"] == summary["used"] == used
         and end["reason"] == reason
-        and reason in ("budget", "operator", "director")
+        and reason in ("budget", "operator", "director", "director_failed")
     )
+    if reason == "director_failed":
+        failure = json.loads(journal[-2])
+        _require(
+            failure["event"] == "director.failed"
+            and failure["reason"] in ("ValueError", "TransportError", "CapacityTimeout")
+        )
+        _require(failure["epoch"] == 1 + len(list(folder.glob("epoch*.json"))))
     _require((reason == "director") == (data["state"] == "stopped"))
     _require(reason != "budget" or data["limits"]["calls"] == 5 * used + len(LAYERS))
     _require(all(n["status"] in ("PASS", "REJECT", "BUILD_REJECT", "INVALID") for n in own))
@@ -308,7 +316,14 @@ def _recover_control(sites, controls, row, key):
 def _guidance(folder, sites):
     settings = _load(folder / "summary.json")
     binding = settings.get("guidance")
+    samples = [
+        row
+        for row in map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines())
+        if row["event"] == "director.resources"
+    ]
     if binding is None:
+        _require(not samples and not (folder / "nsight.json").exists())
+        _require(all("pacing" not in _load(f) for f in folder.glob("director*/snapshot.json")))
         return None
     records = None
     if binding["capture"] is not None:
@@ -326,9 +341,16 @@ def _guidance(folder, sites):
         path.parent.name: sha(_file(path)) for path in folder.glob("director*/snapshot.json")
     }
     _require(digests and digests == binding["snapshots"])
+    _require(Counter(v["digest"] for v in samples) == Counter(digests.values()))
+    by_digest = {v["digest"]: v for v in samples}
     for key in digests:
         snap = _load(folder / key / "snapshot.json")
         pace = snap["pacing"]
+        row = by_digest[digests[key]]
+        _require(
+            row["epoch"] == snap["round"] and row["consultation"] == snap.get("consultation", 0)
+        )
+        _require(all(row[k] == v for k, v in pace.items()))
         _require(snap.get("nsight") == records)
         _require(pace["max_width"] == settings["scheduling"]["width"])
         _require(pace["max_reserve"] == settings["scheduling"]["reserve"])

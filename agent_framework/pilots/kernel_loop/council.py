@@ -531,6 +531,10 @@ def run(
                 )
             try:
                 directives = consult(dest, cfg, state, director)
+            except (CapacityTimeout, TransportError, ValueError) as exc:
+                reason = "director_failed"
+                event(dest, "director.failed", epoch=epoch, reason=type(exc).__name__)
+                break
             except OperatorStop:
                 reason = "operator"
                 break
