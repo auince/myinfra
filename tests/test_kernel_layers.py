@@ -62,6 +62,24 @@ class LayerGates(unittest.TestCase):
             ],
         }
 
+    def test_cli_has_enough_default_budget_to_traverse_every_layer(self):
+        base = ["council", "C4", "--site", "site", "dev", "F1", "--config", "cfg"]
+        for flags, expected in [
+            ([], 2 * len(KEYS)),
+            (["--flat"], 4),
+            (["--budget", "3"], 3),
+            (["--budget", "0"], 0),
+        ]:
+            with (
+                self.subTest(flags=flags),
+                patch("sys.argv", base + flags),
+                patch.object(council.os, "umask"),
+                patch.object(council, "run") as run,
+            ):
+                council.main()
+                self.assertEqual(run.call_args.args[5], expected)
+                self.assertEqual(run.call_args.kwargs["layered"], "--flat" not in flags)
+
     def test_history_and_earlier_layers_cannot_close_this_layer(self):
         stage = layers.stage_view(self.data, TARGETS)
         self.assertEqual(

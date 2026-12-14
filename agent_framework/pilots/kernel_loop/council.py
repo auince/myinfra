@@ -395,9 +395,13 @@ def main():
     parser.add_argument("--site", nargs=3, action="append", required=True)
     parser.add_argument("--history", nargs=2, action="append", default=[])
     parser.add_argument("--width", type=int, default=8)
-    parser.add_argument("--budget", type=int, default=4)
+    parser.add_argument(
+        "--budget", type=int, help="total proposals, default 2 per layer pooled or 4 in flat mode"
+    )
     parser.add_argument("--flat", action="store_true")
     args = parser.parse_args()
+    if args.budget is None:
+        args.budget = 4 if args.flat else 2 * len(LAYERS)
     os.umask(0o077)
     sites = [Site(Path(p).resolve(), d, n, "") for p, d, n in args.site]
     run(
