@@ -1,0 +1,272 @@
+"""Read a sealed council run as advisory history. Never execute a candidate or trust a cache."""
+
+import json
+import re
+import sqlite3
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+from .coordinator import Ledger
+from .dispatch import Site
+from .layers import LAYERS, annotate, stage_view
+from .materialize import _apply
+from .observe import sha
+from .planner import _feedback, decode, fetch
+from .roles import parse_batch
+from .verifier import JUDGE_SHA256, MAX_JSON, ROLES, _reason, inspect_baseline
+
+
+def _require(ok):
+    if not ok:
+        raise ValueError("invalid council history")
+
+
+def _file(path):
+    _require(path.resolve() == path and path.is_file() and path.stat().st_size <= MAX_JSON)
+    return path
+
+
+def _load(path):
+    return json.loads(_file(path).read_bytes())
+
+
+class _Archive(Ledger):
+    """Reuse the exact ledger projection without the live constructor's schema writes."""
+
+    def __init__(self, folder):
+        path = _file(folder / "tree.db")
+        self._db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
+        try:
+            self._db.execute("PRAGMA trusted_schema=OFF")
+            (settings,) = self._db.execute("SELECT run_id,limits,version FROM settings")
+            self._run_id, limits, version = settings
+            _require(self._run_id == folder.name and version == 1)
+            self._limits = json.loads(limits)
+        except Exception:
+            self.close()
+            raise
+
+
+def _sealed(folder):
+    with _Archive(folder) as ledger:
+        data = ledger.snapshot()
+    summary = _load(folder / "summary.json")
+    layered = "current_layer" in summary
+    if layered:
+        data = annotate(data)
+    # Old releases did not serialize outcome_seq. Retain SQLite's ordering internally.
+    for name, value in data.items():
+        if name == "nodes" and all("outcome_seq" not in n for n in summary[name]):
+            value = [{k: v for k, v in n.items() if k != "outcome_seq"} for n in value]
+        _require(summary[name] == value)
+    own = [n for n in data["nodes"] if not n["history"] and n["node_id"] != "root"]
+    used = len(own)
+    end = json.loads(_file(folder / "journal.jsonl").read_bytes().splitlines()[-1])
+    reason = summary["termination"]
+    _require(
+        end["event"] == "director.finished"
+        and end["jobs"] == summary["used"] == used
+        and end["reason"] == reason
+        and reason in ("budget", "operator", "director")
+    )
+    _require((reason == "director") == (data["state"] == "stopped"))
+    _require(reason != "budget" or data["limits"]["calls"] == 5 * used + len(LAYERS))
+    _require(all(n["status"] in ("PASS", "REJECT", "BUILD_REJECT", "INVALID") for n in own))
+    _require(
+        {n["node_id"] for n in own}
+        == {folder.name.lower() + f"{num:05d}r1" for num in range(1, used + 1)}
+    )
+    if not layered:
+        for row in own + data["decisions"]:
+            row["layer"] = "flat"
+    data.update(termination=reason, used=used)
+    return data, own
+
+
+def _observation(root, name):
+    _require(re.fullmatch("[A-Z][0-9]{1,8}", name))
+    obs = _load(root / name / "observation.json")
+    _require(obs["baseline"] == "UB" + name)
+    _require(sha(_file(root / name / "profile.json")) == obs["profile_sha256"])
+    ctx = _load(root / "scratch" / obs["baseline"] / "run-context.json")
+    _require(ctx["attempt_id"] == obs["baseline"])
+    return obs, tuple(ctx[k] for k in ("target", "framework_commit", "workload_sha256"))
+
+
+def _controls(folder, sites):
+    entries = _load(folder / "sites.json")
+    by_device = {e["device"]: e for e in entries}
+    _require(sites and len(by_device) == len(entries) == len(sites) == len({s.root for s in sites}))
+    _require(set(by_device) == {s.device for s in sites})
+    controls = {}
+    for site in sites:
+        record = by_device[site.device]
+        old, context = _observation(site.root, record["observation"])
+        current, live = _observation(site.root, site.observation)
+        _require(context == live and old["inputs"] == current["inputs"] and old["inputs"])
+        for name, digest in old["inputs"].items():
+            path = site.root / name
+            _require(path.is_relative_to(site.root) and sha(_file(path)) == digest)
+        _require(
+            old["profile_sha256"] == record["profile_sha256"]
+            and old["baseline"] == record["baseline"]
+        )
+        perf = inspect_baseline(site.root, old["baseline"])
+        _require(perf["status"] == "READY" and perf["tps"] == record["throughput"])
+        controls[site.root] = old["baseline"]
+    return controls
+
+
+def _orders(folder, data, own, index):
+    """Verify actions and assignments against their historical stage, not the current one."""
+    orders = {}
+    prior = dict(nodes=[], decisions=[])
+    epoch = 1
+    groups = Counter(n["decision_id"] for n in own)
+    while len(orders) < len(data["decisions"]):
+        director = folder / f"director{epoch}"
+        snapshot = _load(director / "snapshot.json")
+        stage = stage_view(prior, index) if "current_layer" in data else None
+        _require(snapshot["round"] == epoch and snapshot.get("stage") == stage)
+        batch = parse_batch(_load(director / "proposal.json")["text"], snapshot)
+        for i, action in enumerate(batch, 1):
+            did = f"d{epoch}-{i}"
+            decision = data["decisions"][len(orders)]
+            _require(
+                decision == dict(action, decision_id=did, layer=stage["key"] if stage else "flat")
+            )
+            _require(groups[did] == action["count"])
+            orders[did] = (action, stage)
+            prior["decisions"].append(decision)
+        prior["nodes"] = [n for n in own if n["decision_id"] in orders]
+        epoch += 1
+    return orders
+
+
+def _bind_run(root, proof, role, task, device, meta, plan):
+    record = _load(proof / (role + ".json"))
+    scratch = root / "scratch" / task
+    ctx = _load(scratch / "run-context.json")
+    _require(record["gpu_uuid"] == device and record["workload_sha256"] == plan["workload_sha256"])
+    _require(record["commit"] == meta["commit" if role == "c" else "base"])
+    _require(
+        record["source_sha256"]
+        == record["loaded_sha256"]
+        == meta["source_sha256" if role == "c" else "base_sha256"]
+    )
+    _require(ctx["attempt_id"] == task and ctx["run_id"] == record["run_id"])
+    _require(record["raw_sha256"] == {p.name: sha(_file(p)) for p in scratch.glob("*.json")})
+
+
+def _measured(site, first, work, row, node, index):
+    from .council import checked_trial, description, patch_record
+
+    root, key = site.root, node["node_id"]
+    proof, build = root / ("proof-" + key), root / ("build-" + key)
+    _require(row["label"] == key and row["launched"] is True and row["turn"] == 1)
+    _file(root / "judge.py")
+    verdict = _load(proof / "verdict.json")
+    _require(
+        verdict["judge_sha256"] == JUDGE_SHA256
+        and verdict["formal"] is False
+        and verdict["acceptance_eligible"] is False
+    )
+    _require(
+        verdict["evidence_sha256"]
+        == {k: sha(_file(proof / (k + ".json"))) for k in ("plan", *ROLES)}
+    )
+    reasons = [_reason(s) for s in verdict["reasons"]]
+    _require(reasons == row["reasons"] and bool(reasons) == (row["status"] == "REJECT"))
+    checked = checked_trial(root, dict(row, reasons=reasons))
+    _require(all(node[k] == v for k, v in checked.items()))
+    _require(
+        all(row[k] == verdict[k] for k in ("candidate_tps", "baseline_tps", "threshold", "speedup"))
+    )
+    plan, meta = _load(proof / "plan.json"), _load(build / "build.json")
+    _require(plan["gpu_uuid"] == site.device and plan["judge_sha256"] == JUDGE_SHA256)
+    name = meta["file"]
+    _require(node["files"] == [name] and index[name] == meta["base_sha256"] == plan["base_sha256"])
+    _require(meta["source_sha256"] == plan["candidate_sha256"] == row["source_sha256"])
+    proposal = _load(work / "decision1.json")
+    _require(re.fullmatch("round1-call[1-4]", proposal["request"]))
+    raw = _file(work / proposal["request"] / "proposal.json")
+    _require(
+        sha(raw)
+        == proposal["response_sha256"]
+        == meta["response_sha256"]
+        == sha(_file(root / (key + ".json")))
+    )
+    decision = decode(_load(raw)["text"])
+    _require(decision["action"] == "edit" and decision == proposal["decision"])
+    _require(all(node[k] == v for k, v in description(decision).items()))
+    source = fetch(root.parents[1] / "vllm", index, [name])[name]
+    _require(_apply(source, decision["edits"]).encode() == _file(build / "edited.py").read_bytes())
+    _file(build / "candidate.patch")
+    for role, task in zip(
+        ROLES, (first, "UC" + work.name + "R1", "UR" + work.name + "R1"), strict=True
+    ):
+        _bind_run(root, proof, role, task, site.device, meta, plan)
+    return patch_record(root, key)
+
+
+def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tuple[dict, dict]:
+    """Read only this run's own outcomes. Imported ancestors never become new evidence."""
+    try:
+        folder = folder.absolute()
+        _require(re.fullmatch("[A-Z][0-9]{1,4}", folder.name))
+        data, own = _sealed(folder)
+        controls = _controls(folder, sites)
+        orders = _orders(folder, data, own, index)
+        patches = {}
+        for node in sorted(own, key=lambda n: n["outcome_seq"]):
+            key = node["node_id"]
+            work = folder / key[:-2].upper()
+            order, stage = orders[node["decision_id"]]
+            row = _load(work / "outcome.json")
+            lineage = _load(work / "lineage.json")
+            brief = lineage["brief"]
+            _require(node["parents"] == order["parents"] and row["status"] == node["status"])
+            _require(
+                all(brief[k] == order[k] for k in ("action", "count", "parents", "instructions"))
+            )
+            _require(brief.get("stage") == stage)
+            inputs = [p for p in node["parents"] if p != "root"]
+            _require(len(inputs) == len(lineage["inputs"]))
+            for parent, digest in zip(inputs, lineage["inputs"], strict=True):
+                if parent in patches:
+                    _require(digest == patches[parent]["sha256"])
+            rollback = "UR" + work.name + "R1"
+            if node["status"] in ("PASS", "REJECT"):
+                (site,) = [s for s in sites if (s.root / ("proof-" + key)).exists()]
+                _require(not stage or node["files"][0] in stage["eligible_files"])
+                patches[key] = _measured(site, controls[site.root], work, row, node, index)
+                controls[site.root] = rollback
+            else:
+                _require(not node["metrics"] and node["review"] is None)
+                if node["status"] == "INVALID":
+                    for site in sites:
+                        if (site.root / "scratch" / rollback / "run-context.json").is_file():
+                            controls[site.root] = rollback
+                # Only project approved, matching diagnostic codes. Never reuse failed edit text.
+                _require(node["reasons"] == row["reasons"])
+                codes = _feedback(row, {})["reasons"]
+                node.update(
+                    principle="Unavailable",
+                    summary="Unavailable",
+                    files=[],
+                    reasons=codes or [node["status"]],
+                )
+        return dict(data, nodes=own), patches
+    except (
+        OSError,
+        AttributeError,
+        RecursionError,
+        TypeError,
+        ValueError,
+        KeyError,
+        IndexError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+    ) as exc:
+        raise ValueError("invalid council history") from exc

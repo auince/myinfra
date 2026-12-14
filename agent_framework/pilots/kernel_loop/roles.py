@@ -13,8 +13,8 @@ from .layers import gate
 # These are private to the pilot, never installed in the frozen method catalog.
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
-    "director": "427fc7f126cd9b407065f9acf5e73bb48d24200db5b21c0503f59ff70aeee98d",
-    "optimizer": "d5e023c6e1f642c52181306b7ad7eff1d3761219046d644835a3616077e61682",
+    "director": "7a11f0383e6e8606a62e239c60e7b2db9a948b8f2472524f4b5c35bd65957021",
+    "optimizer": "0407594eb380000d5143cde3e7e397343769d74420609bde2bf2d56f2a4cc373",
 }
 _PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}
 _CONTROL = ("advance", "stop")
@@ -267,7 +267,12 @@ def parse_batch(text: str, snapshot: dict) -> list[dict]:
     return batch
 
 
-def _prompt(role, payload):
+def _prompt(role, payload, delivery=None):
+    if delivery is not None:
+        experience = delivery.read(role)
+        if experience["layer"] != payload.get("stage", {}).get("key", "flat"):
+            raise ValueError("memory belongs to another layer")
+        payload = dict(payload, experience=experience)
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True)
     # Keep untrusted data on a single line and outside the trusted instructions.
     for char in ("\u0085", "\u2028", "\u2029", "<", ">"):
@@ -278,12 +283,12 @@ def _prompt(role, payload):
     )
 
 
-def director_prompt(snapshot: dict) -> str:
+def director_prompt(snapshot: dict, *, delivery=None) -> str:
     """Only the director receives the sanitized node graph and resource budget."""
-    return _prompt("director", _snapshot(snapshot))
+    return _prompt("director", _snapshot(snapshot), delivery)
 
 
-def optimizer_prompt(brief: dict) -> str:
+def optimizer_prompt(brief: dict, *, delivery=None) -> str:
     """Prefix the existing planner protocol with one isolated worker assignment."""
     assignment = _assignment(brief)
     worker = _number(brief.get("worker"))
@@ -291,4 +296,4 @@ def optimizer_prompt(brief: dict) -> str:
         raise ValueError("unassigned worker")
     if "stage" in brief:
         assignment["stage"] = _stage(brief["stage"])
-    return _prompt("optimizer", dict(assignment, worker=worker))
+    return _prompt("optimizer", dict(assignment, worker=worker), delivery)

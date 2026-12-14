@@ -1,0 +1,257 @@
+"""Bounded role-specific learning from closed batches and re-judged council runs."""
+
+import ast
+import hashlib
+import json
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+
+from .library import digest
+from .materialize import _IMPORTS, _apply
+from .methods import select_methods
+from .observe import sha
+from .planner import _check_disclosure, _feedback, decode, load
+
+
+def _terms(source):
+    # Keep operation names, not raw code, arguments, literals, comments or paths.
+    result = Counter()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call):
+            op = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+        elif isinstance(node, (ast.If, ast.For, ast.While, ast.Subscript, ast.ListComp, ast.IfExp)):
+            op = type(node).__name__
+        else:
+            continue
+        if op and re.fullmatch(r"[a-zA-Z_]\w{0,55}", op, re.ASCII):
+            result[op] += 1
+    return result
+
+
+def _idea(text):
+    # A provider hypothesis is untrusted data, even when its associated edit ran.
+    try:
+        _check_disclosure(text)
+    except PermissionError:
+        return ""
+    if re.search(
+        r"(?i)(?:https?://|ignore (?:all|prior|previous)|system prompt|忽略.{0,12}指令|绕过.{0,10}限制|[\x00-\x08\x0b-\x1f\ud800-\udfff])",
+        text,
+    ):
+        return ""
+    return " ".join(text.split())[:280]
+
+
+def bound_change(root, label, meta):
+    """Rebuild the exact edit from the digest-bound proposal. Never reuse summary prose."""
+    if "response_sha256" not in meta:
+        return None
+    reply = root / (label + ".json")
+    if reply.is_symlink() or sha(reply) != meta["response_sha256"]:
+        raise ValueError("changed edit response")
+    decision = decode(load(reply)["text"])
+    path = root.parents[1] / "vllm" / meta["file"]
+    if (
+        not re.fullmatch(r"vllm/(?:\w+/)*\w+\.py", meta["file"], re.ASCII)
+        or decision.get("action") != "edit"
+        or decision.get("file") != meta["file"]
+        or path.resolve() != path
+        or sha(path) != meta["base_sha256"]
+    ):
+        raise ValueError("changed edit source")
+    original = path.read_bytes().decode()
+    changed = _apply(original, decision["edits"])
+    if hashlib.sha256(changed.encode()).hexdigest() != meta["source_sha256"]:
+        raise ValueError("edit replay mismatch")
+    before, after = _terms(original), _terms(changed)
+    return dict(
+        base=meta["base_sha256"],
+        edits=len(decision["edits"]),
+        removed=dict((before - after).most_common(8)),
+        added=dict((after - before).most_common(8)),
+        hypothesis=_idea(decision["diagnosis"]),
+        change=_idea(decision["rationale"]),
+    )
+
+
+@dataclass(frozen=True)
+class Delivery:
+    role: str
+    payload: str
+
+    def read(self, role):
+        if role != self.role:
+            raise ValueError("wrong memory role")
+        return json.loads(self.payload)
+
+    def receipt(self):
+        content = self.read(self.role)
+        return dict(
+            sha256=digest(content),
+            methods=[m["skill_id"] for m in content["methods"]],
+            records=len(content["lessons"]),
+            layer=content["layer"],
+        )
+
+
+def _strategy(group, layer, action, run):
+    counts = Counter(x["status"] for x in group)
+    tested = [x for x in group if x["status"] in ("PASS", "REJECT")]
+    if not tested:
+        guidance = "只有可行性反馈，不能推断方向收益。"
+    elif counts["PASS"]:
+        guidance = "有复判通过记录，重新衡量分支的边际收益与可组合性。"
+    else:
+        guidance = "已测方案未过门槛，若继续，应区分新假设与重复试验。"
+    # Summarize how this method was deployed without disclosing task text.
+    widths = Counter(x["decision_id"] for x in group)
+    return dict(
+        assignments=len(widths),
+        max_workers_per_assignment=max(widths.values()),
+        from_root=sum(x.get("parents") == ["root"] for x in group),
+        run=run,
+        layer=layer,
+        action=action,
+        attempts=len(group),
+        measured=len(tested),
+        passed=counts["PASS"],
+        build_rejected=counts["BUILD_REJECT"],
+        invalid=counts["INVALID"],
+        best_margin=round(
+            max(x["metrics"]["speedup"] - x["metrics"]["threshold"] for x in tested), 6
+        )
+        if tested
+        else None,
+        guidance=guidance,
+    )
+
+
+def _examples(rows, files):
+    grouped = defaultdict(list)
+    constraints = Counter()
+    for node, patch in rows:
+        feedback = _feedback(node, files)
+        if node["status"] in ("BUILD_REJECT", "INVALID"):
+            constraints.update(feedback.get("reasons", []))
+            continue
+        if not patch or patch.get("file") not in files:
+            continue
+        change = patch.get("technique")
+        if not change or change["base"] != files[patch["file"]]:
+            continue
+        grouped[(patch["file"], patch["source_sha256"])].append((node, patch, feedback))
+    examples = []
+    for (file, source), items in grouped.items():
+        outcomes = {n["status"] for n, _, _ in items}
+        kind = (
+            "conflicting"
+            if len(outcomes) > 1
+            else ("retest" if "PASS" in outcomes else "counterexample")
+        )
+        node, patch, feedback = items[0]
+        tech = patch["technique"]
+        examples.append(
+            dict(
+                reference=node["review"]["verdict_sha256"],
+                file=file,
+                source_sha256=source,
+                use=kind,
+                observations=len(items),
+                reasons=feedback["reasons"],
+                speedup=node["metrics"]["speedup"],
+                threshold=node["metrics"]["threshold"],
+                edits=tech["edits"],
+                removed=tech["removed"],
+                added=tech["added"],
+                hypothesis=tech["hypothesis"],
+                change=tech["change"],
+            )
+        )
+    # Reserve room for both successes and counterexamples, then fill by recency.
+    chosen = []
+    for kind in ("conflicting", "retest", "counterexample"):
+        match = next((r for r in examples if r["use"] == kind), None)
+        if match:
+            chosen.append(match)
+    for item in examples:
+        if len(chosen) == 4:
+            break
+        if item not in chosen:
+            chosen.append(item)
+    return chosen, dict(constraints.most_common(6))
+
+
+def deliveries(state, patches, sources, stage, index):
+    """One immutable pair per decision barrier. No sibling can observe in-flight work."""
+    layer = stage["key"] if stage else "flat"
+    files = {f: index[f] for f in stage["eligible_files"]} if stage else index
+    groups = defaultdict(list)
+    rows = []
+    seen = set()
+    transitions = []
+    for snapshot, records in [(state, patches), *sources]:
+        run = snapshot["run_id"]
+        decisions = {d["decision_id"]: d for d in snapshot["decisions"]}
+        for d in reversed(snapshot["decisions"]):
+            if d["action"] in ("advance", "stop"):
+                transitions.append(
+                    dict(
+                        run=run,
+                        layer=d.get("layer", "flat"),
+                        action=d["action"],
+                        basis="scope"
+                        if d.get("evidence") == ["scope"]
+                        else "review"
+                        if d.get("evidence")
+                        else "flat",
+                    )
+                )
+        for node in sorted(
+            snapshot["nodes"], key=lambda n: n.get("outcome_seq") or 0, reverse=True
+        ):
+            decision = decisions.get(node["decision_id"])
+            if not decision or node.get("history") or node["status"] == "UNTESTED":
+                continue
+            status = node["status"]
+            if status in ("PASS", "REJECT"):
+                proof = node.get("review") or {}
+                key = proof.get("verdict_sha256")
+                if (
+                    not key
+                    or key in seen
+                    or proof.get("replayed") is not True
+                    or proof.get("status") != status
+                ):
+                    continue
+                seen.add(key)
+            phase = decision.get("layer", "flat")
+            groups[(phase, decision["action"], run)].append(node)
+            if phase == layer:
+                rows.append((node, records.get(node["node_id"])))
+    ordered = sorted(groups, key=lambda k: k[0] != layer)
+    strategies = [_strategy(groups[k], *k) for k in ordered[:10]]
+    examples, constraints = _examples(rows, files)
+
+    def make(role, lessons, **details):
+        body = dict(
+            layer=layer,
+            methods=select_methods(role, layer),
+            lessons=lessons,
+            advisory_only=True,
+            retest_required=True,
+            **details,
+        )
+        raw = json.dumps(body, ensure_ascii=False, allow_nan=False, sort_keys=True)
+        _check_disclosure(raw)
+        return Delivery(role, raw)
+
+    limits = {}
+    if "unsupported import" in constraints:
+        limits["allowed_new_imports"] = sorted(_IMPORTS)
+    if "unsupported symbol" in constraints:
+        limits["symbols"] = "新增代码请避免双下划线名称、动态反射和系统接口。"
+    return (
+        make("director", strategies, transitions=transitions[:6]),
+        make("optimizer", examples, unmeasured_reasons=constraints, build_constraints=limits),
+    )
