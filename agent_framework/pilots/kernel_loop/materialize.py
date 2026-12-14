@@ -25,9 +25,11 @@ from uuid import uuid4
 from .resident import BaselineIndex
 
 
-def _require(ok, reason):
+def _require(ok, reason, *, token=None):
     if not ok:
-        raise ValueError(reason)
+        error = ValueError(reason)
+        error.token = token
+        raise error
 
 
 def _digest(raw):
@@ -306,6 +308,8 @@ def _guard(before, edited):
                     and a.name != "*"
                     and not a.name.startswith("__"),
                     "unsupported import",
+                    token=("." * n.level + (module or "") if isinstance(n, ast.ImportFrom)
+                           and (n.level or module not in _IMPORTS) else a.name),
                 )
                 if module == "torch.utils.cpp_extension" and isinstance(n, ast.ImportFrom):
                     _require(a.name == "load_inline", "unsupported native loader")
@@ -323,6 +327,7 @@ def _guard(before, edited):
                 and (name not in _FORBIDDEN or is_tl_load(n))
                 and name not in blocked_aliases,
                 "unsupported symbol",
+                token=name,
             )
         if isinstance(n, ast.Call):
             _require(isinstance(n.func, (ast.Name, ast.Attribute, ast.Subscript)), "indirect call")
@@ -336,11 +341,45 @@ def _guard(before, edited):
                         and ident not in blocked_aliases
                         and (ident not in _FORBIDDEN or is_tl_load(ref)),
                         "unsafe call target",
+                        token=ident,
                     )
             if isinstance(n.func, ast.Subscript):
                 _require(isinstance(n.func.value, (ast.Name, ast.Attribute)), "unsafe dispatch")
         if isinstance(n, ast.Constant) and isinstance(n.value, (str, bytes)):
             _require(type(n.value) is str and not _DENY_TEXT.search(n.value), "unsafe literal")
+
+
+def explain_preflight(before: str, edits, *, guard=_guard) -> tuple[str, str] | None:
+    """Return a stable reason and retry guidance without echoing source or exception text."""
+    try:
+        guard(before, _apply(before, edits))
+    except SyntaxError:
+        return "invalid Python syntax", "invalid Python syntax"
+    except (TypeError, RecursionError, OverflowError, ValueError) as exc:
+        if type(exc) is not ValueError or not hasattr(exc, "token"):
+            return "static validation failed", "static validation failed"
+        reason, token = str(exc), exc.token
+        if reason == "anchor must occur exactly once":
+            return reason, (
+                f"{reason}: copy the exact old text with 2-3 surrounding lines "
+                "so the anchor is unique in the file"
+            )
+        # Limit retry feedback to short identifiers introduced by this proposal.
+        if not token or len(token) > 128 or not any(token in e["new"] for e in edits):
+            return reason, reason
+        # Calls are visited before their Name nodes. Keep the guard's exception intact.
+        if reason == "unsafe call target" and token == "hasattr":
+            reason = "unsupported symbol"
+        if reason == "unsupported import":
+            advice = "use absolute, explicit imports from " + ", ".join(sorted(_IMPORTS))
+        elif reason == "unsupported symbol":
+            advice = "use direct local variables or allowed torch/triton operations"
+        elif reason == "unsafe call target":
+            advice = "avoid forbidden call targets"
+        else:
+            return reason, reason
+        return reason, f"{reason} ({token!r}): {advice}"
+    return None
 
 
 def _check_path(name):
