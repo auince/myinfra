@@ -22,6 +22,8 @@ from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
+from .resident import BaselineIndex
+
 
 def _require(ok, reason):
     if not ok:
@@ -228,20 +230,17 @@ def _triton_paths(tree):
     return paths
 
 
+_baseline = BaselineIndex(_triton_paths)
+
+
 def _guard(before, edited):
     # Validate all new/changed nodes, including calls altered via partial-token edits.
     # Preserve existing unrelated imports and idioms from the trusted baseline.
-    old = ast.parse(before)
+    seen, function_names, old_tl_paths = _baseline(before)
     tree = ast.parse(edited)
-    seen = Counter(
-        ast.dump(n) for n in ast.walk(old) if isinstance(n, (ast.stmt, ast.expr, ast.alias))
-    )
     bindings, assigned = {}, Counter()
     inline_names = {"load_inline"}
     blocked_aliases = set()
-    function_names = {
-        n.name for n in ast.walk(old) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             assigned[node.id] += 1
@@ -262,7 +261,6 @@ def _guard(before, edited):
     # A dynamic alias must never route around literal source and compiler-option checks.
     parents = {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
     tl_paths = _triton_paths(tree)
-    old_tl_paths = _triton_paths(old)
 
     def is_tl_load(ref):
         parent = parents.get(ref)
