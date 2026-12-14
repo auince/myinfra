@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="查看 myInfra 推理和训练运行、执行尝试与原始采集记录。">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'">
+  <title>运行监控 | myInfra</title>
+  <link rel="icon" href="./mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./monitor.css">
+  <script type="module" src="./monitor.mjs"></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <header class="mast">
+    <div class="wrap mast-inner">
+      <a class="brand" id="home" href="./" aria-label="myInfra 运行列表"><span class="mark" aria-hidden="true"></span>myInfra</a>
+      <span class="mast-name">任务监控</span>
+      <div class="mast-tools">
+        <span class="readonly">只读</span>
+        <div class="source-field">
+          <label for="source-select">数据入口</label>
+          <select id="source-select" autocomplete="off">
+            <option value="api">同源接口</option>
+            <option value="demo">本地模拟</option>
+            <option value="replay">本地回放</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </header>
+  <main class="wrap workspace" id="main" tabindex="-1">
+    <div id="source-status" class="source-strip" role="status">同源接口，等待响应</div>
+    <div id="network-status" class="network-strip" role="status" hidden></div>
+    <div id="view">
+      <h1>运行记录</h1>
+      <p id="boot-status">正在加载任务监控…</p>
+      <noscript><p>请启用 JavaScript，以查看运行记录和采集数据。</p></noscript>
+    </div>
+  </main>
+</body>
+</html>
