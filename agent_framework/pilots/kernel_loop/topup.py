@@ -47,7 +47,12 @@ def rolling(snapshot, orders, completed, number):
     remaining = snapshot["remaining"] - assigned
     limit = min(q["reserve"], q["width"], 2 * q["devices"], remaining, MAX_API - assigned)
     room = q["width"] + snapshot["lookahead"] - active
-    if assigned < q["target"] or active < 1 or limit < 1 or room < min(q["devices"], limit):
+    if (
+        assigned < q["target"]
+        or active < 1
+        or limit < 1
+        or room < (1 if "admission" in snapshot else min(q["devices"], limit))
+    ):
         return None
     extra = _window(snapshot, orders, completed, min(room, limit), remaining, active)
     extra["consultation"] = number

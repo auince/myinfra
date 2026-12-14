@@ -1,5 +1,6 @@
 """Role-safe device evidence and feedback pacing, also used to replay each consultation."""
 
+from . import admission
 from .nsys_summary import public
 from .pacing import window
 from .resources import validate_snapshot
@@ -38,7 +39,20 @@ def choose(
         "valid": valid,
         "queued": queued,
     }
-    limit = window(
+    policy = window
+    opts = {}
+    if "admission" in snapshot:
+        routing = snapshot["admission"]
+        if (
+            type(routing) is not dict
+            or set(routing) != {"version", "opening"}
+            or routing["version"] != 1
+        ):
+            raise ValueError("bad admission policy")
+        policy = admission.window
+        opts["opening"] = routing["opening"]
+    limit = policy(
+        **opts,
         remaining=snapshot["remaining"] + assigned,
         width=width,
         reserve=reserve,

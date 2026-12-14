@@ -31,7 +31,7 @@ from .layers import LAYERS, annotate, stage_view
 from .library import Library
 from .memory import bound_change, deliveries
 from .multi_evidence import entries
-from .observe import collect, event, launch, save, sha
+from .observe import TrialFailed, collect, event, launch, save, sha
 from .planner import PreflightError, _check_disclosure, catalog, load, propose
 from .recovery import recover
 from .resources import ResourceMonitor
@@ -320,7 +320,7 @@ def prebuild(job, source, config, history, seen, roots=(), approval=None):
     return key, work, decision, prepared
 
 
-def evaluate(site, job):
+def evaluate(site, job, *, attest=False):
     key, work, decision, prepared = job
     root = site.root
     if (work.parent / "STOP").exists():
@@ -360,6 +360,19 @@ def evaluate(site, job):
             row, site.first = run_one(
                 root, work, 1, site.first, (label, root / repo.name, meta), site.device
             )
+        if (
+            attest
+            and row["status"] in ("PASS", "REJECT")
+            and row.get("artifacts", {}).get("new_symbols")
+            and not (work.parent / "STOP").exists()
+        ):
+            from .attest import attest_node
+
+            try:
+                row["kernel_probe"] = attest_node(root, work, key)
+            except (TrialFailed, ValueError):
+                row["kernel_probe"] = {"state": "unverified"}
+                event(work, "kernel_attest.unverified")
         if recovery:
             row["recovery"] = recovery
     finally:
@@ -384,6 +397,8 @@ def run(
     nsys=None,
     max_files=1,
     prefetch=False,
+    attest=False,
+    low_water=False,
 ):
     if (
         type(width) is not int
@@ -407,6 +422,8 @@ def run(
 
         if not all(capable(s.root) for s in sites):
             raise ValueError("site does not support atomic candidate bundles")
+    if low_water and (not lookahead or not reserve or not (adaptive or nsys)):
+        raise ValueError("low water needs adaptive rolling admission")
     if not memory and (histories or recall):
         raise ValueError("history disabled")
     if not re.fullmatch("[A-Z][0-9]{1,4}", dest.name):
@@ -549,6 +566,8 @@ def run(
                 state = feedback.choose(
                     state, hardware=monitor.snapshot(), width=width, reserve=reserve
                 )
+            if low_water:
+                state["admission"] = {"version": 1, "opening": dict(state["queue"])}
             wave_width = state["queue"]["width"]
             if lookahead and reserve:
                 state.update(lookahead=lookahead, defer_interval=len(sites))
@@ -768,7 +787,7 @@ def run(
                     return []
                 # Require a device backlog. Once the first dispatch qualifies,
                 # every further consultation needs a fresh device result.
-                if len(queued_keys) <= len(completed):
+                if len(queued_keys) <= len(completed) and not low_water:
                     return []
                 number = consultations + 1
                 if lookahead:
@@ -846,7 +865,7 @@ def run(
                 sites,
                 wave_width,
                 plan,
-                evaluate,
+                (lambda site, job: evaluate(site, job, attest=True)) if attest else evaluate,
                 receive,
                 queue_entry,
                 refill=refill,
@@ -874,6 +893,8 @@ def run(
                     reserve=reserve,
                     lookahead=lookahead,
                     budget=budget,
+                    **({"attest": True} if attest else {}),
+                    **({"low_water": True} if low_water else {}),
                     **({"max_files": max_files} if max_files > 1 else {}),
                     devices=len(sites),
                 ),
@@ -961,6 +982,16 @@ def main():
         action="store_true",
         help="pre-read checked coldstart imports in a bounded host worker",
     )
+    parser.add_argument(
+        "--attest-kernels",
+        action="store_true",
+        help="replay candidates with new symbols in an independent, untimed trace",
+    )
+    parser.add_argument(
+        "--low-water",
+        action="store_true",
+        help="allow bounded low-water consultations while a planner is active",
+    )
     args = parser.parse_args()
     if args.budget is None:
         args.budget = 4 if args.flat else 8 * len(LAYERS)
@@ -981,8 +1012,12 @@ def main():
         nsys=args.nsys,
         max_files=args.max_files,
         prefetch=args.prefetch,
+        attest=args.attest_kernels,
+        low_water=args.low_water,
         adaptive=args.adaptive,
     )
+    if termination == "director_failed":
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

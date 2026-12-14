@@ -15,7 +15,7 @@ from .topup import OUTCOMES
 # These are private to the pilot, never installed in the frozen method catalog.
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
-    "director": "ecb2a5a475b29851f11d65858c149525e479b1384b8d95e4b85f1133bec6dd4d",
+    "director": "54884f30938128fff5529bb15fca24b33c01c91e25b201122f54d4cd915c1b59",
     "optimizer": "d7ceee633818fcb6f2e266437455bbd5d63bb3b6ebb356a26936cc2989123f14",
 }
 _PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}

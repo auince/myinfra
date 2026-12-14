@@ -89,9 +89,17 @@ def validate_saved(root, work, entry, turn, first, device=None):
     proof = root / ("proof-" + label)
     build = root / ("build-" + label)
     meta = load(build / "build.json")
+    if "files" in meta:
+        from .multi_evidence import entries
+
+        entries(build, meta, root.parents[1] / "vllm")
+        plan = load(proof / "plan.json")
+        if plan["bundle"]["tasks"] != [first, task, rollback]:
+            raise ValueError("joint trial mismatch")
+    elif meta["source_sha256"] != sha(build / "edited.py"):
+        raise ValueError("build mismatch")
     if (
         meta["source_sha256"] != entry["source_sha256"]
-        or meta["source_sha256"] != sha(build / "edited.py")
         or meta["patch_sha256"] != sha(build / "candidate.patch")
         or meta["response_sha256"] != sha(root / (label + ".json"))
     ):

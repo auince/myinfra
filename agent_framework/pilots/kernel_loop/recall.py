@@ -363,6 +363,7 @@ def _guidance(folder, sites):
             row["epoch"] == snap["round"] and row["consultation"] == snap.get("consultation", 0)
         )
         _require(all(row[k] == v for k, v in pace.items()))
+        _require(("admission" in snap) == settings["scheduling"].get("low_water", False))
         _require(snap.get("nsight") == records)
         _require(pace["max_width"] == settings["scheduling"]["width"])
         _require(pace["max_reserve"] == settings["scheduling"]["reserve"])
@@ -408,6 +409,10 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
                 else:
                     _require(len(node["files"]) == 1)
                 patches[key] = _measured(site, controls[site.root], work, row, node, index)
+                if "kernel_probe" in row and row["kernel_probe"] != {"state": "unverified"}:
+                    from .attest import attest_node
+
+                    _require(attest_node(site.root, work, key, run=None) == row["kernel_probe"])
                 controls[site.root] = rollback
             else:
                 _require(not node["metrics"] and node["review"] is None)

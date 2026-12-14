@@ -16,7 +16,11 @@ from .observe import save, sha
 
 def _affinity(text, topology):
     (gpu,) = re.findall(r"gpu_index=(\d+)\)", text)
-    (row,) = [r.split() for r in topology.splitlines() if r.split()[:1] == ["GPU" + gpu]]
+    (row,) = [
+        r.split()
+        for r in topology.splitlines()
+        if r.split()[:1] == ["GPU" + gpu] and "Affinity" not in r.split()
+    ]
     field = row[-3]
     cpus = set()
     if not re.fullmatch(r"[0-9,-]{1,500}", field):
@@ -43,6 +47,10 @@ def _manifest_files(meta):
         rows = meta["files"]
         if "file" in meta or not 2 <= len(rows) <= 3:
             raise ValueError("invalid file count")
+        if any(
+            set(row) != {"file", "base_sha256", "source_sha256", "compiled_sha256"} for row in rows
+        ):
+            raise ValueError("unexpected manifest member")
         for key in ("base_sha256", "source_sha256", "compiled_sha256"):
             digest = json.dumps(
                 {r["file"]: r[key] for r in rows}, sort_keys=True, separators=(",", ":")
@@ -69,9 +77,10 @@ def _overlay(root, checkout, source, pkg, desc, base, sha, host_cmd):
         or checkout.parent != root
     ):
         raise ValueError("bad checkout")
-    meta = json.loads(
-        (root / checkout.name.replace("checkout-", "build-") / "build.json").read_bytes()
-    )
+    record = root / checkout.name.replace("checkout-", "build-") / "build.json"
+    if record.resolve(strict=True) != record or not record.is_file():
+        raise ValueError("linked candidate metadata")
+    meta = json.loads(record.read_bytes())
     if meta["commit"] != sha or meta["base"] != base:
         raise ValueError("checkout identity")
     rows = _manifest_files(meta)
@@ -153,7 +162,10 @@ print("site_cpu_count",len(os.sched_getaffinity(0)),flush=True)
     before, block = old.split('    path = meta["file"]', 1)
     body, after = block.split('    with (root / (task + ".restore.json"))', 1)
     loop = '    for row in _manifest_files(meta):\n        path = row["file"]' + "".join(
-        "\n    " + line if line else "\n" for line in body.replace("meta[", "row[").split("\n")[1:]
+        "\n    " + line if line else "\n"
+        for line in body.replace('meta["base_sha256"]', 'row["base_sha256"]')
+        .replace('meta["source_sha256"]', 'row["source_sha256"]')
+        .split("\n")[1:]
     )
     new = (
         before
