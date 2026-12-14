@@ -1,4 +1,4 @@
-"""Turn one untrusted edit plan into a local Git candidate, without importing it.
+"""Build one guarded local Git candidate from one to three files without importing it.
 
 The caller owns a clean, disposable clone and a private output directory. Static
 checks reject risky edits, but Python, Triton and C++ are not sandboxed by AST
@@ -345,10 +345,7 @@ def _guard(before, edited):
             _require(type(n.value) is str and not _DENY_TEXT.search(n.value), "unsafe literal")
 
 
-def materialize(repo: Path, proposal: dict, out: Path) -> dict:
-    """Commit one guarded replacement in a disposable clone. No import, JIT or push."""
-    _require(type(proposal) is dict and set(proposal) == {"file", "edits"}, "invalid proposal")
-    name = proposal["file"]
+def _check_path(name):
     _require(
         type(name) is str
         and len(name) <= 512
@@ -360,6 +357,82 @@ def materialize(repo: Path, proposal: dict, out: Path) -> dict:
         & {"tests", "test", "judge", "harness", "agent_framework", "site_adapter", "verifier"},
         "protected path",
     )
+
+
+def _check_changes(changes, max_files):
+    _require(type(changes) is list and 2 <= len(changes) <= max_files, "invalid file count")
+    seen = set()
+    for change in changes:
+        _require(type(change) is dict and set(change) == {"file", "edits"}, "invalid proposal")
+        _check_path(change["file"])
+        key = change["file"].lower()
+        _require(key not in seen, "duplicate file")
+        seen.add(key)
+
+
+def bundle_sha256(files: list[dict], key: str) -> str:
+    """Hash a path-to-digest map. Reordering edits cannot evade bundle deduplication."""
+    _require(key in ("base_sha256", "source_sha256", "compiled_sha256"), "invalid digest key")
+    _require(type(files) is list and 2 <= len(files) <= 3, "invalid file count")
+    mapping = {}
+    for entry in files:
+        _require(type(entry) is dict, "invalid bundle record")
+        name, digest = entry.get("file"), entry.get(key)
+        _check_path(name)
+        _require(type(digest) is str and re.fullmatch("[0-9a-f]{64}", digest), "invalid digest")
+        _require(name.lower() not in {k.lower() for k in mapping}, "duplicate file")
+        mapping[name] = digest
+    return _digest(json.dumps(mapping, sort_keys=True, separators=(",", ":")).encode())
+
+
+def materialize(repo: Path, proposal: dict, out: Path) -> dict:
+    """Commit one guarded replacement. The single-file layout is unchanged."""
+    _require(type(proposal) is dict and set(proposal) == {"file", "edits"}, "invalid proposal")
+    _check_path(proposal["file"])
+    return _build(repo, [proposal], out, None)
+
+
+def materialize_many(repo: Path, changes: list[dict], out: Path, *, index: dict[str, str]) -> dict:
+    """Build two or three changes against a host-attested path-to-SHA256 catalog.
+
+    The caller owns a private, disposable clone. A multi-file receipt uses files[]
+    and never aliases one part as the whole candidate. Its paths are relative to
+    edited/ and compiled/ (with a trailing c for Python bytecode).
+    """
+    _check_changes(changes, 3)
+    _require(type(index) is dict, "missing source catalog")
+    _require(all(c["file"] in index for c in changes), "unattested source")
+    return _build(repo, sorted(changes, key=lambda c: c["file"]), out, dict(index))
+
+
+def _source(repo, git, base, change, pins):
+    name = change["file"]
+    target = repo / name
+    _require(
+        target.is_file()
+        and target.resolve(strict=True) == target
+        and stat.S_ISREG(target.lstat().st_mode)
+        and target.stat().st_nlink == 1
+        and target.stat().st_size <= 8 * 1024 * 1024,
+        "unsupported source path",
+    )
+    record = git("ls-tree", "-z", base, "--", name)
+    _require(record.startswith((b"100644 blob ", b"100755 blob ")), "expected tracked source")
+    raw = git("cat-file", "blob", base + ":" + name)
+    _require(raw == target.read_bytes(), "source differs from base")
+    if pins is not None:
+        _require(type(pins[name]) is str and _digest(raw) == pins[name], "source drift")
+    original = raw.decode("utf-8")
+    edited = _apply(original, change["edits"])
+    source = edited.encode("utf-8")
+    _require(
+        tokenize.detect_encoding(BytesIO(source).readline)[0] == "utf-8", "unexpected encoding"
+    )
+    _guard(original, edited)
+    return raw, source, record[:6].decode()
+
+
+def _build(repo, changes, out, pins):
     repo, out = Path(repo), Path(out)
     for entry in (repo, out):
         _require(not entry.is_symlink(), "symlink root")
@@ -376,14 +449,6 @@ def materialize(repo: Path, proposal: dict, out: Path) -> dict:
     _require(not out.is_relative_to(repo) and not repo.is_relative_to(out), "overlapping paths")
     _require(
         (repo / ".git").is_dir() and not (repo / ".git").is_symlink(), "expected isolated clone"
-    )
-    target = repo / name
-    _require(
-        target.resolve(strict=True) == target
-        and stat.S_ISREG(target.lstat().st_mode)
-        and target.stat().st_nlink == 1
-        and target.stat().st_size <= 8 * 1024 * 1024,
-        "unsupported source path",
     )
     _require(not out.exists() or (out.is_dir() and not any(out.iterdir())), "occupied output")
     env = {
@@ -442,35 +507,46 @@ def materialize(repo: Path, proposal: dict, out: Path) -> dict:
     )
     base = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     _require(not git("status", "--porcelain", "--untracked-files=all"), "dirty clone")
-    record = git("ls-tree", "-z", base, "--", name)
-    _require(record.startswith((b"100644 blob ", b"100755 blob ")), "expected tracked source")
-    raw = git("cat-file", "blob", base + ":" + name)
-    _require(raw == target.read_bytes(), "source differs from base")
-    original = raw.decode("utf-8")
-    edited = _apply(original, proposal["edits"])
-    source = edited.encode("utf-8")
-    _require(
-        tokenize.detect_encoding(BytesIO(source).readline)[0] == "utf-8", "unexpected encoding"
-    )
-    _guard(original, edited)
+    # Check all parts before staging any artifact or writing to the repository.
+    parts = {c["file"]: _source(repo, git, base, c, pins) for c in changes}
     out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".candidate-", dir=out.parent) as tmp:
         root = Path(tmp)
         dest = root / "files"
         dest.mkdir(mode=0o700)
-        src, pyc = dest / "edited.py", dest / "module.pyc"
-        src.write_bytes(source)
-        py_compile.compile(
-            str(src),
-            cfile=str(pyc),
-            dfile=name,
-            doraise=True,
-            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
-        )
+        files = []
+        for name, (raw, source, _) in parts.items():
+            if pins is None:
+                src, pyc = dest / "edited.py", dest / "module.pyc"
+            else:
+                src, pyc = dest / "edited" / name, dest / "compiled" / (name + "c")
+                src.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                pyc.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            src.write_bytes(source)
+            try:
+                py_compile.compile(
+                    str(src),
+                    cfile=str(pyc),
+                    dfile=name,
+                    doraise=True,
+                    invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+                )
+            except py_compile.PyCompileError:
+                raise ValueError("invalid Python syntax") from None
+            files.append(
+                dict(
+                    file=name,
+                    base_sha256=_digest(raw),
+                    source_sha256=_digest(source),
+                    compiled_sha256=_digest(pyc.read_bytes()),
+                )
+            )
+
         index = root / "index"
         git("read-tree", base, index=index)
-        blob = git("hash-object", "-w", "--stdin", data=source).decode().strip()
-        git("update-index", "--cacheinfo", record[:6].decode(), blob, name, index=index)
+        for name, (_, source, mode) in parts.items():
+            blob = git("hash-object", "-w", "--stdin", data=source).decode().strip()
+            git("update-index", "--cacheinfo", mode, blob, name, index=index)
         tree = git("write-tree", index=index).decode().strip()
         commit = (
             git("commit-tree", tree, "-p", base, "-m", "perf: local generated candidate")
@@ -478,32 +554,46 @@ def materialize(repo: Path, proposal: dict, out: Path) -> dict:
             .strip()
         )
         _require(
-            git("diff", "--name-only", "-z", base, commit) == name.encode() + b"\0",
+            git("diff", "--name-only", "-z", base, commit)
+            == b"".join(name.encode() + b"\0" for name in parts),
             "unexpected commit scope",
         )
-        patch = git("diff", "--no-ext-diff", "--no-textconv", base, commit, "--", name)
+        patch = git("diff", "--no-ext-diff", "--no-textconv", base, commit, "--", *parts)
         (dest / "candidate.patch").write_bytes(patch)
-        meta = dict(
-            base=base,
-            commit=commit,
-            patch_sha256=_digest(patch),
-            file=name,
-            base_sha256=_digest(raw),
-            source_sha256=_digest(source),
-            compiled_sha256=_digest(pyc.read_bytes()),
-        )
+        meta = dict(base=base, commit=commit, patch_sha256=_digest(patch))
+        if pins is None:
+            meta.update(files[0])
+        else:
+            meta["files"] = files
+            for key in ("base_sha256", "source_sha256", "compiled_sha256"):
+                meta[key] = bundle_sha256(files, key)
         (dest / "build.json").write_text(json.dumps(meta, sort_keys=True, indent=2) + "\n")
         _require(
             git("rev-parse", "HEAD").decode().strip() == base
             and not git("status", "--porcelain", "--untracked-files=all")
-            and target.resolve(strict=True) == target
-            and target.read_bytes() == raw,
+            and all(
+                (repo / name).resolve(strict=True) == repo / name
+                and (repo / name).read_bytes() == raw
+                for name, (raw, _, _) in parts.items()
+            ),
             "concurrent clone change",
         )
-        git("switch", "-q", "-c", "codex/materialize-" + uuid4().hex, commit)
-        _require(
-            target.read_bytes() == source and not git("status", "--porcelain"),
-            "candidate checkout mismatch",
-        )
-        dest.replace(out)
+        previous = git("branch", "--show-current").decode().strip()
+        branch = "codex/materialize-" + uuid4().hex
+        git("switch", "-q", "-c", branch, commit)
+        try:
+            _require(
+                all((repo / name).read_bytes() == source for name, (_, source, _) in parts.items())
+                and not git("status", "--porcelain"),
+                "candidate checkout mismatch",
+            )
+            dest.replace(out)
+        except BaseException:
+            # Undo only our private branch. Never reset a working tree or move another ref.
+            if previous:
+                git("switch", "-q", "--no-guess", "--", previous)
+            else:
+                git("switch", "-q", "--detach", base)
+            git("update-ref", "-d", "refs/heads/" + branch, commit)
+            raise
         return meta

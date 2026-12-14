@@ -5,7 +5,7 @@ import json
 import math
 import re
 
-from .materialize import _apply, _guard
+from .materialize import _apply, _check_changes, _guard
 from .observe import event, sha
 
 _INTRO = """You are the autonomous MyInfra performance agent on NVIDIA L40 SM89.
@@ -86,15 +86,33 @@ def fetch(source, index, files):
     return result
 
 
-def decode(text):
+def _file_limit(max_files):
+    if type(max_files) is not int or not 1 <= max_files <= 3:
+        raise ValueError("invalid file limit")
+
+
+def _unique(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate decision field")
+    return data
+
+
+def decode(text, *, max_files=1):
+    """Multi-file actions require explicit host support on both planning and replay."""
+    _file_limit(max_files)
     raw = text.strip()
     if raw.startswith(chr(96) * 3 + "json") and raw.endswith(chr(96) * 3):
         raw = raw[7:-3].strip()
-    obj = json.loads(raw)
+    obj = json.loads(raw, object_pairs_hook=_unique)
     if not isinstance(obj, dict) or not all(
         isinstance(obj.get(k), str) for k in ("diagnosis", "rationale", "action")
     ):
         raise ValueError("missing agent decision fields")
+    if "changes" in obj:
+        if obj["action"] != "edit" or set(obj) != {"action", "diagnosis", "rationale", "changes"}:
+            raise ValueError("invalid composite decision")
+        _check_changes(obj["changes"], max_files)
     return obj
 
 
@@ -289,10 +307,40 @@ def _preflight(original, edits):
 
 
 def propose(
-    work, source, index, baseline, trace, history, turn, ask, *, staged=False, adaptive=False
+    work,
+    source,
+    index,
+    baseline,
+    trace,
+    history,
+    turn,
+    ask,
+    *,
+    staged=False,
+    adaptive=False,
+    max_files=1,
 ):
+    _file_limit(max_files)
     goal = _INTRO + _LAYER + _INVARIANTS if staged else GOAL
     edit = _CHANGE if staged else EDIT
+    final_edit = _EDIT_FORMAT
+    final_hint = "Final call. Only edit a file already supplied. Do not request another read.\n"
+    if max_files > 1:
+        goal = goal.replace(
+            "One tracked Python file.",
+            f"Edit at most {max_files} tracked Python files. Read all targets together.",
+        )
+        joint = (
+            f"For a coordinated edit to {('2' if max_files == 2 else '2 or 3')} distinct files, "
+            'replace the top-level file and edits fields with "changes":'
+            '[{"file":"exact path","edits":[{"old":"exact anchor","new":"replacement"}]},...]. '
+            "All files must be in the latest read. All edits apply atomically. "
+        )
+        edit = edit.replace(_EDIT_FORMAT, _EDIT_FORMAT + joint)
+        final_edit += joint
+        final_hint = (
+            "Final call. Only edit files from the latest read. Do not request another read.\n"
+        )
     for name in index:
         if not re.fullmatch(r"(?:[A-Za-z_]\w*/)*[A-Za-z_]\w*\.py", name, re.ASCII):
             raise ValueError("invalid catalog path")
@@ -314,10 +362,7 @@ def propose(
             if step == 4:
                 if not state.get("source"):
                     break
-                protocol = (
-                    _EDIT_FORMAT
-                    + "Final call. Only edit a file already supplied. Do not request another read.\n"
-                )
+                protocol = final_edit + final_hint
             protocol += (
                 "calls_left includes this response. Edit as soon as sufficient evidence is available. "
                 "Reserve the last response for an edit. If an error is reported, submit a fresh "
@@ -335,7 +380,7 @@ def propose(
         )
         response = ask(prompt, req)
         try:
-            decision = decode(response)
+            decision = decode(response, max_files=max_files)
             action = decision["action"]
             event(
                 work,
@@ -360,14 +405,17 @@ def propose(
                 state["plan"] = dict(plan, files=list(files))
                 state.pop("error", None)
                 continue
-            if (
-                action != "edit"
-                or not isinstance(decision.get("file"), str)
-                or decision["file"] not in state.get("source", {})
+            changes = decision.get("changes", [decision])
+            if action != "edit" or any(
+                not isinstance(item.get("file"), str) or item["file"] not in state.get("source", {})
+                for item in changes
             ):
                 raise ValueError("read a catalog file before editing")
             if adaptive:
-                reason = _preflight(state["source"][decision["file"]], decision.get("edits"))
+                for item in changes:
+                    reason = _preflight(state["source"][item["file"]], item.get("edits"))
+                    if reason:
+                        break
                 if reason:
                     event(work, "agent.preflight_rejected", turn=turn, step=step, reason=reason)
                     state["error"] = reason
