@@ -373,19 +373,21 @@ def _verify(root, label, first, candidate, last, device):
         _load(root / "bin" / (name + ".json"))
     build_dir = _folder(root / ("build-" + label))
     build = _load(build_dir / "build.json")
-    _check(
-        re.fullmatch(r"vllm/(?:[\w]+/)*[\w]+\.py", build["file"], flags=re.ASCII), "invalid_source"
-    )
-    source_root = _folder(root.resolve().parents[1] / "vllm")
-    source = source_root / build["file"]
-    _check(
-        source.resolve().is_relative_to(source_root) and _sha(source) == build["base_sha256"],
-        "source_mismatch",
-    )
-    _check(
-        _sha(build_dir / "edited.py") == build["source_sha256"] != build["base_sha256"],
-        "candidate_mismatch",
-    )
+    if "files" not in build:
+        _check(
+            re.fullmatch(r"vllm/(?:[\w]+/)*[\w]+\.py", build["file"], flags=re.ASCII),
+            "invalid_source",
+        )
+        source_root = _folder(root.resolve().parents[1] / "vllm")
+        source = source_root / build["file"]
+        _check(
+            source.resolve().is_relative_to(source_root) and _sha(source) == build["base_sha256"],
+            "source_mismatch",
+        )
+        _check(
+            _sha(build_dir / "edited.py") == build["source_sha256"] != build["base_sha256"],
+            "candidate_mismatch",
+        )
     _check(_sha(build_dir / "candidate.patch") == build["patch_sha256"], "patch_mismatch")
     _check(_sha(root / (label + ".json")) == build["response_sha256"], "model_response_mismatch")
     tasks = (first, candidate, last)
@@ -409,7 +411,12 @@ def _verify(root, label, first, candidate, last, device):
         proof.mkdir(mode=0o700)
     except FileExistsError:
         raise _Invalid("proof_already_exists") from None
-    code, _, err = _execute(root, "extract.py", label, *tasks, device)
+    if "files" in build:
+        from .bundle_judge import extract
+
+        code, _, err = extract(root, label, tasks, device, build)
+    else:
+        code, _, err = _execute(root, "extract.py", label, *tasks, device)
     _check(not err, _extract_failure(err))
     _folder(proof)
     _check((proof / "verdict.json").is_file(), "missing_verdict")

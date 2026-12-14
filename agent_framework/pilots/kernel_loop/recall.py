@@ -12,6 +12,7 @@ from .coordinator import Ledger
 from .dispatch import Site
 from .layers import LAYERS, annotate, stage_view
 from .materialize import _apply
+from .memory import replay_bundle
 from .observe import sha
 from .planner import _feedback, decode, fetch
 from .recovery import receipt
@@ -65,6 +66,9 @@ def _sealed(folder):
         _require(summary[name] == value)
     own = [n for n in data["nodes"] if not n["history"] and n["node_id"] != "root"]
     used = len(own)
+    limit = summary.get("scheduling", {}).get("max_files", 1)
+    _require(type(limit) is int and 1 <= limit <= (3 if layered else 1))
+    _require(all(len(n["files"]) <= limit for n in own))
     journal = _file(folder / "journal.jsonl").read_bytes().splitlines()
     end = json.loads(journal[-1])
     reason = summary["termination"]
@@ -273,8 +277,8 @@ def _measured(site, first, work, row, node, index):
     )
     plan, meta = _load(proof / "plan.json"), _load(build / "build.json")
     _require(plan["gpu_uuid"] == site.device and plan["judge_sha256"] == JUDGE_SHA256)
-    name = meta["file"]
-    _require(node["files"] == [name] and index[name] == meta["base_sha256"] == plan["base_sha256"])
+    joint = "files" in meta
+    _require(meta["base_sha256"] == plan["base_sha256"])
     _require(meta["source_sha256"] == plan["candidate_sha256"] == row["source_sha256"])
     proposal = _load(work / "decision1.json")
     _require(re.fullmatch("round1-call[1-4]", proposal["request"]))
@@ -285,11 +289,19 @@ def _measured(site, first, work, row, node, index):
         == meta["response_sha256"]
         == sha(_file(root / (key + ".json")))
     )
-    decision = decode(_load(raw)["text"])
+    decision = decode(_load(raw)["text"], max_files=3 if joint else 1)
     _require(decision["action"] == "edit" and decision == proposal["decision"])
     _require(all(node[k] == v for k, v in description(decision).items()))
-    source = fetch(root.parents[1] / "vllm", index, [name])[name]
-    _require(_apply(source, decision["edits"]).encode() == _file(build / "edited.py").read_bytes())
+    if joint:
+        parts = replay_bundle(root, key, meta, decision, index=index, layer=node["layer"])
+        _require(node["files"] == [r["file"] for r, _, _, _ in parts])
+    else:
+        name = meta["file"]
+        _require(node["files"] == [name] and index[name] == meta["base_sha256"])
+        source = fetch(root.parents[1] / "vllm", index, [name])[name]
+        _require(
+            _apply(source, decision["edits"]).encode() == _file(build / "edited.py").read_bytes()
+        )
     _file(build / "candidate.patch")
     for role, task in zip(
         ROLES, (first, "UC" + work.name + "R1", "UR" + work.name + "R1"), strict=True
@@ -391,7 +403,10 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
             if node["status"] in ("PASS", "REJECT"):
                 (site,) = [s for s in sites if (s.root / ("proof-" + key)).exists()]
                 _require(recovered is None or recovered == site.root)
-                _require(not stage or node["files"][0] in stage["eligible_files"])
+                if stage:
+                    _require(node["files"] and set(node["files"]) <= set(stage["eligible_files"]))
+                else:
+                    _require(len(node["files"]) == 1)
                 patches[key] = _measured(site, controls[site.root], work, row, node, index)
                 controls[site.root] = rollback
             else:

@@ -30,6 +30,7 @@ from .dispatch import (
 from .layers import LAYERS, annotate, stage_view
 from .library import Library
 from .memory import bound_change, deliveries
+from .multi_evidence import entries
 from .observe import collect, event, launch, save, sha
 from .planner import PreflightError, _check_disclosure, catalog, load, propose
 from .recovery import recover
@@ -103,10 +104,15 @@ def patch_record(root, label):
     patch = base / "candidate.patch"
     meta = load(base / "build.json")
     plan = load(root / f"proof-{label}/plan.json")
+    if "files" in meta:
+        members = entries(base, meta, root.parents[1] / "vllm")
+        paths = {"files": [row["file"] for row, _, _ in members]}
+    else:
+        paths = {"file": meta["file"]}
     if (
         patch.is_symlink()
         or sha(patch) != meta["patch_sha256"]
-        or sha(base / "edited.py") != plan["candidate_sha256"]
+        or ("files" not in meta and sha(base / "edited.py") != plan["candidate_sha256"])
         or meta["source_sha256"] != plan["candidate_sha256"]
     ):
         raise ValueError("changed parent")
@@ -115,7 +121,7 @@ def patch_record(root, label):
     return dict(
         revision=label,
         technique=bound_change(root, label, meta),
-        file=meta["file"],
+        **paths,
         source_sha256=meta["source_sha256"],
         sha256=sha(patch),
         diff=data,
@@ -126,7 +132,9 @@ def description(decision):
     return dict(
         principle=decision.get("diagnosis", "").strip()[:500] or "Unavailable",
         summary=decision.get("rationale", "").strip()[:500] or "Unavailable",
-        files=[decision["file"]] if decision.get("file") else [],
+        files=[decision["file"]]
+        if decision.get("file")
+        else sorted(change["file"] for change in decision.get("changes", [])),
     )
 
 
@@ -217,6 +225,7 @@ def plan_job(
     stage=None,
     delivery=None,
     nsight=None,
+    max_files=1,
 ):
     num, key, work = job
     work.mkdir(mode=0o700)
@@ -262,6 +271,7 @@ def plan_job(
             ask,
             staged=stage is not None,
             adaptive=True,
+            max_files=max_files,
         )
     except PreflightError:
         raise
@@ -278,7 +288,7 @@ def plan_job(
     return key, work, decision
 
 
-def prebuild(job, source, config, history, seen, roots=()):
+def prebuild(job, source, config, history, seen, roots=(), approval=None):
     """Check and build before reserving a GPU. Keep each clone private until handoff."""
     key, work, decision = job
     try:
@@ -294,7 +304,15 @@ def prebuild(job, source, config, history, seen, roots=()):
                     None,
                     dict(status="INVALID", reasons=["operator_stop"]),
                 )
-            prepared = prepare(work, source, work, 1, config, history)
+            if "changes" in decision:
+                if approval is None:
+                    raise ValueError("multiple files disabled")
+                approved, limit = approval
+                prepared = prepare(
+                    work, source, work, 1, config, history, index=approved, max_files=limit
+                )
+            else:
+                prepared = prepare(work, source, work, 1, config, history)
         seen.reserve(prepared[2]["source_sha256"])
     except (ValueError, SyntaxError, KeyError, TypeError) as exc:
         failure = str(exc)[:100] if type(exc) is ValueError else type(exc).__name__
@@ -364,6 +382,8 @@ def run(
     lookahead=None,
     adaptive=False,
     nsys=None,
+    max_files=1,
+    prefetch=False,
 ):
     if (
         type(width) is not int
@@ -380,6 +400,13 @@ def run(
         lookahead = reserve
     if type(lookahead) is not int or not 0 <= lookahead <= MAX_API - width:
         raise ValueError("invalid lookahead")
+    if type(max_files) is not int or not 1 <= max_files <= 3 or (max_files > 1 and not layered):
+        raise ValueError("invalid file budget")
+    if max_files > 1:
+        from .bundle_site import capable
+
+        if not all(capable(s.root) for s in sites):
+            raise ValueError("site does not support atomic candidate bundles")
     if not memory and (histories or recall):
         raise ValueError("history disabled")
     if not re.fullmatch("[A-Z][0-9]{1,4}", dest.name):
@@ -469,11 +496,22 @@ def run(
     parents = {}
     previous = []
     seen = Seen()
+    from .warm_pool import WarmPool
+
+    warmer = WarmPool() if prefetch else nullcontext()
     sampler = ResourceMonitor([site.device for site in sites]) if adaptive else nullcontext()
     with (
         sampler as monitor,
+        warmer as cache_pool,
         Ledger(dest / "tree.db", dest.name, limits={"calls": 5 * budget + len(LAYERS)}) as ledger,
     ):
+        if cache_pool is not None:
+            hints = [cache_pool.submit(s.root, s.observation) for s in sites]
+            for site_id, hint in enumerate(hints):
+                try:
+                    event(dest, "cache.prefetch", site=site_id, **hint.result())
+                except ValueError:
+                    event(dest, "cache.unavailable", site=site_id)
         ledger.add(
             "root",
             optimizer="myinfra",
@@ -606,6 +644,7 @@ def run(
                     stage=stage,
                     delivery=optimizer,
                     nsight=evidence,
+                    max_files=max_files,
                 )
 
             def plan(job):
@@ -661,6 +700,9 @@ def run(
                         dispatched,
                         seen,
                         tuple(s.root for s in sites),
+                        ({k: index[k] for k in stage["eligible_files"]}, max_files)
+                        if max_files > 1
+                        else None,
                     )
                 finally:
                     event(dest, "planning.end", node=key)
@@ -832,6 +874,7 @@ def run(
                     reserve=reserve,
                     lookahead=lookahead,
                     budget=budget,
+                    **({"max_files": max_files} if max_files > 1 else {}),
                     devices=len(sites),
                 ),
                 **(
@@ -905,6 +948,18 @@ def main():
         metavar="ID",
         help="capture or revalidate stock Nsight Systems ranges on every site, enables adaptive scheduling",
     )
+    parser.add_argument(
+        "--max-files",
+        type=int,
+        choices=(1, 2, 3),
+        default=1,
+        help="maximum files per atomic candidate on a bundle-capable site",
+    )
+    parser.add_argument(
+        "--prefetch",
+        action="store_true",
+        help="pre-read checked coldstart imports in a bounded host worker",
+    )
     args = parser.parse_args()
     if args.budget is None:
         args.budget = 4 if args.flat else 8 * len(LAYERS)
@@ -923,6 +978,8 @@ def main():
         reserve=args.reserve,
         lookahead=args.lookahead,
         nsys=args.nsys,
+        max_files=args.max_files,
+        prefetch=args.prefetch,
         adaptive=args.adaptive,
     )
 

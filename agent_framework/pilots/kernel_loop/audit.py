@@ -20,6 +20,12 @@ def replay(root, label):
     judge = root / "judge.py"
     if sha(judge) != JUDGE_SHA256:
         raise ValueError("changed judge")
+    plan = load(proof / "plan.json")
+    build = root / ("build-" + label) / "build.json"
+    if "bundle" in plan or (build.is_file() and "files" in load(build)):
+        from .bundle_judge import check_saved
+
+        check_saved(root, label)
     args = [str(proof / (k + ".json")) for k in ("plan", "b1", "c", "b2")]
     run = subprocess.run(
         [sys.executable, "-I", "-B", "-S", str(judge), *args],

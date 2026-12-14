@@ -7,11 +7,12 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
+from .layers import LAYERS
 from .library import digest
-from .materialize import _IMPORTS, _apply
+from .materialize import _IMPORTS, _apply, _guard, bundle_sha256
 from .methods import select_methods
 from .observe import sha
-from .planner import _check_disclosure, _feedback, decode, load
+from .planner import _check_disclosure, _feedback, decode, fetch, load
 
 
 def _terms(source):
@@ -43,14 +44,81 @@ def _idea(text):
     return " ".join(text.split())[:280]
 
 
+def _same_layer(names, layer):
+    return any(
+        (layer is None or layer == item.key)
+        and all(name.startswith(item.prefixes) for name in names)
+        for item in LAYERS
+    )
+
+
+def replay_bundle(root, label, meta, decision, *, index=None, layer=None):
+    """Rebuild every component. A partial joint action is never a usable observation."""
+    from .multi_evidence import entries
+
+    source = root.parents[1] / "vllm"
+    parts = entries(root / ("build-" + label), meta, source)
+    names = [row["file"] for row, _, _ in parts]
+    if (
+        decision.get("action") != "edit"
+        or "changes" not in decision
+        or sorted(c["file"] for c in decision["changes"]) != names
+        or not _same_layer(names, layer)
+    ):
+        raise ValueError("invalid joint edit scope")
+    pins = {row["file"]: row["base_sha256"] for row, _, _ in parts}
+    if index is not None and (not layer or any(index.get(k) != v for k, v in pins.items())):
+        raise ValueError("unattested joint source")
+    originals = fetch(source, pins, names)
+    by_name = {c["file"]: c["edits"] for c in decision["changes"]}
+    rebuilt = []
+    for row, _, edited in parts:
+        name = row["file"]
+        original = originals[name]
+        changed = _apply(original, by_name[name])
+        if changed.encode() != edited.read_bytes():
+            raise ValueError("joint edit replay mismatch")
+        _guard(original, changed)
+        rebuilt.append((row, original, changed, len(by_name[name])))
+    return rebuilt
+
+
+def _joint_technique(root, label, meta, decision):
+    parts = []
+    for row, original, changed, count in replay_bundle(root, label, meta, decision):
+        before, after = _terms(original), _terms(changed)
+        parts.append(
+            dict(
+                file=row["file"],
+                base_sha256=row["base_sha256"],
+                source_sha256=row["source_sha256"],
+                edits=count,
+                removed=dict((before - after).most_common(8)),
+                added=dict((after - before).most_common(8)),
+            )
+        )
+    return dict(
+        base=meta["base_sha256"],
+        edits=sum(p["edits"] for p in parts),
+        parts=parts,
+        hypothesis=_idea(decision["diagnosis"]),
+        change=_idea(decision["rationale"]),
+    )
+
+
 def bound_change(root, label, meta):
     """Rebuild the exact edit from the digest-bound proposal. Never reuse summary prose."""
+    joint = "files" in meta
     if "response_sha256" not in meta:
+        if joint:
+            raise ValueError("missing joint response")
         return None
     reply = root / (label + ".json")
     if reply.is_symlink() or sha(reply) != meta["response_sha256"]:
         raise ValueError("changed edit response")
-    decision = decode(load(reply)["text"])
+    decision = decode(load(reply)["text"], max_files=3 if joint else 1)
+    if joint:
+        return _joint_technique(root, label, meta, decision)
     path = root.parents[1] / "vllm" / meta["file"]
     if (
         not re.fullmatch(r"vllm/(?:\w+/)*\w+\.py", meta["file"], re.ASCII)
@@ -127,7 +195,28 @@ def _strategy(group, layer, action, run):
     )
 
 
-def _examples(rows, files):
+def _joint_identity(node, patch, files, layer):
+    names = patch["files"]
+    tech = patch["technique"]
+    parts = tech.get("parts")
+    if not (
+        type(names) is list
+        and "file" not in patch
+        and 2 <= len(names) <= 3
+        and all(type(name) is str and name in files for name in names)
+        and names == node["files"] == sorted(names)
+        and _same_layer(names, layer)
+        and type(parts) is list
+        and [part["file"] for part in parts] == names
+        and all(part["base_sha256"] == files[part["file"]] for part in parts)
+        and tech["base"] == bundle_sha256(parts, "base_sha256")
+        and patch["source_sha256"] == bundle_sha256(parts, "source_sha256")
+    ):
+        return None
+    return tuple(names)
+
+
+def _examples(rows, files, layer="flat"):
     grouped = defaultdict(list)
     constraints = Counter()
     for node, patch in rows:
@@ -135,14 +224,28 @@ def _examples(rows, files):
         if node["status"] in ("BUILD_REJECT", "INVALID"):
             constraints.update(feedback.get("reasons", []))
             continue
-        if not patch or patch.get("file") not in files:
+        if not patch or not patch.get("technique"):
             continue
-        change = patch.get("technique")
-        if not change or change["base"] != files[patch["file"]]:
-            continue
-        grouped[(patch["file"], patch["source_sha256"])].append((node, patch, feedback))
+        change = patch["technique"]
+        if "files" in patch:
+            try:
+                names = _joint_identity(node, patch, files, layer)
+            except (TypeError, KeyError, ValueError):
+                # A malformed advisory record must never fall back to one file.
+                continue
+            if not names:
+                continue
+        else:
+            if (
+                "parts" in change
+                or patch.get("file") not in files
+                or change["base"] != files[patch["file"]]
+            ):
+                continue
+            names = (patch["file"],)
+        grouped[(names, patch["source_sha256"])].append((node, patch, feedback))
     examples = []
-    for (file, source), items in grouped.items():
+    for (names, source), items in grouped.items():
         outcomes = {n["status"] for n, _, _ in items}
         kind = (
             "conflicting"
@@ -151,10 +254,17 @@ def _examples(rows, files):
         )
         node, patch, feedback = items[0]
         tech = patch["technique"]
+        if len(names) > 1:
+            # One proof for the entire bundle. No component is credited with its measured gain.
+            fields = ("file", "edits", "removed", "added")
+            scope = dict(
+                files=list(names), parts=[{k: p[k] for k in fields} for p in tech["parts"]]
+            )
+        else:
+            scope = dict(file=names[0], removed=tech["removed"], added=tech["added"])
         examples.append(
             dict(
                 reference=node["review"]["verdict_sha256"],
-                file=file,
                 source_sha256=source,
                 use=kind,
                 observations=len(items),
@@ -162,10 +272,9 @@ def _examples(rows, files):
                 speedup=node["metrics"]["speedup"],
                 threshold=node["metrics"]["threshold"],
                 edits=tech["edits"],
-                removed=tech["removed"],
-                added=tech["added"],
                 hypothesis=tech["hypothesis"],
                 change=tech["change"],
+                **scope,
             )
         )
     # Reserve room for both successes and counterexamples, then fill by recency.
@@ -231,7 +340,7 @@ def deliveries(state, patches, sources, stage, index):
                 rows.append((node, records.get(node["node_id"])))
     ordered = sorted(groups, key=lambda k: k[0] != layer)
     strategies = [_strategy(groups[k], *k) for k in ordered[:10]]
-    examples, constraints = _examples(rows, files)
+    examples, constraints = _examples(rows, files, layer)
 
     def make(role, lessons, **details):
         body = dict(

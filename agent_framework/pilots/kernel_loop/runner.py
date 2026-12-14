@@ -9,14 +9,14 @@ from pathlib import Path
 
 from .audit import validate_saved, winner
 from .evidence import artifacts
-from .materialize import materialize
+from .materialize import materialize, materialize_many
 from .observe import TrialFailed, collect, event, launch, save, sha
 from .plan_stage import generate
 from .planner import decode, load
 from .verifier import inspect_baseline, verify
 
 
-def prepare(root, source, work, turn, config, history):
+def prepare(root, source, work, turn, config, history, *, index=None, max_files=1):
     plan = work / f"decision{turn}.json"
     if not plan.exists():
         generate(root, source, work, config, history, turn)
@@ -27,7 +27,7 @@ def prepare(root, source, work, turn, config, history):
     if sha(raw) != data["response_sha256"]:
         raise ValueError("proposal digest")
     reply = load(raw)
-    decision = decode(reply["text"])
+    decision = decode(reply["text"], max_files=max_files)
     if decision != data["decision"]:
         raise ValueError("decision changed")
     if decision["action"] == "stop":
@@ -62,7 +62,10 @@ def prepare(root, source, work, turn, config, history):
             "GIT_CONFIG_GLOBAL": os.devnull,
         },
     )
-    meta = materialize(repo, {k: decision.get(k) for k in ("file", "edits")}, build)
+    if "changes" in decision:
+        meta = materialize_many(repo, decision["changes"], build, index=index)
+    else:
+        meta = materialize(repo, {k: decision.get(k) for k in ("file", "edits")}, build)
     meta.update(
         response_sha256=data["response_sha256"], model=reply["model"], response=reply["response"]
     )
@@ -74,7 +77,11 @@ def prepare(root, source, work, turn, config, history):
         "build.ready",
         turn=turn,
         label=label,
-        file=meta["file"],
+        **(
+            {"file": meta["file"]}
+            if "file" in meta
+            else {"files": [r["file"] for r in meta["files"]]}
+        ),
         source_sha256=meta["source_sha256"],
         commit=meta["commit"],
     )

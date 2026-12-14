@@ -78,6 +78,11 @@ def _read(stream):
             if event["type"] == "response.completed":
                 return event["response"]
             if event["type"] in ("error", "response.failed", "response.incomplete"):
+                response=event.get("response")
+                fault=response.get("error") if isinstance(response,dict) else event.get("error")
+                category=fault.get("code") if isinstance(fault,dict) else None
+                if category in ("server_error","invalid_request_error","rate_limit_exceeded","context_length_exceeded","insufficient_quota","model_not_found","overloaded","service_unavailable","timeout","upstream_error"):
+                    raise TransportError("provider_failed_"+category)
                 raise TransportError("provider_failed")
 
 
