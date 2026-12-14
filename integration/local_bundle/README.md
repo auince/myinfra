@@ -428,3 +428,29 @@ E=$(TMPDIR="$WORK/tmp" python3.11 -IBS integration/local_bundle/bundle.py --entr
 ```
 
 核对两份包的 13 项来源和宿主依赖。拒绝专项使用真实控制器 CLI、合成传输与测试站点，核对末笔预约在汇总前后均阻断，保留未决，按原号查询。控制器 reconciliation_required 退出 1 和宿主拒绝重开退出 2 分列。断联专项核对原库原号、同意图重放、结清后才新增子节点派发。两项均不推断真实费用、站点或正式取证结果。
+
+## 2026-12-14 的持续优化组合
+
+使用显式选择 `continuous-20261214`。旧选择与在途任务的绑定保持不变。
+相对 `continuous-diagnostic`，一次更新 #31、#34、#37、#42 和 #46，固定提交见
+[versions.json](versions.json) 的 `comparisons.sync`。#34 和 #46 此次仅更新测试与文档，
+因此只比较运行源码不能确认完整版本。导出器先核对 260 个累计文件，再检查
+160 个运行文件或 169 个演练文件。控制器私有提案读取和已接收请求的恢复逻辑
+均在运行投影内，站点和模型替身只供演练。
+
+如合并后分支已清理，完整克隆内可从 GitHub 的 PR 引用补齐缺失提交。仅在导出前
+获取对象。执行阶段保持离线，以交付记录中已批准的入口提交和清单摘要为准。
+
+```sh
+for id in 25 27 29 31 32 34 35 36 37 38 39 40 41 42 43 44 46; do
+  git fetch --no-tags origin "refs/pull/$id/head:refs/myinfra/pr/$id" || exit 1
+done
+```
+
+在前一节的独立目录流程中把两处 `--variant` 和环境变量
+`MYINFRA_AGENT_TOOLS_PROFILE` 一并设为 `continuous-20261214`，并使用该入口自己的
+`RUNTIME_SHA256` 和 `ENTRY_SHA256`。保留 `--check` 和原有依赖隔离。
+先确认两份 `preflight.json` 各 13 项来源全部匹配且缺少真实授权时仍拒绝启动。
+在演练目录用同一隔离命令执行 `--rejected`、`--reconnect`、`--boundaries`、
+`--interrupt`、`--read` 和 `--lost`，每次新建独立状态目录。结算、站点执行和正式
+终审权限必须另行验证。回退时从原入口和原清单重新导出，禁止更换在途任务的锁。

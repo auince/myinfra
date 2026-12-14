@@ -264,6 +264,10 @@ class LocalBundleTest(unittest.TestCase):
                     parent = lock["comparisons"][source][name]
                 if group == "inspector" and name == "agent_tools":
                     parent = lock["comparisons"]["confirmed"][name]
+                if group == "sync" and name != "experience":
+                    source = {"agent_tools": "diagnostic", "api_agent": "diagnostic",
+                              "optimization_tree": "pause", "optimizer_tools": "loop"}[name]
+                    parent = lock["comparisons"][source][name]
                 if group == "diagnostic":
                     source = "loop" if name == "api_agent" else "pause"
                     parent = lock["comparisons"][source][name]
@@ -569,6 +573,28 @@ class LocalBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(bundle.BundleError, "three distinct inventory pins"):
             bundle.read_versions(self.repo, incomplete, {}, bundle.DIAGNOSTIC, projection="runtime")
 
+    def test_sync_checks_all_five_new_commits_and_separate_inventories(self):
+        lock = self.comparison_fixture()
+        path = "integration/local_bundle/versions.json"
+        entry = self.commit(self.entry, {path: bundle.encode(lock)})
+        old = bundle.read_versions(self.repo, entry, {}, bundle.DIAGNOSTIC, projection="entry")
+        new = bundle.read_versions(self.repo, entry, {}, bundle.SYNC, projection="entry")
+        pins = lock["comparisons"]["sync"]
+        self.assertEqual(set(pins), {"api_agent", "agent_tools", "optimization_tree",
+                                     "optimizer_tools", "experience"})
+        self.assertEqual(new["modules"], {**old["modules"], **pins})
+        self.assertEqual(old["loop_inventory_sha256"], lock["diagnostic_inventory_sha256"])
+        self.assertNotIn("sync_inventory_sha256", old)
+        self.assertEqual(new["loop_inventory_sha256"], lock["sync_inventory_sha256"])
+        for key in pins:
+            with self.subTest(key=key), patch.dict(pins, {key: old["modules"][key]}):
+                mixed = self.commit(entry, {path: bundle.encode(lock)})
+                with self.assertRaisesRegex(bundle.BundleError, "requires updated " + key):
+                    bundle.read_versions(self.repo, mixed, {}, bundle.SYNC, projection="runtime")
+        # An untrusted inventory cannot grant an approved export.
+        with self.assertRaisesRegex(bundle.BundleError, "cumulative inventory"):
+            bundle.export(self.repo, new)
+
     def test_loop_projections_differ_only_by_dedicated_tests(self):
         api = "agents/api-optimizer/"
         allowed = {api + s for s in ("test/fixture.js", "test/loop-script.js", "test/loop-loopback.js")}
@@ -597,7 +623,8 @@ class LocalBundleTest(unittest.TestCase):
                 env = bundle.check_environment(self.repo, name)
                 enabled = name in ("grant-count", "grant-select", "profile-search", "edit-rollback",
                                    "edit-rollback-confirmed", "time-inspector", "optimization-tree",
-                                   "continuous-loop", "continuous-pause", "continuous-diagnostic")
+                                   "continuous-loop", "continuous-pause", "continuous-diagnostic",
+                                   "continuous-20261214")
                 self.assertEqual(env.get(key), name if enabled else None)
                 self.assertEqual(os.environ[key], "untrusted")
                 self.assertNotIn(key, bundle.OFFLINE)

@@ -63,6 +63,13 @@
     "diagnostic": {
       "api_agent": "d08f08d9113c70fd327a06420d3f2706bbb30fd7",
       "agent_tools": "fb48da86ce61c5525204e2d01831f6b0cff9c906"
+    },
+    "sync": {
+      "api_agent": "b3238e1c0a1a0a9216580fb47efb679b369c2f42",
+      "optimizer_tools": "704c9aeaf83544ede4da0bfeb5bef477e15d403d",
+      "optimization_tree": "07b6848664e9f30db9ae538aa35c362f321e87e3",
+      "experience": "b5cfdbefc95f6589b91d1a206d5861af4a1e4919",
+      "agent_tools": "b3b56ddb12f15af78fd27d3e4cb2217664d4345e"
     }
   },
   "pending": [],
@@ -88,5 +95,10 @@
     "all": "6a2466b3254dc1293fe541d78091571a2868c4a039c86a04448aa4bb0dd0287e",
     "runtime": "43c5ad5819f5843c536a0552dc15827fe1821b74c74c387743193fc6858f757a",
     "entry": "f4fda3a2a8fc3a74617bdbbaa632c1bf9ea6bdb0146181846953725e239ebc04"
+  },
+  "sync_inventory_sha256": {
+    "all": "db9acd678f3556d59bcdaacad9a8663a27f257b8d22f18ce85a8d2a6977bb45c",
+    "runtime": "f54722af8e188169feb67d694407f6cd1d3d1a397ed759af73db6fe5edc9d2fe",
+    "entry": "e012adb623685fc60c3d33ac2d4a527750b2c54b2c19dfa925b382f2de20066a"
   }
 }
