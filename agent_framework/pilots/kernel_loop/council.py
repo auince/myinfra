@@ -390,6 +390,7 @@ def run(
     *,
     layered=True,
     memory=True,
+    cold_memory=False,
     recall=(),
     reserve=None,
     lookahead=None,
@@ -426,6 +427,10 @@ def run(
         low_water and (not lookahead or not reserve or not (adaptive or nsys))
     ):
         raise ValueError("low water needs adaptive rolling admission")
+    if type(cold_memory) is not bool or (
+        cold_memory and (memory is not True or histories or recall)
+    ):
+        raise ValueError("cold memory requires enabled memory without history or recall")
     if not memory and (histories or recall):
         raise ValueError("history disabled")
     if not re.fullmatch("[A-Z][0-9]{1,4}", dest.name):
@@ -504,7 +509,11 @@ def run(
     for other in sites[1:]:
         other_index = catalog(other.root, other.first, source)
         index = {k: v for k, v in index.items() if other_index.get(k) == v}
-    library = Library(dest, sites, workload, index, layered, recall) if memory else None
+    library = (
+        Library(dest, sites, workload, index, layered, recall, cold_memory=cold_memory)
+        if memory
+        else None
+    )
     policy = dict(
         enabled=memory,
         scope=library.scope if library else None,
@@ -512,6 +521,8 @@ def run(
         ignored=library.ignored if library else 0,
     )
     save(dest / "memory-policy.json", policy)
+    if cold_memory:
+        event(dest, "memory.cold")
     parents = {}
     previous = []
     seen = Seen()
@@ -1034,6 +1045,11 @@ def main():
         help="disable reading and publishing experience",
     )
     parser.add_argument(
+        "--cold-memory",
+        action="store_true",
+        help="keep role methods and this tree's lessons, skip external memory and publish normally",
+    )
+    parser.add_argument(
         "--adaptive",
         action="store_true",
         help="pace approvals with live GPU samples and independent verdicts",
@@ -1071,6 +1087,8 @@ def main():
         help="index only this run in a private archive after council shutdown",
     )
     args = parser.parse_args()
+    if args.cold_memory and (args.no_memory or args.history or args.recall):
+        parser.error("--cold-memory cannot be combined with --no-memory, --history or --recall")
     if args.budget is None:
         args.budget = 4 if args.flat else 8 * len(LAYERS)
     os.umask(0o077)
@@ -1089,6 +1107,7 @@ def main():
         args.budget,
         layered=not args.flat,
         memory=not args.no_memory,
+        cold_memory=args.cold_memory,
         recall=args.recall,
         reserve=args.reserve,
         lookahead=args.lookahead,

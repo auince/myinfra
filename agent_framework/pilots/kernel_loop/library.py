@@ -103,12 +103,18 @@ def _reference(folder, scope):
 class Library:
     """A sibling run cannot supply content through the index. Revalidate the original evidence."""
 
-    def __init__(self, dest, sites, inputs, index, layered, recall=()):
+    def __init__(self, dest, sites, inputs, index, layered, recall=(), *, cold_memory=False):
+        if type(cold_memory) is not bool or (cold_memory and recall):
+            raise ValueError("invalid cold memory selection")
         self.dest = dest
+        self.cold_memory = cold_memory
         self.scope = scope_key(sites, inputs, index, layered)
         self.path = _private(_private(dest.parent / ".council-memory") / self.scope)
         self.sources = []
         self.ignored = 0
+        # Keep publication and the ordinary scope, but never enumerate a historical index.
+        if cold_memory:
+            return
         if (
             len(recall) > MAX_RUNS
             or len(set(recall)) != len(recall)
@@ -159,6 +165,8 @@ class Library:
 
     def publish(self, folder, ref=None):
         # Only closed runs are visible. An interrupted writer cannot publish a partial record.
+        if self.cold_memory and (folder != self.dest or ref is not None):
+            raise ValueError("cold memory can only publish the current run")
         record = ref or _reference(folder, self.scope)
         target = self.path / (folder.name + ".json")
         with tempfile.NamedTemporaryFile(mode="w", dir=self.path, delete=False) as f:
@@ -168,7 +176,8 @@ class Library:
             try:
                 os.link(tmp, target)
             except FileExistsError:
-                if target.is_symlink() or load(target) != record:
+                # Even an obsolete same-name entry must stay unread by a cold control.
+                if self.cold_memory or target.is_symlink() or load(target) != record:
                     raise ValueError("conflicting memory reference") from None
         finally:
             tmp.unlink(missing_ok=True)
