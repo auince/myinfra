@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shutil
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -36,6 +37,12 @@ class GrpoLoopConfig:
     max_rounds: int = 6
     max_stagnant_rounds: int = 3
     director_retries: int = 2
+    target_files: tuple[str, ...] | None = None
+
+    def __post_init__(self):
+        for path in self.target_files or ():
+            if path not in GRPO_TARGET_FILES:
+                raise ValueError(f"unknown GRPO target: {path}")
 
 
 @dataclass
@@ -101,7 +108,8 @@ def run_grpo_loop(
 ) -> GrpoLoopSummary:
     config = config or GrpoLoopConfig()
     repo = Path(spec.trl_repo)
-    available = tuple(f for f in GRPO_TARGET_FILES if (repo / f).is_file())
+    targets = GRPO_TARGET_FILES if config.target_files is None else config.target_files
+    available = tuple(f for f in targets if (repo / f).is_file())
     trajectories = work_dir / "trajectories"
     trajectories.mkdir(parents=True, exist_ok=True)
     history = []
@@ -127,6 +135,8 @@ def run_grpo_loop(
                         proposal = GrpoProposal(**proposal)
                     if not isinstance(proposal, GrpoProposal) or not isinstance(proposal.name, str):
                         raise ValueError("invalid proposal")
+                    if proposal.target_file not in available:
+                        raise ValueError("proposal outside available targets")
                     record["proposal"] = asdict(proposal)
                     json.dumps(record["proposal"])
                     break
@@ -163,21 +173,52 @@ def run_grpo_loop(
     return summary
 
 
-def astra_proposer(config_dir: Path, trl_repo: Path):
+def astra_proposer(
+    config_dir: Path, trl_repo: Path, *, trace_dir: Path | None = None, workload_hint: str = "",
+):
     from agent_framework.pilots.qwen3_loop.transport import complete
 
-    def propose(idx, history, available_files):
+    attempts = {}
+    if trace_dir is not None:
+        trace_dir.mkdir(parents=True, exist_ok=True)
+
+    def request(idx, history, available_files):
         sources = {f: (trl_repo / f).read_text(encoding="utf-8") for f in available_files}
         prompt = (
-            "Optimize Qwen3-4B TRL GRPO throughput on two L40 GPUs while preserving loss, "
+            "Optimize Qwen3-4B TRL GRPO throughput on L40 GPUs while preserving loss, "
             "training semantics and measurement integrity. Return only one JSON object with "
             "name, target_file, diagnosis, rationale and edits (array of exact unique old/new "
             "string pairs). Each candidate starts from original source. Avoid repeated attempts.\n"
-            + json.dumps(dict(round=idx, history=history, sources=sources))
+            + json.dumps(dict(round=idx, workload=workload_hint, history=history, sources=sources))
         )
         with TemporaryDirectory() as scratch:
-            answer = complete(config_dir, prompt, Path(scratch))
-        return GrpoProposal(**json.loads(answer))
+            return complete(config_dir, prompt, Path(scratch))
+
+    def propose(idx, history, available_files):
+        attempt = attempts[idx] = attempts.get(idx, 0) + 1
+        trace = dict(round=idx, attempt=attempt, target_files=available_files, raw_response_len=0)
+        try:
+            answer = request(idx, history, available_files)
+            trace["raw_response_len"] = len(answer)
+            fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", answer, re.I | re.S)
+            proposal = GrpoProposal(**json.loads(fenced.group(1) if fenced else answer))
+            # Only retain proposal fields, never transport metadata or extra edit keys.
+            if not all(isinstance(v, str) for v in (
+                proposal.name, proposal.target_file, proposal.diagnosis, proposal.rationale
+            )) or not isinstance(proposal.edits, list):
+                raise ValueError("invalid proposal fields")
+            for edit in proposal.edits:
+                if (not isinstance(edit, dict) or set(edit) != {"old", "new"}
+                        or not all(isinstance(v, str) for v in edit.values())):
+                    raise ValueError("invalid proposal edit")
+            trace["parsed_proposal"] = asdict(proposal)
+            return proposal
+        except Exception as exc:
+            trace["error_type"] = type(exc).__name__
+            raise
+        finally:
+            if trace_dir is not None:
+                _save(trace_dir / f"api_round_{idx:02d}_attempt_{attempt:02d}.json", trace)
 
     return propose
 
@@ -200,9 +241,60 @@ def _demo(root):
                          config=GrpoLoopConfig(max_rounds=3))
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--demo", action="store_true", required=True)
-    parser.parse_args()
-    with TemporaryDirectory() as directory:
-        print(json.dumps(asdict(_demo(Path(directory)))))
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--demo", action="store_true")
+    action.add_argument("--run", type=Path, metavar="WORK_DIR")
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--trl-repo", type=Path, default=Path.cwd())
+    parser.add_argument("--model-dir", default="")
+    parser.add_argument("--train-file", default="")
+    parser.add_argument("--python", default=sys.executable)
+    parser.add_argument("--devices", default="0,1")
+    parser.add_argument("--mode", choices=("kernel-bench", "grpo-trainer", "synthetic"),
+                        default="kernel-bench")
+    parser.add_argument("--kernel", default="auto")
+    parser.add_argument("--targets", help="comma-separated TRL source paths")
+    parser.add_argument("--max-rounds", type=int, default=6)
+    parser.add_argument("--max-stagnant-rounds", type=int, default=3)
+    parser.add_argument("--max-steps", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--num-generations", type=int, default=4)
+    parser.add_argument("--max-completion-length", type=int, default=128)
+    parser.add_argument("--min-speedup", type=float, default=1.03)
+    parser.add_argument("--timeout-s", type=float, default=420.0)
+    args = parser.parse_args(argv)
+    if args.demo:
+        with TemporaryDirectory() as directory:
+            summary = _demo(Path(directory))
+    else:
+        if args.config is None:
+            parser.error("--run requires --config")
+        targets = None if args.targets is None else tuple(t.strip() for t in args.targets.split(","))
+        try:
+            config = GrpoLoopConfig(max_rounds=args.max_rounds,
+                                    max_stagnant_rounds=args.max_stagnant_rounds,
+                                    target_files=targets)
+        except ValueError as exc:
+            parser.error(str(exc))
+        options = {}
+        if any(field.name == "kernel" for field in fields(GrpoWorkloadSpec)):
+            options["kernel"] = args.kernel
+        spec = GrpoWorkloadSpec(
+            model_dir=args.model_dir, train_file=args.train_file, trl_repo=str(args.trl_repo.resolve()),
+            python_bin=args.python, devices=tuple(d.strip() for d in args.devices.split(",")),
+            mode=args.mode, max_steps=args.max_steps, per_device_batch_size=args.batch_size,
+            num_generations=args.num_generations, max_completion_length=args.max_completion_length,
+            min_speedup=args.min_speedup, timeout_s=args.timeout_s, **options,
+        )
+        propose = astra_proposer(
+            args.config, args.trl_repo, trace_dir=args.run / "traces",
+            workload_hint=f"mode={args.mode} devices={args.devices} kernel={args.kernel}",
+        )
+        summary = run_grpo_loop(spec, args.run, propose, config=config)
+    print(json.dumps(asdict(summary), allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()
