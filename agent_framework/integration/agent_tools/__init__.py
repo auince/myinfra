@@ -79,8 +79,9 @@ LOOP_PROFILE = "continuous-loop"
 PAUSE_PROFILE = "continuous-pause"
 DIAGNOSTIC_PROFILE = "continuous-diagnostic"
 SYNC_PROFILE = "continuous-20261214"
+PARALLEL_PROFILE = "continuous-200"
 PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE,
-            TREE_PROFILE, LOOP_PROFILE, PAUSE_PROFILE, DIAGNOSTIC_PROFILE, SYNC_PROFILE)
+            TREE_PROFILE, LOOP_PROFILE, PAUSE_PROFILE, DIAGNOSTIC_PROFILE, SYNC_PROFILE, PARALLEL_PROFILE)
 _TREE = {
     "source_revisions": (
         "6dc5a9a68be09756e57ed53132d6c2cc3bedf500", _PINS["source_revisions"][1],
@@ -151,6 +152,11 @@ def profile_name(profile=None):
 
 
 def _pins(profile):
+    if profile == PARALLEL_PROFILE:
+        return {**_pins(SYNC_PROFILE), "api_agent": (
+            "d7c4e4588a4778f148fbaf8d47b0708dc954aaf4", _LOOP["api_agent"][1],
+            "ba8e77dfa910c27b491f884b1465b3bde1048fbecd564687f1a68e6be6d213c7",
+        )}
     if profile == SYNC_PROFILE:
         pins = _pins(DIAGNOSTIC_PROFILE)
         # The tree and MCP commits only add tests/docs. Their source digests stay pinned.

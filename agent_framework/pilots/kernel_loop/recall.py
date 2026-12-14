@@ -1,0 +1,563 @@
+"""Read a sealed council run as advisory history. Never execute a candidate or trust a cache."""
+
+import json
+import re
+import sqlite3
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+from . import admission, feedback, nsys_probe, supplement_recovery
+from .coordinator import Ledger
+from .dispatch import Site
+from .layers import LAYERS, annotate, stage_view
+from .materialize import _apply
+from .memory import replay_bundle
+from .observe import sha
+from .planner import _feedback, decode, fetch
+from .recovery import receipt, reuse_marker, reused_receipt
+from .roles import parse_batch
+from .topup import OUTCOMES, extra_prefix, extra_suffix, rolling, supplement
+from .verifier import JUDGE_SHA256, MAX_JSON, ROLES, _Invalid, _reason, inspect_baseline
+
+
+def _require(ok):
+    if not ok:
+        raise ValueError("invalid council history")
+
+
+def _file(path):
+    _require(path.resolve() == path and path.is_file() and path.stat().st_size <= MAX_JSON)
+    return path
+
+
+def _load(path):
+    return json.loads(_file(path).read_bytes())
+
+
+class _Archive(Ledger):
+    """Reuse the exact ledger projection without the live constructor's schema writes."""
+
+    def __init__(self, folder):
+        path = _file(folder / "tree.db")
+        self._db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
+        try:
+            self._db.execute("PRAGMA trusted_schema=OFF")
+            (settings,) = self._db.execute("SELECT run_id,limits,version FROM settings")
+            self._run_id, limits, version = settings
+            _require(self._run_id == folder.name and version == 1)
+            self._limits = json.loads(limits)
+        except Exception:
+            self.close()
+            raise
+
+
+def _sealed(folder):
+    with _Archive(folder) as ledger:
+        data = ledger.snapshot()
+    summary = _load(folder / "summary.json")
+    layered = "current_layer" in summary
+    if layered:
+        data = annotate(data)
+    # Old releases did not serialize outcome_seq. Retain SQLite's ordering internally.
+    for name, value in data.items():
+        if name == "nodes" and all("outcome_seq" not in n for n in summary[name]):
+            value = [{k: v for k, v in n.items() if k != "outcome_seq"} for n in value]
+        _require(summary[name] == value)
+    own = [n for n in data["nodes"] if not n["history"] and n["node_id"] != "root"]
+    used = len(own)
+    limit = summary.get("scheduling", {}).get("max_files", 1)
+    _require(type(limit) is int and 1 <= limit <= (3 if layered else 1))
+    _require(all(len(n["files"]) <= limit for n in own))
+    journal = _file(folder / "journal.jsonl").read_bytes().splitlines()
+    end = json.loads(journal[-1])
+    reason = summary["termination"]
+    _require(
+        end["event"] == "director.finished"
+        and end["jobs"] == summary["used"] == used
+        and end["reason"] == reason
+        and reason in ("budget", "operator", "director", "director_failed")
+    )
+    if reason == "director_failed":
+        failure = json.loads(journal[-2])
+        _require(
+            failure["event"] == "director.failed"
+            and failure["reason"] in ("ValueError", "TransportError", "CapacityTimeout")
+        )
+        _require(failure["epoch"] == 1 + len(list(folder.glob("epoch*.json"))))
+    _require((reason == "director") == (data["state"] == "stopped"))
+    _require(reason != "budget" or data["limits"]["calls"] == 5 * used + len(LAYERS))
+    _require(all(n["status"] in ("PASS", "REJECT", "BUILD_REJECT", "INVALID") for n in own))
+    _require(
+        {n["node_id"] for n in own}
+        == {folder.name.lower() + f"{num:05d}r1" for num in range(1, used + 1)}
+    )
+    if not layered:
+        for row in own + data["decisions"]:
+            row["layer"] = "flat"
+    data.update(termination=reason, used=used)
+    return data, own
+
+
+def _observation(root, name):
+    _require(re.fullmatch("[A-Z][0-9]{1,8}", name))
+    obs = _load(root / name / "observation.json")
+    _require(obs["baseline"] == "UB" + name)
+    _require(sha(_file(root / name / "profile.json")) == obs["profile_sha256"])
+    ctx = _load(root / "scratch" / obs["baseline"] / "run-context.json")
+    _require(ctx["attempt_id"] == obs["baseline"])
+    return obs, tuple(ctx[k] for k in ("target", "framework_commit", "workload_sha256"))
+
+
+def _controls(folder, sites):
+    entries = _load(folder / "sites.json")
+    by_device = {e["device"]: e for e in entries}
+    _require(sites and len(by_device) == len(entries) == len(sites) == len({s.root for s in sites}))
+    _require(set(by_device) == {s.device for s in sites})
+    controls = {}
+    for site in sites:
+        record = by_device[site.device]
+        old, context = _observation(site.root, record["observation"])
+        current, live = _observation(site.root, site.observation)
+        _require(context == live and old["inputs"] == current["inputs"] and old["inputs"])
+        for name, digest in old["inputs"].items():
+            path = site.root / name
+            _require(path.is_relative_to(site.root) and sha(_file(path)) == digest)
+        _require(
+            old["profile_sha256"] == record["profile_sha256"]
+            and old["baseline"] == record["baseline"]
+        )
+        perf = inspect_baseline(site.root, old["baseline"])
+        _require(perf["status"] == "READY" and perf["tps"] == record["throughput"])
+        controls[site.root] = old["baseline"]
+    return controls
+
+
+def _orders(folder, data, own, index):
+    """Verify actions and assignments against their historical stage, not the current one."""
+    journal = list(map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines()))
+    reopened = supplement_recovery.recoveries(journal)
+    orders = {}
+    prior = dict(nodes=[], decisions=[])
+    epoch = 1
+    groups = Counter(n["decision_id"] for n in own)
+    while len(orders) < len(data["decisions"]):
+        director = folder / f"director{epoch}"
+        snapshot = _load(director / "snapshot.json")
+        stage = stage_view(prior, index) if "current_layer" in data else None
+        _require(snapshot["round"] == epoch and snapshot.get("stage") == stage)
+        batch = parse_batch(_load(director / "proposal.json")["text"], snapshot)
+        _require("progress" not in snapshot and batch)
+        wave = {}
+
+        def register(items, prefix="", *, assigned_stage=stage):
+            for i, action in enumerate(items, 1):
+                did = f"d{epoch}-{prefix}{i}"
+                decision = data["decisions"][len(orders)]
+                _require(
+                    decision
+                    == dict(action, decision_id=did, layer=stage["key"] if stage else "flat")
+                )
+                _require(groups[did] == action["count"])
+                orders[did] = (action, assigned_stage)
+                wave[did] = action
+                prior["decisions"].append(decision)
+
+        register(batch)
+        opening_count = sum(item["count"] for item in batch)
+        last_count = -1
+        next_device_count = 0
+        number = 1
+        recovery = reopened.pop(epoch, 0)
+        failed = None
+        # A recovery ending in [] or another failure has no new decision ID.
+        # Its evidence must still be checked before this tree is reusable.
+        while number <= recovery or len(orders) < len(data["decisions"]):
+            following = data["decisions"][len(orders) : len(orders) + 1]
+            prefix = extra_prefix(number)
+            marker = (
+                re.fullmatch(rf"d{epoch}-x(?:(\d+)-)?1", following[0]["decision_id"])
+                if following
+                else None
+            )
+            if not marker and number > recovery:
+                break
+            target = int(marker[1] or 1) if marker else None
+            _require(number <= (target or recovery) <= 200)
+            if "defer_interval" in snapshot:
+                _require(number < sum(d["count"] for d in wave.values()))
+            second = folder / f"director{epoch}{extra_suffix(number)}"
+            extra = _load(second / "snapshot.json")
+            count = sum(g[k] for g in extra["progress"] for k in OUTCOMES)
+            finished = sorted(
+                (n for n in own if n["decision_id"] in wave), key=lambda n: n["outcome_seq"]
+            )
+            _require(last_count < count <= len(finished))
+            if "lookahead" in snapshot:
+                expected = rolling(
+                    snapshot,
+                    wave,
+                    finished[:count],
+                    number,
+                    approved=opening_count,
+                    previous_valid=supplement_recovery.valid(finished[: max(0, last_count)]),
+                )
+            else:
+                _require(number == 1)
+                expected = supplement(snapshot, batch, finished[:count])
+            device_count = supplement_recovery.devices(finished[:count])
+            _require(device_count >= next_device_count)
+            if "pacing" in snapshot:
+                # Rebuild the cap from the sealed prefix and archived sensor sample.
+                _require(expected is not None)
+                prefix_rows = finished[:count]
+                if snapshot.get("admission", {}).get("version") == 4:
+                    prefix_rows = []
+                    for node in finished[:count]:
+                        if node["status"] in ("PASS","REJECT"):
+                            work = folder / node["node_id"][:-2].upper()
+                            result = _load(work / "outcome.json")
+                            if "dimension_review" in result:
+                                node = {**node,"dimension_status": result["dimension_review"]["status"]}
+                        prefix_rows.append(node)
+                expected = feedback.update(
+                    expected,
+                    snapshot,
+                    prefix_rows,
+                    extra["hardware"],
+                    extra["pacing"]["queued"],
+                    device_count,
+                )
+            _require(expected is not None)
+            if number == recovery:
+                _require(failed is not None)
+                request = supplement_recovery.verify(folder, failed, extra, finished, journal)
+                with _Archive(folder) as ledger:
+                    _require(
+                        ledger._db.execute(
+                            "SELECT calls FROM charges WHERE id=?", (request,)
+                        ).fetchall()
+                        == [(1,)]
+                    )
+                expected["after_failure"] = extra["after_failure"]
+            _require(extra == expected)
+            if number == recovery - 1:
+                _require(number != target and "defer_interval" in snapshot)
+                failed = extra
+                next_device_count = device_count + snapshot["defer_interval"]
+            else:
+                if (
+                    number == recovery
+                    and not marker
+                    and any(
+                        r["event"] == "supplement.skipped"
+                        and r.get("epoch") == epoch
+                        and r.get("consultation") == number
+                        for r in journal
+                    )
+                ):
+                    break
+                _require(not (second / "transport.json").exists())
+                approvals = parse_batch(_load(second / "proposal.json")["text"], extra)
+                _require(bool(approvals) == (number == target))
+                if "defer_interval" in snapshot:
+                    next_device_count = device_count + (
+                        1 if approvals else snapshot["defer_interval"]
+                    )
+                else:
+                    _require(approvals)
+                register(approvals, prefix, assigned_stage=extra.get("stage"))
+            last_count = count
+            number += 1
+        prior["nodes"] = [n for n in own if n["decision_id"] in orders]
+        epoch += 1
+    _require(not reopened)
+    return orders
+
+
+def _bind_run(root, proof, role, task, device, meta, plan):
+    record = _load(proof / (role + ".json"))
+    scratch = root / "scratch" / task
+    ctx = _load(scratch / "run-context.json")
+    _require(record["gpu_uuid"] == device and record["workload_sha256"] == plan["workload_sha256"])
+    _require(record["commit"] == meta["commit" if role == "c" else "base"])
+    _require(
+        record["source_sha256"]
+        == record["loaded_sha256"]
+        == meta["source_sha256" if role == "c" else "base_sha256"]
+    )
+    _require(ctx["attempt_id"] == task and ctx["run_id"] == record["run_id"])
+    _require(record["raw_sha256"] == {p.name: sha(_file(p)) for p in scratch.glob("*.json")})
+
+
+def _measured(site, first, work, row, node, index):
+    from .council import checked_trial, description, patch_record
+
+    root, key = site.root, node["node_id"]
+    proof, build = root / ("proof-" + key), root / ("build-" + key)
+    _require(row["label"] == key and row["launched"] is True and row["turn"] == 1)
+    _file(root / "judge.py")
+    verdict = _load(proof / "verdict.json")
+    _require(
+        verdict["judge_sha256"] == JUDGE_SHA256
+        and verdict["formal"] is False
+        and verdict["acceptance_eligible"] is False
+    )
+    _require(
+        verdict["evidence_sha256"]
+        == {k: sha(_file(proof / (k + ".json"))) for k in ("plan", *ROLES)}
+    )
+    reasons = [_reason(s) for s in verdict["reasons"]]
+    _require(reasons == row["reasons"] and bool(reasons) == (row["status"] == "REJECT"))
+    checked = checked_trial(root, dict(row, reasons=reasons))
+    _require(all(node[k] == v for k, v in checked.items()))
+    _require(
+        all(row[k] == verdict[k] for k in ("candidate_tps", "baseline_tps", "threshold", "speedup"))
+    )
+    plan, meta = _load(proof / "plan.json"), _load(build / "build.json")
+    _require(plan["gpu_uuid"] == site.device and plan["judge_sha256"] == JUDGE_SHA256)
+    joint = "files" in meta
+    _require(meta["base_sha256"] == plan["base_sha256"])
+    _require(meta["source_sha256"] == plan["candidate_sha256"] == row["source_sha256"])
+    proposal = _load(work / "decision1.json")
+    _require(re.fullmatch("round1-call[1-4]", proposal["request"]))
+    raw = _file(work / proposal["request"] / "proposal.json")
+    _require(
+        sha(raw)
+        == proposal["response_sha256"]
+        == meta["response_sha256"]
+        == sha(_file(root / (key + ".json")))
+    )
+    decision = decode(_load(raw)["text"], max_files=3 if joint else 1)
+    _require(decision["action"] == "edit" and decision == proposal["decision"])
+    _require(all(node[k] == v for k, v in description(decision).items()))
+    if joint:
+        parts = replay_bundle(root, key, meta, decision, index=index, layer=node["layer"])
+        _require(node["files"] == [r["file"] for r, _, _, _ in parts])
+    else:
+        name = meta["file"]
+        _require(node["files"] == [name] and index[name] == meta["base_sha256"])
+        source = fetch(root.parents[1] / "vllm", index, [name])[name]
+        _require(
+            _apply(source, decision["edits"]).encode() == _file(build / "edited.py").read_bytes()
+        )
+    _file(build / "candidate.patch")
+    for role, task in zip(
+        ROLES, (first, "UC" + work.name + "R1", "UR" + work.name + "R1"), strict=True
+    ):
+        _bind_run(root, proof, role, task, site.device, meta, plan)
+    return patch_record(root, key)
+
+
+def _recover_control(sites, controls, row, key, work=None):
+    task = "UX" + key.upper()
+    attempts = [s for s in sites if (s.root / "scratch" / task).exists()]
+    marker = reuse_marker(work)
+    if marker is not None:
+        _require(not attempts and row["status"] != "BUILD_REJECT" and "recovery" in row)
+        task = marker["task"]
+        _require(re.fullmatch(r"UDL[A-Z][0-9]{6,9}R1", task))
+        (site,) = [s for s in sites if (s.root / "scratch" / task).is_dir()]
+        proof = reused_receipt(site, work, controls[site.root], marker, inspect_baseline)
+        _require(row["recovery"] == proof)
+        controls[site.root] = task
+        return site.root
+    if not attempts and "recovery" not in row:
+        return None
+    _require(len(attempts) == 1 and row["status"] != "BUILD_REJECT")
+    site = attempts[0]
+    root = site.root
+    base = _load(root / ("build-" + key) / "build.json")["base"]
+    expected = receipt(site, controls[root], key, base, inspect_baseline)
+    _require(row["recovery"] == expected)
+    controls[root] = task
+    return root
+
+
+def _admission_prefixes(journal):
+    """Bind V3 queue depth at submission, before asynchronous director I/O starts."""
+    prefixes = {}
+    queued = set()
+    epoch = completed = valid = previous = number = 0
+    for row in journal:
+        kind = row["event"]
+        if kind == "director.request":
+            _require(not queued)
+            epoch = row["epoch"]
+            completed = valid = previous = number = 0
+        elif kind == "queued":
+            _require(row["node"] not in queued)
+            queued.add(row["node"])
+        elif kind == "node.finished":
+            _require(row["node"] in queued)
+            queued.remove(row["node"])
+            completed += 1
+            valid += row["status"] in ("PASS", "REJECT")
+        elif kind == "director.supplement":
+            number += 1
+            _require(row["epoch"] == epoch and row["consultation"] == number)
+            _require(row["completed"] == completed)
+            prefixes[epoch, number] = (
+                len(queued),
+                completed,
+                valid,
+                previous,
+                row["device_results"],
+            )
+            previous = valid
+    return prefixes
+
+
+def _guidance(folder, sites):
+    settings = _load(folder / "summary.json")
+    binding = settings.get("guidance")
+    scheduling = settings.get("scheduling", {})
+    _require(type(scheduling) is dict)
+    low_water = scheduling.get("low_water", False)
+    _require(type(low_water) is bool)
+    # V1 histories predate the summary version. All later summaries pin it.
+    version = scheduling.get("admission_version", 1)
+    _require(type(version) is int and version in admission.VERSIONS)
+    _require(low_water or "admission_version" not in scheduling)
+    journal = map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines())
+    if version >= 3:
+        journal = list(journal)
+        prefixes = _admission_prefixes(journal)
+    else:
+        prefixes = {}
+    samples = [row for row in journal if row["event"] == "director.resources"]
+    if binding is None:
+        _require(not low_water and not samples and not (folder / "nsight.json").exists())
+        _require(
+            all(
+                {"pacing", "admission", "hardware"}.isdisjoint(_load(f))
+                for f in folder.glob("director*/snapshot.json")
+            )
+        )
+        return None
+    records = None
+    if binding["capture"] is not None:
+        name = binding["capture"]
+        archived = _load(folder / "sites.json")
+        by_id = {s.device: s.root for s in sites}
+        records = feedback.traces(
+            [
+                nsys_probe.read(by_id[s["device"]], name, s["observation"], s["device"])
+                for s in archived
+            ]
+        )
+        _require(_load(folder / "nsight.json") == dict(capture=name, sites=records))
+    digests = {
+        path.parent.name: sha(_file(path)) for path in folder.glob("director*/snapshot.json")
+    }
+    _require(digests and digests == binding["snapshots"])
+    _require(Counter(v["digest"] for v in samples) == Counter(digests.values()))
+    by_digest = {v["digest"]: v for v in samples}
+    for key in digests:
+        snap = _load(folder / key / "snapshot.json")
+        pace = snap["pacing"]
+        row = by_digest[digests[key]]
+        _require(
+            row["epoch"] == snap["round"] and row["consultation"] == snap.get("consultation", 0)
+        )
+        _require(all(row[k] == v for k, v in pace.items()))
+        _require(("admission" in snap) == low_water)
+        if low_water:
+            _require(admission.version(snap["admission"], supplement="progress" in snap) == version)
+        if version >= 3 and "progress" in snap:
+            _require(
+                prefixes.pop((snap["round"], snap["consultation"]), None)
+                == (
+                    pace["queued"],
+                    pace["completed"],
+                    pace["valid"],
+                    snap["admission"]["previous_valid"],
+                    pace["device_results"],
+                )
+            )
+        _require(snap.get("nsight") == records)
+        _require(pace["max_width"] == scheduling["width"])
+        _require(pace["max_reserve"] == scheduling["reserve"])
+        _require(snap["queue"]["devices"] == len(sites))
+        feedback.project(snap)
+    _require(not prefixes)
+    return records
+
+
+def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tuple[dict, dict]:
+    """Read only this run's own outcomes. Imported ancestors never become new evidence."""
+    try:
+        folder = folder.absolute()
+        _require(re.fullmatch("[A-Z][0-9]{1,4}", folder.name))
+        data, own = _sealed(folder)
+        controls = _controls(folder, sites)
+        traces = _guidance(folder, sites)
+        orders = _orders(folder, data, own, index)
+        patches = {}
+        for node in sorted(own, key=lambda n: n["outcome_seq"]):
+            key = node["node_id"]
+            work = folder / key[:-2].upper()
+            order, stage = orders[node["decision_id"]]
+            row = _load(work / "outcome.json")
+            lineage = _load(work / "lineage.json")
+            brief = lineage["brief"]
+            _require(node["parents"] == order["parents"] and row["status"] == node["status"])
+            _require(
+                all(brief[k] == order[k] for k in ("action", "count", "parents", "instructions"))
+            )
+            _require(brief.get("stage") == stage and brief.get("nsight") == traces)
+            inputs = [p for p in node["parents"] if p != "root"]
+            _require(len(inputs) == len(lineage["inputs"]))
+            for parent, digest in zip(inputs, lineage["inputs"], strict=True):
+                if parent in patches:
+                    _require(digest == patches[parent]["sha256"])
+            rollback = "UR" + work.name + "R1"
+            recovered = _recover_control(sites, controls, row, key, work)
+            if "dimension_review" in row or (work / "dimensions.json").exists():
+                from .dimension_review import verify_saved
+
+                (bound,) = [s for s in sites if (s.root / "scratch" / rollback).is_dir()]
+                verify_saved(bound.root, work, row, 1, controls[bound.root], bound.device)
+            if node["status"] in ("PASS", "REJECT"):
+                (site,) = [s for s in sites if (s.root / ("proof-" + key)).exists()]
+                _require(recovered is None or recovered == site.root)
+                if stage:
+                    _require(node["files"] and set(node["files"]) <= set(stage["eligible_files"]))
+                else:
+                    _require(len(node["files"]) == 1)
+                patches[key] = _measured(site, controls[site.root], work, row, node, index)
+                if "kernel_probe" in row and row["kernel_probe"] != {"state": "unverified"}:
+                    from .attest import attest_node
+
+                    _require(attest_node(site.root, work, key, run=None) == row["kernel_probe"])
+                controls[site.root] = rollback
+            else:
+                _require(not node["metrics"] and node["review"] is None)
+                if node["status"] == "INVALID":
+                    for site in sites:
+                        if (site.root / "scratch" / rollback / "run-context.json").is_file():
+                            _require(recovered is None or recovered == site.root)
+                            controls[site.root] = rollback
+                # Only project approved, matching diagnostic codes. Never reuse failed edit text.
+                _require(node["reasons"] == row["reasons"])
+                codes = _feedback(row, {})["reasons"]
+                node.update(
+                    principle="Unavailable",
+                    summary="Unavailable",
+                    files=[],
+                    reasons=codes or [node["status"]],
+                )
+        return dict(data, nodes=own), patches
+    except (
+        OSError,
+        AttributeError,
+        RecursionError,
+        TypeError,
+        ValueError,
+        KeyError,
+        IndexError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+        _Invalid,
+    ) as exc:
+        raise ValueError("invalid council history") from exc

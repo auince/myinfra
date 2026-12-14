@@ -1,0 +1,180 @@
+"""Paired GRPO measurements. Training dependencies live in the driver process."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Callable
+
+
+@dataclass
+class GrpoWorkloadSpec:
+    model_dir: str
+    train_file: str
+    trl_repo: str
+    python_bin: str
+    devices: tuple[str, ...] = ("0", "1")
+    mode: str = "kernel-bench"
+    max_steps: int = 4
+    per_device_batch_size: int = 2
+    num_generations: int = 4
+    max_completion_length: int = 128
+    min_speedup: float = 1.03
+    max_loss_rel_diff: float = 0.05
+    max_baseline_drift: float = 0.15
+    timeout_s: float = 420.0
+    kernel: str = "auto"
+
+
+@dataclass
+class GrpoMeasurement:
+    tokens_per_s: float
+    step_time_ms: float
+    peak_mem_mib: float
+    final_loss: float
+    loss_curve: list[float]
+    steps_completed: int
+    gpu_util_mean_pct: float | None = None
+
+
+@dataclass
+class GrpoVerdict:
+    status: str
+    speedup: float
+    correctness_ok: bool
+    loss_rel_diff: float
+    baseline: GrpoMeasurement
+    candidate: GrpoMeasurement
+    rollback: GrpoMeasurement
+    reasons: list[str]
+
+
+def _finite_loss(measurement: GrpoMeasurement) -> bool:
+    return math.isfinite(measurement.final_loss) and all(
+        math.isfinite(loss) for loss in measurement.loss_curve
+    )
+
+
+def evaluate_grpo_bcb(
+    spec: GrpoWorkloadSpec,
+    run_trial_fn: Callable[[Path | None], GrpoMeasurement],
+    candidate_overlay: Path | None = None,
+) -> GrpoVerdict:
+    """Call the trial with an overlay root, or None for unmodified TRL."""
+    b1 = run_trial_fn(None)
+    candidate = run_trial_fn(candidate_overlay)
+    b2 = run_trial_fn(None)
+
+    drift = abs(b1.tokens_per_s - b2.tokens_per_s) / max(b1.tokens_per_s, 1e-9)
+    paired_tps = (b1.tokens_per_s + b2.tokens_per_s) / 2
+    speedup = candidate.tokens_per_s / max(paired_tps, 1e-9)
+    loss_rel_diff = abs(candidate.final_loss - b1.final_loss) / max(
+        abs(b1.final_loss), 1e-6
+    )
+
+    reasons = []
+    if drift > spec.max_baseline_drift:
+        reasons.append("baseline_drift")
+    if (any(not math.isfinite(m.tokens_per_s) or m.tokens_per_s < 0
+            for m in (b1, candidate, b2))
+            or min(b1.tokens_per_s, b2.tokens_per_s) <= 0
+            or not math.isfinite(speedup)):
+        reasons.append("invalid_throughput")
+    invalid = bool(reasons)
+
+    loss_ok = all(_finite_loss(m) for m in (b1, candidate, b2)) and (
+        loss_rel_diff <= spec.max_loss_rel_diff
+    )
+    steps_ok = candidate.steps_completed >= spec.max_steps
+    if not loss_ok:
+        reasons.append("loss_mismatch")
+    if not steps_ok:
+        reasons.append("incomplete_steps")
+    if speedup < spec.min_speedup:
+        reasons.append("insufficient_speedup")
+
+    return GrpoVerdict(
+        status="INVALID" if invalid else "REJECT" if reasons else "PASS",
+        speedup=speedup,
+        correctness_ok=loss_ok and steps_ok,
+        loss_rel_diff=loss_rel_diff,
+        baseline=b1,
+        candidate=candidate,
+        rollback=b2,
+        reasons=reasons,
+    )
+
+
+_DRIVER = "agent_framework.pilots.grpo_loop.bench_driver"
+
+
+def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
+    if len(spec.devices) > 1 and spec.mode == "grpo-trainer":
+        launcher = Path(spec.python_bin).with_name("torchrun")
+        command = [
+            str(launcher),
+            "--standalone",
+            f"--nproc_per_node={len(spec.devices)}",
+            "-m",
+            _DRIVER,
+        ]
+    else:
+        command = [spec.python_bin, "-B", "-m", _DRIVER]
+
+    return command + [
+        "--mode", spec.mode,
+        "--kernel", spec.kernel,
+        "--model-dir", spec.model_dir,
+        "--train-file", spec.train_file,
+        "--max-steps", str(spec.max_steps),
+        "--per-device-batch-size", str(spec.per_device_batch_size),
+        "--num-generations", str(spec.num_generations),
+        "--max-completion-length", str(spec.max_completion_length),
+        "--out", str(out),
+    ]
+
+
+def run_trl_subprocess(
+    spec: GrpoWorkloadSpec,
+    work_dir: Path,
+    overlay_dir: Path | None = None,
+) -> GrpoMeasurement:
+    """Run one isolated driver invocation and require a fresh metrics file."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out = work_dir / "metrics.json"
+    out.unlink(missing_ok=True)
+
+    roots = [str(spec.trl_repo)]
+    if overlay_dir is not None:
+        roots.insert(0, str(overlay_dir))
+    if os.environ.get("PYTHONPATH"):
+        roots.append(os.environ["PYTHONPATH"])
+    env = dict(
+        os.environ,
+        CUDA_VISIBLE_DEVICES=",".join(spec.devices),
+        NCCL_CUMEM_HOST_ENABLE="0",
+        NCCL_CUMEM_ENABLE="0",
+        NCCL_IB_DISABLE="1",
+        PYTHONDONTWRITEBYTECODE="1",
+        PYTHONUNBUFFERED="1",
+        PYTHONPATH=os.pathsep.join(roots),
+    )
+    with (work_dir / "driver.log").open("w", encoding="utf-8") as log:
+        subprocess.run(
+            _driver_command(spec, out),
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            check=True,
+            timeout=spec.timeout_s,
+        )
+    metrics = json.loads(out.read_text(encoding="utf-8"))
+    return GrpoMeasurement(**{
+        field.name: metrics[field.name]
+        for field in fields(GrpoMeasurement)
+        if field.name in metrics
+    })

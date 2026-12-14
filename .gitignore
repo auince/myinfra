@@ -7,3 +7,7 @@ __pycache__/
 /artifacts/
 /trl/
 /vllm/
+
+# Private Responses traces can contain local source and prompts.
+api-trace/
+api-traces/

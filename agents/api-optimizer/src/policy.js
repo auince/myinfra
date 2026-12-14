@@ -42,7 +42,7 @@ const validate = new Ajv().compile(fields({
   plan: planSchema,
   skills: { type: "array", items: token, uniqueItems: true, maxItems: 4 },
   tree: fields({ tree_id: { type: "string", pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,159}$" },
-    continuous: { const: true }, analysis_concurrency: int(8), acceptance: { ...planSchema, maxItems: 1 },
+    continuous: { const: true }, analysis_concurrency: int(200), acceptance: { ...planSchema, maxItems: 1 },
     configs: { type: "object", maxProperties: 32, propertyNames: token,
       additionalProperties: { type: "array", minItems: 1, maxItems: 32,
         items: { anyOf: [token, { type: "integer" }, { type: "boolean" }] } } },

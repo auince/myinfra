@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { optimize, steer, stop } from "../src/index.js";
-import { digest } from "../src/policy.js";
+import { digest, validateTask } from "../src/policy.js";
 import { fixture, response, read, apply } from "./fixture.js";
 import { decide, proposal, useTree } from "./tree-fixture.js";
 
@@ -16,6 +16,33 @@ function sample(t, config = {}, script = decide) {
   f.run = mode => optimize({ ...f.options, mode });
   return f;
 }
+
+test("tree analysis concurrency accepts 1 through 200 in both modes", t => {
+  const { task } = sample(t);
+  delete task.tree.analysis_concurrency;
+  for (const mode of [{}, { continuous: true }]) {
+    const tree = { ...task.tree, ...mode };
+    assert.doesNotThrow(() => validateTask({ ...task, tree }));
+    for (const analysis_concurrency of [1, 2, 8, 9, 199, 200]) {
+      assert.doesNotThrow(() => validateTask({ ...task, tree: { ...tree, analysis_concurrency } }));
+    }
+    for (const analysis_concurrency of [-1, 0, 1.5, 201, "200", true, null]) {
+      assert.throws(() => validateTask({ ...task, tree: { ...tree, analysis_concurrency } }),
+        { code: "invalid_task" });
+    }
+  }
+});
+
+test("width 200 waits for the host's single analysis slot before claiming a sibling", async t => {
+  const f = sample(t, { analysisSlots: 1 });
+  f.task.tree.analysis_concurrency = 200;
+  const result = await f.run();
+  assert.equal(result.reason, "tree_completed");
+  assert.equal(result.used.model_calls, 4);
+  assert.equal(f.requests.length, 4);
+  const actions = f.tools().calls.map(c => c.name).filter(name => name.endsWith("_analysis"));
+  assert.deepEqual(actions, Array(3).fill(["tree_claim_analysis", "tree_submit_analysis"]).flat());
+});
 
 test("offline host entry uses Pi, discovers five tools and runs with only four grants", t => {
   const f = sample(t);
