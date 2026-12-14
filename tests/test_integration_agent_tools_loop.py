@@ -12,6 +12,19 @@ from agent_framework.integration.agent_tools._loop_host import ParentReader, exp
 
 
 class LoopBoundaryTests(unittest.TestCase):
+    def test_synced_profile_requires_isolated_resolution(self):
+        self.assertIn(loop.SYNC_PROFILE, loop.ISOLATED_PROFILES)
+        from unittest.mock import patch
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            api = root / "agents/api-optimizer"
+            (api / "node_modules/@modelcontextprotocol/sdk").mkdir(parents=True)
+            with patch.multiple(loop, ROOT=root, API=api), patch.object(loop.shutil, "which", return_value="node"):
+                with patch.object(loop, "PROFILE", loop.PAUSE_PROFILE):
+                    self.assertTrue(loop._node_ready())
+                with patch.object(loop, "PROFILE", loop.SYNC_PROFILE):
+                    self.assertFalse(loop._node_ready())
+
     def test_public_arguments_do_not_authorize(self):
         for argv in ([], ["run"], ["resume"], ["run", "--mock"], ["--api-config", "-"]):
             out = StringIO()
@@ -285,6 +298,7 @@ def check_packages():
     expected = {
         loop.PAUSE_PROFILE: "de66365db4d7d610106486546b032ac7b7d4131ebf0c02d39bb62f1aed0df245",
         loop.DIAGNOSTIC_PROFILE: "aea4db412bc2b696cee3fe686933329f02ee46dc58c5e25051448b0647e058a1",
+        loop.SYNC_PROFILE: "072e45e736b8a972c4ffa6643608ce6c4566d87799d6e2cac94a0a9db2db6e86",
     }[loop.PROFILE]
     require(_files((*_LOOP["api_agent"][1], *scripts), expected) == "match", "wrong offline scripts")
 
@@ -749,7 +763,7 @@ def reconnect(reject=False):
     initial = "# synthetic zero\n"
     changed = "# synthetic one\n"
     audit, sent, reservations, modes, exits = [], [], [], [], []
-    diagnostic = loop.PROFILE == loop.DIAGNOSTIC_PROFILE
+    diagnostic = loop.PROFILE in loop.ISOLATED_PROFILES
     token = uuid4().hex
     task = dict(**identity(token), goal="Check marker", workload_id="synthetic",
                 tree=dict(continuous=True, tree_id="tree-" + token,

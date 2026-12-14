@@ -16,7 +16,7 @@ import sys
 from threading import Event
 from typing import Callable
 
-from . import DIAGNOSTIC_PROFILE, PAUSE_PROFILE, PROFILE_ENV, preflight
+from . import DIAGNOSTIC_PROFILE, PAUSE_PROFILE, PROFILE_ENV, SYNC_PROFILE, preflight
 from ._loop_controller import endpoint, invoke, transport
 from ._loop_host import Session
 from ._shared import ROOT, digest, require
@@ -24,7 +24,8 @@ from ._shared import ROOT, digest, require
 API = ROOT / "agents/api-optimizer"
 # Choose once at process start. Never infer the lock from the installed files.
 PROFILE = os.environ.get(PROFILE_ENV)
-if PROFILE not in (PAUSE_PROFILE, DIAGNOSTIC_PROFILE):
+ISOLATED_PROFILES = (DIAGNOSTIC_PROFILE, SYNC_PROFILE)
+if PROFILE not in (PAUSE_PROFILE, *ISOLATED_PROFILES):
     PROFILE = None
 
 
@@ -47,7 +48,7 @@ def _node_ready():
     node = shutil.which("node")
     if not node:
         return False
-    if PROFILE != DIAGNOSTIC_PROFILE:
+    if PROFILE not in ISOLATED_PROFILES:
         return (API / "node_modules/@modelcontextprotocol/sdk").is_dir()
     root = ROOT.parent
     modules = root / "node_modules"
@@ -83,7 +84,7 @@ def _node_ready():
 def dependencies():
     issues = []
     if not PROFILE or os.environ.get(PROFILE_ENV) != PROFILE:
-        issues.append("explicit pause or diagnostic profile required")
+        issues.append("explicit approved continuous profile required")
     try:
         modules = preflight(profile=PROFILE)["modules"]
         issues.extend(k for k, v in modules.items() if v["files"] != "match")

@@ -78,8 +78,9 @@ TREE_PROFILE = "optimization-tree"
 LOOP_PROFILE = "continuous-loop"
 PAUSE_PROFILE = "continuous-pause"
 DIAGNOSTIC_PROFILE = "continuous-diagnostic"
+SYNC_PROFILE = "continuous-20261214"
 PROFILES = ("legacy", "grant-count", "grant-select", *SEARCH_PROFILES, TIME_PROFILE,
-            TREE_PROFILE, LOOP_PROFILE, PAUSE_PROFILE, DIAGNOSTIC_PROFILE)
+            TREE_PROFILE, LOOP_PROFILE, PAUSE_PROFILE, DIAGNOSTIC_PROFILE, SYNC_PROFILE)
 _TREE = {
     "source_revisions": (
         "6dc5a9a68be09756e57ed53132d6c2cc3bedf500", _PINS["source_revisions"][1],
@@ -150,6 +151,22 @@ def profile_name(profile=None):
 
 
 def _pins(profile):
+    if profile == SYNC_PROFILE:
+        pins = _pins(DIAGNOSTIC_PROFILE)
+        # The tree and MCP commits only add tests/docs. Their source digests stay pinned.
+        pins["optimization_tree"] = ("07b6848664e9f30db9ae538aa35c362f321e87e3",
+                                     *pins["optimization_tree"][1:])
+        pins["mcp_service"] = ("704c9aeaf83544ede4da0bfeb5bef477e15d403d",
+                               *pins["mcp_service"][1:])
+        pins["api_agent"] = (
+            "b3238e1c0a1a0a9216580fb47efb679b369c2f42", pins["api_agent"][1],
+            "989059619ddbf1a30b4a019091635836094b5cfb2408f02180abc757b721f133",
+        )
+        pins["experience"] = (
+            "b5cfdbefc95f6589b91d1a206d5861af4a1e4919", pins["experience"][1],
+            "4cdc799e20eff2b96ed889da33c9ef0908e5d5e1789f23498b2170742b1be383",
+        )
+        return pins
     if profile == DIAGNOSTIC_PROFILE:
         return {**_pins(PAUSE_PROFILE), "api_agent": (
             "d08f08d9113c70fd327a06420d3f2706bbb30fd7", _LOOP["api_agent"][1],
