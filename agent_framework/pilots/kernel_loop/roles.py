@@ -8,14 +8,15 @@ from pathlib import Path
 
 from agent_framework.skills_loader import _verified
 
+from .feedback import project, traces
 from .layers import gate
 from .topup import OUTCOMES
 
 # These are private to the pilot, never installed in the frozen method catalog.
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
-    "director": "026df07b7e84ed876435fea6b7b0f693d9c34cdb6365b05af94403d16b631f6c",
-    "optimizer": "026dd3adaeff5789479069b59b959f8e09607635e9da4e5063bde625a48e84e9",
+    "director": "ecb2a5a475b29851f11d65858c149525e479b1384b8d95e4b85f1133bec6dd4d",
+    "optimizer": "d7ceee633818fcb6f2e266437455bbd5d63bb3b6ebb356a26936cc2989123f14",
 }
 _PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}
 _CONTROL = ("advance", "stop")
@@ -205,6 +206,7 @@ def _snapshot(snapshot):
         if not measured.issuperset(stage["measured"]):
             raise ValueError("invalid stage measurement")
         state["stage"] = stage
+    state.update(project(snapshot))
     return state
 
 
@@ -351,4 +353,6 @@ def optimizer_prompt(brief: dict, *, delivery=None) -> str:
         raise ValueError("unassigned worker")
     if "stage" in brief:
         assignment["stage"] = _stage(brief["stage"])
+    if "nsight" in brief:
+        assignment["nsight"] = traces(brief["nsight"])
     return _prompt("optimizer", dict(assignment, worker=worker), delivery)

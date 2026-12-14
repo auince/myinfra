@@ -7,6 +7,7 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
+from . import feedback, nsys_probe
 from .coordinator import Ledger
 from .dispatch import Site
 from .layers import LAYERS, annotate, stage_view
@@ -175,6 +176,28 @@ def _orders(folder, data, own, index):
             else:
                 _require(number == 1)
                 expected = supplement(snapshot, batch, finished[:count])
+            if "pacing" in snapshot:
+                # Rebuild the cap from the verified completion prefix and
+                # the archived sample. Never query a live GPU during replay.
+                device_results = sum(
+                    n["status"] != "BUILD_REJECT"
+                    and n.get("reasons")
+                    not in (
+                        ["api_capacity_timeout"],
+                        ["provider_request_failed"],
+                        ["operator_stop"],
+                    )
+                    for n in finished[:count]
+                )
+                _require(expected is not None)
+                expected = feedback.update(
+                    expected,
+                    snapshot,
+                    finished[:count],
+                    extra["hardware"],
+                    extra["pacing"]["queued"],
+                    device_results,
+                )
             _require(expected is not None and extra == expected)
             approvals = parse_batch(_load(second / "proposal.json")["text"], extra)
             _require(bool(approvals) == (number == target))
@@ -282,6 +305,38 @@ def _recover_control(sites, controls, row, key):
     return root
 
 
+def _guidance(folder, sites):
+    settings = _load(folder / "summary.json")
+    binding = settings.get("guidance")
+    if binding is None:
+        return None
+    records = None
+    if binding["capture"] is not None:
+        name = binding["capture"]
+        archived = _load(folder / "sites.json")
+        by_id = {s.device: s.root for s in sites}
+        records = feedback.traces(
+            [
+                nsys_probe.read(by_id[s["device"]], name, s["observation"], s["device"])
+                for s in archived
+            ]
+        )
+        _require(_load(folder / "nsight.json") == dict(capture=name, sites=records))
+    digests = {
+        path.parent.name: sha(_file(path)) for path in folder.glob("director*/snapshot.json")
+    }
+    _require(digests and digests == binding["snapshots"])
+    for key in digests:
+        snap = _load(folder / key / "snapshot.json")
+        pace = snap["pacing"]
+        _require(snap.get("nsight") == records)
+        _require(pace["max_width"] == settings["scheduling"]["width"])
+        _require(pace["max_reserve"] == settings["scheduling"]["reserve"])
+        _require(snap["queue"]["devices"] == len(sites))
+        feedback.project(snap)
+    return records
+
+
 def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tuple[dict, dict]:
     """Read only this run's own outcomes. Imported ancestors never become new evidence."""
     try:
@@ -289,6 +344,7 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
         _require(re.fullmatch("[A-Z][0-9]{1,4}", folder.name))
         data, own = _sealed(folder)
         controls = _controls(folder, sites)
+        traces = _guidance(folder, sites)
         orders = _orders(folder, data, own, index)
         patches = {}
         for node in sorted(own, key=lambda n: n["outcome_seq"]):
@@ -302,7 +358,7 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
             _require(
                 all(brief[k] == order[k] for k in ("action", "count", "parents", "instructions"))
             )
-            _require(brief.get("stage") == stage)
+            _require(brief.get("stage") == stage and brief.get("nsight") == traces)
             inputs = [p for p in node["parents"] if p != "root"]
             _require(len(inputs) == len(lineage["inputs"]))
             for parent, digest in zip(inputs, lineage["inputs"], strict=True):

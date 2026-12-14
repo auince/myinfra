@@ -1,27 +1,39 @@
 """A director, concurrent optimizer agents and one queue of isolated MyInfra sites."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from itertools import islice
 from pathlib import Path
 from statistics import mean
 
 from ..qwen3_loop.transport import TransportError, complete
+from . import feedback, nsys_probe
 from .audit import audit, replay
 from .build_window import wait_to_clone
 from .coordinator import Ledger
-from .dispatch import MAX_API, BackgroundRefill, CapacityTimeout, Seen, Site, capacity, dispatch
+from .dispatch import (
+    MAX_API,
+    BackgroundRefill,
+    CapacityTimeout,
+    Seen,
+    Site,
+    capacity,
+    dispatch,
+)
 from .layers import LAYERS, annotate, stage_view
 from .library import Library
 from .memory import bound_change, deliveries
 from .observe import collect, event, launch, save, sha
 from .planner import PreflightError, _check_disclosure, catalog, load, propose
 from .recovery import recover
+from .resources import ResourceMonitor
 from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
 from .runner import prepare, run_one
 from .topup import extra_prefix, extra_suffix, rolling, supplement
@@ -50,6 +62,7 @@ def send(config, role, prompt, dest, delivery=None):
             check()
             charges.charge(dest.relative_to(tree).as_posix().replace("/", ":"), calls=1)
         receipt = dict(role=role, skill_sha256=skill_sha256(role))
+        receipt["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
         if delivery:
             save(dest / "memory.json", delivery.read(role))
             receipt["memory"] = delivery.receipt()
@@ -72,7 +85,9 @@ def checked_trial(root, row):
         if verdict["status"] != status:
             raise ValueError("verdict mismatch")
         review = dict(
-            status=status, replayed=True, verdict_sha256=sha(root / f"proof-{label}/verdict.json")
+            status=status,
+            replayed=True,
+            verdict_sha256=sha(root / f"proof-{label}/verdict.json"),
         )
         metrics = {k: verdict[k] for k in ("baseline_tps", "candidate_tps", "speedup", "threshold")}
         for measure in ("tpot", "ttft"):
@@ -168,14 +183,40 @@ def consult(root, config, snapshot, delivery=None):
     folder = root / ("director%d%s" % (snapshot["round"], suffix))
     folder.mkdir(mode=0o700)
     save(folder / "snapshot.json", snapshot)
+    if "pacing" in snapshot:
+        event(
+            root,
+            "director.resources",
+            epoch=snapshot["round"],
+            consultation=snapshot.get("consultation", 0),
+            digest=sha(folder / "snapshot.json"),
+            **snapshot["pacing"],
+        )
     return parse_batch(
-        send(config, "director", director_prompt(snapshot, delivery=delivery), folder, delivery),
+        send(
+            config,
+            "director",
+            director_prompt(snapshot, delivery=delivery),
+            folder,
+            delivery,
+        ),
         snapshot,
     )
 
 
 def plan_job(
-    job, *, index, source, baseline, trace, cfg, directive, parents, stage=None, delivery=None
+    job,
+    *,
+    index,
+    source,
+    baseline,
+    trace,
+    cfg,
+    directive,
+    parents,
+    stage=None,
+    delivery=None,
+    nsight=None,
 ):
     num, key, work = job
     work.mkdir(mode=0o700)
@@ -186,6 +227,8 @@ def plan_job(
         worker=num,
         count=directive["count"],
     )
+    if nsight is not None:
+        brief["nsight"] = nsight
     if stage:
         brief["stage"] = stage
         index = {k: index[k] for k in stage["eligible_files"]}
@@ -226,7 +269,11 @@ def plan_job(
         return key, work, {}
     save(
         work / "decision1.json",
-        dict(request=req.name, response_sha256=sha(req / "proposal.json"), decision=decision),
+        dict(
+            request=req.name,
+            response_sha256=sha(req / "proposal.json"),
+            decision=decision,
+        ),
     )
     return key, work, decision
 
@@ -240,7 +287,13 @@ def prebuild(job, source, config, history, seen, roots=()):
         with _build_slots:
             wait_to_clone(roots, work.parent / "STOP")
             if (work.parent / "STOP").exists():
-                return key, work, decision, None, dict(status="INVALID", reasons=["operator_stop"])
+                return (
+                    key,
+                    work,
+                    decision,
+                    None,
+                    dict(status="INVALID", reasons=["operator_stop"]),
+                )
             prepared = prepare(work, source, work, 1, config, history)
         seen.reserve(prepared[2]["source_sha256"])
     except (ValueError, SyntaxError, KeyError, TypeError) as exc:
@@ -253,7 +306,13 @@ def evaluate(site, job):
     key, work, decision, prepared = job
     root = site.root
     if (work.parent / "STOP").exists():
-        return key, work, decision, root, dict(status="INVALID", reasons=["operator_stop"])
+        return (
+            key,
+            work,
+            decision,
+            root,
+            dict(status="INVALID", reasons=["operator_stop"]),
+        )
     label, repo, meta = prepared
     targets = [repo.name, "build-" + label, label + ".json"]
     if any(os.path.lexists(root / name) for name in targets):
@@ -261,8 +320,20 @@ def evaluate(site, job):
     for name in targets:
         shutil.move(work / name, root / name)
     if (work.parent / "STOP").exists():
-        return key, work, decision, root, dict(status="INVALID", reasons=["operator_stop"])
-    event(work.parent, "device.start", node=key, device=site.device, observation=site.observation)
+        return (
+            key,
+            work,
+            decision,
+            root,
+            dict(status="INVALID", reasons=["operator_stop"]),
+        )
+    event(
+        work.parent,
+        "device.start",
+        node=key,
+        device=site.device,
+        observation=site.observation,
+    )
     try:
         recovery = recover(site, work, key, meta.get("base"), inspect_baseline, launch)
         if (work.parent / "STOP").exists():
@@ -291,6 +362,8 @@ def run(
     recall=(),
     reserve=None,
     lookahead=None,
+    adaptive=False,
+    nsys=None,
 ):
     if (
         type(width) is not int
@@ -320,6 +393,10 @@ def run(
         raise ValueError("invalid site group")
     if not all(re.fullmatch("[A-Z][0-9]{1,8}", site.observation) for site in sites):
         raise ValueError("bad observation")
+    if nsys is not None:
+        if not re.fullmatch("[A-Z][0-9]{1,8}", nsys):
+            raise ValueError("invalid capture name")
+        adaptive = True
     dest.mkdir(mode=0o700)
     with ThreadPoolExecutor(max_workers=len(sites)) as pool:
         observations = [
@@ -350,6 +427,17 @@ def run(
         if perf["status"] != "READY":
             raise ValueError("invalid baseline")
         inputs.append(perf)
+    evidence = None
+    if nsys is not None:
+
+        def observe_range(site):
+            if not (site.root / ("nsys-" + nsys)).exists():
+                nsys_probe.capture(site.root, nsys, site.observation)
+            return nsys_probe.read(site.root, nsys, site.observation, site.device)
+
+        with ThreadPoolExecutor(max_workers=len(sites)) as pool:
+            evidence = feedback.traces(list(pool.map(observe_range, sites)), len(sites))
+        save(dest / "nsight.json", dict(capture=nsys, sites=evidence))
     one = sites[0]
     trace = load(one.root / one.observation / "profile.json")
     source = one.root.parents[1] / "vllm"
@@ -381,7 +469,11 @@ def run(
     parents = {}
     previous = []
     seen = Seen()
-    with Ledger(dest / "tree.db", dest.name, limits={"calls": 5 * budget + len(LAYERS)}) as ledger:
+    sampler = ResourceMonitor([site.device for site in sites]) if adaptive else nullcontext()
+    with (
+        sampler as monitor,
+        Ledger(dest / "tree.db", dest.name, limits={"calls": 5 * budget + len(LAYERS)}) as ledger,
+    ):
         ledger.add(
             "root",
             optimizer="myinfra",
@@ -413,6 +505,13 @@ def run(
                 devices=len(sites),
                 target=target,
             )
+            if evidence is not None:
+                state["nsight"] = evidence
+            if monitor is not None:
+                state = feedback.choose(
+                    state, hardware=monitor.snapshot(), width=width, reserve=reserve
+                )
+            wave_width = state["queue"]["width"]
             if lookahead and reserve:
                 state.update(lookahead=lookahead, defer_interval=len(sites))
             stage = state.get("stage")
@@ -464,7 +563,14 @@ def run(
                         key = tag.lower() + "r1"
                         assignments[key] = (did, directive)
                         jobs.append((num, key, dest / tag))
-                        event(dest, "reserved", node=key, decision=did, epoch=epoch, worker=num)
+                        event(
+                            dest,
+                            "reserved",
+                            node=key,
+                            decision=did,
+                            epoch=epoch,
+                            worker=num,
+                        )
                 return jobs
 
             jobs = allocate(directives)
@@ -495,6 +601,7 @@ def run(
                     parents=known,
                     stage=stage,
                     delivery=optimizer,
+                    nsight=evidence,
                 )
 
             def plan(job):
@@ -544,7 +651,12 @@ def run(
                             dict(status="INVALID", reasons=["operator_stop"]),
                         )
                     return prebuild(
-                        item, source, cfg, dispatched, seen, tuple(s.root for s in sites)
+                        item,
+                        source,
+                        cfg,
+                        dispatched,
+                        seen,
+                        tuple(s.root for s in sites),
                     )
                 finally:
                     event(dest, "planning.end", node=key)
@@ -581,7 +693,7 @@ def run(
                 event(dest, "node.finished", node=key, status=row["status"])
 
             dispatched = list(previous)
-            standby = iter(jobs[width:])
+            standby = iter(jobs[wave_width:])
             consultations = 0
             next_result = 0
             supplement_failed = False
@@ -619,6 +731,15 @@ def run(
                     extra = supplement(state, directives, completed)
                 else:
                     return []
+                if extra and monitor is not None:
+                    extra = feedback.update(
+                        extra,
+                        state,
+                        completed,
+                        monitor.snapshot(),
+                        len(queued_keys) - len(completed),
+                        device_results,
+                    )
                 if not extra or extra["slots"] > room:
                     return []
                 consultations = number
@@ -637,7 +758,12 @@ def run(
                 def ask():
                     try:
                         return consult(dest, cfg, extra, director)
-                    except (CapacityTimeout, TransportError, OperatorStop, ValueError) as exc:
+                    except (
+                        CapacityTimeout,
+                        TransportError,
+                        OperatorStop,
+                        ValueError,
+                    ) as exc:
                         event(
                             dest,
                             "supplement.skipped",
@@ -670,9 +796,9 @@ def run(
                 return BackgroundRefill(ask, accept)
 
             dispatch(
-                jobs[:width],
+                jobs[:wave_width],
                 sites,
-                width,
+                wave_width,
                 plan,
                 evaluate,
                 receive,
@@ -704,6 +830,18 @@ def run(
                     budget=budget,
                     devices=len(sites),
                 ),
+                **(
+                    {
+                        "guidance": dict(
+                            capture=nsys,
+                            snapshots={
+                                f.parent.name: sha(f) for f in dest.glob("director*/snapshot.json")
+                            },
+                        )
+                    }
+                    if adaptive
+                    else {}
+                ),
                 memory=policy,
                 used=used,
             ),
@@ -720,7 +858,10 @@ def main():
     parser.add_argument("--site", nargs=3, action="append", required=True)
     parser.add_argument("--history", nargs=2, action="append", default=[])
     parser.add_argument(
-        "--width", type=int, default=DEFAULT_WIDTH, help="parallel planning slots, default 16"
+        "--width",
+        type=int,
+        default=DEFAULT_WIDTH,
+        help="parallel planning slots, default 16",
     )
     parser.add_argument(
         "--reserve",
@@ -733,7 +874,9 @@ def main():
         help="extra in-flight slots after device handoff, default reserve; 0 uses one late consultation",
     )
     parser.add_argument(
-        "--budget", type=int, help="total proposals, default 48 in layered mode or 4 in flat mode"
+        "--budget",
+        type=int,
+        help="total proposals, default 48 in layered mode or 4 in flat mode",
     )
     parser.add_argument("--flat", action="store_true")
     parser.add_argument(
@@ -744,7 +887,19 @@ def main():
         help="verify and index an earlier sibling council, e.g. C2",
     )
     parser.add_argument(
-        "--no-memory", action="store_true", help="disable reading and publishing experience"
+        "--no-memory",
+        action="store_true",
+        help="disable reading and publishing experience",
+    )
+    parser.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="pace approvals with live GPU samples and independent verdicts",
+    )
+    parser.add_argument(
+        "--nsys",
+        metavar="ID",
+        help="capture or revalidate stock Nsight Systems ranges on every site, enables adaptive scheduling",
     )
     args = parser.parse_args()
     if args.budget is None:
@@ -763,6 +918,8 @@ def main():
         recall=args.recall,
         reserve=args.reserve,
         lookahead=args.lookahead,
+        nsys=args.nsys,
+        adaptive=args.adaptive,
     )
 
 

@@ -56,10 +56,22 @@ def require_cleanup(root, task, code):
         raise TrialFailed("site_trial_failed")
 
 
-def launch(root, task, checkout=None):
+def launch(root, task, checkout=None, *, probe=None):
     if not re.fullmatch("U[A-Z0-9]{1,35}", task):
         raise ValueError("unsafe identifier")
-    cmd = [sys.executable, "-B", "-u", str(root / "bin/run.py"), task, "local"]
+    program = root / "bin/run.py"
+    if task.startswith("UNSYS") and probe is None:
+        raise ValueError("reserved profiler prefix")
+    if probe is not None:
+        if (
+            not re.fullmatch("UNSYS[A-Z][0-9]{1,8}", task)
+            or checkout is not None
+            or probe != root / ("nsys-" + task[5:]) / "probe.py"
+            or probe.resolve(strict=True) != probe
+        ):
+            raise ValueError("invalid profiler task")
+        program = probe
+    cmd = [sys.executable, "-B", "-u", str(program), task, "local"]
     if checkout is not None:
         cmd.append(str(checkout.resolve(strict=True)))
     if (root / "PAUSED.json").exists():
