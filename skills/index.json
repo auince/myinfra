@@ -1,0 +1,95 @@
+{
+  "version": "2.0",
+  "skills": [
+    {
+      "name": "tiered-profiling",
+      "path": "tiered-profiling/SKILL.md",
+      "description": "Four-tier Stage->Module->Op->Kernel attribution, anti-sync hygiene, hotspot classification, and RmProfilingAdminOnly=1 fallback.",
+      "scope": "generic",
+      "scripts": [],
+      "sha256": "177e3ef1f9941ece3967af3ff6ed2362bffc5043bd501ff23219c6608d45db4f",
+      "script_sha256": {}
+    },
+    {
+      "name": "kernel-utilization-analysis",
+      "path": "kernel-utilization-analysis/SKILL.md",
+      "description": "Analyze Kineto and nsys SQLite GPU traces for SM coverage, short/under-filled/tail/bw-poor flags, short-kernel chains, and plateau veto.",
+      "scope": "generic",
+      "scripts": [
+        "kernel-utilization-analysis/scripts/kernel_util.py"
+      ],
+      "sha256": "44a1d56631a09c1eac5f6e2a7aa3b0c9b41cc02593c69a3a5f87fa29b28b3038",
+      "script_sha256": {
+        "kernel-utilization-analysis/scripts/kernel_util.py": "db27fddcf8b7d80ef0b6a2ee09faafc63d9413bcb4b753b7c47e83e2ab602e36"
+      }
+    },
+    {
+      "name": "action-ladder",
+      "path": "action-ladder/SKILL.md",
+      "description": "L0->L4 optimization ladder, confirming ablations, straggler/GC/NUMA comm checks, and torch.compile poisoning defense.",
+      "scope": "generic",
+      "scripts": [],
+      "sha256": "1396e271991dfa86cff4073bcc8ed6eccdf9d5494ef6f0a471b05a89f508c6d1",
+      "script_sha256": {}
+    },
+    {
+      "name": "measurement-and-fingerprints",
+      "path": "measurement-and-fingerprints/SKILL.md",
+      "description": "Target per_rank_batch freeze, 10% multi-window spread veto, B-C-B interleave, INVALID signatures, zero_token_requests, and NVML parity.",
+      "scope": "generic",
+      "scripts": [],
+      "sha256": "3b77030d2dc52134573e8ffbd1d751e198c302b2ac20cfd708b10018ef0bbdc4",
+      "script_sha256": {}
+    },
+    {
+      "name": "numerics-validation",
+      "path": "numerics-validation/SKILL.md",
+      "description": "Measured N0-N5 tiers, k*envelope with FP64 arbitration, traj-loo calibration, Deterministic Stand-In, and no_grad KV ghost-gradient check.",
+      "scope": "generic",
+      "scripts": [],
+      "sha256": "9383f5501af9fd6467e4e4d68d5022d662470de4b166ecd79b72f13773ecf620",
+      "script_sha256": {}
+    },
+    {
+      "name": "fusion-patterns",
+      "path": "fusion-patterns/SKILL.md",
+      "description": "Fuse memory-bound chains between GEMMs first, register fake/meta and autograd custom ops, and enforce FP32-safe reductions.",
+      "scope": "generic",
+      "scripts": [],
+      "sha256": "e5f5d013c636c376e7303145411fbfd96ef5d12e16cbcbe1da876217ed09b848",
+      "script_sha256": {}
+    },
+    {
+      "name": "l40-vllm-fast-paths",
+      "path": "l40-vllm-fast-paths/SKILL.md",
+      "description": "Site-scoped Fast-Path Inventory verification checklist for vllm@5df63a7203 on l40-frp (pure BF16, spawn + real .py rule).",
+      "scope": "site:l40-frp",
+      "scripts": [],
+      "sha256": "1db2b8758d6467b90f70b208c067e9839ac37d45c0375d37bcb78feb02eb6877",
+      "script_sha256": {},
+      "site_revision": "r1",
+      "workload": "pilot-vllm-infer",
+      "stages": [
+        "S4",
+        "S5",
+        "S6"
+      ]
+    },
+    {
+      "name": "l40-trl-grpo-fast-paths",
+      "path": "l40-trl-grpo-fast-paths/SKILL.md",
+      "description": "Site-scoped Fast-Path Inventory checklist for trl@3dc70fba + vllm@5df63a7203 GRPO on l40-frp (N4 isolation, kernels, IPC, NUMA).",
+      "scope": "site:l40-frp",
+      "scripts": [],
+      "sha256": "c0b63c19040de52dd095ed1d0f32190bd25a1e280c3f0b5d973a4f52ca70ef55",
+      "script_sha256": {},
+      "site_revision": "r1",
+      "workload": "pilot-trl-grpo",
+      "stages": [
+        "S4",
+        "S5",
+        "S6"
+      ]
+    }
+  ]
+}
