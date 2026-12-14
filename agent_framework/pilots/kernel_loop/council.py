@@ -31,6 +31,7 @@ from .dispatch import (
     dispatch,
 )
 from .layers import LAYERS, LAYER_KEYS, annotate, layer_index, stage_view
+from .live_monitor import inspect_live_run
 from .library import Library
 from .memory import bound_change, deliveries
 from .multi_evidence import entries
@@ -195,10 +196,6 @@ def overview(ledger, profile, slots, remaining, epoch, index=None, *, start_laye
     stage = None
     if index is not None:
         stage = stage_view(data, index, start_layer=start_layer)
-    # The director treats every visible REJECT as an eligible patch parent.
-    for node in data["nodes"]:
-        if (node.get("review") or {}).get("fast_rejected"):
-            node["status"] = "INVALID"
     keys = (
         "node_id",
         "optimizer",
@@ -212,9 +209,15 @@ def overview(ledger, profile, slots, remaining, epoch, index=None, *, start_laye
     )
     if stage:
         keys += ("layer",)
+    nodes = []
+    for node in data["nodes"]:
+        row = {k: node[k] for k in keys}
+        if (node.get("review") or {}).get("fast_rejected") is True:
+            row["fast_rejected"] = True
+        nodes.append(row)
     return {
         **({"stage": stage} if stage else {}),
-        "nodes": [{k: node[k] for k in keys} for node in data["nodes"]],
+        "nodes": nodes,
         "no_gain_streak": stage["streak"] if stage else data["no_gain_streak"],
         "slots": slots,
         "remaining": remaining,
@@ -439,6 +442,7 @@ def run(
     layered=True,
     start_layer: str | None = None,
     fast_reject_margin: float | None = None,
+    monitor_report: bool = False,
     memory=True,
     cold_memory=False,
     recall=(),
@@ -669,6 +673,19 @@ def run(
         epoch = start_epoch - 1
         stage = None
 
+        def save_epoch():
+            save(
+                dest / f"epoch{epoch}.json",
+                annotate(ledger.snapshot(), start_layer=start_layer) if layered else ledger.snapshot(),
+            )
+            if monitor_report:
+                report = inspect_live_run(dest, site_dirs=[s.root for s in sites])
+                save(dest / f"monitor-epoch{epoch}.json", report)
+                event(
+                    dest, "monitor.epoch", epoch=epoch, status=report["status"],
+                    alerts=[a["code"] for a in report["alerts"]],
+                )
+
         def checkpoint(termination=None):
             if (director_retries > 0 or tracker or resume) and dest.exists():
                 save_checkpoint(
@@ -826,7 +843,7 @@ def run(
                     after=stage["next"],
                     evidence=directives[0]["evidence"],
                 )
-                save(dest / f"epoch{epoch}.json", annotate(ledger.snapshot(), start_layer=start_layer))
+                save_epoch()
                 if stagnant(()):
                     reason = "stagnation"
                     break
@@ -1124,10 +1141,7 @@ def run(
                 lookahead=lookahead,
                 skip_device=lambda item: len(item) == 5,
             )
-            save(
-                dest / f"epoch{epoch}.json",
-                annotate(ledger.snapshot(), start_layer=start_layer) if layered else ledger.snapshot(),
-            )
+            save_epoch()
             if (dest / "STOP").exists():
                 # Work reserved but never started consumes no optimizer call.
                 unstarted = list(standby)
@@ -1219,6 +1233,7 @@ def main():
     )
     parser.add_argument("--start-layer", choices=LAYER_KEYS, default=None)
     parser.add_argument("--fast-reject-margin", type=float, default=None)
+    parser.add_argument("--monitor-report", action="store_true")
     parser.add_argument("--flat", action="store_true")
     parser.add_argument(
         "--recall",
@@ -1303,6 +1318,7 @@ def main():
         layered=not args.flat,
         start_layer=args.start_layer,
         fast_reject_margin=args.fast_reject_margin,
+        monitor_report=args.monitor_report,
         memory=not args.no_memory,
         cold_memory=args.cold_memory,
         recall=args.recall,

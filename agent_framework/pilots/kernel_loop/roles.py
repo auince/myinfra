@@ -135,6 +135,11 @@ def _node(node):
         "node_id": _identifier(node.get("node_id")),
         "parents": _parents(node.get("parents", [])),
     }
+    if "fast_rejected" in node:
+        if type(node["fast_rejected"]) is not bool:
+            raise ValueError("invalid fast_rejected flag")
+        if node["fast_rejected"]:
+            row["fast_rejected"] = True
     if "layer" in node:
         row["layer"] = _identifier(node["layer"])
     for key in ("optimizer", "principle", "summary", "status"):
@@ -270,7 +275,9 @@ def _check_batch(batch, snapshot):
     if sum(d["count"] for d in batch) > min(state["remaining"], state["slots"]):
         raise ValueError("directive batch exceeds budget")
     eligible = {
-        n["node_id"] for n in state["nodes"] if n.get("status") in ("BASELINE", "PASS", "REJECT")
+        n["node_id"]
+        for n in state["nodes"]
+        if n.get("status") in ("BASELINE", "PASS", "REJECT") and not n.get("fast_rejected")
     }
     if any(p not in eligible for d in batch for p in d["parents"]):
         raise ValueError("unknown or ineligible parent")
