@@ -95,6 +95,8 @@ while [[ ! -e $stop ]]; do
     [[ -z $vault ]] || cmd+=(--trace-archive "$vault")
     [[ $stagnant == 0 ]] || cmd+=(--max-stagnant-epochs "$stagnant")
 
+    [[ -z ${MYINFRA_WARM_WEIGHTS_DIR:-} ]] || cmd+=(--warm-weights-dir "$MYINFRA_WARM_WEIGHTS_DIR")
+    [[ ${MYINFRA_AUTO_PREFLIGHT:-} != 1 ]] || cmd+=(--auto-preflight)
     [[ -z ${MYINFRA_START_LAYER:-} ]] || cmd+=(--start-layer "$MYINFRA_START_LAYER")
     [[ -z ${MYINFRA_FAST_REJECT_MARGIN:-} ]] || cmd+=(--fast-reject-margin "$MYINFRA_FAST_REJECT_MARGIN")
 

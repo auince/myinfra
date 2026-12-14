@@ -92,6 +92,8 @@ def _frontier(snapshot, finished):
         if node["status"] not in ("PASS", "REJECT"):
             continue
         proof = node.get("review") or {}
+        if node.get("fast_rejected") is True or proof.get("fast_rejected") is True:
+            continue
         if proof.get("replayed") is not True or proof.get("status") != node["status"]:
             raise ValueError("unreviewed rolling parent")
         view = {

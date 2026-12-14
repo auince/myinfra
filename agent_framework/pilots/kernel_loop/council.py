@@ -41,6 +41,7 @@ from .resilience import StagnationTracker, consult_with_retry, resume_plan, save
 from .resources import ResourceMonitor
 from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
 from .runner import prepare, prepare_with_cache, run_one
+from .warm_weights import warm_model_weights
 from .topup import extra_prefix, extra_suffix, rolling, supplement
 from .verifier import inspect_baseline
 
@@ -325,7 +326,10 @@ def plan_job(
     return key, work, decision
 
 
-def prebuild(job, source, config, history, seen, roots=(), approval=None, build_cache=None):
+def prebuild(
+    job, source, config, history, seen, roots=(), approval=None, build_cache=None, *,
+    auto_preflight: bool = False,
+):
     """Check and build before reserving a GPU. Keep each clone private until handoff."""
     key, work, decision = job
     try:
@@ -347,11 +351,12 @@ def prebuild(job, source, config, history, seen, roots=(), approval=None, build_
                     raise ValueError("multiple files disabled")
                 approved, limit = approval
                 options = dict(index=approved, max_files=limit)
-            if build_cache is None:
+            if build_cache is None and not auto_preflight:
                 prepared = prepare(work, source, work, 1, config, history, **options)
             else:
                 prepared = prepare_with_cache(
-                    work, source, work, 1, config, history, build_cache=build_cache, **options
+                    work, source, work, 1, config, history, build_cache=build_cache,
+                    auto_preflight=auto_preflight, **options,
                 )
         seen.reserve(prepared[2]["source_sha256"])
     except (ValueError, SyntaxError, KeyError, TypeError) as exc:
@@ -449,11 +454,14 @@ def run(
     director_backoff_s=2.0,
     max_stagnant_epochs=0,
     build_cache_dir: Path | None = None,
+    warm_weights_dir: Path | None = None,
+    auto_preflight: bool = False,
     resume_from: Path | None = None,
     _sleep=time.sleep,
 ):
     if start_layer is not None:
         layer_index(start_layer)
+    prebuild_job = partial(prebuild, auto_preflight=True) if auto_preflight else prebuild
     evaluate_job = evaluate
     if attest:
         evaluate_job = partial(evaluate_job, attest=True)
@@ -513,6 +521,9 @@ def run(
             raise ValueError(f"missing checkpoint in {resume_from}")
         budget = min(budget, resume["remaining_budget"])
     dest.mkdir(mode=0o700)
+    if warm_weights_dir is not None:
+        report = warm_model_weights(Path(warm_weights_dir))
+        event(dest, "weights.warmed", **report)
     build_cache = (
         ContentAddressedBuildCache(Path(build_cache_dir)) if build_cache_dir is not None else None
     )
@@ -888,7 +899,7 @@ def run(
                             None,
                             dict(status="INVALID", reasons=["operator_stop"]),
                         )
-                    return prebuild(
+                    return prebuild_job(
                         item,
                         source,
                         cfg,
@@ -933,7 +944,9 @@ def run(
                 _finish_trial(ledger, key, settled)
                 did, directive = assignments[key]
                 result = {"decision_id":did, "status":row["status"]}
-                if row["status"] in ("PASS", "REJECT") and not row.get("fast_rejected"):
+                if row.get("fast_rejected") is True:
+                    result["fast_rejected"] = True
+                elif row["status"] in ("PASS", "REJECT"):
                     parents[key] = patch_record(root, key)
                     previous.append(row)
                     if state.get("admission", {}).get("version") == 4:
@@ -1174,6 +1187,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("dest", type=Path)
     parser.add_argument("--max-stagnant-epochs", type=int, default=0)
+    parser.add_argument("--warm-weights-dir", type=Path, default=None)
+    parser.add_argument("--auto-preflight", action="store_true")
     parser.add_argument("--build-cache-dir", type=Path, default=None)
     parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--director-retries", type=int, default=0)
@@ -1280,6 +1295,8 @@ def main():
         args.budget,
         max_stagnant_epochs=args.max_stagnant_epochs,
         build_cache_dir=args.build_cache_dir,
+        warm_weights_dir=args.warm_weights_dir,
+        auto_preflight=args.auto_preflight,
         resume_from=args.resume_from,
         director_retries=args.director_retries,
         director_backoff_s=args.director_backoff,

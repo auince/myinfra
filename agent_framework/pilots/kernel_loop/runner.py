@@ -13,7 +13,7 @@ from pathlib import Path
 from .artifact_cache import ContentAddressedBuildCache, compute_cache_key
 from .audit import validate_saved, winner
 from .evidence import artifacts
-from .kernel_preflight import PreflightResult, PreflightSpec, run_preflight
+from .kernel_preflight import PreflightResult, PreflightSpec, auto_preflight_candidate, run_preflight
 from .materialize import _check_path, materialize, materialize_many
 from .observe import TrialFailed, collect, event, launch, save, sha
 from .plan_stage import generate
@@ -103,6 +103,7 @@ def gate_with_preflight(work, label, spec: PreflightSpec, *, runner_fn=run_prefl
 def prepare_with_cache(
     root, source, work, turn, config, history, *,
     build_cache: ContentAddressedBuildCache | None = None, toolchain=None, index=None, max_files=1,
+    auto_preflight: bool = False,
 ):
     plan = work / f"decision{turn}.json"
     if not plan.exists():
@@ -166,6 +167,11 @@ def prepare_with_cache(
         meta = materialize_many(repo, decision["changes"], build, index=index)
     else:
         meta = materialize(repo, {k: decision.get(k) for k in ("file", "edits")}, build)
+    if auto_preflight:
+        res = auto_preflight_candidate(repo, meta)
+        event(work, "preflight.auto", label=label, status=res.status, decision=res.decision)
+        if res.decision != "PROMOTE_TO_E2E":
+            raise ValueError(f"kernel preflight rejected: {res.status}")
     if build_cache is not None:
         if not hit:
             # The launcher's checkout needs the candidate commit and its new trees/blobs.
