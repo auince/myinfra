@@ -8,14 +8,26 @@ from pathlib import Path
 
 from agent_framework.skills_loader import _verified
 
+from .layers import gate
+
 # These are private to the pilot, never installed in the frozen method catalog.
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
-    "director": "b6c29864f0f62d1731e9078cbac6b145368d904ad5201e4952a04eb54aab2850",
-    "optimizer": "92c00041f7626f854528774b8006c83297d12bcac2f6764e931aa02618cdea7f",
+    "director": "427fc7f126cd9b407065f9acf5e73bb48d24200db5b21c0503f59ff70aeee98d",
+    "optimizer": "d5e023c6e1f642c52181306b7ad7eff1d3761219046d644835a3616077e61682",
 }
-_PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "stop": 0}
-_METRICS = ("tps", "baseline_tps", "candidate_tps", "speedup", "threshold")
+_PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}
+_CONTROL = ("advance", "stop")
+_FILE = re.compile(r"vllm/(?:\w+/)*\w+\.py", re.ASCII)
+_METRICS = (
+    "tps",
+    "baseline_tps",
+    "candidate_tps",
+    "speedup",
+    "threshold",
+    "ttft_p95_ms",
+    "tpot_p95_ms",
+)
 _BUDGET = ("no_gain_streak", "slots", "remaining", "round")
 
 
@@ -58,13 +70,57 @@ def _identifier(value):
     return _text(value)
 
 
+def _ids(values):
+    if type(values) is not list:
+        raise ValueError("invalid identifier list")
+    result = [_identifier(v) for v in values]
+    if len(result) != len(set(result)):
+        raise ValueError("duplicate identifier")
+    return result
+
+
 def _parents(values):
     if type(values) is not list or len(values) > 2:
         raise ValueError("invalid parents")
-    ids = [_identifier(v) for v in values]
-    if len(ids) != len(set(ids)):
-        raise ValueError("duplicate parents")
-    return ids
+    return _ids(values)
+
+
+def _stage(stage):
+    """Project the current layer without passing through any other host state."""
+    if type(stage) is not dict:
+        raise ValueError("invalid stage")
+    key = _identifier(stage.get("key"))
+    position = _number(stage.get("position"))
+    total = _number(stage.get("total"))
+    following = stage.get("next")
+    if following != "":
+        following = _identifier(following)
+    closed = _ids(stage.get("closed"))
+    if (
+        not 1 <= position <= total
+        or bool(following) != (position < total)
+        or key in closed
+        or following in closed
+        or following == key
+    ):
+        raise ValueError("invalid stage order")
+    # An empty list permits a scope-only transition. Never silently drop a bad path.
+    files = stage.get("eligible_files")
+    if type(files) is not list or not all(_FILE.fullmatch(_text(f)) for f in files):
+        raise ValueError("invalid stage files")
+    return dict(
+        key=key,
+        title=_text(stage.get("title")),
+        focus=_text(stage.get("focus")),
+        position=position,
+        total=total,
+        eligible_files=list(files),
+        measured=_ids(stage.get("measured")),
+        failed=_ids(stage.get("failed")),
+        streak=_number(stage.get("streak")),
+        next=following,
+        closed=closed,
+    )
 
 
 def _node(node):
@@ -76,17 +132,15 @@ def _node(node):
         "node_id": _identifier(node.get("node_id")),
         "parents": _parents(node.get("parents", [])),
     }
+    if "layer" in node:
+        row["layer"] = _identifier(node["layer"])
     for key in ("optimizer", "principle", "summary", "status"):
         if key in node:
             row[key] = _text(node[key], empty=True)
     files, reasons = node.get("files", []), node.get("reasons", [])
     if type(files) is not list or type(reasons) is not list:
         raise ValueError("invalid node fields")
-    row["files"] = [
-        _text(name)
-        for name in files
-        if type(name) is str and re.fullmatch(r"vllm/(?:\w+/)*\w+\.py", name, re.ASCII)
-    ]
+    row["files"] = [_text(name) for name in files if type(name) is str and _FILE.fullmatch(name)]
     row["reasons"] = [_text(reason) for reason in reasons]
     row["metrics"] = _metrics(node.get("metrics"), _METRICS)
     return row
@@ -101,7 +155,18 @@ def _snapshot(snapshot):
     if len({n["node_id"] for n in nodes}) != len(nodes):
         raise ValueError("duplicate node ID")
     budget = {k: _number(snapshot.get(k)) for k in _BUDGET}
-    return dict(budget, nodes=nodes, profile=_metrics(snapshot.get("profile"), _FAMILIES))
+    state = dict(budget, nodes=nodes, profile=_metrics(snapshot.get("profile"), _FAMILIES))
+    if "stage" in snapshot:
+        stage = _stage(snapshot["stage"])
+        measured = {
+            n["node_id"]
+            for n in nodes
+            if n.get("layer") == stage["key"] and n.get("status") in ("PASS", "REJECT")
+        }
+        if not measured.issuperset(stage["measured"]):
+            raise ValueError("invalid stage measurement")
+        state["stage"] = stage
+    return state
 
 
 def _assignment(data):
@@ -109,22 +174,37 @@ def _assignment(data):
         raise ValueError("invalid assignment")
     action, parents = data["action"], _parents(data.get("parents"))
     count = _number(data.get("count"))
-    if _PARENTS.get(action) != len(parents) or (count == 0) != (action == "stop") or count > 200:
+    if _PARENTS.get(action) != len(parents) or (count == 0) != (action in _CONTROL) or count > 200:
         raise ValueError("invalid parent count or assignment size")
     if action == "merge" and "root" in parents:
         raise ValueError("merge requires two parent patches")
-    return dict(
+    result = dict(
         action=action,
         parents=parents,
         count=count,
-        instructions=_text(data.get("instructions"), empty=action == "stop"),
+        instructions=_text(data.get("instructions"), empty=action in _CONTROL),
     )
+    if "evidence" in data:
+        if action not in _CONTROL:
+            raise ValueError("unexpected directive evidence")
+        result["evidence"] = _ids(data["evidence"])
+    if action == "advance" and not result.get("evidence"):
+        raise ValueError("advance requires evidence")
+    return result
 
 
 def _check_batch(batch, snapshot):
     state = _snapshot(snapshot)
-    if len(batch) > 1 and any(d["action"] == "stop" for d in batch):
-        raise ValueError("stop must be the only directive")
+    if len(batch) > 1 and any(d["action"] in _CONTROL for d in batch):
+        raise ValueError("advance or stop must be the only directive")
+    stage = state.get("stage")
+    if stage:
+        for item in batch:
+            gate(stage, item)
+    elif batch[0]["action"] == "advance":
+        raise ValueError("no next stage")
+    elif not set(batch[0].get("evidence", [])).issubset(n["node_id"] for n in state["nodes"]):
+        raise ValueError("unknown directive evidence")
     if sum(d["count"] for d in batch) > min(state["remaining"], state["slots"]):
         raise ValueError("directive batch exceeds budget")
     eligible = {
@@ -135,8 +215,8 @@ def _check_batch(batch, snapshot):
 
 
 def validate_directive(decision: dict, snapshot: dict | None = None) -> dict:
-    """Enforce the director protocol. Supply the host snapshot before scheduling."""
-    if type(decision) is not dict or set(decision) != {
+    """Check shape for ledger storage. Scheduling also needs the current host snapshot."""
+    if type(decision) is not dict or set(decision) - {"evidence"} != {
         "action",
         "parents",
         "count",
@@ -170,7 +250,10 @@ def _decode(text, limit):
 
 def parse_directive(text: str, snapshot: dict | None = None) -> dict:
     """Accept exactly one JSON object."""
-    return validate_directive(_decode(text, 65536), snapshot)
+    result = validate_directive(_decode(text, 65536), snapshot)
+    if result["action"] == "advance" and snapshot is None:
+        raise ValueError("advance requires a stage snapshot")
+    return result
 
 
 def parse_batch(text: str, snapshot: dict) -> list[dict]:
@@ -206,4 +289,6 @@ def optimizer_prompt(brief: dict) -> str:
     worker = _number(brief.get("worker"))
     if not 1 <= worker <= assignment["count"]:
         raise ValueError("unassigned worker")
+    if "stage" in brief:
+        assignment["stage"] = _stage(brief["stage"])
     return _prompt("optimizer", dict(assignment, worker=worker))

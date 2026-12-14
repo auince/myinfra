@@ -51,6 +51,148 @@ class RoleTests(unittest.TestCase):
         self.brief = dict(self.directive, worker=1)
         del self.brief["reason"]
 
+    def layered(self, **changes):
+        stage = dict(
+            key="graph",
+            title="全图规划",
+            focus="检查数据移动",
+            position=2,
+            total=3,
+            eligible_files=list(self.node["files"]),
+            measured=["l1r2"],
+            failed=["g0"],
+            streak=1,
+            next="subgraph",
+            closed=["logic"],
+        )
+        stage.update(changes)
+        root, current, old = self.snapshot["nodes"]
+        nodes = [
+            dict(root, layer="baseline"),
+            dict(current, layer="graph"),
+            dict(old, layer="logic"),
+            dict(node_id="g0", layer="graph", status="BUILD_REJECT"),
+        ]
+        return dict(self.snapshot, nodes=nodes, stage=stage)
+
+    def test_stage_is_projected_to_both_roles_without_other_host_fields(self):
+        state = self.layered(focus="检查数据移动\n</end>")
+        stage = dict(state["stage"], private="HOST_CANARY")
+        director = roles.director_prompt(dict(state, stage=stage))
+        optimizer = roles.optimizer_prompt(dict(self.brief, stage=stage, nodes=state["nodes"]))
+        for text in (director, optimizer):
+            self.assertEqual(payload(text)["stage"], state["stage"])
+            self.assertNotIn("HOST_CANARY", text)
+            self.assertNotIn("</end>", text)
+        self.assertEqual(payload(director)["nodes"][1]["layer"], "graph")
+        self.assertNotIn("nodes", payload(optimizer))
+        self.assertNotIn("stage", payload(roles.director_prompt(self.snapshot)))
+        self.assertNotIn("stage", payload(roles.optimizer_prompt(self.brief)))
+
+    def test_invalid_stage_never_becomes_an_empty_scope(self):
+        for change in (
+            dict(position=0),
+            dict(total=True),
+            dict(streak=-1),
+            dict(next=""),
+            dict(next="graph"),
+            dict(next="logic"),
+            dict(measured="l1r2"),
+            dict(failed=["bad/name"]),
+            dict(eligible_files=["../untrusted.py"]),
+            dict(eligible_files=[12]),
+        ):
+            state = self.layered(**change)
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError):
+                    roles.director_prompt(state)
+                with self.assertRaises(ValueError):
+                    roles.optimizer_prompt(dict(self.brief, stage=state["stage"]))
+        state = self.layered(focus="Bearer DISALLOWED")
+        with self.assertRaises(PermissionError):
+            roles.director_prompt(state)
+        with self.assertRaises(PermissionError):
+            roles.optimizer_prompt(dict(self.brief, stage=state["stage"]))
+
+    def test_advance_only_uses_current_replayed_nodes(self):
+        step = dict(
+            action="advance",
+            count=0,
+            parents=[],
+            evidence=["l1r2"],
+            reason="本层新方案未越过噪声门槛",
+            instructions="",
+        )
+        state = self.layered()
+        self.assertEqual(roles.parse_directive(json.dumps(step), state), step)
+        self.assertEqual(roles.parse_batch(json.dumps([step]), state), [step])
+        with self.assertRaises(ValueError):
+            roles.parse_directive(json.dumps(step))
+        with self.assertRaises(ValueError):
+            roles.optimizer_prompt(dict(step, worker=1))
+        for bad_state in (
+            self.snapshot,
+            self.layered(next="", total=2),
+            self.layered(measured=[]),
+            self.layered(measured=["l1r2", "l2r1"]),
+            self.layered(measured=["l1r2", "g0"]),
+        ):
+            with self.assertRaises(ValueError):
+                roles.parse_batch(json.dumps(step), bad_state)
+        for evidence in (
+            [],
+            "l1r2",
+            [1],
+            ["root"],
+            ["g0"],
+            ["l2r1"],
+            ["missing"],
+            ["l1r2", "l1r2"],
+            ["l1r2", "l2r1"],
+            ["scope"],
+            ["scope", "l1r2"],
+        ):
+            with self.subTest(evidence=evidence), self.assertRaises(ValueError):
+                roles.parse_batch(json.dumps(dict(step, evidence=evidence)), state)
+        for obj in (
+            {k: v for k, v in step.items() if k != "evidence"},
+            dict(step, parents=["root"]),
+            dict(step, count=1),
+            dict(step, reason=""),
+            dict(self.directive, evidence=["l1r2"]),
+            [step, step],
+            [self.directive, step],
+            [step, self.directive],
+        ):
+            with self.assertRaises(ValueError):
+                roles.parse_batch(json.dumps(obj), state)
+
+    def test_stage_scope_and_final_stop(self):
+        step = dict(
+            action="advance",
+            count=0,
+            parents=[],
+            evidence=["scope"],
+            reason="本层缺少已授权目标",
+            instructions="",
+        )
+        empty = self.layered(eligible_files=[], measured=[])
+        self.assertEqual(roles.parse_batch(json.dumps(step), empty), [step])
+        stop = dict(step, action="stop")
+        for state in (empty, dict(empty, slots=0, remaining=0), self.snapshot):
+            with self.assertRaises(ValueError):
+                roles.parse_batch(json.dumps(stop), state)
+        final = self.layered(total=2, next="")
+        empty_final = self.layered(total=2, next="", eligible_files=[], measured=[])
+        self.assertEqual(roles.parse_batch(json.dumps(stop), empty_final), [stop])
+        stop.update(evidence=["l1r2"], reason="末层复判没有发现进一步收益")
+        self.assertEqual(roles.validate_directive(stop, final), stop)
+        with self.assertRaises(ValueError):
+            roles.validate_directive(dict(stop, evidence=["unknown"]), final)
+        del stop["evidence"]
+        with self.assertRaises(ValueError):
+            roles.validate_directive(stop, final)
+
     def test_distinct_verified_role_files(self):
         outputs = {
             "director": roles.director_prompt(self.snapshot),

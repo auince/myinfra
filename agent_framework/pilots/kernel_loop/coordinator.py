@@ -381,6 +381,7 @@ class Ledger:
                         node_id=key,
                         decision_id=decision,
                         history=bool(history),
+                        outcome_seq=seq,
                         **json.loads(definition),
                         **result,
                     )

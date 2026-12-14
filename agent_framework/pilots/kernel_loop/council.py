@@ -13,6 +13,7 @@ from ..qwen3_loop.transport import complete
 from .audit import audit, replay
 from .coordinator import Ledger
 from .dispatch import MAX_API, Seen, Site, capacity, dispatch
+from .layers import LAYERS, annotate, stage_view
 from .observe import collect, event, save, sha
 from .planner import _check_disclosure, catalog, load, propose
 from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
@@ -105,8 +106,11 @@ def restore_history(ledger, root, run, parents):
         )
 
 
-def overview(ledger, profile, slots, remaining, epoch):
+def overview(ledger, profile, slots, remaining, epoch, index=None):
     data = ledger.snapshot()
+    stage = None
+    if index is not None:
+        stage = stage_view(data, index)
     keys = (
         "node_id",
         "optimizer",
@@ -118,9 +122,12 @@ def overview(ledger, profile, slots, remaining, epoch):
         "metrics",
         "reasons",
     )
+    if stage:
+        keys += ("layer",)
     return {
+        **({"stage": stage} if stage else {}),
         "nodes": [{k: node[k] for k in keys} for node in data["nodes"]],
-        "no_gain_streak": data["no_gain_streak"],
+        "no_gain_streak": stage["streak"] if stage else data["no_gain_streak"],
         "slots": slots,
         "remaining": remaining,
         "round": epoch,
@@ -135,7 +142,7 @@ def consult(root, config, snapshot):
     return parse_batch(send(config, "director", director_prompt(snapshot), folder), snapshot)
 
 
-def plan_job(job, *, index, source, baseline, trace, cfg, directive, parents):
+def plan_job(job, *, index, source, baseline, trace, cfg, directive, parents, stage=None):
     num, key, work = job
     work.mkdir(mode=0o700)
     brief = dict(
@@ -145,6 +152,9 @@ def plan_job(job, *, index, source, baseline, trace, cfg, directive, parents):
         worker=num,
         count=directive["count"],
     )
+    if stage:
+        brief["stage"] = stage
+        index = {k: index[k] for k in stage["eligible_files"]}
     inputs = [parents[p] for p in brief["parents"] if p != "root"]
     prefix = optimizer_prompt(brief)
     if inputs:
@@ -160,7 +170,9 @@ def plan_job(job, *, index, source, baseline, trace, cfg, directive, parents):
         return send(cfg, "optimizer", prefix + "\n" + prompt, out)
 
     try:
-        decision, req = propose(work, source, index, baseline, trace, [], 1, ask)
+        decision, req = propose(
+            work, source, index, baseline, trace, [], 1, ask, staged=stage is not None
+        )
     except ValueError:
         return key, work, {}
     save(
@@ -174,7 +186,7 @@ def evaluate(site, job, config, history, seen):
     key, work, decision = job
     root = site.root
     try:
-        if not decision:
+        if not decision or decision.get("action") != "edit":
             raise ValueError("no valid proposal")
         prepared = prepare(root, root.parents[1] / "vllm", work, 1, config, history)
         seen.reserve(prepared[2]["source_sha256"])
@@ -188,7 +200,7 @@ def evaluate(site, job, config, history, seen):
     return key, work, decision, root, row
 
 
-def run(dest, sites, cfg, histories, width, budget):
+def run(dest, sites, cfg, histories, width, budget, *, layered=True):
     if not 1 <= width <= MAX_API or not 1 <= budget <= 10000:
         raise ValueError("budget")
     if not re.fullmatch("[A-Z][0-9]{1,4}", dest.name):
@@ -249,10 +261,13 @@ def run(dest, sites, cfg, histories, width, budget):
         ],
     )
     index = catalog(one.root, one.first, source)
+    for other in sites[1:]:
+        other_index = catalog(other.root, other.first, source)
+        index = {k: v for k, v in index.items() if other_index.get(k) == v}
     parents = {}
     previous = []
     seen = Seen()
-    with Ledger(dest / "tree.db", dest.name, limits={"calls": 5 * budget + 1}) as ledger:
+    with Ledger(dest / "tree.db", dest.name, limits={"calls": 5 * budget + len(LAYERS)}) as ledger:
         ledger.add(
             "root",
             optimizer="myinfra",
@@ -268,13 +283,14 @@ def run(dest, sites, cfg, histories, width, budget):
             previous.append({"source_sha256": record["source_sha256"]})
         used = 0
         reason = "budget"
-        for epoch in range(1, budget + 2):
+        for epoch in range(1, budget + len(LAYERS) + 1):
             if (dest / "STOP").exists():
                 reason = "operator"
                 break
             if used >= budget:
                 break
-            state = overview(ledger, trace, width, budget - used, epoch)
+            state = overview(ledger, trace, width, budget - used, epoch, index if layered else None)
+            stage = state.get("stage")
             event(dest, "director.request", epoch=epoch)
             directives = consult(dest, cfg, state)
             assignments = {}
@@ -287,6 +303,7 @@ def run(dest, sites, cfg, histories, width, budget):
                     "directive",
                     epoch=epoch,
                     decision=did,
+                    layer=stage["key"] if stage else None,
                     action=directive["action"],
                     parents=directive["parents"],
                     count=directive["count"],
@@ -297,6 +314,16 @@ def run(dest, sites, cfg, histories, width, budget):
                     key = tag.lower() + "r1"
                     assignments[key] = (did, directive)
                     jobs.append((num, key, dest / tag))
+            if directives[0]["action"] == "advance":
+                event(
+                    dest,
+                    "layer.changed",
+                    before=stage["key"],
+                    after=stage["next"],
+                    evidence=directives[0]["evidence"],
+                )
+                save(dest / f"epoch{epoch}.json", annotate(ledger.snapshot()))
+                continue
             if not jobs:
                 reason = "budget" if used == budget else "director"
                 break
@@ -312,6 +339,7 @@ def run(dest, sites, cfg, histories, width, budget):
                     cfg=cfg,
                     directive=assignments[job[1]][1],
                     parents=known,
+                    stage=stage,
                 )
 
             def queue_entry(answer):
@@ -345,8 +373,18 @@ def run(dest, sites, cfg, histories, width, budget):
                 receive,
                 queue_entry,
             )
-            save(dest / f"epoch{epoch}.json", ledger.snapshot())
-        save(dest / "summary.json", dict(ledger.snapshot(), termination=reason, used=used))
+            save(
+                dest / f"epoch{epoch}.json",
+                annotate(ledger.snapshot()) if layered else ledger.snapshot(),
+            )
+        save(
+            dest / "summary.json",
+            dict(
+                annotate(ledger.snapshot()) if layered else ledger.snapshot(),
+                termination=reason,
+                used=used,
+            ),
+        )
         event(dest, "director.finished", jobs=used, reason=reason)
 
 
@@ -358,6 +396,7 @@ def main():
     parser.add_argument("--history", nargs=2, action="append", default=[])
     parser.add_argument("--width", type=int, default=8)
     parser.add_argument("--budget", type=int, default=4)
+    parser.add_argument("--flat", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     sites = [Site(Path(p).resolve(), d, n, "") for p, d, n in args.site]
@@ -368,6 +407,7 @@ def main():
         [(Path(p).resolve(), n) for p, n in args.history],
         args.width,
         args.budget,
+        layered=not args.flat,
     )
 
 

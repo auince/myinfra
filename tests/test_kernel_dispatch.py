@@ -153,7 +153,7 @@ class Dispatch(unittest.TestCase):
                 council, "patch_record", side_effect=lambda r, k: dict(sha256=k, diff="patch-" + k)
             ),
         ):
-            council.run(dest, self.sites, config, [], 4, 6)
+            council.run(dest, self.sites, config, [], 4, 6, layered=False)
         summary = json.loads((dest / "summary.json").read_text())
         self.assertEqual(summary["state"], "stopped")
         self.assertEqual(summary["used"], 5)
