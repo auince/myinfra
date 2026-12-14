@@ -292,6 +292,104 @@ class QueueFlow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 recall._orders(self.run_path, summary, own, index)
 
+    def test_defer_until_new_device_receipt_then_approve_and_reject_forged_gap(self):
+        original, device = self.complete, self.device
+        deferred, resumed = threading.Event(), threading.Event()
+        real_event = council.event
+
+        def event(root, what, **kwargs):
+            if what == "supplement.deferred":
+                self.assertEqual(kwargs["next_device_results"], 1)
+                deferred.set()
+            real_event(root, what, **kwargs)
+
+        def simulate(*args):
+            if not self.performed:
+                self.assertTrue(deferred.wait(8))
+            if len(self.performed) == 1:
+                self.assertTrue(resumed.wait(8))
+            return device(*args)
+
+        def approve(config, prompt, out):
+            if not out.name.startswith("director"):
+                return original(config, prompt, out)
+            data = json.loads(prompt.strip().splitlines()[-1])
+            seq = data.get("consultation", 0)
+            self.assertEqual(data["defer_interval"], 1)
+            if seq == 1:
+                self.assertEqual(data["progress"][0]["INVALID"], 0)
+                msg = "[]"
+            else:
+                if seq:
+                    self.assertEqual(seq, 2)
+                    self.assertEqual(data["progress"][0]["INVALID"], 1)
+                    resumed.set()
+                msg = json.dumps(
+                    dict(
+                        action="brainstorm",
+                        parents=["root"],
+                        count=2 if seq else 6,
+                        instructions=f"direction {seq}",
+                        reason="distinct",
+                    )
+                )
+            save(out / "proposal.json", dict(text=msg))
+            return msg
+
+        self.complete, self.device = approve, simulate
+        with patch.object(council, "event", side_effect=event):
+            summary, report = self.exercise(4, 8, lookahead=4)
+        self.assertEqual(summary["costs"]["calls"], 19)
+        self.assertEqual(report["api"]["requests"], 19)
+        own = [n for n in summary["nodes"] if n["node_id"] != "root"]
+        index = {self.name: sha(self.source)}
+        self.assertEqual(
+            set(recall._orders(self.run_path, summary, own, index)), {"d1-1", "d1-x2-1"}
+        )
+        first = self.run_path / "director1-extra" / "proposal.json"
+        first.write_text((self.run_path / "director1-extra2" / "proposal.json").read_text())
+        with self.assertRaises(ValueError):
+            recall._orders(self.run_path, summary, own, index)
+        first.unlink()
+        with self.assertRaises(ValueError):
+            recall._orders(self.run_path, summary, own, index)
+
+    def test_failed_supplement_never_retries_in_same_wave(self):
+        original, device = self.complete, self.device
+        failed = threading.Event()
+        requests = []
+
+        def simulate(*args):
+            if not self.performed:
+                self.assertTrue(failed.wait(8))
+            return device(*args)
+
+        def approve(config, prompt, out):
+            if not out.name.startswith("director"):
+                return original(config, prompt, out)
+            requests.append(out.name)
+            if out.name == "director1-extra":
+                failed.set()
+                raise council.TransportError("synthetic")
+            self.assertIn(out.name, ["director1", "director2"])
+            msg = json.dumps(
+                dict(
+                    action="brainstorm",
+                    parents=["root"],
+                    count=6 if out.name == "director1" else 2,
+                    instructions=out.name,
+                    reason="distinct",
+                )
+            )
+            save(out / "proposal.json", dict(text=msg))
+            return msg
+
+        self.complete, self.device = approve, simulate
+        summary, report = self.exercise(4, 8, lookahead=4)
+        self.assertEqual(requests, ["director1", "director1-extra", "director2"])
+        self.assertEqual(summary["costs"]["calls"], 19)
+        self.assertEqual(report["api"]["requests"], 19)
+
     def test_stop_during_consultation_never_commits_new_decisions(self):
         original = self.complete
         device = self.device

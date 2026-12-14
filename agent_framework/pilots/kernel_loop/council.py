@@ -405,7 +405,7 @@ def run(
                 target=target,
             )
             if lookahead and reserve:
-                state["lookahead"] = lookahead
+                state.update(lookahead=lookahead, defer_interval=len(sites))
             stage = state.get("stage")
             event(dest, "director.request", epoch=epoch)
             director = optimizer = None
@@ -572,8 +572,8 @@ def run(
             dispatched = list(previous)
             standby = iter(jobs[width:])
             consultations = 0
-            last_device_results = -1
-            deferred = False
+            next_result = 0
+            supplement_failed = False
 
             def admit_more(more):
                 if more:
@@ -581,17 +581,20 @@ def run(
                 return more
 
             def refill(room):
-                nonlocal consultations, last_device_results
+                nonlocal consultations, next_result
                 if (dest / "STOP").exists():
                     return []
                 more = list(islice(standby, room))
                 if more:
                     return admit_more(more)
                 if (
-                    deferred
+                    supplement_failed
+                    # Keep one director debit per assigned node at most. The
+                    # other four and the independent layer allowance stay intact.
+                    or consultations + 1 >= len(assignments)
                     or used >= budget
                     or not reserve
-                    or device_results <= last_device_results
+                    or device_results < next_result
                 ):
                     return []
                 # Require a device backlog. Once the first dispatch qualifies,
@@ -608,7 +611,8 @@ def run(
                 if not extra or extra["slots"] > room:
                     return []
                 consultations = number
-                last_device_results = device_results
+                prefix_results = device_results
+                next_result = prefix_results + 1
                 event(
                     dest,
                     "director.supplement",
@@ -630,13 +634,25 @@ def run(
                             epoch=epoch,
                             consultation=number,
                         )
-                        return []
+                        return None
 
                 def accept(orders):
-                    nonlocal deferred
-                    if not orders or (dest / "STOP").exists():
-                        # A decline or failed transport is final for this wave.
-                        deferred = True
+                    nonlocal supplement_failed, next_result
+                    if orders is None or (dest / "STOP").exists():
+                        supplement_failed = True
+                        return []
+                    if not orders:
+                        # A valid [] asks to wait for new evidence. Count from
+                        # the exact prefix the model saw, including work that
+                        # finished during its request, without repeating a call.
+                        next_result = prefix_results + len(sites)
+                        event(
+                            dest,
+                            "supplement.deferred",
+                            epoch=epoch,
+                            consultation=number,
+                            next_device_results=next_result,
+                        )
                         return []
                     return admit_more(allocate(orders, extra_prefix(number)))
 

@@ -14,7 +14,7 @@ from .topup import OUTCOMES
 # These are private to the pilot, never installed in the frozen method catalog.
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
-    "director": "9bbe9b21f6edaf19301ee2f3ed68792f38a93d5ef936c648179a849c3a65a8b0",
+    "director": "026df07b7e84ed876435fea6b7b0f693d9c34cdb6365b05af94403d16b631f6c",
     "optimizer": "026dd3adaeff5789479069b59b959f8e09607635e9da4e5063bde625a48e84e9",
 }
 _PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}
@@ -174,6 +174,11 @@ def _snapshot(snapshot):
         if "queue" not in state or not 1 <= ahead <= 200 - state["queue"]["width"]:
             raise ValueError("bad lookahead")
         state["lookahead"] = ahead
+    if "defer_interval" in snapshot:
+        interval = _number(snapshot["defer_interval"])
+        if "lookahead" not in state or interval != state["queue"]["devices"]:
+            raise ValueError("bad deferral interval")
+        state["defer_interval"] = interval
     if "consultation" in snapshot:
         sequence = _number(snapshot["consultation"])
         if "progress" not in snapshot or "lookahead" not in state or not 1 <= sequence <= 200:

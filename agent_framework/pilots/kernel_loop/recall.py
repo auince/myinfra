@@ -149,12 +149,19 @@ def _orders(folder, data, own, index):
 
         register(batch)
         last_count = -1
+        next_device_count = 0
         number = 1
         while len(orders) < len(data["decisions"]):
             following = data["decisions"][len(orders)]
             prefix = extra_prefix(number)
-            if following["decision_id"] != f"d{epoch}-{prefix}1":
+            marker = re.fullmatch(rf"d{epoch}-x(?:(\d+)-)?1", following["decision_id"])
+            if not marker:
                 break
+            # Every gap must be covered by a recorded, valid empty decision.
+            target = int(marker[1] or 1)
+            _require(number <= target <= 200)
+            if "defer_interval" in snapshot:
+                _require(number < sum(d["count"] for d in wave.values()))
             second = folder / f"director{epoch}{extra_suffix(number)}"
             extra = _load(second / "snapshot.json")
             count = sum(g[k] for g in extra["progress"] for k in OUTCOMES)
@@ -169,7 +176,22 @@ def _orders(folder, data, own, index):
                 expected = supplement(snapshot, batch, finished[:count])
             _require(expected is not None and extra == expected)
             approvals = parse_batch(_load(second / "proposal.json")["text"], extra)
-            _require(approvals)
+            _require(bool(approvals) == (number == target))
+            if "defer_interval" in snapshot:
+                device_count = sum(
+                    n["status"] != "BUILD_REJECT"
+                    and n.get("reasons")
+                    not in (
+                        ["api_capacity_timeout"],
+                        ["provider_request_failed"],
+                        ["operator_stop"],
+                    )
+                    for n in finished[:count]
+                )
+                _require(device_count >= next_device_count)
+                next_device_count = device_count + (1 if approvals else snapshot["defer_interval"])
+            else:
+                _require(approvals)
             register(approvals, prefix)
             last_count = count
             number += 1
