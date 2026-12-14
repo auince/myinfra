@@ -69,3 +69,58 @@ python -B -m "$M.learning" "$PRIVATE_RUNS" \
 - `startup` 按站点单调时钟分别汇总候选和回滚。首次非零利用率仅是采样观测。缺测不补零，未闭合的任务单列。
 - `coverage` 省略站点时仅看台账。提供完整站点时复判，区分派工、真实受测、原版回滚、编译产物和命中。主总控失败的树不能作为可信经验来源。
 - [经验对比](LEARNING.md)按相同环境、层和方法对照，考察每小时有效判决、每份有效判决耗费的请求和通过率。缺组、样本不足或未投递历史时暂缓下结论。逐树剔除的波动范围只能说明结果对个别树的敏感性。
+
+## C9–C12 新增工程能力
+
+C9 通过 `council` 命令行启用。C10 和 C12 由调用方显式接入 Python 接口。
+
+### C9 容错与断点续跑
+
+[总控](council.py)使用 [resilience.py](resilience.py) 管理重试、停滞和检查点。
+在前面的总控命令中按需追加以下参数。
+
+| 参数 | 默认值 | 行为 |
+| --- | --- | --- |
+| `--director-retries N` | 0 | 总控咨询仅遇到 `CapacityTimeout` 或 `TransportError` 时最多再试 N 次 |
+| `--director-backoff S` | 2.0 | 首次重试前等待 S 秒，随后逐次翻倍，单次最多 30 秒 |
+| `--max-stagnant-epochs N` | 0 | 连续 N 轮无新 `PASS` 时提前停止，有新通过项即清零。0 表示关闭 |
+| `--resume-from DIR` | 未设置 | 从旧运行目录读取 `checkpoint.json`，在新目录续跑 |
+
+启用重试、停滞检测或续跑后，总控在轮次结束和退出时原子更新检查点。
+仅设置退避时间不会开启检查点。续跑时保留旧目录，将总控目标改为新目录，
+并追加 `--resume-from "$RUN"`，其中 `$RUN` 指向旧目录。
+
+检查点的 `termination` 须为 `null`、`director_failed` 或 `operator`。
+检查点缺失、已完成或预算耗尽时无法续跑。新运行从记录轮次的下一轮开始，
+预算取本次指定值与旧预算余额的较小值。可查 `director.resumed` 核对起点。
+
+### C10 构建缓存与常驻执行器池
+
+[artifact_cache.py](artifact_cache.py) 提供两个可独立使用的组件。
+
+- 每个缓存目录共享一个 `ContentAddressedBuildCache(cache_dir)` 实例。
+  调用 [runner.prepare_with_cache](runner.py) 时传入 `build_cache` 和 `toolchain`。
+  缓存键包含基线提交、编辑内容、涉及的源码字节和工具链映射。
+  工具链映射默认为空，调用方应填入影响产物的版本和配置。
+  命中时导出到全新构建目录并恢复候选提交，未命中时构建并写入缓存。
+  可从构建元数据的 `cache_hit` 核对是否复用。
+- 用 `with PersistentWorkerPool(worker_cmd, pool_size=1) as pool:` 管理常驻子进程。
+  `pool.run(payload, timeout_s=30)` 通过逐行 JSON 交换请求和响应。
+  超时从取得执行器后开始计算，传输失败时返回 `ok=False`。
+  退出上下文会等待在途请求结束并关闭池。
+
+### C12 算子预检门控
+
+用 [kernel_preflight.py](kernel_preflight.py) 的 `PreflightSpec` 指定候选代码、
+参考代码、同名函数 `fn_name` 和非空的 `KernelCase` 列表。
+每个用例的 `inputs_expr` 提供位置参数列表或表达式。仅使用可信代码和输入，
+独立子进程不提供安全沙箱。
+
+1. 调用 `runner.gate_with_preflight(work, label, spec)`，子进程编译并加载两份代码。
+2. 逐例检查数值，默认 `atol=rtol=1e-3`。全部通过后才运行微基准。
+3. 每次计时遍历所有用例，默认预热 3 次、采样 10 次。
+   参考耗时中位数除以候选耗时中位数须达到 `min_speedup`（默认 1.0）。
+
+调用方只在返回的 `decision` 为 `PROMOTE_TO_E2E` 时提交端到端测试。
+编译失败、数值不符、速度不足、超时或崩溃均为 `REJECT_PREFLIGHT`。
+门控记录 `preflight.done`，完整结果见工作目录下的 `preflight-{label}.json`。
