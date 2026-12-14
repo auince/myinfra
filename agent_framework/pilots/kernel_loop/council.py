@@ -562,6 +562,9 @@ def run(
             restore_history(ledger, site, name, parents)
         for record in parents.values():
             previous.append({"source_sha256": record["source_sha256"]})
+        from . import supplement_recovery
+
+        recovery_spent = False
         used = 0
         reason = "budget"
         if monitor is not None and not (dest / "STOP").exists():
@@ -790,6 +793,7 @@ def run(
             consultations = 0
             next_result = 0
             supplement_failed = False
+            waiting = None
 
             def admit_more(more):
                 if more:
@@ -797,7 +801,7 @@ def run(
                 return more
 
             def refill(room, *, opening=jobs):
-                nonlocal consultations, next_result
+                nonlocal consultations, next_result, waiting, recovery_spent
                 if (dest / "STOP").exists():
                     return []
                 more = list(islice(standby, room))
@@ -835,6 +839,19 @@ def run(
                     )
                 if not extra or extra["slots"] > room:
                     return []
+                binding = {}
+                if waiting is not None:
+                    ticket, failed = waiting
+                    if not supplement_recovery.gate(ticket, extra):
+                        return []
+                    if supplement_recovery.receipt(dest, failed) != ticket["proof"]:
+                        return []
+                    # Bind the old attempt to a new, independently sized
+                    # snapshot. The provider sees only fresh aggregate data.
+                    binding["after_failure"] = ticket
+                    extra.update(binding)
+                    waiting = None
+                    recovery_spent = True
                 consultations = number
                 prefix_results = device_results
                 next_result = prefix_results + 1
@@ -846,6 +863,7 @@ def run(
                     consultation=number,
                     completed=len(completed),
                     device_results=device_results,
+                    **binding,
                 )
 
                 def ask():
@@ -864,12 +882,34 @@ def run(
                             epoch=epoch,
                             consultation=number,
                         )
+                        if low_water and not recovery_spent and isinstance(exc, TransportError):
+                            return supplement_recovery.receipt(dest, extra, str(exc))
                         return None
 
                 def accept(orders):
-                    nonlocal supplement_failed, next_result
+                    nonlocal supplement_failed, next_result, waiting
                     if orders is None or (dest / "STOP").exists():
                         supplement_failed = True
+                        return []
+                    if isinstance(orders, dict):
+                        # Successful parse_batch results are lists. Only a
+                        # validated transient failure can supply these hashes.
+                        ticket = {
+                            "consultation": number,
+                            "completed": len(completed),
+                            "device_results": device_results,
+                            "valid": supplement_recovery.valid(completed),
+                            "proof": orders,
+                        }
+                        waiting = (ticket, extra)
+                        next_result = device_results + len(sites)
+                        event(
+                            dest,
+                            "supplement.cooldown",
+                            epoch=epoch,
+                            consultation=number,
+                            ticket=ticket,
+                        )
                         return []
                     if not orders:
                         # A valid [] asks to wait for new evidence. Count from

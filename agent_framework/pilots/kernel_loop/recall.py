@@ -7,7 +7,7 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-from . import admission, feedback, nsys_probe
+from . import admission, feedback, nsys_probe, supplement_recovery
 from .coordinator import Ledger
 from .dispatch import Site
 from .layers import LAYERS, annotate, stage_view
@@ -135,6 +135,8 @@ def _controls(folder, sites):
 
 def _orders(folder, data, own, index):
     """Verify actions and assignments against their historical stage, not the current one."""
+    journal = list(map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines()))
+    reopened = supplement_recovery.recoveries(journal)
     orders = {}
     prior = dict(nodes=[], decisions=[])
     epoch = 1
@@ -166,15 +168,22 @@ def _orders(folder, data, own, index):
         last_count = -1
         next_device_count = 0
         number = 1
-        while len(orders) < len(data["decisions"]):
-            following = data["decisions"][len(orders)]
+        recovery = reopened.pop(epoch, 0)
+        failed = None
+        # A recovery ending in [] or another failure has no new decision ID.
+        # Its evidence must still be checked before this tree is reusable.
+        while number <= recovery or len(orders) < len(data["decisions"]):
+            following = data["decisions"][len(orders) : len(orders) + 1]
             prefix = extra_prefix(number)
-            marker = re.fullmatch(rf"d{epoch}-x(?:(\d+)-)?1", following["decision_id"])
-            if not marker:
+            marker = (
+                re.fullmatch(rf"d{epoch}-x(?:(\d+)-)?1", following[0]["decision_id"])
+                if following
+                else None
+            )
+            if not marker and number > recovery:
                 break
-            # Every gap must be covered by a recorded, valid empty decision.
-            target = int(marker[1] or 1)
-            _require(number <= target <= 200)
+            target = int(marker[1] or 1) if marker else None
+            _require(number <= (target or recovery) <= 200)
             if "defer_interval" in snapshot:
                 _require(number < sum(d["count"] for d in wave.values()))
             second = folder / f"director{epoch}{extra_suffix(number)}"
@@ -189,19 +198,10 @@ def _orders(folder, data, own, index):
             else:
                 _require(number == 1)
                 expected = supplement(snapshot, batch, finished[:count])
+            device_count = supplement_recovery.devices(finished[:count])
+            _require(device_count >= next_device_count)
             if "pacing" in snapshot:
-                # Rebuild the cap from the verified completion prefix and
-                # the archived sample. Never query a live GPU during replay.
-                device_results = sum(
-                    n["status"] != "BUILD_REJECT"
-                    and n.get("reasons")
-                    not in (
-                        ["api_capacity_timeout"],
-                        ["provider_request_failed"],
-                        ["operator_stop"],
-                    )
-                    for n in finished[:count]
-                )
+                # Rebuild the cap from the sealed prefix and archived sensor sample.
                 _require(expected is not None)
                 expected = feedback.update(
                     expected,
@@ -209,31 +209,52 @@ def _orders(folder, data, own, index):
                     finished[:count],
                     extra["hardware"],
                     extra["pacing"]["queued"],
-                    device_results,
+                    device_count,
                 )
-            _require(expected is not None and extra == expected)
-            approvals = parse_batch(_load(second / "proposal.json")["text"], extra)
-            _require(bool(approvals) == (number == target))
-            if "defer_interval" in snapshot:
-                device_count = sum(
-                    n["status"] != "BUILD_REJECT"
-                    and n.get("reasons")
-                    not in (
-                        ["api_capacity_timeout"],
-                        ["provider_request_failed"],
-                        ["operator_stop"],
+            _require(expected is not None)
+            if number == recovery:
+                _require(failed is not None)
+                request = supplement_recovery.verify(folder, failed, extra, finished, journal)
+                with _Archive(folder) as ledger:
+                    _require(
+                        ledger._db.execute(
+                            "SELECT calls FROM charges WHERE id=?", (request,)
+                        ).fetchall()
+                        == [(1,)]
                     )
-                    for n in finished[:count]
-                )
-                _require(device_count >= next_device_count)
-                next_device_count = device_count + (1 if approvals else snapshot["defer_interval"])
+                expected["after_failure"] = extra["after_failure"]
+            _require(extra == expected)
+            if number == recovery - 1:
+                _require(number != target and "defer_interval" in snapshot)
+                failed = extra
+                next_device_count = device_count + snapshot["defer_interval"]
             else:
-                _require(approvals)
-            register(approvals, prefix)
+                if (
+                    number == recovery
+                    and not marker
+                    and any(
+                        r["event"] == "supplement.skipped"
+                        and r.get("epoch") == epoch
+                        and r.get("consultation") == number
+                        for r in journal
+                    )
+                ):
+                    break
+                _require(not (second / "transport.json").exists())
+                approvals = parse_batch(_load(second / "proposal.json")["text"], extra)
+                _require(bool(approvals) == (number == target))
+                if "defer_interval" in snapshot:
+                    next_device_count = device_count + (
+                        1 if approvals else snapshot["defer_interval"]
+                    )
+                else:
+                    _require(approvals)
+                register(approvals, prefix)
             last_count = count
             number += 1
         prior["nodes"] = [n for n in own if n["decision_id"] in orders]
         epoch += 1
+    _require(not reopened)
     return orders
 
 
