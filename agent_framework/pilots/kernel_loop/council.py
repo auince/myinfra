@@ -564,6 +564,8 @@ def run(
             previous.append({"source_sha256": record["source_sha256"]})
         used = 0
         reason = "budget"
+        if monitor is not None and not (dest / "STOP").exists():
+            monitor.prime()
         for epoch in range(1, budget + len(LAYERS) + 1):
             if (dest / "STOP").exists():
                 reason = "operator"
@@ -1023,11 +1025,21 @@ def main():
         action="store_true",
         help="allow bounded low-water consultations while a planner is active",
     )
+    parser.add_argument(
+        "--trace-archive",
+        type=Path,
+        help="index only this run in a private archive after council shutdown",
+    )
     args = parser.parse_args()
     if args.budget is None:
         args.budget = 4 if args.flat else 8 * len(LAYERS)
     os.umask(0o077)
     sites = [Site(Path(p).resolve(), d, n, "") for p, d, n in args.site]
+    if args.trace_archive is not None:
+        from ..qwen3_loop.api_trace import enabled
+
+        if not enabled(args.config):
+            parser.error("private API trace marker is required for automatic archiving")
     termination = run(
         args.dest.resolve(),
         sites,
@@ -1047,6 +1059,12 @@ def main():
         low_water=args.low_water,
         adaptive=args.adaptive,
     )
+    if args.trace_archive is not None:
+        from .trace_archive import archive
+
+        dest = args.dest.resolve()
+        totals = archive(args.trace_archive, [dest.parent], only_run=dest.name)
+        print(json.dumps({"api_trace_archive": totals}, sort_keys=True))
     if termination == "director_failed":
         raise SystemExit(2)
 

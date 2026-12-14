@@ -47,11 +47,11 @@ def _usage(record):
     return out
 
 
-def begin(directory, work, body, endpoint, payload):
+def enabled(directory):
     """An explicit server-side marker opts in, never a field from a model or prompt."""
     flag = Path(directory) / "api-trace.enabled"
     if not os.path.lexists(flag):
-        return None
+        return False
     info = flag.lstat()
     if (
         not stat.S_ISREG(info.st_mode)
@@ -61,6 +61,12 @@ def begin(directory, work, body, endpoint, payload):
         or flag.read_bytes().strip() != b"private-v1"
     ):
         raise PermissionError("invalid private trace setting")
+    return True
+
+
+def begin(directory, work, body, endpoint, payload):
+    if not enabled(directory):
+        return None
     return Trace(Path(work) / "api-trace", body, endpoint, payload)
 
 

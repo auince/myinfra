@@ -138,7 +138,11 @@ def _receipts(folder):
     return files, objects, pending
 
 
-def _jobs(fd, relative=()):
+def _jobs(fd, relative=(), only_run=None):
+    if only_run is not None:
+        with _directory(fd, (only_run,)) as child:
+            yield from _jobs(child, (only_run,))
+        return
     try:
         os.stat("request.json", dir_fd=fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -319,8 +323,10 @@ def _copy(folder, name, raw, grow):
         os.fsync(stream.fileno())
 
 
-def archive(output, roots):
+def archive(output, roots, *, only_run=None):
     """Synchronize trusted run parents into a disjoint private directory."""
+    if only_run is not None:
+        _require(isinstance(only_run, str) and re.fullmatch(r"[A-Z][0-9]{1,4}", only_run))
     output = _path(output)
     roots = [_path(p) for p in roots]
     _require(roots and len({r.name for r in roots}) == len(roots))
@@ -340,7 +346,7 @@ def archive(output, roots):
         for root in roots:
             journals = {}
             with _directory(None, root.parts[1:]) as src:
-                for relative, (files, objects, pending) in _jobs(src):
+                for relative, (files, objects, pending) in _jobs(src, only_run=only_run):
                     # Optimizers live one level below the council. Standalone
                     # calls with no matching journal carry no invented timing.
                     depth = (

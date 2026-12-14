@@ -198,6 +198,7 @@ class ResourceMonitor:
         self._polls = deque(maxlen=math.ceil(window_s / interval_s) + 1)
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._opening = threading.Event()
         self._thread = None
 
     def _sample(self):
@@ -208,6 +209,8 @@ class ResourceMonitor:
             rows = (None,) * self._count
         with self._lock:
             self._polls.append((start, rows))
+            if len(self._polls) >= 3:
+                self._opening.set()
         return start
 
     def _loop(self, start):
@@ -227,6 +230,11 @@ class ResourceMonitor:
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
+
+    def prime(self):
+        """Give the first decision three actual polls, never wait on a broken sampler."""
+        if self._thread is not None and not self._stop.is_set():
+            self._opening.wait(timeout=min(2.5, 2 * self._interval + 0.5))
 
     def snapshot(self):
         with self._lock:
