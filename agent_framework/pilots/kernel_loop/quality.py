@@ -7,6 +7,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from .recovery import supplemental_first
 from .utilization import _SECOND, _events, _read
 from .verifier import inspect_baseline
 
@@ -37,6 +38,7 @@ def _phases(work, sites, issues):
         or not (
             re.fullmatch(r"UB[A-Z][0-9]{1,8}", ids[0])
             or ids[0] == "UX" + suffix
+            or supplemental_first(ids[0], suffix.lower())
             or (re.fullmatch(rf"UR{work.parent.name}[0-9]{{5}}R1", ids[0]) and ids[0] != ids[2])
         )
     ):

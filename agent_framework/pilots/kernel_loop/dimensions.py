@@ -9,6 +9,7 @@ from .bundle_judge import _inputs
 from .materialize import _apply
 from .multi_evidence import entries
 from .planner import decode
+from .recovery import supplemental_first
 
 KEYS = ("correctness", "throughput", "latency")
 PREFIX = dict(b1="UDF", c="UDC", b2="UDL")
@@ -181,9 +182,12 @@ def _role(root, task, role, device, meta, parts, workload, window_hash):
 def _assess(root, label, tasks, device, replacements):
     from .dimension_metrics import evaluate
 
-    _check(root.resolve(strict=True) == root and re.fullmatch("[a-z][0-9]{1,8}r[0-9]{1,2}", label))
+    _check(root.resolve(strict=True) == root and re.fullmatch("[a-z][0-9]{1,9}r[0-9]{1,2}", label))
     _check(tasks[1:] == ("UC" + label.upper(), "UR" + label.upper()))
-    _check(re.fullmatch(r"(?:UB[A-Z][0-9]{1,8}|U[RX][A-Z][0-9]{1,8}R[0-9]{1,2})", tasks[0]))
+    _check(
+        re.fullmatch(r"(?:UB[A-Z][0-9]{1,8}|U[RX][A-Z][0-9]{1,9}R[0-9]{1,2})", tasks[0])
+        or supplemental_first(tasks[0], label)
+    )
     v._pins(root)
     meta, parts = _build(root, label)
     names = dict(zip(v.ROLES, tasks, strict=True))

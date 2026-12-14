@@ -15,10 +15,10 @@ from .materialize import _apply
 from .memory import replay_bundle
 from .observe import sha
 from .planner import _feedback, decode, fetch
-from .recovery import receipt
+from .recovery import receipt, reuse_marker, reused_receipt
 from .roles import parse_batch
 from .topup import OUTCOMES, extra_prefix, extra_suffix, rolling, supplement
-from .verifier import JUDGE_SHA256, MAX_JSON, ROLES, _reason, inspect_baseline
+from .verifier import JUDGE_SHA256, MAX_JSON, ROLES, _Invalid, _reason, inspect_baseline
 
 
 def _require(ok):
@@ -339,9 +339,19 @@ def _measured(site, first, work, row, node, index):
     return patch_record(root, key)
 
 
-def _recover_control(sites, controls, row, key):
+def _recover_control(sites, controls, row, key, work=None):
     task = "UX" + key.upper()
     attempts = [s for s in sites if (s.root / "scratch" / task).exists()]
+    marker = reuse_marker(work)
+    if marker is not None:
+        _require(not attempts and row["status"] != "BUILD_REJECT" and "recovery" in row)
+        task = marker["task"]
+        _require(re.fullmatch(r"UDL[A-Z][0-9]{6,9}R1", task))
+        (site,) = [s for s in sites if (s.root / "scratch" / task).is_dir()]
+        proof = reused_receipt(site, work, controls[site.root], marker, inspect_baseline)
+        _require(row["recovery"] == proof)
+        controls[site.root] = task
+        return site.root
     if not attempts and "recovery" not in row:
         return None
     _require(len(attempts) == 1 and row["status"] != "BUILD_REJECT")
@@ -492,7 +502,7 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
                 if parent in patches:
                     _require(digest == patches[parent]["sha256"])
             rollback = "UR" + work.name + "R1"
-            recovered = _recover_control(sites, controls, row, key)
+            recovered = _recover_control(sites, controls, row, key, work)
             if "dimension_review" in row or (work / "dimensions.json").exists():
                 from .dimension_review import verify_saved
 
@@ -538,5 +548,6 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
         IndexError,
         sqlite3.Error,
         subprocess.SubprocessError,
+        _Invalid,
     ) as exc:
         raise ValueError("invalid council history") from exc

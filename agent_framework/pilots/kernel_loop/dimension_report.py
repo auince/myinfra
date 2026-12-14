@@ -10,8 +10,9 @@ from pathlib import Path
 
 from .dispatch import Site
 from .phases import _jobs
+from .recovery import reused_receipt, supplemental_first
 from .startup import _ERRORS, _check, _collisions, _directory, _locate, _Missing
-from .verifier import _digest, _load, _read, _sha, _unique
+from .verifier import _digest, _load, _read, _sha, _unique, inspect_baseline
 
 _AXES = ("correctness", "throughput", "latency")
 _COUNTS = {"PASS": "passed", "REJECT": "rejected", "INVALID": "invalid", "MISSING": "missing"}
@@ -66,7 +67,7 @@ def _control(site, task, device):
     )
 
 
-def _identity(work, label, begin, end, prior, device):
+def _identity(work, label, begin, end, prior, device, sites):
     """Read identity markers only. Never infer timing or completeness of a metric."""
     _check(work.is_dir() and not work.is_symlink(), "missing_work")
     key = label.upper()
@@ -95,12 +96,20 @@ def _identity(work, label, begin, end, prior, device):
     # A candidate can fail after recovery, leaving its recovered baseline for the next job.
     if recovery := markers.get("control.recovery.ready"):
         _check(
-            (prior.get(device) or "").startswith("UR")
-            and recovery.get("prior") == prior[device]
-            and recovery.get("task") == "UX" + key,
+            (prior.get(device) or "").startswith("UR") and recovery.get("prior") == prior[device],
             "unbound_recovery",
         )
-        prior[device] = "UX" + key
+        task = recovery.get("task")
+        if supplemental_first(task, label):
+            root = _locate(sites, task)
+            _check(sites[root] in (None, device), "unbound_site")
+            site = Site(root, device, "", prior[device])
+            proof = reused_receipt(site, work, prior[device], recovery, inspect_baseline)
+            if os.path.lexists(work / "outcome.json"):
+                _check(_load(work / "outcome.json")["recovery"] == proof, "unbound_recovery")
+        else:
+            _check(task == "UX" + key, "unbound_recovery")
+        prior[device] = task
     _check("verifier.start" in markers, "missing_verifier")
     ids = markers["verifier.start"].get("ids")
     _check(
@@ -158,7 +167,7 @@ def _trials(run, sites, summary):
             _check(known is None or device in known, "unknown_device")
             _check(len(device) >= 12 and prefixes[device[:12]] == 1, "ambiguous_device")
             work = run / label[:-2].upper()
-            ids = _identity(work, label, begin, end, prior, device)
+            ids = _identity(work, label, begin, end, prior, device, sites)
             # Both sites may reuse the observation name (and therefore the UB id).
             # Locate by UC/UR first, then bind the prior on that same site.
             roots = {_locate(sites, task) for task in ids[1:]}

@@ -16,7 +16,7 @@ from .multi_evidence import entries
 from .observe import SiteUnsafe, TrialFailed, event, launch, require_cleanup, save, sha
 from .planner import load
 from .profile import rank
-from .recovery import _capture, _regular
+from .recovery import _capture, _regular, supplemental_first
 from .verifier import JUDGE_SHA256, _digest, _load
 
 
@@ -64,7 +64,9 @@ def _measurement(root, work, label, meta, *, outcome=None):
         len(tasks) == 3
         and tasks[1:] == [candidate, rollback]
         and (
-            tasks[0] == "UB" + site.observation or re.fullmatch(r"U[RX][A-Z][0-9]{6,9}R1", tasks[0])
+            tasks[0] == "UB" + site.observation
+            or re.fullmatch(r"U[RX][A-Z][0-9]{6,9}R1", tasks[0])
+            or supplemental_first(tasks[0], label)
         )
     )
     contexts, closed, digests = [], 0, []
