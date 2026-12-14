@@ -55,3 +55,19 @@ python3.11 -B -m agent_framework.pilots.kernel_loop.learning "$PRIVATE_RUNS" \
 `limitations` 标记缺组、单次运行、没有有效判决、缺少历史内容实际投递证据、方法或运行配置不同等情况。各组可能共享历史，模型生成有随机性，总控会主动选择父节点和停止时间。即使所有字段齐全，也没有随机分组或配对因果证据。报告固定返回 `causal=false`，观察差异不能单独证明经验带来增益，不能用于自动晋级。
 
 纯函数 `verification_options(stratum)` 给出缺组、缺有效样本、是否还需核对跨任务投递及历史改动复测数量。它不会启动任务、改变预算或代替总控选择验证方法。
+
+## 由 MyInfra 自动收集同条件样本
+
+`experience_cycle` 会实际消耗 API 和 GPU。它在独立的新父目录先写入整组计划，然后按固定顺序运行六棵树。每组两棵，分别禁用经验、保留方法与本树反馈、回放同环境的已封存经验。每棵树的总控自行选择层级、改动、父版本和停止时机。调度器不读取结果来选择表现较好的样本。
+
+```sh
+umask 077
+python -B -m agent_framework.pilots.kernel_loop.experience_cycle "$PRIVATE_STUDY" \
+  --prefix E10 --budget 24 --config "$PRIVATE_CONFIG" --trace-archive "$VAULT" \
+  --site "$SITE_A" "$UUID_A" F5 --site "$SITE_B" "$UUID_B" F5 \
+  --nsys N4 --max-files 3
+```
+
+上例把 24 个提案名额平分到 E101 至 E106，未用名额不转赠。所有树各自重新绑定设备、启动控制器并归档请求。总控失败、确认不到所需经验、设备暂停或中止会停止继续派工。需要停止时在组目录创建 `STOP`，已开始的设备作业按站点协议清理。
+
+查看 `cohort-plan.json`、`cohort-summary.json` 与 `experience.json`。只有完整、可复核、同层且可比的组才报告差异。即使每组都有两棵树，也可能因缺少有效判决、未实际投递或控制条件不同而暂缓结论。外部历史的投递和使用是两个不同的问题。
