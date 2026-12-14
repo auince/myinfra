@@ -1,0 +1,157 @@
+"""One pinned Responses request. Only a completed, model-matched message is editable."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener
+
+from agent_framework.drivers.api import load_target, _NoRedirect
+
+LIMIT = 8 * 1024 * 1024
+INSTRUCTIONS = "Follow the user request and respond concisely."
+
+
+class TransportError(RuntimeError):
+    """Safe classification only. The raw provider error is never logged."""
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _write(path, data):
+    with path.open("x", encoding="utf-8") as out:
+        os.fchmod(out.fileno(), 0o600)
+        json.dump(data, out, ensure_ascii=False, allow_nan=False, sort_keys=True)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _classify(code, raw):
+    if code != 400:
+        return f"http_{code}"
+    try:
+        error = json.loads(raw)["error"]
+        kind = error.get("type")
+        if kind == "upstream_error":
+            if error.get("message") == "请求被拒绝":
+                return "http_400_upstream_rejected"
+            return "http_400_upstream_error"
+        if kind in ("invalid_request_error", "invalid_request"):
+            return "http_400_invalid_request"
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return "http_400_unclassified"
+
+
+def _read(stream):
+    mime = stream.headers.get_content_type()
+    if mime == "application/json":
+        data = stream.read(LIMIT + 1)
+        if len(data) > LIMIT:
+            raise TransportError("over_size")
+        return json.loads(data)
+    if mime != "text/event-stream":
+        raise TransportError("unexpected_content_type")
+    # Only accept a terminal Responses object. Deltas are not an authorization
+    # to use a partial edit. Ignore event names, comments and heartbeat fields.
+    parts, left = [], LIMIT
+    while True:
+        line = stream.readline(left + 1)
+        if not line:
+            raise TransportError("incomplete_stream")
+        left -= len(line)
+        if left < 0:
+            raise TransportError("over_size")
+        line = line.rstrip(b"\r\n")
+        if line.startswith(b"data:"):
+            parts.append(line[5:].removeprefix(b" "))
+        elif not line and parts:
+            data = b"\n".join(parts)
+            parts.clear()
+            if data.strip() == b"[DONE]":
+                raise TransportError("incomplete_stream")
+            event = json.loads(data)
+            if event["type"] == "response.completed":
+                return event["response"]
+            if event["type"] in ("error", "response.failed", "response.incomplete"):
+                raise TransportError("provider_failed")
+
+
+def _text(response, model):
+    if response.get("model") != model:
+        raise TransportError("model_mismatch")
+    if response.get("status") != "completed":
+        raise TransportError("incomplete_response")
+    if not isinstance(response.get("id"), str) or not response["id"]:
+        raise TransportError("missing_response_id")
+    parts = []
+    for item in response["output"]:
+        if item["type"] == "reasoning":
+            continue
+        if item["type"] != "message" or item.get("role") != "assistant":
+            raise TransportError("unexpected_output")
+        for part in item["content"]:
+            if part["type"] != "output_text" or not isinstance(part["text"], str):
+                raise TransportError("non_text_output")
+            parts.append(part["text"])
+    answer = "\n".join(parts)
+    if not answer.strip():
+        raise TransportError("empty_output")
+    return answer
+
+
+def complete(directory: Path, prompt: str, work: Path) -> str:
+    """Reserve a fresh work directory before the POST. No redirects or retries."""
+    directory, work = Path(directory), Path(work)
+    files = [directory / f for f in ("config.toml", "api.key", "allowed_endpoint.sha256")]
+    for file in files:
+        if (file.is_symlink() or not file.is_file() or file.stat().st_uid != os.getuid()
+                or file.stat().st_mode & 0o077):
+            raise PermissionError("expected private provider files")
+    config, secret, endpoint = files
+    target = load_target(None, config)
+    if _sha(target.endpoint.encode()) != endpoint.read_text().strip():
+        raise PermissionError("endpoint pin mismatch")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("missing prompt")
+    key = secret.read_text().strip()
+    if not key or not key.isascii() or not key.isprintable() or " " in key or key in prompt:
+        raise PermissionError("invalid secret or prompt")
+    body = dict(model=target.model, store=False, stream=True, instructions=INSTRUCTIONS,
+                input=[dict(role="user", content=[dict(type="input_text", text=prompt)])])
+    if target.service_tier:
+        body["service_tier"] = target.service_tier
+    req = Request(target.endpoint, json.dumps(body).encode(), headers={
+        "Content-Type": "application/json", "Accept": "text/event-stream",
+        "Authorization": "Bearer " + key,
+    })
+    if any(os.path.lexists(work / f) for f in ("proposal.json", "transport.json")):
+        raise FileExistsError("attempt already has a result")
+    _write(work / "request.json", {"prompt_sha256": _sha(prompt.encode()), "model": target.model})
+    try:
+        with build_opener(_NoRedirect()).open(req, timeout=180) as stream:
+            response = _read(stream)
+        answer = _text(response, target.model)
+        if key in answer:
+            raise TransportError("unsafe_output")
+    except HTTPError as error:
+        with error:
+            try:
+                raw = error.read(4096)
+            except Exception:
+                raw = b""
+        reason = _classify(error.code, raw)
+    except TransportError as error:
+        reason = str(error)
+    except Exception:
+        reason = "unknown_transport_or_protocol"
+    else:
+        _write(work / "proposal.json", dict(response=_sha(response["id"].encode()),
+                                            model=target.model, text=answer))
+        return answer
+    _write(work / "transport.json", dict(reason=reason, retry=False, billing="unconfirmed"))
+    raise TransportError(reason)

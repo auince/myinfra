@@ -9,12 +9,11 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from urllib.request import Request, build_opener
 
-from agent_framework.drivers.api import load_target, _NoRedirect
 from . import judge
 from .guard import check_source
 from .profile import instruction
+from .transport import complete
 
 SOURCE = "vllm/config/vllm.py"
 ANCHOR = "        default_config = OPTIMIZATION_LEVEL_TO_CONFIG[self.optimization_level]"
@@ -27,36 +26,6 @@ def sha(data):
 def save(path, data):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(data, stream, sort_keys=True, ensure_ascii=False, allow_nan=False)
-
-
-def complete(directory, prompt, work):
-    """No secrets or sample texts are included in the source editor context."""
-    files = [directory / f for f in ("config.toml", "api.key", "allowed_endpoint.sha256")]
-    for file in files:
-        if (file.is_symlink() or not file.is_file() or file.stat().st_uid != os.getuid()
-                or file.stat().st_mode & 0o077):
-            raise PermissionError("expected private provider files")
-    config, secret, endpoint = files
-    target = load_target(None, config)
-    if sha(target.endpoint.encode()) != endpoint.read_text().strip():
-        raise PermissionError("endpoint pin mismatch")
-    request = dict(model=target.model, store=False, input=prompt)
-    if target.service_tier:
-        request["service_tier"] = target.service_tier
-    save(work / "request.json", {"prompt_sha256": sha(prompt.encode()), "model": target.model})
-    req = Request(target.endpoint, json.dumps(request).encode(), headers={
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + secret.read_text().strip(),
-    })
-    with build_opener(_NoRedirect()).open(req, timeout=180) as stream:
-        response = json.load(stream)
-    if response["model"] != target.model or response["status"] != "completed":
-        raise ValueError("provider did not complete the selected model")
-    text = "\n".join(p["text"] for o in response["output"] if o["type"] == "message"
-                     for p in o.get("content", []) if p["type"] == "output_text")
-    save(work / "proposal.json", dict(response=sha(response["id"].encode()),
-                                     model=target.model, text=text))
-    return text
 
 
 def optimize(work, source, profile, adapter, ask):
