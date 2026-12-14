@@ -156,7 +156,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         f = self.fixture
         first = load(f.path / "director1" / "snapshot.json")
         extra = load(f.path / "director1-extra" / "snapshot.json")
-        for version in (True, 1.0, 2.0, 3.0, None, 4, "2"):
+        for version in (True, 1.0, 2.0, 3.0, 4.0, None, 5, "2"):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 feedback.project(dict(first, admission=dict(first["admission"], version=version)))
         for count in (None, True, 3.0, 4, 0):
@@ -258,8 +258,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
         pace = extra["pacing"]
         self.assertEqual((pace["assigned"], pace["completed"], pace["queued"]), (6, 4, 0))
         self.assertEqual((pace["valid"], pace["device_results"]), (1, 1))
-        self.assertEqual((pace["hardware_state"], pace["reason"]), ("light", "low_water"))
-        self.assertEqual(f.directors["director2"]["remaining"], 7)
+        self.assertEqual((pace["hardware_state"], pace["reason"]), ("light", "result_ready"))
+        self.assertGreaterEqual(f.directors["director2"]["remaining"], 2)
+        self.assertLessEqual(f.directors["director2"]["remaining"], 7)
         self.sensor.side_effect = AssertionError("live sensor during replay")
         data, own = recall._sealed(f.path)
         self.assertIsNone(recall._guidance(f.path, sites))

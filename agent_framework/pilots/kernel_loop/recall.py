@@ -150,7 +150,7 @@ def _orders(folder, data, own, index):
         _require("progress" not in snapshot and batch)
         wave = {}
 
-        def register(items, prefix=""):
+        def register(items, prefix="", *, assigned_stage=stage):
             for i, action in enumerate(items, 1):
                 did = f"d{epoch}-{prefix}{i}"
                 decision = data["decisions"][len(orders)]
@@ -159,7 +159,7 @@ def _orders(folder, data, own, index):
                     == dict(action, decision_id=did, layer=stage["key"] if stage else "flat")
                 )
                 _require(groups[did] == action["count"])
-                orders[did] = (action, stage)
+                orders[did] = (action, assigned_stage)
                 wave[did] = action
                 prior["decisions"].append(decision)
 
@@ -210,10 +210,20 @@ def _orders(folder, data, own, index):
             if "pacing" in snapshot:
                 # Rebuild the cap from the sealed prefix and archived sensor sample.
                 _require(expected is not None)
+                prefix_rows = finished[:count]
+                if snapshot.get("admission", {}).get("version") == 4:
+                    prefix_rows = []
+                    for node in finished[:count]:
+                        if node["status"] in ("PASS","REJECT"):
+                            work = folder / node["node_id"][:-2].upper()
+                            result = _load(work / "outcome.json")
+                            if "dimension_review" in result:
+                                node = {**node,"dimension_status": result["dimension_review"]["status"]}
+                        prefix_rows.append(node)
                 expected = feedback.update(
                     expected,
                     snapshot,
-                    finished[:count],
+                    prefix_rows,
                     extra["hardware"],
                     extra["pacing"]["queued"],
                     device_count,
@@ -256,7 +266,7 @@ def _orders(folder, data, own, index):
                     )
                 else:
                     _require(approvals)
-                register(approvals, prefix)
+                register(approvals, prefix, assigned_stage=extra.get("stage"))
             last_count = count
             number += 1
         prior["nodes"] = [n for n in own if n["decision_id"] in orders]
@@ -410,7 +420,7 @@ def _guidance(folder, sites):
     _require(type(version) is int and version in admission.VERSIONS)
     _require(low_water or "admission_version" not in scheduling)
     journal = map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines())
-    if version == 3:
+    if version >= 3:
         journal = list(journal)
         prefixes = _admission_prefixes(journal)
     else:
@@ -454,7 +464,7 @@ def _guidance(folder, sites):
         _require(("admission" in snap) == low_water)
         if low_water:
             _require(admission.version(snap["admission"], supplement="progress" in snap) == version)
-        if version == 3 and "progress" in snap:
+        if version >= 3 and "progress" in snap:
             _require(
                 prefixes.pop((snap["round"], snap["consultation"]), None)
                 == (

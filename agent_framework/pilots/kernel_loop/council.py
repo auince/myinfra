@@ -643,15 +643,22 @@ def run(
                 reason = "operator"
                 break
             assignments = {}
+            contexts = {}
             wave = {}
 
-            def allocate(orders, prefix=""):
+            def allocate(orders, prefix="", *, snapshot=state):
                 nonlocal used
                 jobs = []
                 for seq, directive in enumerate(orders, 1):
                     did = f"d{epoch}-{prefix}{seq}"
                     ledger.decide(did, directive)
                     wave[did] = directive
+                    # Freeze a request-specific view before submitting workers.
+                    # A later sibling can never become an implicit parent.
+                    contexts[did] = (
+                        snapshot.get("stage"),
+                        {p: parents[p] for p in directive["parents"] if p != "root"},
+                    )
                     event(
                         dest,
                         "directive",
@@ -692,9 +699,9 @@ def run(
             if not jobs:
                 reason = "budget" if used == budget else "director"
                 break
-            known = dict(parents)
-
             def propose_job(job):
+                did, directive = assignments[job[1]]
+                assigned_stage, known = contexts[did]
                 return plan_job(
                     job,
                     index=index,
@@ -702,9 +709,9 @@ def run(
                     baseline=inputs[0],
                     trace=trace,
                     cfg=cfg,
-                    directive=assignments[job[1]][1],
+                    directive=directive,
                     parents=known,
-                    stage=stage,
+                    stage=assigned_stage,
                     delivery=optimizer,
                     nsight=evidence,
                     max_files=max_files,
@@ -796,13 +803,23 @@ def run(
                 save(work / "outcome.json", row)
                 if "dimension_review" in row:
                     dimension_status[key] = row["dimension_review"]["status"]
-                ledger.finish(key, **checked_trial(root, row))
+                settled = checked_trial(root, row)
+                ledger.finish(key, **settled)
+                did, directive = assignments[key]
+                result = {"decision_id":did, "status":row["status"]}
                 if row["status"] in ("PASS", "REJECT"):
                     parents[key] = patch_record(root, key)
                     previous.append(row)
+                    if state.get("admission", {}).get("version") == 4:
+                        result.update(
+                            node_id=key, optimizer="worker-" + key, parents=directive["parents"],
+                            **description(decision), **settled,
+                        )
+                        if key in dimension_status:
+                            result["dimension_status"] = dimension_status[key]
                 if root is not None:
                     device_results += 1
-                completed.append(dict(decision_id=assignments[key][0], status=row["status"]))
+                completed.append(result)
                 event(dest, "node.finished", node=key, status=row["status"])
 
             dispatched = list(previous)
@@ -890,6 +907,7 @@ def run(
                     consultation=number,
                     completed=len(completed),
                     device_results=device_results,
+                    **({"fresh_parents": extra["fresh_parents"]} if "fresh_parents" in extra else {}),
                     **binding,
                 )
 
@@ -951,7 +969,7 @@ def run(
                             next_device_results=next_result,
                         )
                         return []
-                    return admit_more(allocate(orders, extra_prefix(number)))
+                    return admit_more(allocate(orders, extra_prefix(number), snapshot=extra))
 
                 return BackgroundRefill(ask, accept)
 

@@ -167,8 +167,8 @@ class _Window:
 def _feedback(records, end, *, parents=False):
     """When a completed consultation could first use each strong receipt.
 
-    A supplement sees aggregate feedback only. Eligibility as a new parent
-    requires a subsequent epoch. Count at snapshot time, excluding failed or
+    Legacy supplements see aggregate feedback. A rolling consultation can
+    explicitly disclose a subset of newly reviewed parents. Count at snapshot time, excluding failed or
     incomplete consultations and results that arrived during the request.
     """
     done = {r["request"] for _, r in records if r["event"] == "api.end"}
@@ -182,10 +182,10 @@ def _feedback(records, end, *, parents=False):
     for t, row in records:
         kind = row["event"]
         if kind == "node.finished" and row["status"] in ("PASS", "REJECT"):
-            pending.append(t)
+            pending.append((t, row.get("node")))
             total += 1
             largest = max(largest, len(pending))
-        if kind == "director.request" or not parents and kind == "director.supplement":
+        if kind == "director.request" or (kind == "director.supplement" and (not parents or "fresh_parents" in row)):
             epoch = row["epoch"]
             number = row.get("consultation", 1) if kind == "director.supplement" else 0
             _check(type(epoch) is int and epoch > 0 and type(number) is int and number >= 0)
@@ -193,10 +193,17 @@ def _feedback(records, end, *, parents=False):
             if key not in done or (epoch, number) in failed:
                 continue
             queries += 1
-            if pending:
+            exposed = pending
+            if parents and number:
+                visible = row["fresh_parents"]
+                _check(type(visible) is list and all(type(n) is str for n in visible))
+                exposed = [(at, node) for at, node in pending if node in visible]
+                pending = [(at, node) for at, node in pending if node not in visible]
+            else:
+                pending = []
+            if exposed:
                 fresh += 1
-                waits.append(t - pending[0])
-                pending.clear()
+                waits.append(t - exposed[0][0])
     return {
         "valid": total,
         "consultations": queries,
@@ -204,7 +211,7 @@ def _feedback(records, end, *, parents=False):
         "max_unseen": largest,
         "max_wait_s": _s(max(waits, default=None)),
         "pending": len(pending),
-        "oldest_pending_s": _s(end - pending[0]) if pending else None,
+        "oldest_pending_s": _s(end - pending[0][0]) if pending else None,
     }
 
 

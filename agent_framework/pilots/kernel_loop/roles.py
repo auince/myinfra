@@ -15,9 +15,10 @@ from .topup import OUTCOMES
 # These are private to the pilot, never installed in the frozen method catalog.
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
-    "director": "54884f30938128fff5529bb15fca24b33c01c91e25b201122f54d4cd915c1b59",
+    "director": "0f259756c643514f946481bd5ad832e4367fc45624638c5c2029b26d19286a1b",
     "optimizer": "d7ceee633818fcb6f2e266437455bbd5d63bb3b6ebb356a26936cc2989123f14",
 }
+_LEGACY_DIRECTOR = "54884f30938128fff5529bb15fca24b33c01c91e25b201122f54d4cd915c1b59"
 _PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}
 _CONTROL = ("advance", "stop")
 _FILE = re.compile(r"vllm/(?:\w+/)*\w+\.py", re.ASCII)
@@ -350,6 +351,18 @@ def _prompt(role, payload, delivery=None):
 def director_prompt(snapshot: dict, *, delivery=None) -> str:
     """Only the director receives the sanitized node graph and resource budget."""
     return _prompt("director", _snapshot(snapshot), delivery)
+
+
+def replay_director(snapshot, digest, *, delivery=None):
+    """Only archived, pre-streaming receipts may use the retired instructions."""
+    current = director_prompt(snapshot, delivery=delivery)
+    if digest == _PINS["director"]:
+        return current
+    if digest != _LEGACY_DIRECTOR or snapshot.get("admission", {}).get("version", 1) >= 4:
+        raise ValueError("unrecognized director version")
+    archived = _verified(_ROOT, "director/director-v3.md", digest).decode("utf-8")
+    prefix = f"{_skill('director')}\nskill_sha256={_PINS['director']}\n"
+    return f"{archived}\nskill_sha256={digest}\n" + current.removeprefix(prefix)
 
 
 def optimizer_prompt(brief: dict, *, delivery=None) -> str:

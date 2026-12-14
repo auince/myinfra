@@ -71,6 +71,8 @@ def choose(
     }
     if opts.get("approved") is not None:
         pacing["opening_approved"] = opts["approved"]
+    if "pipeline" in limit:
+        pacing["pipeline"] = limit["pipeline"]
     return dict(
         snapshot,
         slots=allowed,
@@ -80,9 +82,42 @@ def choose(
     )
 
 
+def _frontier(snapshot, finished):
+    """Make exactly the reviewed prefix available to this consultation and its children."""
+    stage = snapshot.get("stage")
+    nodes = list(snapshot["nodes"])
+    measured = []
+    streak = snapshot["no_gain_streak"]
+    for node in finished:
+        if node["status"] not in ("PASS", "REJECT"):
+            continue
+        proof = node.get("review") or {}
+        if proof.get("replayed") is not True or proof.get("status") != node["status"]:
+            raise ValueError("unreviewed rolling parent")
+        view = {
+            k: node[k] for k in (
+                "node_id", "optimizer", "parents", "principle", "summary", "files",
+                "status", "metrics", "reasons",
+            )
+        }
+        if "dimension_status" in node:
+            view["dimension_status"] = node["dimension_status"]
+        if stage:
+            view["layer"] = stage["key"]
+        nodes.append(view)
+        measured.append(node["node_id"])
+        streak = 0 if node["status"] == "PASS" else streak + 1
+    if stage:
+        snapshot["stage"] = {**stage, "measured": [*stage["measured"], *measured], "streak":streak}
+    snapshot["nodes"] = nodes
+    snapshot["no_gain_streak"] = streak
+    snapshot["fresh_parents"] = measured
+    return snapshot
+
+
 def update(extra, initial, finished, hardware, queued, device_results):
     pacing = initial["pacing"]
-    return choose(
+    result = choose(
         extra,
         hardware=hardware,
         width=pacing["max_width"],
@@ -93,6 +128,9 @@ def update(extra, initial, finished, hardware, queued, device_results):
         device_results=device_results,
         queued=queued,
     )
+    if result is not None and "pipeline" in result["pacing"]:
+        return _frontier(result, finished)
+    return result
 
 
 def project(snapshot):
@@ -128,4 +166,11 @@ def project(snapshot):
         if data is None or any(snapshot[k] != data[k] for k in ("queue", "pacing", "slots")):
             raise ValueError("invalid GPU pacing context")
         result.update(hardware=data["hardware"], pacing=data["pacing"])
+        if "pipeline" in data["pacing"]:
+            fresh = snapshot.get("fresh_parents")
+            n = data["pacing"]["valid"]
+            ids = [r["node_id"] for r in snapshot["nodes"] if r["status"] in ("PASS", "REJECT")]
+            if type(fresh) is not list or len(fresh) != n or fresh != ids[len(ids)-n:]:
+                raise ValueError("unbound rolling frontier")
+            result["fresh_parents"] = fresh
     return result

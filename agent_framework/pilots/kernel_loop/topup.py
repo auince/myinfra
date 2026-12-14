@@ -1,4 +1,4 @@
-"""Bounded mid-wave consultations, using only aggregate feedback and frozen parents."""
+"""Bounded mid-wave consultations over one sealed completion prefix."""
 
 from collections import Counter
 
@@ -65,7 +65,7 @@ def rolling(snapshot, orders, completed, number, *, approved=None, previous_vali
     if actual:
         # Leave the initial snapshot unchanged for subsequent consultations.
         extra["admission"] = dict(routing, approved=approved)
-        if version == 3:
+        if version >= 3:
             extra["admission"]["previous_valid"] = previous_valid
             admission.version(extra["admission"], supplement=True)
     return extra

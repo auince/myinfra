@@ -8,8 +8,8 @@ lookahead bound. This pure calculation can also run on archived snapshots.
 from . import pacing
 from .dispatch import MAX_API
 
-CURRENT_VERSION = 3
-VERSIONS = (1, 2, 3)
+CURRENT_VERSION = 4
+VERSIONS = (1, 2, 3, 4)
 
 
 def version(routing, *, supplement=False):
@@ -24,7 +24,7 @@ def version(routing, *, supplement=False):
         keys.add("approved")
         if type(routing.get("approved")) is not int:
             raise ValueError("invalid opening approval")
-    if value == 3 and supplement:
+    if value >= 3 and supplement:
         keys.add("previous_valid")
         if type(routing.get("previous_valid")) is not int or routing["previous_valid"] < 0:
             raise ValueError("invalid prior verdict count")
@@ -114,6 +114,36 @@ def window(
         2 * devices,
         plan["inflight_limit"] - active,
     )
+    if policy_version == 4:
+        # A fresh reviewed node is a usable parent immediately. Refill the
+        # freed position even while there is a ready queue. Reserve a final
+        # device round for a control decision after all siblings have settled.
+        planning = active - queued
+        running = min(queued, devices)
+        ready = queued - running
+        delta = valid - previous_valid
+        near = max(0, devices - queued)
+        mid = max(0, min(devices, 2 * devices - queued))
+        far = max(0, plan["inflight_limit"] - max(queued, 2 * devices))
+        plan["pipeline"] = {
+            "running": running, "ready": ready, "planning": planning,
+            "near": near, "mid": mid, "far": far, "fresh_valid": delta,
+        }
+        if delta and room > 0 and healthy and plan["hardware_state"] != "memory_pressure":
+            ceiling = min(MAX_API, max(cap, remaining - devices))
+            # Only a genuinely short ready queue can spend a speculative
+            # bridge. Prior grants debit the seed even after build failures.
+            bridge = min(devices, near + mid) if fresh else 0
+            slots = min(room, ceiling - assigned, seed + valid + bridge - assigned, delta + bridge)
+            if slots > 0:
+                limit = max(cap, assigned + slots)
+                plan.update(wave_limit=limit, held=remaining - limit)
+                reason = "result_ready" if near else "reserve_refill" if mid else "planning_ahead"
+                return offer(slots, reason)
+        # Preflight-only losses may still use the bounded V2 idle bridge.
+        # Never issue a second request on an already consumed verdict.
+        if device_results:
+            return offer(0, "await_feedback")
     # Only a budget-limited opening can borrow from the next wave. Each
     # new verdict covers one new slot. The frozen cap limits cumulative
     # borrowing to one device round across all consultations.

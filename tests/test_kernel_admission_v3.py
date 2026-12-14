@@ -28,6 +28,7 @@ OPENING = pacing.window(**SETTINGS)["queue"]
 
 def offer(**changes):
     state = {
+        "policy_version":3,
         "opening": OPENING,
         "assigned": 8,
         "completed": 3,
@@ -111,6 +112,7 @@ class SmallBudget(unittest.TestCase):
                 for issued in (cap, min(cap + devices, MAX_API, budget)):
                     plan = admission.window(
                         **config,
+                        policy_version=3,
                         opening=initial["queue"],
                         assigned=issued,
                         completed=issued - 1,
@@ -135,12 +137,13 @@ class SmallBudget(unittest.TestCase):
         for previous in (None, 1.0, True, -1, 4):
             with self.subTest(previous=previous), self.assertRaises(ValueError):
                 offer(previous_valid=previous)
-        for value in (True, 3.0, "3", 4, 2):
+        for value in (True, 3.0, "3", 5, 2):
             with self.assertRaises(ValueError):
                 admission.version(
                     {**routing, "version": value, "previous_valid": 0}, supplement=True
                 )
 
+    @patch.object(admission,"CURRENT_VERSION",3)
     def test_dual_device_borrow_while_both_sites_are_running_and_replay_tamper(self):
         f = fixtures.AdaptiveCouncil()
         self.addCleanup(f.doCleanups)

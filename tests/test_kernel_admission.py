@@ -11,7 +11,7 @@ OPENING = pacing.window(**BUDGET)["queue"]
 
 
 def offer(**changes):
-    params = dict(**BUDGET, opening=OPENING, assigned=8, completed=6, hardware=sample(0, 0))
+    params = dict(**BUDGET, opening=OPENING, assigned=8, completed=6, hardware=sample(0, 0), policy_version=2)
     return admission.window(**(params | changes))
 
 

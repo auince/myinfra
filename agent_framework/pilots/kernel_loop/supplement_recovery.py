@@ -11,7 +11,7 @@ import os
 
 from .admission import version
 from .memory import Delivery
-from .roles import director_prompt, skill_sha256
+from .roles import replay_director
 from .topup import extra_suffix
 from .trace_report import _Invalid, _timeline
 from .verifier import MAX_JSON
@@ -96,7 +96,7 @@ def _proof(root, snapshot, expected_reason):
             _check(trace["fault"] in ("timeout", "network"))
     else:
         _check(reason in _TRANSIENT)
-    _check(role["role"] == "director" and role["skill_sha256"] == skill_sha256("director"))
+    _check(role["role"] == "director")
     _check(isinstance(request["model"], str) and request["model"].strip())
     package = None
     if "memory" in role:
@@ -104,7 +104,7 @@ def _proof(root, snapshot, expected_reason):
         _check(package.receipt() == role["memory"])
     else:
         _check(not os.path.lexists(folder / "memory.json"))
-    prompt = director_prompt(snapshot, delivery=package)
+    prompt = replay_director(snapshot, role["skill_sha256"], delivery=package)
     _check(_hash(prompt.encode()) == request["prompt_sha256"] == role["prompt_sha256"])
     return hashes
 
