@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -229,7 +230,26 @@ def runtime_failure(root, task):
     return [s for s in known if s in text] or ["site_trial_failed"]
 
 
-def run_one(root, work, turn, first, prepared, device, run=launch, judge=verify):
+def _positive_tps(data):
+    value = data["tps"]
+    if isinstance(value, bool):
+        raise ValueError("invalid tps")
+    tps = float(value)
+    if not math.isfinite(tps) or tps <= 0:
+        raise ValueError("invalid tps")
+    return tps
+
+
+def run_one(
+    root, work, turn, first, prepared, device, run=launch, judge=verify, *,
+    fast_reject_margin=None, inspect=inspect_baseline,
+):
+    if fast_reject_margin is not None and not (
+        isinstance(fast_reject_margin, (int, float))
+        and not isinstance(fast_reject_margin, bool)
+        and fast_reject_margin >= 0
+    ):
+        raise ValueError("fast_reject_margin must be a non-negative number")
     label, repo, meta = prepared
     candidate = f"UC{work.name}R{turn}"
     rollback = f"UR{work.name}R{turn}"
@@ -241,6 +261,25 @@ def run_one(root, work, turn, first, prepared, device, run=launch, judge=verify)
         result.update(status="INVALID", reasons=runtime_failure(root, candidate))
         return result, first
     result["artifacts"] = artifacts(root, candidate, label)
+    if fast_reject_margin is not None:
+        try:
+            base_tps = _positive_tps(inspect(root, first))
+            cand_tps = _positive_tps(inspect(root, candidate))
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            pass  # Unusable measurements require full verification.
+        else:
+            speedup = cand_tps / base_tps
+            if speedup < 1.0 + fast_reject_margin:
+                metrics = dict(baseline_tps=base_tps, candidate_tps=cand_tps, speedup=speedup)
+                event(
+                    work, "candidate.fast_reject", turn=turn, task=candidate,
+                    margin=fast_reject_margin, **metrics,
+                )
+                result.update(
+                    status="REJECT", passed=False, fast_rejected=True,
+                    reasons=["fast_reject_insufficient_speedup"], **metrics,
+                )
+                return result, first
     event(work, "rollback.start", turn=turn, task=rollback)
     run(root, rollback)
     event(work, "verifier.start", turn=turn, ids=[first, candidate, rollback])
