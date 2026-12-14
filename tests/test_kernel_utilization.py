@@ -97,6 +97,26 @@ class SchedulingMetrics(unittest.TestCase):
         self.assertIsNone(data["devices"]["handoffs"])
         self.assertNotIn("secret", json.dumps(data))
 
+    def test_overlap_counts_simultaneous_devices_once_and_clips_api(self):
+        for i, (start, end) in enumerate(((1, 6), (4, 8))):
+            self.log(start, "device.start", node=str(i), device="d" + str(i))
+            self.log(end, "device.end", node=str(i), device="d" + str(i))
+        for i, (start, end) in enumerate(((0, 2), (3, 7), (5, 7), (8, 10))):
+            self.log(start, "api.start", request=str(i))
+            self.log(end, "api.end", request=str(i))
+        self.log(11, "director.finished")
+        d = report(self.root)["api"]["during_jobs"]
+        self.assertEqual(
+            d, dict(device_wall_s=7, overlap_s=5, mean=1, active_pct=71.428571, peak=2)
+        )
+
+    def test_live_overlap_and_missing_end(self):
+        self.log(1, "device.start", node="x", device="d")
+        self.log(2, "api.start", request="y")
+        self.assertEqual(report(self.root, now_ns=3 * NS)["api"]["during_jobs"]["mean"], 0.5)
+        self.log(3, "director.finished")
+        self.assertIsNone(report(self.root)["api"]["during_jobs"])
+
     def test_separate_hardware_from_task_occupancy(self):
         self.log(0, "director.request")
         self.log(1, "refill", nodes=["first", "second"])

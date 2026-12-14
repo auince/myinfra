@@ -124,6 +124,35 @@ def _activity(spans, slots, start, end, sealed, issues):
     )
 
 
+def _during_jobs(calls, jobs, end):
+    """Integrate calls over the union of device intervals. Two busy cards count once."""
+    api, gpu = Counter(), Counter()
+    for spans, delta in ((calls, api), (jobs, gpu)):
+        for start, finish in spans.values():
+            delta[start] += 1
+            delta[end if finish is None else finish] -= 1
+    previous = work = both = slots = busy = active = peak = 0
+    for t in sorted(set(api) | set(gpu)):
+        if busy and t > previous:
+            work += t - previous
+            if active:
+                both += t - previous
+                slots += active * (t - previous)
+                peak = max(peak, active)
+        busy += gpu[t]
+        active += api[t]
+        previous = t
+    if not work:
+        return None
+    return dict(
+        device_wall_s=round(work / _SECOND, 6),
+        overlap_s=round(both / _SECOND, 6),
+        active_pct=round(100 * both / work, 6),
+        mean=round(slots / work, 6),
+        peak=peak,
+    )
+
+
 def _handoffs(jobs, devices, end, sealed, issues):
     """Use only observed end-to-start gaps. A live job may close a gap."""
     by_device = {}
@@ -308,6 +337,11 @@ def report(directory, *, now_ns=None, samples=None, zone=None):
     devices["handoffs"] = _handoffs(jobs, job_devices, end, sealed, issues)
     if issues["device_overlap"]:
         devices["capacity_pct"] = None
+    api["during_jobs"] = (
+        _during_jobs(calls, jobs, end)
+        if not legacy and not api["untimed"] and not devices["untimed"] and not issues
+        else None
+    )
     counts = Counter(status for status, _ in finished.values())
     return dict(
         **(
