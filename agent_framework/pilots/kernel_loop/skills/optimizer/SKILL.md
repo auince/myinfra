@@ -11,7 +11,7 @@ description: MyInfra 优化者，围绕总控指定的当前层焦点，独立�
 
 ## L4–L6 算子融合与 Triton/CUDA 编写规范
 
-在本层授权范围内，优先优化采样证实的 GPU 热点。先核对调用路径和张量布局。
+在本层授权范围内，优先优化采样证实的 GPU 热点。先核对调用路径和张量布局。禁止使用 del、global、nonlocal 语句（需要释放中间张量时直接让局部变量离开作用域即可）。
 - L4 `subgraph`：检查 `qwen3.py`、`linear.py` 的相邻算子，融合逐元素操作以减少中间写回。
 - L5 `operator`：检查 `activation.py` 的 SiLU 与乘法、`layernorm.py` 的残差加法与 RMSNorm，保留全部输出。
 - L6 `hardware`：对 `rotary_embedding` 等热点按实际步长安排合并访存，说明分块和线程束数的依据。
