@@ -1,0 +1,758 @@
+{
+  "schema_version": "v0",
+  "data_kind": "simulated",
+  "acceptance_eligible": false,
+  "description": "Synthetic positive monitoring acceptance runs (strictly isolated from live L40 ledgers).",
+  "runs": [
+    {
+      "run_id": "R7",
+      "data_kind": "simulated",
+      "current_attempt_id": "A2",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R7",
+            "attempt_id": "A1",
+            "type": "training",
+            "model": "GRPO-7B-Sim",
+            "modality": "text",
+            "mode": "training",
+            "status": "failed",
+            "raw_status": "failed_retryable",
+            "retryable": true,
+            "phase": "train",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T01:00:00Z",
+            "updated_at": "2026-12-10T01:10:00Z",
+            "finished_at": "2026-12-10T01:10:00Z",
+            "progress": {"current": 41, "total": null, "unit": "step"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T01:09:50Z",
+            "optimization_result": "unevaluated",
+            "failure_reason": "step 41 worker 异常退出（可重试）"
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 3,
+          "sealed": true,
+          "final_result": null,
+          "events_file": "r7_a1_events.jsonl"
+        },
+        {
+          "attempt_id": "A2",
+          "summary": {
+            "run_id": "R7",
+            "attempt_id": "A2",
+            "type": "training",
+            "model": "GRPO-7B-Sim",
+            "modality": "text",
+            "mode": "training",
+            "status": "running",
+            "phase": "train",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T01:12:00Z",
+            "updated_at": "2026-12-10T01:16:00Z",
+            "finished_at": null,
+            "progress": {"current": 43, "total": null, "unit": "step"},
+            "freshness": "fresh",
+            "last_sample_at": "2026-12-10T01:15:55Z",
+            "optimization_result": "unevaluated",
+            "failure_reason": null
+          },
+          "resumed_from": {"attempt_id": "A1", "global_step": 40},
+          "first_available_seq": 1,
+          "last_seq": 4,
+          "sealed": false,
+          "final_result": null,
+          "events_file": "r7_a2_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_TEXT_BATCH_SIM",
+      "data_kind": "simulated",
+      "task_id": "task-sim-qwen-alpha",
+      "task_name": "模拟文本实验组 A",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_TEXT_BATCH_SIM",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "Qwen3-4B",
+            "modality": "text",
+            "mode": "trial_batch",
+            "status": "succeeded",
+            "phase": "trial_batch_done",
+            "gpu_ids": [0],
+            "engine_from_manifest": "transformers_from_manifest",
+            "started_at": "2026-12-10T02:00:00Z",
+            "updated_at": "2026-12-10T02:05:00Z",
+            "finished_at": "2026-12-10T02:05:00Z",
+            "progress": {"current": 4, "total": 4, "unit": "batches"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T02:04:55Z",
+            "optimization_result": "unevaluated",
+            "failure_reason": null
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 4,
+          "sealed": true,
+          "final_result": null,
+          "events_file": "text_offline_batch_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_TEXT_SERVING_SIM",
+      "data_kind": "simulated",
+      "task_id": "task-sim-qwen-alpha",
+      "task_name": "模拟文本实验组 A",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_TEXT_SERVING_SIM",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "Qwen3-4B",
+            "modality": "text",
+            "mode": "formal_serving",
+            "status": "succeeded",
+            "phase": "evaluated",
+            "gpu_ids": [0],
+            "engine_from_manifest": "declared_serving_engine",
+            "started_at": "2026-12-10T03:00:00Z",
+            "updated_at": "2026-12-10T03:08:00Z",
+            "finished_at": "2026-12-10T03:08:00Z",
+            "progress": {"current": 100, "total": 100, "unit": "requests"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T03:07:55Z",
+            "optimization_result": "failed",
+            "failure_reason": "吞吐未超过基线阈值"
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 7,
+          "sealed": true,
+          "final_result": {
+            "run_id": "R_TEXT_SERVING_SIM",
+            "attempt_id": "A1",
+            "optimization_result": "failed",
+            "verdict": "no_benefit",
+            "code": "no_benefit",
+            "reason": "吞吐未超过基线阈值",
+            "source": "simulated_judge"
+          },
+          "events_file": "text_online_serving_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_JUDGE_PASS_SIM",
+      "data_kind": "simulated",
+      "current_attempt_id": "550e8400-e29b-41d4-a716-446655440000",
+      "attempts": [
+        {
+          "attempt_id": "550e8400-e29b-41d4-a716-446655440000",
+          "summary": {
+            "run_id": "R_JUDGE_PASS_SIM",
+            "attempt_id": "550e8400-e29b-41d4-a716-446655440000",
+            "type": "inference",
+            "model": "Qwen3-4B",
+            "modality": "text",
+            "mode": "final_judge",
+            "status": "succeeded",
+            "phase": "judged",
+            "gpu_ids": ["GPU-00000000-0000-0000-0000-000000000000"],
+            "started_at": "2026-12-10T04:00:00Z",
+            "updated_at": "2026-12-10T04:10:00Z",
+            "finished_at": "2026-12-10T04:10:00Z",
+            "progress": {"current": 1, "total": 1, "unit": "judge"},
+            "freshness": "disconnected",
+            "last_sample_at": "2026-12-10T04:08:00Z",
+            "optimization_result": "passed",
+            "failure_reason": null
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 2,
+          "sealed": true,
+          "final_result": {
+            "run_id": "R_JUDGE_PASS_SIM",
+            "attempt_id": "550e8400-e29b-41d4-a716-446655440000",
+            "optimization_result": "passed",
+            "verdict": "PASS",
+            "code": "PASS",
+            "reason": "模拟最终裁判通过（过程尾段断采已标注）",
+            "source": "simulated_judge"
+          },
+          "events_file": "judge_pass_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_VISION_FWD_SIM",
+      "data_kind": "simulated",
+      "task_id": "task-sim-vision-series",
+      "task_name": "模拟视觉多轮调优任务",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_VISION_FWD_SIM",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "succeeded",
+            "phase": "bcb_completed",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T05:00:00Z",
+            "updated_at": "2026-12-10T05:04:00Z",
+            "finished_at": "2026-12-10T05:04:00Z",
+            "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T05:03:55Z",
+            "optimization_result": "failed",
+            "failure_reason": "speedup 0.9400 must exceed 1.02"
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 4,
+          "sealed": true,
+          "final_result": {
+            "run_id": "R_VISION_FWD_SIM",
+            "attempt_id": "A1",
+            "optimization_result": "failed",
+            "raw_verdict": "REJECT",
+            "reason": "speedup 0.9400 must exceed 1.02",
+            "source": "simulated_judge"
+          },
+          "events_file": "vision_gpu_forward_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_VISION_E2E_SIM",
+      "data_kind": "simulated",
+      "task_id": "task-sim-vision-series",
+      "task_name": "模拟视觉多轮调优任务",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_VISION_E2E_SIM",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "succeeded",
+            "phase": "holdout_verified",
+            "gpu_ids": ["GPU-00000000-0000-0000-0000-000000000000"],
+            "started_at": "2026-12-10T05:10:00Z",
+            "updated_at": "2026-12-10T05:14:00Z",
+            "finished_at": "2026-12-10T05:14:00Z",
+            "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T05:13:55Z",
+            "optimization_result": "passed",
+            "failure_reason": null
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 6,
+          "sealed": true,
+          "final_result": {
+            "run_id": "R_VISION_E2E_SIM",
+            "attempt_id": "A1",
+            "optimization_result": "passed",
+            "raw_verdict": "PASS",
+            "reason": "模拟视觉双边界试跑通过",
+            "source": "simulated_judge"
+          },
+          "events_file": "vision_end_to_end_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_RETRY_FAIL_REPLAY",
+      "data_kind": "replay",
+      "current_attempt_id": "A2",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_RETRY_FAIL_REPLAY",
+            "attempt_id": "A1",
+            "type": "training",
+            "model": "GRPO-7B-Sim",
+            "modality": "text",
+            "mode": "training",
+            "status": "failed",
+            "raw_status": "failed_retryable",
+            "retryable": true,
+            "phase": "train",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T06:00:00Z",
+            "updated_at": "2026-12-10T06:02:00Z",
+            "finished_at": "2026-12-10T06:02:00Z",
+            "progress": {"current": 5, "total": 20, "unit": "step"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T06:01:50Z",
+            "optimization_result": "unevaluated",
+            "failure_reason": "临时通信超时（可重试）"
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 2,
+          "sealed": true,
+          "final_result": null,
+          "events_file": "retry_fail_a1_events.jsonl"
+        },
+        {
+          "attempt_id": "A2",
+          "summary": {
+            "run_id": "R_RETRY_FAIL_REPLAY",
+            "attempt_id": "A2",
+            "type": "training",
+            "model": "GRPO-7B-Sim",
+            "modality": "text",
+            "mode": "training",
+            "status": "failed",
+            "raw_status": "failed_fatal",
+            "retryable": false,
+            "oom_hang_nan": true,
+            "phase": "train",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T06:03:00Z",
+            "updated_at": "2026-12-10T06:05:00Z",
+            "finished_at": "2026-12-10T06:05:00Z",
+            "progress": {"current": 8, "total": 20, "unit": "step"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T06:04:50Z",
+            "optimization_result": "failed",
+            "failure_reason": "CUDA OOM / NaN 致命失败"
+          },
+          "resumed_from": {"attempt_id": "A1", "global_step": 5},
+          "first_available_seq": 1,
+          "last_seq": 2,
+          "sealed": true,
+          "final_result": {
+            "run_id": "R_RETRY_FAIL_REPLAY",
+            "attempt_id": "A2",
+            "optimization_result": "failed",
+            "verdict": "ERROR",
+            "reason": "CUDA OOM / NaN 致命失败"
+          },
+          "events_file": "retry_fail_a2_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_CANCELLED_REPLAY",
+      "data_kind": "replay",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_CANCELLED_REPLAY",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "cancelled",
+            "phase": "cancelled",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T07:00:00Z",
+            "updated_at": "2026-12-10T07:01:00Z",
+            "finished_at": "2026-12-10T07:01:00Z",
+            "progress": {"current": 1, "total": 3, "unit": "bcb_legs"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T07:00:40Z",
+            "optimization_result": "unevaluated",
+            "failure_reason": "人工取消试跑"
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 2,
+          "sealed": true,
+          "final_result": null,
+          "events_file": "cancelled_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_TELEM_FAULT_REPLAY",
+      "data_kind": "replay",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_TELEM_FAULT_REPLAY",
+            "attempt_id": "A1",
+            "type": "training",
+            "model": "GRPO-7B-Sim",
+            "modality": "text",
+            "mode": "training",
+            "status": "running",
+            "phase": "train",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T08:00:00Z",
+            "updated_at": "2026-12-10T08:03:00Z",
+            "finished_at": null,
+            "progress": {"current": 12, "total": 50, "unit": "step"},
+            "freshness": "disconnected",
+            "last_sample_at": "2026-12-10T08:01:20Z",
+            "optimization_result": "unevaluated",
+            "failure_reason": null
+          },
+          "resumed_from": null,
+          "first_available_seq": 6,
+          "last_seq": 12,
+          "sealed": false,
+          "final_result": null,
+          "events_file": "telemetry_fault_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_TRAIN_CURVE_REPLAY",
+      "data_kind": "replay",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_TRAIN_CURVE_REPLAY",
+            "attempt_id": "A1",
+            "type": "training",
+            "model": "GRPO-7B-Sim",
+            "modality": "text",
+            "mode": "training",
+            "status": "succeeded",
+            "phase": "eval",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T23:59:50Z",
+            "updated_at": "2026-12-11T00:02:00Z",
+            "finished_at": "2026-12-11T00:02:00Z",
+            "progress": {"current": 30, "total": 30, "unit": "step"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-11T00:01:55Z",
+            "optimization_result": "inconclusive",
+            "failure_reason": null
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 7,
+          "sealed": true,
+          "final_result": {
+            "run_id": "R_TRAIN_CURVE_REPLAY",
+            "attempt_id": "A1",
+            "optimization_result": "inconclusive",
+            "verdict": "inconclusive",
+            "reason": "样本步数不足以判定收益"
+          },
+          "events_file": "train_curve_replay_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_VISION_ROUND3_SIM",
+      "data_kind": "simulated",
+      "task_id": "task-sim-vision-series",
+      "task_name": "模拟视觉多轮调优任务",
+      "current_attempt_id": "A2",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_VISION_ROUND3_SIM",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "failed",
+            "raw_status": "failed_retryable",
+            "retryable": true,
+            "phase": "bcb_baseline",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T09:10:00Z",
+            "updated_at": "2026-12-10T09:12:00Z",
+            "finished_at": "2026-12-10T09:12:00Z",
+            "progress": {"current": 1, "total": 3, "unit": "bcb_legs"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T09:11:30Z",
+            "optimization_result": "unevaluated",
+            "failure_reason": "模拟临时超时（可重试）"
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 2,
+          "sealed": true,
+          "final_result": null,
+          "events_file": "vision_round3_a1_events.jsonl"
+        },
+        {
+          "attempt_id": "A2",
+          "summary": {
+            "run_id": "R_VISION_ROUND3_SIM",
+            "attempt_id": "A2",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "running",
+            "phase": "bcb_candidate",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T09:13:00Z",
+            "updated_at": "2026-12-10T09:20:00Z",
+            "finished_at": null,
+            "progress": {"current": 2, "total": 3, "unit": "bcb_legs"},
+            "freshness": "fresh",
+            "last_sample_at": "2026-12-10T09:16:00Z",
+            "optimization_result": "unevaluated",
+            "failure_reason": null
+          },
+          "resumed_from": {"attempt_id": "A1", "global_step": 1},
+          "first_available_seq": 1,
+          "last_seq": 3,
+          "sealed": false,
+          "final_result": null,
+          "events_file": "vision_round3_a2_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_TEXT_SERVING_SIM_B",
+      "data_kind": "simulated",
+      "task_id": "task-sim-qwen-beta",
+      "task_name": "模拟文本实验组 B",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_TEXT_SERVING_SIM_B",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "Qwen3-4B",
+            "modality": "text",
+            "mode": "formal_serving",
+            "status": "succeeded",
+            "phase": "evaluated",
+            "gpu_ids": [0],
+            "engine_from_manifest": "declared_serving_engine",
+            "started_at": "2026-12-10T03:06:00Z",
+            "updated_at": "2026-12-10T03:09:00Z",
+            "finished_at": "2026-12-10T03:09:00Z",
+            "progress": {"current": 50, "total": 50, "unit": "requests"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T03:08:55Z",
+            "optimization_result": "passed",
+            "failure_reason": null
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 7,
+          "sealed": true,
+          "final_result": {
+            "run_id": "R_TEXT_SERVING_SIM_B",
+            "attempt_id": "A1",
+            "optimization_result": "passed",
+            "raw_verdict": "PASS",
+            "verdict": "passed",
+            "reason": "模拟独立同模型文本任务通过",
+            "source": "simulated_judge"
+          },
+          "events_file": "text_serving_sim_b_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_VISION_SAME_MODEL_ALT",
+      "data_kind": "simulated",
+      "task_id": "task-sim-vision-alt",
+      "task_name": "模拟视觉独立任务 B",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_VISION_SAME_MODEL_ALT",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "succeeded",
+            "phase": "holdout_verified",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T05:14:15Z",
+            "updated_at": "2026-12-10T05:15:00Z",
+            "finished_at": "2026-12-10T05:15:00Z",
+            "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T05:14:50Z",
+            "optimization_result": "passed",
+            "failure_reason": null
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 2,
+          "sealed": true,
+          "final_result": {
+            "run_id": "R_VISION_SAME_MODEL_ALT",
+            "attempt_id": "A1",
+            "optimization_result": "passed",
+            "raw_verdict": "PASS",
+            "reason": "模拟同模型独立视觉任务通过",
+            "source": "simulated_judge"
+          },
+          "events_file": "vision_alt_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_EXPLICIT_FALLBACK_COLLIDER",
+      "data_kind": "simulated",
+      "task_id": "standalone:R_STANDALONE_NO_TASK",
+      "task_name": "模拟显式回退前缀占用任务",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_EXPLICIT_FALLBACK_COLLIDER",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "succeeded",
+            "phase": "holdout_verified",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T09:03:00Z",
+            "updated_at": "2026-12-10T09:05:00Z",
+            "finished_at": "2026-12-10T09:05:00Z",
+            "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T09:04:50Z",
+            "optimization_result": "passed",
+            "failure_reason": null
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 2,
+          "sealed": true,
+          "final_result": {
+            "run_id": "R_EXPLICIT_FALLBACK_COLLIDER",
+            "attempt_id": "A1",
+            "optimization_result": "passed",
+            "raw_verdict": "PASS",
+            "reason": "模拟显式任务标识占用测试",
+            "source": "simulated_judge"
+          },
+          "events_file": "explicit_fallback_collider_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "R_STANDALONE_NO_TASK",
+      "data_kind": "simulated",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "R_STANDALONE_NO_TASK",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "succeeded",
+            "phase": "holdout_verified",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T09:05:10Z",
+            "updated_at": "2026-12-10T09:06:00Z",
+            "finished_at": "2026-12-10T09:06:00Z",
+            "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T09:05:50Z",
+            "optimization_result": "passed",
+            "failure_reason": null
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 2,
+          "sealed": true,
+          "final_result": {
+            "run_id": "R_STANDALONE_NO_TASK",
+            "attempt_id": "A1",
+            "optimization_result": "passed",
+            "raw_verdict": "PASS",
+            "reason": "模拟无显式任务标识独立运行",
+            "source": "simulated_judge"
+          },
+          "events_file": "standalone_no_task_events.jsonl"
+        }
+      ]
+    },
+    {
+      "run_id": "standalone:R_PATTERN_SIM",
+      "data_kind": "simulated",
+      "current_attempt_id": "A1",
+      "attempts": [
+        {
+          "attempt_id": "A1",
+          "summary": {
+            "run_id": "standalone:R_PATTERN_SIM",
+            "attempt_id": "A1",
+            "type": "inference",
+            "model": "YOLO26n",
+            "modality": "vision",
+            "mode": "trial_batch",
+            "status": "succeeded",
+            "phase": "holdout_verified",
+            "gpu_ids": [0],
+            "started_at": "2026-12-10T09:06:10Z",
+            "updated_at": "2026-12-10T09:07:00Z",
+            "finished_at": "2026-12-10T09:07:00Z",
+            "progress": {"current": 3, "total": 3, "unit": "bcb_legs"},
+            "freshness": "ended",
+            "last_sample_at": "2026-12-10T09:06:50Z",
+            "optimization_result": "passed",
+            "failure_reason": null
+          },
+          "resumed_from": null,
+          "first_available_seq": 1,
+          "last_seq": 2,
+          "sealed": true,
+          "final_result": {
+            "run_id": "standalone:R_PATTERN_SIM",
+            "attempt_id": "A1",
+            "optimization_result": "passed",
+            "raw_verdict": "PASS",
+            "reason": "模拟形似回退前缀的原始 run_id",
+            "source": "simulated_judge"
+          },
+          "events_file": "standalone_pattern_events.jsonl"
+        }
+      ]
+    }
+  ]
+}

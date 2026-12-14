@@ -1,0 +1,3 @@
+{"run_id": "R_VISION_ROUND3_SIM", "attempt_id": "A2", "seq": 1, "timestamp_utc": "2026-12-10T09:13:00Z", "source": "sim_vision", "kind": "resume", "global_step": 1, "resumed_from": {"attempt_id": "A1", "global_step": 1}}
+{"run_id": "R_VISION_ROUND3_SIM", "attempt_id": "A2", "seq": 2, "timestamp_utc": "2026-12-10T09:16:00Z", "source": "sim_vision", "kind": "metric", "metric": "batch_latency_ms", "value": 4.2, "unit": "ms", "phase": "bcb_candidate", "timing_scope": "gpu_forward", "stat": "median", "sample_count": 7}
+{"run_id": "R_VISION_ROUND3_SIM", "attempt_id": "A2", "seq": 3, "timestamp_utc": "2026-12-10T09:20:00Z", "source": "sim_vision", "kind": "status", "status": "running", "phase": "bcb_candidate"}
