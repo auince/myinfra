@@ -105,6 +105,63 @@ class ContractAndIsolationTests(unittest.TestCase):
                     )
                     self.assertEqual(ev_issues, [], f"{rid}/{aid} event issues: {ev_issues}")
 
+    def test_prestart_requires_no_observation_and_keeps_summary_keys(self) -> None:
+        row = dict(self.positive_catalog["runs"][0]["attempts"][0]["summary"])
+        row.update(status="queued", freshness="no_telemetry", optimization_result="unevaluated",
+                   last_sample_at=None, last_heartbeat_at=None, started_at=None, phase=None,
+                   finished_at=None, progress=dict(current=0, total=None, unit="step"))
+        self.assertEqual(validate_summary(row), [])
+        cancelled = dict(row, status="cancelled", freshness="ended", finished_at=row["updated_at"])
+        self.assertEqual(validate_summary(cancelled), [])
+        for edits in (dict(status="running"), dict(status="failed"), dict(status="succeeded"),
+                      dict(last_sample_at=row["updated_at"]), dict(last_heartbeat_at=row["updated_at"]),
+                      dict(progress=dict(current=1, total=None, unit="step"))):
+            with self.subTest(edits=edits):
+                codes = issue_codes(validate_summary(dict(cancelled, **edits)))
+                self.assertIn("INVALID_STRING_FIELD", codes)
+                self.assertIn("INVALID_UTC_TIMESTAMP", codes)
+        for key in ("phase", "started_at", "updated_at", "progress"):
+            with self.subTest(missing=key):
+                row_copy = row.copy()
+                del row_copy[key]
+                self.assertIn("MISSING_REQUIRED_FIELD", issue_codes(validate_summary(row_copy)))
+
+    def test_unreported_progress_requires_both_reasons_and_no_percentage(self) -> None:
+        row = dict(self.positive_catalog["runs"][0]["attempts"][0]["summary"])
+        missing = dict(current=None, total=None, unit=None,
+                       current_missing_reason="未报告", total_missing_reason="未报告")
+        self.assertEqual(validate_summary(dict(row, progress=missing)), [])
+        for field in ("current", "total", "unit", "current_missing_reason", "total_missing_reason"):
+            with self.subTest(missing=field):
+                incomplete = missing.copy()
+                del incomplete[field]
+                self.assertTrue(validate_summary(dict(row, progress=incomplete)))
+        for changes in (dict(current_missing_reason=" "), dict(total_missing_reason=0),
+                        dict(current=0), dict(total=4), dict(ratio=0)):
+            with self.subTest(changes=changes):
+                self.assertTrue(validate_summary(dict(row, progress=dict(missing, **changes))))
+
+    def test_zero_work_is_not_a_percentage_or_a_missing_counter(self) -> None:
+        row = dict(self.positive_catalog["runs"][0]["attempts"][0]["summary"])
+        zero = dict(current=0, total=0, unit="requests")
+        self.assertEqual(validate_summary(dict(row, progress=zero)), [])
+        for changes in (dict(current=1), dict(total=-1), dict(current=None), dict(current=False),
+                        dict(total=True), dict(current_missing_reason="未报告"), dict(unit=None),
+                        dict(percentage="0%"), dict(percent=0), dict(ratio=1), dict(progress_pct=0)):
+            with self.subTest(changes=changes):
+                self.assertTrue(validate_summary(dict(row, progress=dict(zero, **changes))))
+
+    def test_inference_metric_still_requires_measured_phase(self) -> None:
+        event = dict(run_id="viz", attempt_id="A1", seq=1, timestamp_utc="2026-12-12T08:04:30Z",
+                     source="vision", kind="metric", metric="images_s", value=400, unit="images/s",
+                     timing_scope="gpu_forward", sample_count=32)
+        for phase in (None, "", "  "):
+            with self.subTest(phase=phase):
+                issues = validate_event(dict(event, phase=phase), modality="vision", run_type="inference")
+                self.assertIn("MISSING_METRIC_PHASE", issue_codes(issues))
+        event["phase"] = "forward"
+        self.assertEqual(validate_event(event, modality="vision", run_type="inference"), [])
+
     def test_text_offline_batch_preserves_null_ttft_and_manifest_engine(self) -> None:
         batch_run = next(r for r in self.positive_catalog["runs"] if r["run_id"] == "R_TEXT_BATCH_SIM")
         summary = batch_run["attempts"][0]["summary"]

@@ -393,7 +393,7 @@ def validate_envelope(payload: Any, path: str = "$") -> List[ValidationIssue]:
 
 
 def validate_progress(progress: Any, path: str) -> List[ValidationIssue]:
-    """Validate summary.progress{current, total, unit} and reject fake percentages when total is null."""
+    """Keep missing counters distinct from zero and reject undefined percentages."""
     issues: List[ValidationIssue] = []
     if not isinstance(progress, dict):
         return [
@@ -413,39 +413,47 @@ def validate_progress(progress: Any, path: str) -> List[ValidationIssue]:
                 )
             )
     current = progress.get("current")
-    if not _is_number(current) or current < 0 or not math.isfinite(float(current)):
-        issues.append(
-            ValidationIssue(
-                code="INVALID_PROGRESS",
-                path=f"{path}.current",
-                message=f"progress.current must be a non-negative finite number, got {current!r}",
-            )
-        )
     total = progress.get("total")
-    if total is not None:
-        if not _is_number(total) or total <= 0 or not math.isfinite(float(total)):
+    unit = progress.get("unit")
+    # The API supplies explicit provenance for unreported counters. Never
+    # infer zero from a missing counter or silently accept a missing key.
+    unknown = current is None and total is None
+    for field, value in (("current", current), ("total", total)):
+        reason = progress.get(f"{field}_missing_reason")
+        if value is not None:
+            valid = _is_number(value) and math.isfinite(value) and value >= 0 and reason is None
+        elif unknown:
+            valid = isinstance(reason, str) and bool(reason.strip())
+        else:
+            valid = field == "total" and (reason is None or (isinstance(reason, str) and bool(reason.strip())))
+        if not valid:
             issues.append(
                 ValidationIssue(
                     code="INVALID_PROGRESS",
-                    path=f"{path}.total",
-                    message=f"progress.total must be null or positive finite number, got {total!r}",
+                    path=f"{path}.{field}",
+                    message=f"Invalid {field} value or missing-data reason",
                 )
             )
-    else:
+    if total == 0 and current != 0:
+        issues.append(
+            ValidationIssue(
+                code="INVALID_PROGRESS",
+                path=f"{path}.total",
+                message="Zero progress.total requires zero progress.current",
+            )
+        )
+    if total is None or total == 0:
         for pct_key in ("percent", "percentage", "ratio", "progress_pct"):
             if pct_key in progress and progress[pct_key] is not None:
                 issues.append(
                     ValidationIssue(
-                        code="FAKE_PERCENT_WITH_NULL_TOTAL",
+                        code=("FAKE_PERCENT_WITH_NULL_TOTAL" if total is None
+                              else "FAKE_PERCENT_WITH_ZERO_TOTAL"),
                         path=f"{path}.{pct_key}",
-                        message=(
-                            f"progress.total is null; emitting {pct_key}={progress[pct_key]!r} "
-                            "is forbidden"
-                        ),
+                        message=f"No percentage can be reported with total={total!r}",
                     )
                 )
-    unit = progress.get("unit")
-    if not isinstance(unit, str) or not unit.strip():
+    if not (unknown and unit is None) and (not isinstance(unit, str) or not unit.strip()):
         issues.append(
             ValidationIssue(
                 code="INVALID_PROGRESS",
@@ -721,9 +729,20 @@ def validate_summary(
                 )
             )
 
+    counters = summary.get("progress")
+    not_started = (
+        summary.get("status") in ("queued", "cancelled")
+        and summary.get("started_at") is None
+        and summary.get("last_sample_at") is None
+        and summary.get("last_heartbeat_at") is None
+        and isinstance(counters, dict)
+        and counters.get("current") in (None, 0)
+    )
     for str_field in ("model", "phase"):
         if str_field in summary:
             val = summary[str_field]
+            if str_field == "phase" and val is None and not_started:
+                continue
             if not isinstance(val, str) or not val.strip():
                 issues.append(
                     ValidationIssue(
@@ -757,7 +776,9 @@ def validate_summary(
                     )
 
     if "started_at" in summary:
-        issues.extend(validate_iso8601_utc(summary["started_at"], f"{path}.started_at"))
+        issues.extend(
+            validate_iso8601_utc(summary["started_at"], f"{path}.started_at", allow_none=not_started)
+        )
     if "updated_at" in summary:
         issues.extend(validate_iso8601_utc(summary["updated_at"], f"{path}.updated_at"))
     if "finished_at" in summary:

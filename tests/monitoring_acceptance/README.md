@@ -48,6 +48,12 @@
 | `test_service_acceptance.py` | 本地回环服务全量 10 项只读契约验收、磁盘零写入校验，以及 `MONITORING_BASE_URL` 联调钩子 |
 | `fixtures/` | 合成正样例（`positive_runs.json` 及 19 个 `.jsonl`）与覆盖全缺陷类别的负样例（`negative_cases.json`） |
 
+## v0 摘要的缺测约定
+
+- 排队或启动前取消的尝试可以显式返回 `phase=null`、`started_at=null`。此时没有样本、心跳或已完成的工作。省略字段、将活动尝试的启动时间设为空，以及把采集中断误判成执行失败，仍视为异常。
+- `current` 和 `total` 同时为 `null` 时要求 `current_missing_reason`、`total_missing_reason` 分别说明原因，`unit` 此时也可为 `null`。已上报数量必须有单位，不能同时标为缺测。总量为零仅允许当前量为零，总量为零或未知时禁止返回百分比。
+- 指标事件仍须有明确的 `phase` 与计量单位，推理事件还须提供 `timing_scope`。不能依据运行摘要推断历史指标的阶段。
+
 ## 复现与运行命令
 
 1. **运行全部离线单测（`unittest`）**：
@@ -79,6 +85,12 @@
    MONITORING_BASE_URL=http://127.0.0.1:8000 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/monitoring_acceptance/test_service_acceptance.py -v
    ```
 
+将 #33 的后端与该套件置于同一源码快照后，在仓库根目录运行以下测试。它在临时 SQLite 库导入后端的模拟 JSONL，通过实际只读回环服务分别验证完整历史和过期历史。第二轮在服务启动前仅从该临时库移除两条模拟事件，要求 HTTP 410 携带可用区间并正确恢复。两轮分别比对读取前后的库文件摘要。未装入后端时该项明确跳过。
+
+```sh
+python3.11 -B -m unittest tests.monitoring_acceptance.test_service_acceptance.ServiceAcceptanceTests.test_in_tree_backend_and_retained_history_over_http
+```
+
 ## 已验证范围 vs 待后续联调/实机项
 
 - **已离线验证**：
@@ -86,6 +98,6 @@
   - 总监 4 项定版 v0 边界规则（`raw_verdict` vs `verdict` 冲突必报错、`succeeded`+优化拒绝三态、`410` 顶层 `first_available_seq`/`last_seq` 强制检查与恢复、原始 `run_id` 保留）。
   - 可替换请求源同套件验证（内存 `MockStoreRequester` 与回环 HTTP `HttpJsonClient` 结果一致）及注入重复任务、跨任务串读、按模型误合并、残缺 `410` 故障请求器的必败拦截。
   - 通过 `--replay-file` + 外部 `--task-map` 完成外部三任务回放包内存分组适配与正式 v0 对账（`group_by=task` 2 行、`task_id` 展开与 21 条事件连续完整、`data_kind=replay` 与 `acceptance_eligible=false` 拦截）。
-- **待后端（`monitor-api`）就绪后联调**：将真实本地服务启动在回环端口，使用 `--base-url` 执行真实接口未分组/分组分页、`task_id=` 轮次展开、并发只读、`400`/`404`/`410`/`405` 及脱敏核验。
+- **本地后端联调**。已验证模拟数据的分组和展开、断点重读、过期游标、只读方法与脱敏检查。尚未核对生产站点的 `live` 数据。
 - **待前端（`monitor-ui`）浏览器页面集成后联调**：当前无浏览器渲染环境，尚待验证首页按任务单行展示（最近一轮概况 + 总轮数）、点击展开/收起各轮次、跨页翻页与筛选交互、`A1`/`A2` 重试切换、中文三列状态、`total=null` 不现 `0%`/`NaN%`、续训纵线与缺测断线。
 - **待 L40 实机对账（`live`）**：仅当实验员交付真实 `data_kind: "live"` 工件后，与 `BenchmarkResult v2.0` / `jobs.sqlite3` 核对 Qwen3-4B、YOLO26n 与后续 GRPO 的指标、裁决与 GPU 2/3 零干扰。

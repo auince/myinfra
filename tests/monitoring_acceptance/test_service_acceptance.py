@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
+import sqlite3
 import sys
+import tempfile
+import threading
 import unittest
 from typing import Dict
 
@@ -23,6 +27,7 @@ else:
 
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+API_DIR = Path(__file__).resolve().parents[2] / "agent_framework" / "monitoring"
 
 
 def _snapshot_fixture_hashes() -> Dict[str, str]:
@@ -54,6 +59,45 @@ class ServiceAcceptanceTests(unittest.TestCase):
         checks_by_name = {c["name"]: c["status"] for c in report["checks"]}
         self.assertEqual(checks_by_name["task_grouped_homepage_and_pagination"], "PASS")
         self.assertEqual(checks_by_name["task_rounds_expansion_and_drilldown"], "PASS")
+
+    @unittest.skipUnless(API_DIR.is_dir(), "Requires the monitoring backend from #33")
+    def test_in_tree_backend_and_retained_history_over_http(self) -> None:
+        from agent_framework.monitoring import importer
+        from agent_framework.monitoring.server import MonitoringHTTPServer
+
+        sample = API_DIR / "examples" / "simulated-v0.jsonl"
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "simulated.sqlite"
+            importer.import_jsonl(database, sample, "simulated", "demo-v0")
+            for expired in (False, True):
+                with self.subTest(expired=expired):
+                    if expired:
+                        # Simulate retention only on this private fixture before serving.
+                        with closing(sqlite3.connect(database)) as connection, connection:
+                            deleted = connection.execute(
+                                "DELETE FROM events WHERE run_id='R7' AND attempt_id='A2' AND seq<3"
+                            )
+                            self.assertEqual(deleted.rowcount, 2)
+                    before = hashlib.sha256(database.read_bytes()).hexdigest()
+                    with MonitoringHTTPServer(database, port=0, as_of="2026-12-12T08:05:12Z") as server:
+                        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+                        thread.start()
+                        try:
+                            report = run_http_acceptance(
+                                f"http://127.0.0.1:{server.server_port}",
+                                mode_label="IN_TREE_SIMULATED",
+                                allow_missing_410_sample=not expired,
+                            )
+                        finally:
+                            server.shutdown()
+                            thread.join()
+                    self.assertEqual(hashlib.sha256(database.read_bytes()).hexdigest(), before)
+                    self.assertEqual(report["observed_data_kinds"], ["simulated"])
+                    self.assertEqual(report["summary"],
+                                     {"pass": 10 if expired else 9, "fail": 0, "skip": 0 if expired else 1},
+                                     report["checks"])
+                    checks = {item["name"]: item["status"] for item in report["checks"]}
+                    self.assertEqual(checks["expired_cursor_410_recovery"], "PASS" if expired else "SKIP")
 
     def test_synthetic_adapted_replay_bundle_over_loopback_http(self) -> None:
         synthetic_bundle = {
