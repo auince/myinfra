@@ -50,6 +50,7 @@ Nsight Systems 使用 CUDA Profiler API 界定独立采集范围，按节点记�
 ## 3. 只读验收
 
 ```sh
+python -B -m "$M.dimension_report" "$RUN" --site "$SITE_A" --site "$SITE_B"
 python -B -m "$M.quality" "$RUN" --site "$SITE_A" --site "$SITE_B"
 python -B -m "$M.continuity" "$RUN"
 python -B -m "$M.startup" "$RUN" --site "$SITE_A" --site "$SITE_B"
@@ -60,6 +61,7 @@ python -B -m "$M.learning" "$PRIVATE_RUNS" \
   | python -B -m "$M.experience_report"
 ```
 
+- [三维验收](DIMENSIONS.md)分别判断正确性、吞吐量和延迟，补测仅填补缺项。
 - [有效率](QUALITY.md)按上卡作业计。另列全部派工中的构建拒绝、传输失败和每小时有效判决，避免遗漏上卡前的损失。
 - `continuity` 统计设备作业期间 API 活跃时长、最长空档及可运行候选供应。实际 GPU 利用率仍用 [nvidia-smi 逐秒采样](README.md#查看实测利用率)覆盖总控整段时间。API 在途包含等待模型和最终失败的请求。
 - `startup` 按站点单调时钟分别汇总候选和回滚。首次非零利用率仅是采样观测。缺测不补零，未闭合的任务单列。

@@ -2,7 +2,7 @@
 
 这是 #8 的站点试点，沿用 #50 的 Responses 传输和独立裁判。目标是让 MyInfra 在原版服务已打开计算图的情况下，从实时测量中选择新的源码修改。只在隔离副本中执行，不更新服务、模型参数或原始 vLLM 仓库。
 
-多站点运行参见[分层调度与实机验收](OPERATIONS.md)、[私有 API 轨迹](TRACING.md)和[经验对比](LEARNING.md)。
+分项验收与补测见[三维验收](DIMENSIONS.md)。多站点运行参见[分层调度与实机验收](OPERATIONS.md)、[私有 API 轨迹](TRACING.md)和[经验对比](LEARNING.md)。
 
 ## 在已配置的站点运行
 

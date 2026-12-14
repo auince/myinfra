@@ -5,14 +5,20 @@ import py_compile
 import shutil
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from test_kernel_dimension_metrics import FIXTURES, MS, PRIVATE, TOKENS, make_window
 from test_kernel_loop_verifier import DEVICE, put
 
-from agent_framework.pilots.kernel_loop import dimension_metrics, dimension_queue, dimensions
+from agent_framework.pilots.kernel_loop import (
+    dimension_metrics,
+    dimension_queue,
+    dimensions,
+    retest,
+)
 from agent_framework.pilots.kernel_loop import verifier as v
 
 LABEL = "c9200001r1"
@@ -239,6 +245,50 @@ class DimensionBinding(unittest.TestCase):
         (fresh / "lease").write_text(str(v._load(self.b2 / "clean")["time_ns"]))
         self.unbound(replacements=replacements)
 
+    def test_checkout_and_site_pins_are_rechecked_before_a_real_ticket_is_consumed(self):
+        (self.c / "holdout.json").unlink()
+        work = self.root.parent / "review"
+        work.mkdir()
+        dimension_queue.enqueue(work, self.assess())
+        checkout = self.root / ("checkout-" + LABEL)
+        source = checkout / FILE
+        source.parent.mkdir(parents=True)
+        source.write_bytes(self.source.read_bytes())
+        for name in ("run", "trial", "tracing"):
+            (self.root / "bin" / (name + ".py")).write_text("raise AssertionError\n")
+        files = [*self.root.glob("*.py"), *(self.root / "bin").iterdir()]
+        inputs = {str(p.relative_to(self.root)): v._sha(p) for p in files}
+        observation = self.root / "F1"
+        observation.mkdir()
+        put(observation / "observation.json", {"baseline": TASKS[0], "inputs": inputs})
+        calls = []
+
+        def launch(root, task, checked):
+            calls.append((root, task, checked))
+            self.trial(3, "c", task)
+
+        arguments = (work, self.root, LABEL, TASKS, DEVICE)
+        with self.assertRaises(ValueError):
+            retest.consume(*arguments, "F1", run=launch)
+        source.write_bytes((self.build / "edited.py").read_bytes())
+        with (
+            altered(
+                observation / "observation.json",
+                lambda o: o["inputs"].update({"bin/run.py": "0" * 64}),
+            ),
+            self.assertRaises(ValueError),
+        ):
+            retest.consume(*arguments, "F1", run=launch)
+        self.assertEqual(calls, [])
+        self.assertFalse((work / "retest-started.json").exists())
+        with redirect_stdout(StringIO()):
+            merged = retest.consume(*arguments, "F1", run=launch)
+        self.assertEqual(merged, retest.replay(*arguments))
+        self.assertEqual(calls, [(self.root, REPLAY, checkout)])
+        with self.assertRaises(ValueError):
+            retest.consume(*arguments, "F1", run=launch)
+        self.assertEqual(len(calls), 1)
+
     def test_foreign_tasks_labels_rollback_or_supplement_cannot_claim_candidate(self):
         foreign = "c9200002r1"
         other = "UC" + foreign.upper()
@@ -277,7 +327,8 @@ class DimensionBinding(unittest.TestCase):
         ):
             with (
                 altered(
-                    self.c / "process-end.json", lambda data: change(data["processes"][0])
+                    self.c / "process-end.json",
+                    lambda data, change=change: change(data["processes"][0]),
                 ) as end,
                 altered(
                     self.c / "summary.json", lambda data: data.update(end_sha256=v._digest(end))
@@ -302,7 +353,7 @@ class DimensionBinding(unittest.TestCase):
         ):
             with (
                 self.subTest(clean=bad),
-                altered(self.c / "clean", lambda clean: clean.update(bad)),
+                altered(self.c / "clean", lambda clean, bad=bad: clean.update(bad)),
             ):
                 self.unbound()
         with altered(
