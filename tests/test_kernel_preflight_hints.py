@@ -20,6 +20,23 @@ class PreflightHints(unittest.TestCase):
         self.assertEqual(reason, "unsupported import")
         self.assertIn("'os'", hint)
 
+    def test_explain_preflight_allows_vllm_dispatch_types(self):
+        imports = (
+            "from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding\n"
+            "from vllm.model_executor.layers.linear import UnquantizedLinearMethod"
+        )
+        self.assertIsNone(explain_preflight("x", [{"old": "x", "new": imports}]))
+
+    def test_explain_preflight_rejects_unsafe_imports(self):
+        for statement, expected in (
+            ("import os", "unsupported import"),
+            ("from vllm.model_executor.layers.linear import eval", "unsafe imported name"),
+        ):
+            with self.subTest(statement=statement):
+                reason, hint = explain_preflight("x", [{"old": "x", "new": statement}])
+                self.assertEqual(reason, expected)
+                self.assertIn(expected, hint)
+
     def test_explain_preflight_identifies_ambiguous_anchor(self):
         reason, hint = explain_preflight("x + x", [{"old": "x", "new": "y"}])
         self.assertEqual(reason, "anchor must occur exactly once")
