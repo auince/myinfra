@@ -71,9 +71,21 @@ if (( ! ${#bindings[@]} )); then
     exit 1
 fi
 
+occupied() {
+    local index directory
+    local -a matches
+    [[ ! -e $sprint/C$1 ]] || return 0
+    for ((index=0; index<${#bindings[@]}; index+=2)); do
+        directory=${bindings[index]}
+        matches=("$directory/build-c$1"* "$directory/checkout-c$1"*)
+        (( ${#matches[@]} == 0 )) || return 0
+    done
+    return 1
+}
+
 number=1
 while [[ ! -e $stop ]]; do
-    while [[ -e $sprint/C$number ]]; do
+    while occupied "$number"; do
         ((number+=1))
     done
     (( number <= 9999 )) || exit 1
@@ -82,6 +94,9 @@ while [[ ! -e $stop ]]; do
     [[ -z $cache ]] || cmd+=(--build-cache-dir "$cache")
     [[ -z $vault ]] || cmd+=(--trace-archive "$vault")
     [[ $stagnant == 0 ]] || cmd+=(--max-stagnant-epochs "$stagnant")
+
+    [[ -z ${MYINFRA_START_LAYER:-} ]] || cmd+=(--start-layer "$MYINFRA_START_LAYER")
+    [[ -z ${MYINFRA_FAST_REJECT_MARGIN:-} ]] || cmd+=(--fast-reject-margin "$MYINFRA_FAST_REJECT_MARGIN")
 
     ready=0
     for ((i=0; i<${#bindings[@]}; i+=2)); do
