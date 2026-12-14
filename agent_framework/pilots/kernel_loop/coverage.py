@@ -10,10 +10,12 @@ No model, candidate, compiler, profiler or accelerator is launched.
 import argparse
 import hashlib
 import json
+import os
 import re
 from collections import Counter
 from pathlib import Path
 
+from .attest import replay_node
 from .coordinator import _outcome
 from .dispatch import Site
 from .evidence import artifacts
@@ -158,9 +160,21 @@ def _replay(folder, sites, own, reviewed):
             continue
         (site,) = [s for s in sites if (s.root / ("proof-" + key)).exists()]
         _check(row["status"] == n["status"] and row["label"] == key)
+        probe = row.get("kernel_probe", {})
+        if probe.get("state") in ("observed", "unmatched"):
+            _check(_digest(replay_node(site.root, work, key)) == _digest(probe))
+        else:
+            _check(not os.path.lexists(work / "kernel-attestation.json"))
         totals.update(_objects(site.root, work, key, row))
     return {
         "paired_rollbacks": len(reviewed),
+        "kernel_replay": (
+            "no_new_symbols"
+            if not totals["new_symbols"]
+            else "incomplete"
+            if totals["trace"] < totals["new_symbols"]
+            else "replayed"
+        ),
         "recovered_controls": recovered,
         "objects_and_traces": {
             name: totals[name]

@@ -7,6 +7,7 @@ import os
 import re
 from pathlib import Path
 
+from . import kernel_capture
 from .audit import audit, replay
 from .dispatch import Site
 from .evidence import artifacts, matches
@@ -28,12 +29,18 @@ def _check(ok):
         raise ValueError("invalid kernel attestation")
 
 
-def _measurement(root, work, label, meta):
+def _measurement(root, work, label, meta, *, outcome=None):
     """Bind the tested source and closed rollback to the independently replayed verdict."""
     from .recall import _bind_run
 
     proof = root / ("proof-" + label)
     verdict = replay(root, label)
+    if outcome is not None:
+        _check(outcome["label"] == label and outcome["launched"] is True)
+        _check(outcome["source_sha256"] == meta["source_sha256"])
+        _check(outcome["formal"] is False and outcome["acceptance_eligible"] is False)
+        for field in ("status", "candidate_tps", "baseline_tps", "speedup", "threshold"):
+            _check(outcome[field] == verdict[field])
     plan = _load(_regular(proof / "plan.json"))
     device = plan["gpu_uuid"]
     _check(
@@ -48,6 +55,7 @@ def _measurement(root, work, label, meta):
         s for s in _load(_regular(work.parent / "sites.json")) if s["device"] == device
     ]
     site = Site(root, device, site_record["observation"], site_record["baseline"])
+    _check(site.first == "UB" + site.observation)
     pins = _check_source(root, site.observation)
     candidate, rollback = "UC" + label.upper(), "UR" + label.upper()
     journal = map(json.loads, _regular(work / "journal.jsonl").read_bytes().splitlines())
@@ -87,7 +95,7 @@ def _loaded(folder, parts):
         _check(module["path"].endswith("/" + name) and module["sha256"] == row["source_sha256"])
 
 
-def _attest_node(root, work, label, run):
+def _attest_node(root, work, label, run, *, outcome=None):
     _check(
         re.fullmatch(r"[A-Z][0-9]{6,9}", work.name)
         and label == work.name.lower() + "r1"
@@ -96,6 +104,8 @@ def _attest_node(root, work, label, run):
     target = work / "kernel-attestation.json"
     archived = os.path.lexists(target)
     objects = artifacts(root, "UC" + label.upper(), label)
+    if outcome is not None:
+        _check(archived and run is None and _digest(objects) == _digest(outcome["artifacts"]))
     names = objects["new_symbols"]
     if not names:
         _check(not archived)
@@ -105,7 +115,7 @@ def _attest_node(root, work, label, run):
     repo = root / ("checkout-" + label)
     source = root.parents[1] / "vllm"
     parts = entries(build, meta, source, checkout=repo)
-    site, trial, runs, closed, identity = _measurement(root, work, label, meta)
+    site, trial, runs, closed, identity = _measurement(root, work, label, meta, outcome=outcome)
     task = "UPROF" + label.upper()
     folder = root / "scratch" / task
     if not archived:
@@ -135,7 +145,12 @@ def _attest_node(root, work, label, run):
     _loaded(folder, parts)
     (path,) = (folder / "prof").glob("*.pt.trace.json.gz")
     _check(path.resolve(strict=True) == path and path.is_file() and path.stat().st_nlink == 1)
-    profile = rank(path)
+    pid = (
+        kernel_capture.engine_pid(root, work, label, site, meta, outcome)
+        if outcome is not None
+        else None
+    )
+    profile = kernel_capture.trace(path, engine=pid)
     counts = matches(names, profile)
     matched = sum(n > 0 for n in counts.values())
     receipt = {
@@ -172,6 +187,23 @@ def attest_node(root, work, label, *, run=launch):
         raise TrialFailed("kernel probe unsuccessful") from None
     except Exception:  # noqa: BLE001 - caller never receives site data or subprocess output
         raise ValueError("invalid kernel attestation") from None
+
+
+def replay_node(root, work, label):
+    """Strict replay of a closed council probe. Missing evidence can never trigger a launch."""
+    try:
+        root, work = Path(root), Path(work)
+        _check(re.fullmatch(r"[A-Z][0-9]{1,4}", work.parent.name))
+        _check(re.fullmatch(work.parent.name + r"[0-9]{5}", work.name))
+        path = _regular(work / "outcome.json")
+        before = sha(path)
+        row = _load(path)
+        _check(row["kernel_probe"]["state"] in ("observed", "unmatched"))
+        result = _attest_node(root, work, label, run=None, outcome=row)
+        _check(_digest(row["kernel_probe"]) == _digest(result) and sha(_regular(path)) == before)
+        return result
+    except Exception:  # noqa: BLE001 - never relay evidence paths, symbols or subprocess diagnostics
+        raise ValueError("invalid kernel replay") from None
 
 
 def attest(root, name, run=launch):
@@ -221,6 +253,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("name")
+    parser.add_argument(
+        "--replay-node",
+        type=Path,
+        metavar="WORK",
+        help="read-only replay of council label NAME inside WORK",
+    )
     args = parser.parse_args()
     os.umask(0o077)
-    attest(args.root.resolve(), args.name)
+    if args.replay_node is not None:
+        try:
+            print(
+                json.dumps(replay_node(args.root.resolve(), args.replay_node.resolve(), args.name))
+            )
+        except (ValueError, OSError, RuntimeError):
+            parser.error("invalid kernel replay")
+    else:
+        attest(args.root.resolve(), args.name)
