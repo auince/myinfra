@@ -809,6 +809,7 @@ def run(
             standby = iter(jobs[wave_width:])
             consultations = 0
             next_result = 0
+            previous_valid = 0
             supplement_failed = False
             waiting = None
 
@@ -818,7 +819,7 @@ def run(
                 return more
 
             def refill(room, *, opening=jobs):
-                nonlocal consultations, next_result, waiting, recovery_spent
+                nonlocal consultations, next_result, previous_valid, waiting, recovery_spent
                 if (dest / "STOP").exists():
                     return []
                 more = list(islice(standby, room))
@@ -840,7 +841,14 @@ def run(
                     return []
                 number = consultations + 1
                 if lookahead:
-                    extra = rolling(state, wave, completed, number, approved=len(opening))
+                    extra = rolling(
+                        state,
+                        wave,
+                        completed,
+                        number,
+                        approved=len(opening),
+                        previous_valid=previous_valid,
+                    )
                 elif not consultations and len(queued_keys) == len(opening):
                     extra = supplement(state, directives, completed)
                 else:
@@ -871,6 +879,8 @@ def run(
                     recovery_spent = True
                 consultations = number
                 prefix_results = device_results
+                if low_water:
+                    previous_valid = extra["pacing"]["valid"]
                 next_result = prefix_results + 1
                 event(
                     dest,

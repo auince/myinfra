@@ -45,7 +45,8 @@ def choose(
         routing = snapshot["admission"]
         if bool(assigned) != ("progress" in snapshot):
             raise ValueError("bad admission phase")
-        admission.version(routing, supplement=bool(assigned))
+        opts["policy_version"] = admission.version(routing, supplement=bool(assigned))
+        opts["previous_valid"] = routing.get("previous_valid", 0)
         policy = admission.window
         opts["opening"] = routing["opening"]
         opts["approved"] = routing.get("approved")

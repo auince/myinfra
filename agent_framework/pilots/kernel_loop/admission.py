@@ -6,22 +6,28 @@ lookahead bound. This pure calculation can also run on archived snapshots.
 """
 
 from . import pacing
+from .dispatch import MAX_API
 
-CURRENT_VERSION = 2
+CURRENT_VERSION = 3
+VERSIONS = (1, 2, 3)
 
 
 def version(routing, *, supplement=False):
-    """V1 required a full opening. V2 seals its actual size on supplements."""
+    """V2 seals the actual opening. V3 also seals the preceding consultation's verdict count."""
     if type(routing) is not dict:
         raise ValueError("bad admission policy")
     value = routing.get("version")
     keys = {"version", "opening"}
-    if type(value) is not int or value not in (1, 2):
+    if type(value) is not int or value not in VERSIONS:
         raise ValueError("bad admission version")
-    if value == 2 and supplement:
+    if value >= 2 and supplement:
         keys.add("approved")
         if type(routing.get("approved")) is not int:
             raise ValueError("invalid opening approval")
+    if value == 3 and supplement:
+        keys.add("previous_valid")
+        if type(routing.get("previous_valid")) is not int or routing["previous_valid"] < 0:
+            raise ValueError("invalid prior verdict count")
     if set(routing) != keys:
         raise ValueError("bad admission policy")
     return value
@@ -35,6 +41,8 @@ def window(
     reserve,
     devices,
     approved=None,
+    policy_version=CURRENT_VERSION,
+    previous_valid=0,
     hardware=None,
     assigned=0,
     completed=0,
@@ -62,6 +70,14 @@ def window(
         queued=queued,
     )
     if (
+        type(policy_version) is not int
+        or policy_version not in VERSIONS
+        or type(previous_valid) is not int
+        or not 0 <= previous_valid <= valid
+        or (policy_version < 3 and previous_valid)
+    ):
+        raise ValueError("invalid admission prefix")
+    if (
         type(opening) is not dict
         or set(opening) != {"width", "reserve", "target", "devices"}
         or any(type(n) is not int or n < 0 for n in opening.values())
@@ -87,15 +103,40 @@ def window(
     active = assigned - completed
     if not active or not completed or not opening["reserve"]:
         return offer(0, "drain")
+    healthy = valid > 0 and 2 * valid >= device_results
+    fresh = plan["hardware_state"] in ("light", "normal")
+    cap = plan["wave_limit"]
     # All active work is either a planner or already handed to a device.
     # The dispatcher rejects a whole request if it exceeds the planner room.
     room = min(
         opening["width"] - (active - queued),
         opening["reserve"],
         2 * devices,
-        plan["wave_limit"] - assigned,
         plan["inflight_limit"] - active,
     )
+    # Only a budget-limited opening can borrow from the next wave. Each
+    # new verdict covers one new slot. The frozen cap limits cumulative
+    # borrowing to one device round across all consultations.
+    if (
+        policy_version == 3
+        and assigned >= cap == opening["target"]
+        and healthy
+        and fresh
+        and queued < 2 * devices
+        and valid > previous_valid
+    ):
+        limit = min(
+            cap + devices,
+            remaining - devices,
+            MAX_API,
+            seed + valid,
+            assigned + valid - previous_valid,
+            assigned + room,
+        )
+        if limit > assigned:
+            plan.update(wave_limit=limit, held=remaining - limit)
+            return offer(limit - assigned, "low_water_release")
+    room = min(room, cap - assigned)
     if room <= 0:
         return offer(0, plan["reason"] if not plan["slots"] else "planner_limit")
 
@@ -104,8 +145,7 @@ def window(
     # queued includes running jobs. Below two rounds we lack a complete
     # waiting round to cover another director + optimizer request.
     bridge = 0
-    healthy = valid > 0 and 2 * valid >= device_results
-    if plan["hardware_state"] in ("light", "normal"):
+    if fresh:
         if healthy:
             bridge = min(devices, max(0, 2 * devices - queued))
         elif not device_results and queued < devices:

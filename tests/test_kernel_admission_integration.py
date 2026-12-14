@@ -89,6 +89,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         self.assertEqual(patches, {})
         return summary
 
+    @patch.object(admission, "CURRENT_VERSION", 2)
     def test_starved_planner_is_not_a_barrier_to_a_new_direction(self):
         summary = self.exercise()
         f = self.fixture
@@ -117,6 +118,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             f.replay()
 
+    @patch.object(admission, "CURRENT_VERSION", 2)
     def test_partial_opening_uses_the_approved_count_and_replays_it(self):
         summary = self.exercise(partial=True)
         f = self.fixture
@@ -154,7 +156,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         f = self.fixture
         first = load(f.path / "director1" / "snapshot.json")
         extra = load(f.path / "director1-extra" / "snapshot.json")
-        for version in (True, 1.0, 2.0, None, 3, "2"):
+        for version in (True, 1.0, 2.0, 3.0, None, 4, "2"):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 feedback.project(dict(first, admission=dict(first["admission"], version=version)))
         for count in (None, True, 3.0, 4, 0):

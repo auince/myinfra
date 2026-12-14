@@ -51,7 +51,7 @@ def _name(epoch, number):
 
 
 def _proof(root, snapshot, expected_reason):
-    _check(version(snapshot["admission"], supplement=True) == 2)
+    _check(version(snapshot["admission"], supplement=True) >= 2)
     epoch, number = snapshot["round"], snapshot["consultation"]
     folder = root / _name(epoch, number)
     _check(not os.path.lexists(folder / "proposal.json"))
@@ -181,9 +181,12 @@ def verify(root, before, after, finished, journal):
     _check(proof and after["round"] == epoch and after["consultation"] == failed + 1)
     summary = json.loads(_read(root / "summary.json"))
     saved = summary["guidance"]["snapshots"]
+    policy = summary["scheduling"]["admission_version"]
     _check(
         summary["scheduling"]["low_water"] is True
-        and summary["scheduling"]["admission_version"] == 2
+        and type(policy) is int
+        and policy == version(before["admission"], supplement=True)
+        and policy == version(after["admission"], supplement=True)
     )
     _check(
         saved[request] == proof["snapshot.json"]

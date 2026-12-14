@@ -194,7 +194,14 @@ def _orders(folder, data, own, index):
             )
             _require(last_count < count <= len(finished))
             if "lookahead" in snapshot:
-                expected = rolling(snapshot, wave, finished[:count], number, approved=opening_count)
+                expected = rolling(
+                    snapshot,
+                    wave,
+                    finished[:count],
+                    number,
+                    approved=opening_count,
+                    previous_valid=supplement_recovery.valid(finished[: max(0, last_count)]),
+                )
             else:
                 _require(number == 1)
                 expected = supplement(snapshot, batch, finished[:count])
@@ -347,6 +354,40 @@ def _recover_control(sites, controls, row, key):
     return root
 
 
+def _admission_prefixes(journal):
+    """Bind V3 queue depth at submission, before asynchronous director I/O starts."""
+    prefixes = {}
+    queued = set()
+    epoch = completed = valid = previous = number = 0
+    for row in journal:
+        kind = row["event"]
+        if kind == "director.request":
+            _require(not queued)
+            epoch = row["epoch"]
+            completed = valid = previous = number = 0
+        elif kind == "queued":
+            _require(row["node"] not in queued)
+            queued.add(row["node"])
+        elif kind == "node.finished":
+            _require(row["node"] in queued)
+            queued.remove(row["node"])
+            completed += 1
+            valid += row["status"] in ("PASS", "REJECT")
+        elif kind == "director.supplement":
+            number += 1
+            _require(row["epoch"] == epoch and row["consultation"] == number)
+            _require(row["completed"] == completed)
+            prefixes[epoch, number] = (
+                len(queued),
+                completed,
+                valid,
+                previous,
+                row["device_results"],
+            )
+            previous = valid
+    return prefixes
+
+
 def _guidance(folder, sites):
     settings = _load(folder / "summary.json")
     binding = settings.get("guidance")
@@ -356,13 +397,15 @@ def _guidance(folder, sites):
     _require(type(low_water) is bool)
     # V1 histories predate the summary version. All later summaries pin it.
     version = scheduling.get("admission_version", 1)
-    _require(type(version) is int and version in (1, 2))
+    _require(type(version) is int and version in admission.VERSIONS)
     _require(low_water or "admission_version" not in scheduling)
-    samples = [
-        row
-        for row in map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines())
-        if row["event"] == "director.resources"
-    ]
+    journal = map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines())
+    if version == 3:
+        journal = list(journal)
+        prefixes = _admission_prefixes(journal)
+    else:
+        prefixes = {}
+    samples = [row for row in journal if row["event"] == "director.resources"]
     if binding is None:
         _require(not low_water and not samples and not (folder / "nsight.json").exists())
         _require(
@@ -401,11 +444,23 @@ def _guidance(folder, sites):
         _require(("admission" in snap) == low_water)
         if low_water:
             _require(admission.version(snap["admission"], supplement="progress" in snap) == version)
+        if version == 3 and "progress" in snap:
+            _require(
+                prefixes.pop((snap["round"], snap["consultation"]), None)
+                == (
+                    pace["queued"],
+                    pace["completed"],
+                    pace["valid"],
+                    snap["admission"]["previous_valid"],
+                    pace["device_results"],
+                )
+            )
         _require(snap.get("nsight") == records)
         _require(pace["max_width"] == scheduling["width"])
         _require(pace["max_reserve"] == scheduling["reserve"])
         _require(snap["queue"]["devices"] == len(sites))
         feedback.project(snap)
+    _require(not prefixes)
     return records
 
 
