@@ -14,7 +14,7 @@ from statistics import mean
 from ..qwen3_loop.transport import TransportError, complete
 from .audit import audit, replay
 from .coordinator import Ledger
-from .dispatch import MAX_API, CapacityTimeout, Seen, Site, capacity, dispatch
+from .dispatch import MAX_API, BackgroundRefill, CapacityTimeout, Seen, Site, capacity, dispatch
 from .layers import LAYERS, annotate, stage_view
 from .library import Library
 from .memory import bound_change, deliveries
@@ -22,7 +22,7 @@ from .observe import collect, event, save, sha
 from .planner import PreflightError, _check_disclosure, catalog, load, propose
 from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
 from .runner import prepare, run_one
-from .topup import supplement
+from .topup import extra_prefix, extra_suffix, rolling, supplement
 from .verifier import inspect_baseline
 
 _reserve = threading.Lock()
@@ -162,7 +162,7 @@ def overview(ledger, profile, slots, remaining, epoch, index=None):
 
 
 def consult(root, config, snapshot, delivery=None):
-    suffix = "-extra" if "progress" in snapshot else ""
+    suffix = extra_suffix(snapshot.get("consultation", 1)) if "progress" in snapshot else ""
     folder = root / ("director%d%s" % (snapshot["round"], suffix))
     folder.mkdir(mode=0o700)
     save(folder / "snapshot.json", snapshot)
@@ -281,6 +281,7 @@ def run(
     memory=True,
     recall=(),
     reserve=None,
+    lookahead=None,
 ):
     if (
         type(width) is not int
@@ -293,6 +294,10 @@ def run(
         reserve = min(MAX_API - width, width // 2)
     if type(reserve) is not int or not 0 <= reserve <= MAX_API - width:
         raise ValueError("invalid reserve")
+    if lookahead is None:
+        lookahead = reserve
+    if type(lookahead) is not int or not 0 <= lookahead <= MAX_API - width:
+        raise ValueError("invalid lookahead")
     if not memory and (histories or recall):
         raise ValueError("history disabled")
     if not re.fullmatch("[A-Z][0-9]{1,4}", dest.name):
@@ -399,6 +404,8 @@ def run(
                 devices=len(sites),
                 target=target,
             )
+            if lookahead and reserve:
+                state["lookahead"] = lookahead
             stage = state.get("stage")
             event(dest, "director.request", epoch=epoch)
             director = optimizer = None
@@ -423,6 +430,7 @@ def run(
                 reason = "operator"
                 break
             assignments = {}
+            wave = {}
 
             def allocate(orders, prefix=""):
                 nonlocal used
@@ -430,6 +438,7 @@ def run(
                 for seq, directive in enumerate(orders, 1):
                     did = f"d{epoch}-{prefix}{seq}"
                     ledger.decide(did, directive)
+                    wave[did] = directive
                     event(
                         dest,
                         "directive",
@@ -545,43 +554,93 @@ def run(
                 event(dest, "queued", node=key, decision=decision_id)
 
             completed = []
+            device_results = 0
 
             def receive(answer):
+                nonlocal device_results
                 key, work, decision, root, row = answer
                 save(work / "outcome.json", row)
                 ledger.finish(key, **checked_trial(root, row))
                 if row["status"] in ("PASS", "REJECT"):
                     parents[key] = patch_record(root, key)
                     previous.append(row)
+                if root is not None:
+                    device_results += 1
                 completed.append(dict(decision_id=assignments[key][0], status=row["status"]))
                 event(dest, "node.finished", node=key, status=row["status"])
 
             dispatched = list(previous)
             standby = iter(jobs[width:])
-            checked_extra = False
+            consultations = 0
+            last_device_results = -1
+            deferred = False
 
-            def refill(room):
-                nonlocal checked_extra
-                if (dest / "STOP").exists():
-                    return []
-                more = list(islice(standby, room))
-                # Consult once, while GPU workers can drain an already built backlog.
-                # No new parent or phase decision is allowed before the wave seals.
-                if not more and not checked_extra and used < budget and reserve:
-                    extra = supplement(state, directives, completed)
-                    if extra and len(queued_keys) == len(jobs):
-                        checked_extra = True
-                        event(dest, "director.supplement", epoch=epoch, slots=extra["slots"])
-                        try:
-                            orders = consult(dest, cfg, extra, director)
-                        except (CapacityTimeout, TransportError, OperatorStop, ValueError) as exc:
-                            event(dest, "supplement.skipped", reason=type(exc).__name__)
-                            return []
-                        if orders and not (dest / "STOP").exists():
-                            more = allocate(orders, "x")
+            def admit_more(more):
                 if more:
                     event(dest, "refill", epoch=epoch, nodes=[k for _, k, _ in more])
                 return more
+
+            def refill(room):
+                nonlocal consultations, last_device_results
+                if (dest / "STOP").exists():
+                    return []
+                more = list(islice(standby, room))
+                if more:
+                    return admit_more(more)
+                if (
+                    deferred
+                    or used >= budget
+                    or not reserve
+                    or device_results <= last_device_results
+                ):
+                    return []
+                # Require a device backlog. Once the first dispatch qualifies,
+                # every further consultation needs a fresh device result.
+                if len(queued_keys) <= len(completed):
+                    return []
+                number = consultations + 1
+                if lookahead:
+                    extra = rolling(state, wave, completed, number)
+                elif not consultations and len(queued_keys) == len(jobs):
+                    extra = supplement(state, directives, completed)
+                else:
+                    return []
+                if not extra or extra["slots"] > room:
+                    return []
+                consultations = number
+                last_device_results = device_results
+                event(
+                    dest,
+                    "director.supplement",
+                    epoch=epoch,
+                    slots=extra["slots"],
+                    consultation=number,
+                    completed=len(completed),
+                    device_results=device_results,
+                )
+
+                def ask():
+                    try:
+                        return consult(dest, cfg, extra, director)
+                    except (CapacityTimeout, TransportError, OperatorStop, ValueError) as exc:
+                        event(
+                            dest,
+                            "supplement.skipped",
+                            reason=type(exc).__name__,
+                            epoch=epoch,
+                            consultation=number,
+                        )
+                        return []
+
+                def accept(orders):
+                    nonlocal deferred
+                    if not orders or (dest / "STOP").exists():
+                        # A decline or failed transport is final for this wave.
+                        deferred = True
+                        return []
+                    return admit_more(allocate(orders, extra_prefix(number)))
+
+                return BackgroundRefill(ask, accept)
 
             dispatch(
                 jobs[:width],
@@ -592,6 +651,7 @@ def run(
                 receive,
                 queue_entry,
                 refill=refill,
+                lookahead=lookahead,
                 skip_device=lambda item: len(item) == 5,
             )
             save(
@@ -610,7 +670,13 @@ def run(
             dict(
                 annotate(ledger.snapshot()) if layered else ledger.snapshot(),
                 termination=reason,
-                scheduling=dict(width=width, reserve=reserve, budget=budget, devices=len(sites)),
+                scheduling=dict(
+                    width=width,
+                    reserve=reserve,
+                    lookahead=lookahead,
+                    budget=budget,
+                    devices=len(sites),
+                ),
                 memory=policy,
                 used=used,
             ),
@@ -627,12 +693,17 @@ def main():
     parser.add_argument("--site", nargs=3, action="append", required=True)
     parser.add_argument("--history", nargs=2, action="append", default=[])
     parser.add_argument(
-        "--width", type=int, default=DEFAULT_WIDTH, help="active optimization nodes, default 16"
+        "--width", type=int, default=DEFAULT_WIDTH, help="parallel planning slots, default 16"
     )
     parser.add_argument(
         "--reserve",
         type=int,
         help="extra director-approved slots per wave, default half the width, total up to 200",
+    )
+    parser.add_argument(
+        "--lookahead",
+        type=int,
+        help="extra in-flight slots after device handoff, default reserve; 0 uses one late consultation",
     )
     parser.add_argument(
         "--budget", type=int, help="total proposals, default 48 in layered mode or 4 in flat mode"
@@ -664,6 +735,7 @@ def main():
         memory=not args.no_memory,
         recall=args.recall,
         reserve=args.reserve,
+        lookahead=args.lookahead,
     )
 
 

@@ -14,7 +14,7 @@ from .topup import OUTCOMES
 # These are private to the pilot, never installed in the frozen method catalog.
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
-    "director": "14510ec5b621523d805b725c9c38c14e6be7bf0bb484d03bff684405540482bb",
+    "director": "9bbe9b21f6edaf19301ee2f3ed68792f38a93d5ef936c648179a849c3a65a8b0",
     "optimizer": "026dd3adaeff5789479069b59b959f8e09607635e9da4e5063bde625a48e84e9",
 }
 _PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}
@@ -169,6 +169,16 @@ def _snapshot(snapshot):
             or not 1 <= q["target"] <= min(200, budget["slots"], budget["remaining"])
         ):
             raise ValueError("bad planning target")
+    if "lookahead" in snapshot:
+        ahead = _number(snapshot["lookahead"])
+        if "queue" not in state or not 1 <= ahead <= 200 - state["queue"]["width"]:
+            raise ValueError("bad lookahead")
+        state["lookahead"] = ahead
+    if "consultation" in snapshot:
+        sequence = _number(snapshot["consultation"])
+        if "progress" not in snapshot or "lookahead" not in state or not 1 <= sequence <= 200:
+            raise ValueError("bad consultation")
+        state["consultation"] = sequence
     if "progress" in snapshot:
         groups = snapshot["progress"]
         if type(groups) is not list or not 1 <= len(groups) <= 200 or "queue" not in state:
@@ -221,6 +231,17 @@ def _check_batch(batch, snapshot):
     state = _snapshot(snapshot)
     if "progress" in state and any(d["action"] in _CONTROL for d in batch):
         raise ValueError("wave still pending")
+    if "consultation" in state:
+
+        def signature(row):
+            return tuple(sorted(row["parents"])), " ".join(row["instructions"].split())
+
+        known = {signature(g) for g in state["progress"]}
+        for order in batch:
+            key = signature(order)
+            if key in known:
+                raise ValueError("duplicate mid-wave assignment")
+            known.add(key)
     if len(batch) > 1 and any(d["action"] in _CONTROL for d in batch):
         raise ValueError("advance or stop must be the only directive")
     stage = state.get("stage")

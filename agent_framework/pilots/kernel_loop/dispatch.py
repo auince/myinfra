@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import count, islice
 from pathlib import Path
+from typing import Callable
 
 MAX_API = 200
 
@@ -59,17 +60,40 @@ class Site:
     first: str
 
 
+@dataclass(frozen=True)
+class BackgroundRefill:
+    """The API pool runs ask. Only the dispatcher may call admit and touch the ledger."""
+
+    ask: Callable
+    admit: Callable
+
+
 def dispatch(
-    items, sites, width, propose, evaluate, receive, queued=None, *, refill=None, skip_device=None
+    items,
+    sites,
+    width,
+    propose,
+    evaluate,
+    receive,
+    queued=None,
+    *,
+    refill=None,
+    skip_device=None,
+    lookahead=0,
 ):
     """Run one bounded wave. Only the caller thread touches ledger callbacks.
 
-    With refill enabled, width bounds all outstanding jobs, including queued and
-    running device work. Drain completions and hand off ready proposals before
-    requesting replacement jobs. Empty refills wait for another completion.
+    Width bounds concurrent planners. Once a proposal transfers to a device,
+    lookahead extra jobs may enter, up to width + lookahead overall. The default
+    retains the original all-in-flight bound. A single asynchronous director
+    request may fill open slots without blocking device handoffs or receipts.
     """
     if not 1 <= width <= MAX_API or not sites or len({s.device for s in sites}) != len(sites):
         raise ValueError("invalid resource plan")
+    if type(lookahead) is not int or not 0 <= lookahead <= MAX_API - width:
+        raise ValueError("invalid lookahead")
+    if lookahead and refill is None:
+        raise ValueError("lookahead requires refill")
     if len({s.root for s in sites}) != len(sites):
         raise ValueError("shared site")
 
@@ -79,7 +103,7 @@ def dispatch(
             raise ValueError("jobs exceed available slots")
         return batch
 
-    failure, result, proposal = range(3)
+    failure, result, proposal, director = range(4)
     ready = queue.PriorityQueue()
     order = count()
     available = queue.SimpleQueue()
@@ -94,7 +118,12 @@ def dispatch(
         site = available.get() if kind == result else None
         try:
             if not halt.is_set():
-                value = propose(item) if kind == proposal else evaluate(site, item)
+                if kind == director:
+                    value = item.ask()
+                elif kind == proposal:
+                    value = propose(item)
+                else:
+                    value = evaluate(site, item)
                 # Publish before returning this site, preserving its rollback
                 # chain even while the host is busy receiving or refilling.
                 post(kind, value)
@@ -110,37 +139,57 @@ def dispatch(
         ThreadPoolExecutor(max_workers=width) as api,
     ):
         try:
-            active = 0
-            for job in bounded(items, width) if refill is not None else items:
-                api.submit(worker, proposal, job)
-                active += 1
+            active = planning = 0
+            pending = None
+
+            def room():
+                return min(width - planning, width + lookahead - active)
+
+            def admit(jobs):
+                nonlocal active, planning
+                for job in bounded(jobs, room()) if refill is not None else jobs:
+                    api.submit(worker, proposal, job)
+                    active += 1
+                    planning += 1
+
+            admit(items)
             refill_due = False
-            while active or refill_due:
+            while active or refill_due or pending is not None:
                 try:
-                    kind, _, item = ready.get(block=not refill_due)
+                    kind, _, item = ready.get(block=not refill_due or pending is not None)
                 except queue.Empty:
                     refill_due = False
-                    if not halt.is_set():
-                        room = width - active
-                        for job in bounded(refill(room), room):
-                            api.submit(worker, proposal, job)
-                            active += 1
+                    if not halt.is_set() and room() > 0:
+                        more = refill(room())
+                        if isinstance(more, BackgroundRefill):
+                            # No other refill may consume the reserved room while
+                            # this is in flight. Results only increase free space.
+                            pending = more
+                            api.submit(worker, director, more)
+                        else:
+                            admit(more)
                     continue
                 if kind == failure:
                     raise item
                 if halt.is_set():
                     continue  # The first worker failure is being published.
-                if kind == result:
+                if kind == director:
+                    admit(pending.admit(item))
+                    pending = None
+                elif kind == result:
                     receive(item)
                     active -= 1
-                    refill_due = refill is not None and active < width
+                    refill_due = refill is not None
                 else:
+                    planning -= 1
                     if queued is not None:
                         queued(item)
                     if skip_device is not None and skip_device(item):
                         post(result, item)
                     else:
                         gpu.submit(worker, result, item)
+                        if lookahead:
+                            refill_due = True
         except BaseException:
             halt.set()
             api.shutdown(wait=False, cancel_futures=True)

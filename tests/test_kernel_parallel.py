@@ -71,7 +71,7 @@ class QueueFlow(unittest.TestCase):
                 for label in ("first", "second")
             ]
         else:
-            n = int(out.parent.name[-1])
+            n = int(out.parent.name[-5:])
             if out.name == "round1-call1":
                 if n <= 2:
                     self.first_pair.wait()
@@ -105,7 +105,7 @@ class QueueFlow(unittest.TestCase):
         self.performed.append(key)
         return dict(status="INVALID", reasons=["site_trial_failed"]), key
 
-    def exercise(self, width=2, budget=4):
+    def exercise(self, width=2, budget=4, lookahead=None):
         with (
             patch.object(council, "inspect_baseline", return_value={"status": "READY", "tps": 1}),
             patch.object(council, "catalog", return_value={self.name: sha(self.source)}),
@@ -114,7 +114,14 @@ class QueueFlow(unittest.TestCase):
             redirect_stdout(StringIO()),
         ):
             council.run(
-                self.run_path, [self.site], self.root / "config", [], width, budget, reserve=2
+                self.run_path,
+                [self.site],
+                self.root / "config",
+                [],
+                width,
+                budget,
+                reserve=2,
+                lookahead=lookahead,
             )
         return json.loads((self.run_path / "summary.json").read_bytes()), utilization.report(
             self.run_path
@@ -188,7 +195,7 @@ class QueueFlow(unittest.TestCase):
         self.device = simulate
         real_event = council.event
         with patch.object(council, "event", side_effect=event):
-            summary, report = self.exercise(4, 8)
+            summary, report = self.exercise(4, 8, lookahead=0)
         self.assertEqual(summary["used"], 8)
         self.assertEqual(report["nodes"]["refilled"], 4)
         self.assertEqual(report["api"]["requests"], 18)
@@ -202,6 +209,132 @@ class QueueFlow(unittest.TestCase):
         extra_path.write_text(json.dumps(extra))
         with self.assertRaises(ValueError):
             recall._orders(self.run_path, summary, own, index)
+
+    def test_rolling_consultations_with_device_receipts_and_verified_replay(self):
+        """Two GPU receipts must reach the ledger while the first extra request waits."""
+        original = self.complete
+        original_device = self.device
+        first, second, finished = (threading.Event() for _ in range(3))
+        observed = []
+        real_event = council.event
+
+        def event(root, what, **kwargs):
+            if what == "node.finished":
+                observed.append(kwargs["node"])
+                if len(observed) == 2:
+                    finished.set()
+            real_event(root, what, **kwargs)
+
+        def simulate(*args):
+            if not self.performed:
+                self.assertTrue(first.wait(8))
+            if len(self.performed) == 2:
+                self.assertTrue(second.wait(8))
+            return original_device(*args)
+
+        def approve(config, prompt, out):
+            if not out.name.startswith("director"):
+                return original(config, prompt, out)
+            data = json.loads(prompt.strip().splitlines()[-1])
+            seq = data.get("consultation", 0)
+            self.assertEqual(data["lookahead"], 4)
+            self.assertEqual(data["remaining"], [10, 4, 2][seq])
+            self.assertEqual([n["node_id"] for n in data["nodes"]], ["root"])
+            if seq == 1:
+                first.set()
+                # The dispatcher must be free to commit these outcomes now.
+                self.assertTrue(finished.wait(8))
+                self.assertEqual(data["progress"][0]["pending"], 6)
+                self.assertEqual(data["progress"][0]["INVALID"], 0)
+            elif seq == 2:
+                second.set()
+                self.assertEqual(len(data["progress"]), 2)
+                self.assertEqual(data["progress"][0]["INVALID"], 2)
+                self.assertEqual(data["progress"][1]["pending"], 2)
+            else:
+                self.assertEqual(out.name, "director1")
+                self.assertEqual(data["queue"]["target"], 6)
+            msg = json.dumps(
+                dict(
+                    action="brainstorm",
+                    parents=["root"],
+                    count=2 if seq else 6,
+                    instructions=f"explore {seq}",
+                    reason="distinct",
+                )
+            )
+            save(out / "proposal.json", dict(text=msg))
+            return msg
+
+        self.complete = approve
+        self.device = simulate
+        with patch.object(council, "event", side_effect=event):
+            summary, report = self.exercise(4, 10, lookahead=4)
+        self.assertEqual(summary["used"], 10)
+        self.assertEqual(len(self.performed), 10)
+        self.assertEqual(report["api"]["requests"], 23)
+        self.assertLessEqual(report["api"]["peak"], 4)
+        self.assertEqual(summary["costs"]["calls"], 23)
+        self.assertEqual(report["nodes"]["refilled"], 6)
+        own = [n for n in summary["nodes"] if n["node_id"] != "root"]
+        index = {self.name: sha(self.source)}
+        self.assertEqual(
+            set(recall._orders(self.run_path, summary, own, index)), {"d1-1", "d1-x1", "d1-x2-1"}
+        )
+        second_path = self.run_path / "director1-extra2" / "snapshot.json"
+        snap = json.loads(second_path.read_text())
+        for modification in [
+            dict(consultation=1),
+            dict(slots=snap["slots"] + 1),
+            dict(progress=snap["progress"][:1]),
+        ]:
+            second_path.write_text(json.dumps({**snap, **modification}))
+            with self.assertRaises(ValueError):
+                recall._orders(self.run_path, summary, own, index)
+
+    def test_stop_during_consultation_never_commits_new_decisions(self):
+        original = self.complete
+        device = self.device
+        released = threading.Event()
+
+        def simulate(*args):
+            if not self.performed:
+                self.assertTrue(released.wait(8))
+            return device(*args)
+
+        def approve(config, prompt, out):
+            if not out.name.startswith("director"):
+                return original(config, prompt, out)
+            extra = out.name == "director1-extra"
+            if extra:
+                (self.run_path / "STOP").touch()
+                released.set()
+            msg = json.dumps(
+                dict(
+                    action="brainstorm",
+                    parents=["root"],
+                    count=2 if extra else 6,
+                    instructions="new" if extra else "base",
+                    reason="distinct",
+                )
+            )
+            save(out / "proposal.json", dict(text=msg))
+            return msg
+
+        self.complete = approve
+        self.device = simulate
+        summary, report = self.exercise(4, 10, lookahead=4)
+        self.assertEqual(summary["termination"], "operator")
+        self.assertEqual(len(summary["decisions"]), 1)
+        self.assertEqual(summary["used"], 6)
+        self.assertEqual(report["nodes"]["reserved"], 6)
+        self.assertFalse((self.run_path / "C100007").exists())
+
+    def test_invalid_lookahead_refused_before_planning(self):
+        for value in (-1, 198, True, 1.5):
+            with self.assertRaisesRegex(ValueError, "lookahead"):
+                self.exercise(4, 10, lookahead=value)
+        self.assertFalse(self.run_path.exists())
 
     def test_full_pipeline_and_refills(self):
         summary, report = self.exercise()
@@ -286,3 +419,60 @@ class QueueFlow(unittest.TestCase):
         for extra in (dict(width=0), dict(devices=0), dict(reserve=3), dict(target=5)):
             with self.assertRaises(ValueError):
                 roles.director_prompt(dict(snapshot, queue={**queue, **extra}))
+
+
+class RollingWindows(unittest.TestCase):
+    def setUp(self):
+        self.snapshot = dict(
+            queue=dict(width=16, reserve=8, target=24, devices=2),
+            lookahead=8,
+            nodes=[dict(node_id="root", parents=[], status="BASELINE")],
+            profile={},
+            slots=24,
+            remaining=48,
+            round=1,
+            no_gain_streak=0,
+        )
+        self.order = dict(
+            action="brainstorm",
+            parents=["root"],
+            instructions="a new idea",
+            count=24,
+            reason="distinct",
+        )
+        self.wave = {"d1-1": self.order}
+        self.pair = [dict(decision_id="d1-1", status="REJECT") for _ in range(2)]
+
+    def test_throttle_existing_backlog_and_supplement_per_device_group(self):
+        for outcomes in ([], self.pair[:1]):
+            self.assertIsNone(council.rolling(self.snapshot, self.wave, outcomes, 1))
+        window = council.rolling(self.snapshot, self.wave, self.pair, 1)
+        self.assertEqual(window["slots"], 2)
+        self.assertEqual(window["remaining"], 24)
+        early = council.rolling(dict(self.snapshot, lookahead=16), self.wave, [], 1)
+        self.assertEqual(early["slots"], 4)
+        self.assertEqual(early["progress"][0]["pending"], 24)
+        self.assertEqual(roles.parse_batch("[]", window), [])
+        duplicate = dict(self.order, count=1, instructions="  a new   idea  ")
+        with self.assertRaisesRegex(ValueError, "duplicate mid-wave"):
+            roles.parse_batch(json.dumps(duplicate), window)
+        new = dict(duplicate, instructions="different")
+        with self.assertRaisesRegex(ValueError, "duplicate mid-wave"):
+            roles.parse_batch(json.dumps([new, new]), window)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            roles.parse_batch(json.dumps(dict(new, count=3)), window)
+
+    def test_no_unapproved_extra_spend_and_hard_wave_limit(self):
+        self.assertIsNone(
+            council.rolling(dict(self.snapshot, remaining=24), self.wave, self.pair, 1)
+        )
+        self.assertIsNone(
+            council.rolling(self.snapshot, {"d1-1": dict(self.order, count=23)}, self.pair, 1)
+        )
+        self.assertIsNone(council.rolling(self.snapshot, self.wave, self.pair * 12, 1))
+        wave = {"d1-1": dict(self.order, count=200)}
+        self.assertIsNone(
+            council.rolling(dict(self.snapshot, remaining=300), wave, self.pair * 96, 2)
+        )
+        final = council.rolling(dict(self.snapshot, remaining=25), self.wave, self.pair, 1)
+        self.assertEqual(final["slots"], 1)

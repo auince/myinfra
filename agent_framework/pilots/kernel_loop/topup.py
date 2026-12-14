@@ -1,4 +1,4 @@
-"""One optional mid-wave consultation, using only aggregate feedback and frozen parents."""
+"""Bounded mid-wave consultations, using only aggregate feedback and frozen parents."""
 
 from collections import Counter
 
@@ -21,9 +21,43 @@ def supplement(snapshot, batch, completed):
     limit = min(q["reserve"], q["width"] - active, remaining, MAX_API - assigned)
     if assigned != q["target"] or limit < 1 or not 2 * q["devices"] <= active <= q["width"] // 2:
         return None
+    named = {f"d{snapshot['round']}-{i}": d for i, d in enumerate(batch, 1)}
+    return _window(snapshot, named, completed, limit, remaining, active)
+
+
+def extra_prefix(number):
+    """Keep first-supplement IDs compatible with previously sealed trials."""
+    return "x" if number == 1 else f"x{number}-"
+
+
+def extra_suffix(number):
+    return "-extra" if number == 1 else f"-extra{number}"
+
+
+def rolling(snapshot, orders, completed, number):
+    """Reconstruct a consultation using the entire prior wave and a sealed prefix.
+
+    Ask as soon as a device-sized group of slots opens. No later request may
+    reuse the same completion prefix. Only the director decides whether to spend
+    these slots. The epoch still ends at 200 total approvals or its budget.
+    """
+    q = snapshot["queue"]
+    assigned = sum(item["count"] for item in orders.values())
+    active = assigned - len(completed)
+    remaining = snapshot["remaining"] - assigned
+    limit = min(q["reserve"], q["width"], 2 * q["devices"], remaining, MAX_API - assigned)
+    room = q["width"] + snapshot["lookahead"] - active
+    if assigned < q["target"] or active < 1 or limit < 1 or room < min(q["devices"], limit):
+        return None
+    extra = _window(snapshot, orders, completed, min(room, limit), remaining, active)
+    extra["consultation"] = number
+    return extra
+
+
+def _window(snapshot, orders, completed, limit, remaining, active):
+    q = snapshot["queue"]
     groups = []
-    for i, directive in enumerate(batch, 1):
-        key = f"d{snapshot['round']}-{i}"
+    for key, directive in orders.items():
         counts = Counter(n["status"] for n in completed if n["decision_id"] == key)
         pending = directive["count"] - counts.total()
         if pending < 0 or counts.keys() - set(OUTCOMES):

@@ -14,7 +14,7 @@ from .materialize import _apply
 from .observe import sha
 from .planner import _feedback, decode, fetch
 from .roles import parse_batch
-from .topup import OUTCOMES, supplement
+from .topup import OUTCOMES, extra_prefix, extra_suffix, rolling, supplement
 from .verifier import JUDGE_SHA256, MAX_JSON, ROLES, _reason, inspect_baseline
 
 
@@ -132,6 +132,7 @@ def _orders(folder, data, own, index):
         _require(snapshot["round"] == epoch and snapshot.get("stage") == stage)
         batch = parse_batch(_load(director / "proposal.json")["text"], snapshot)
         _require("progress" not in snapshot and batch)
+        wave = {}
 
         def register(items, prefix=""):
             for i, action in enumerate(items, 1):
@@ -143,22 +144,35 @@ def _orders(folder, data, own, index):
                 )
                 _require(groups[did] == action["count"])
                 orders[did] = (action, stage)
+                wave[did] = action
                 prior["decisions"].append(decision)
 
         register(batch)
-        following = data["decisions"][len(orders) : len(orders) + 1]
-        if following and following[0]["decision_id"] == f"d{epoch}-x1":
-            second = folder / f"director{epoch}-extra"
+        last_count = -1
+        number = 1
+        while len(orders) < len(data["decisions"]):
+            following = data["decisions"][len(orders)]
+            prefix = extra_prefix(number)
+            if following["decision_id"] != f"d{epoch}-{prefix}1":
+                break
+            second = folder / f"director{epoch}{extra_suffix(number)}"
             extra = _load(second / "snapshot.json")
             count = sum(g[k] for g in extra["progress"] for k in OUTCOMES)
-            ids = {f"d{epoch}-{i}" for i in range(1, len(batch) + 1)}
-            wave = sorted(
-                (n for n in own if n["decision_id"] in ids), key=lambda n: n["outcome_seq"]
+            finished = sorted(
+                (n for n in own if n["decision_id"] in wave), key=lambda n: n["outcome_seq"]
             )
-            _require(extra == supplement(snapshot, batch, wave[:count]))
+            _require(last_count < count <= len(finished))
+            if "lookahead" in snapshot:
+                expected = rolling(snapshot, wave, finished[:count], number)
+            else:
+                _require(number == 1)
+                expected = supplement(snapshot, batch, finished[:count])
+            _require(expected is not None and extra == expected)
             approvals = parse_batch(_load(second / "proposal.json")["text"], extra)
             _require(approvals)
-            register(approvals, "x")
+            register(approvals, prefix)
+            last_count = count
+            number += 1
         prior["nodes"] = [n for n in own if n["decision_id"] in orders]
         epoch += 1
     return orders
