@@ -1,0 +1,227 @@
+"""Bounded, feedback-driven optimization of a frozen MyInfra pilot."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from .audit import validate_saved, winner
+from .evidence import artifacts
+from .materialize import materialize
+from .observe import TrialFailed, collect, event, launch, save, sha
+from .plan_stage import generate
+from .planner import decode, load
+from .verifier import inspect_baseline, verify
+
+
+def prepare(root, source, work, turn, config, history):
+    plan = work / f"decision{turn}.json"
+    if not plan.exists():
+        generate(root, source, work, config, history, turn)
+    data = load(plan)
+    if not re.fullmatch(f"round{turn}-call[1-4]", data["request"]):
+        raise ValueError("request identity")
+    raw = work / data["request"] / "proposal.json"
+    if sha(raw) != data["response_sha256"]:
+        raise ValueError("proposal digest")
+    reply = load(raw)
+    decision = decode(reply["text"])
+    if decision != data["decision"]:
+        raise ValueError("decision changed")
+    if decision["action"] == "stop":
+        return None
+    if decision["action"] != "edit":
+        raise ValueError("expected edit")
+    label = work.name.lower() + "r" + str(turn)
+    repo = root / ("checkout-" + label)
+    build = root / ("build-" + label)
+    with (root / (label + ".json")).open("xb") as out:
+        out.write(raw.read_bytes())
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "clone",
+            "--local",
+            "--single-branch",
+            "--no-tags",
+            "--no-hardlinks",
+            "--quiet",
+            str(source),
+            str(repo),
+        ],
+        check=True,
+        timeout=90,
+        env={
+            "PATH": os.defpath,
+            "HOME": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        },
+    )
+    meta = materialize(repo, {k: decision.get(k) for k in ("file", "edits")}, build)
+    meta.update(
+        response_sha256=data["response_sha256"], model=reply["model"], response=reply["response"]
+    )
+    (build / "build.json").write_text(json.dumps(meta, sort_keys=True))
+    if any(h.get("source_sha256") == meta["source_sha256"] for h in history):
+        raise ValueError("duplicate source")
+    event(
+        work,
+        "build.ready",
+        turn=turn,
+        label=label,
+        file=meta["file"],
+        source_sha256=meta["source_sha256"],
+        commit=meta["commit"],
+    )
+    return label, repo, meta
+
+
+def runtime_failure(root, task):
+    # Return only a failure class. Candidate output and model prompts stay local.
+    path = root / (task + ".log")
+    if not path.is_file() or path.is_symlink():
+        return ["site_trial_failed"]
+    with path.open("rb") as stream:
+        stream.seek(max(0, path.stat().st_size - 180000))
+        text = stream.read().decode(errors="replace")
+    known = (
+        "output_mismatch",
+        "CompilationError",
+        "OutOfResources",
+        "CUDA error",
+        "TritonError",
+        "AssertionError",
+        "ImportError",
+        "KeyError",
+        "TypeError",
+        "ValueError",
+        "NameError",
+        "AttributeError",
+        "NotImplementedError",
+        "request_failure",
+        "server_unavailable",
+    )
+    return [s for s in known if s in text] or ["site_trial_failed"]
+
+
+def run_one(root, work, turn, first, prepared, device, run=launch, judge=verify):
+    label, repo, meta = prepared
+    candidate = f"UC{work.name}R{turn}"
+    rollback = f"UR{work.name}R{turn}"
+    result = dict(turn=turn, label=label, launched=True, source_sha256=meta["source_sha256"])
+    event(work, "candidate.start", turn=turn, task=candidate)
+    try:
+        run(root, candidate, repo)
+    except TrialFailed:
+        result.update(status="INVALID", reasons=runtime_failure(root, candidate))
+        return result, first
+    result["artifacts"] = artifacts(root, candidate, label)
+    event(work, "rollback.start", turn=turn, task=rollback)
+    run(root, rollback)
+    event(work, "verifier.start", turn=turn, ids=[first, candidate, rollback])
+    result.update(judge(root, label, first, candidate, rollback, device))
+    return result, rollback
+
+
+def cycle(root, source, name, config, device, rounds, trials, resume=False):
+    if not re.fullmatch("[A-Z][0-9]{1,8}", name):
+        raise ValueError("bad run ID")
+    if not (1 <= trials <= rounds <= 32):
+        raise ValueError("bad budget")
+    if not resume:
+        collect(root, name)
+    work = root / name
+    if work.is_symlink() or (work / "result.json").exists():
+        raise ValueError("invalid or finished cycle")
+    obs = load(work / "observation.json")
+    first = obs["baseline"]
+    history = []
+    stop = "budget"
+    for turn in range(1, rounds + 1):
+        record = work / f"feedback{turn}.json"
+        if record.exists():
+            if record.is_symlink():
+                raise ValueError("linked record")
+            outcome = load(record)
+            validate_saved(root, work, outcome, turn, first, device)
+            first = outcome["control"]
+        else:
+            if any(sha(root / p) != v for p, v in obs["inputs"].items()):
+                raise ValueError("site drift")
+            if (work / "STOP").exists():
+                stop = "operator_stop"
+                break
+            with (work / f"attempt{turn}").open("x") as marker:
+                marker.write(first)
+            try:
+                prepared = prepare(root, source, work, turn, config, history)
+            except (ValueError, SyntaxError, TypeError, KeyError) as err:
+                reason = str(err)[:120] if type(err) is ValueError else type(err).__name__
+                if isinstance(err, SyntaxError):
+                    reason += f" on line {err.lineno}"
+                outcome = dict(turn=turn, launched=False, status="BUILD_REJECT", reasons=[reason])
+            else:
+                if not prepared:
+                    stop = "agent_stop"
+                    break
+                outcome, first = run_one(root, work, turn, first, prepared, device)
+            decision = work / f"decision{turn}.json"
+            if decision.exists():
+                outcome["prior_proposal"] = load(decision)["decision"]
+            outcome["control"] = first
+            save(record, outcome)
+            event(work, "feedback", **{k: v for k, v in outcome.items() if k != "prior_proposal"})
+        history.append(outcome)
+        if sum(bool(v.get("launched")) for v in history) >= trials:
+            break
+    public = [{k: v for k, v in h.items() if k != "prior_proposal"} for h in history]
+    result = dict(
+        baseline=inspect_baseline(root, obs["baseline"]),
+        trials=public,
+        best=winner(public),
+        stop=stop,
+        formal=False,
+        deployed=False,
+    )
+    save(work / "result.json", result)
+    event(
+        work,
+        "cycle.done",
+        stop=stop,
+        turns=len(history),
+        passed=sum(r["status"] == "PASS" for r in public),
+    )
+    return result
+
+
+def main():
+    args = argparse.ArgumentParser()
+    args.add_argument("site", type=Path)
+    args.add_argument("name")
+    args.add_argument("--config", type=Path, required=True)
+    args.add_argument("--device", required=True)
+    args.add_argument("--rounds", type=int, default=6)
+    args.add_argument("--trials", type=int, default=3)
+    args.add_argument("--resume", action="store_true")
+    opt = args.parse_args()
+    os.umask(0o077)
+    site = opt.site.resolve(strict=True)
+    cycle(
+        site,
+        site.parents[1] / "vllm",
+        opt.name,
+        opt.config,
+        opt.device,
+        opt.rounds,
+        opt.trials,
+        resume=opt.resume,
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,509 @@
+"""Turn one untrusted edit plan into a local Git candidate, without importing it.
+
+The caller owns a clean, disposable clone and a private output directory. Static
+checks reject risky edits, but Python, Triton and C++ are not sandboxed by AST
+analysis. Never run a candidate (including its JIT) outside the isolated worker.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import py_compile
+import re
+import stat
+import subprocess
+import tempfile
+import tokenize
+from collections import Counter
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from uuid import uuid4
+
+
+def _require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def _digest(raw):
+    return sha256(raw).hexdigest()
+
+
+def _apply(original, edits):
+    _require(type(edits) is list and 1 <= len(edits) <= 64, "invalid edit count")
+    spans = []
+    size = 0
+    for edit in edits:
+        _require(type(edit) is dict and set(edit) == {"old", "new"}, "invalid edit keys")
+        old, new = edit["old"], edit["new"]
+        for value in (old, new):
+            _require(type(value) is str and value.strip() and "\x00" not in value, "invalid text")
+            size += len(value.encode("utf-8"))
+        _require(size <= 512 * 1024 and old != new, "oversize or unchanged edit")
+        start = original.find(old)
+        _require(
+            start >= 0 and original.find(old, start + 1) == -1, "anchor must occur exactly once"
+        )
+        spans.append((start, start + len(old), new))
+    cursor, parts = 0, []
+    for start, end, text in sorted(spans):
+        _require(start >= cursor, "overlapping anchors")
+        parts.extend((original[cursor:start], text))
+        cursor = end
+    result = "".join([*parts, original[cursor:]])
+    _require(original != result, "no effective edit")
+    return result
+
+
+# Permit numeric libraries and the Triton wrappers used by vLLM. Do not allow
+# a candidate to import a harness, process, filesystem, or network module.
+_IMPORTS = {
+    "math",
+    "typing",
+    "functools",
+    "operator",
+    "torch",
+    "torch.nn",
+    "torch.nn.functional",
+    "triton",
+    "triton.language",
+    "triton.language.extra",
+    "triton.language.extra.cuda",
+    "vllm.triton_utils",
+    "torch.utils.cpp_extension",
+}
+_FORBIDDEN = set(
+    """
+os sys builtins subprocess socket ssl urllib requests pathlib shutil tempfile pickle ctypes
+importlib multiprocessing inspect types marshal runpy asyncio io signal threading resource
+eval exec compile open input globals locals vars dir getattr setattr delattr hasattr breakpoint
+exit quit help memoryview module_from_spec environ getenv putenv system popen spawn fork
+read_text read_bytes write_text write_bytes unlink chmod chown mkdir rmdir remove rename
+walk chdir connect urlopen request send sendall recv exec_module get_data get_source
+save load load_library load_state_dict load_module dumps dump loads download hub distributed
+attrgetter methodcaller setattr vars open_file write_file raw_alloc malloc free sysconfig cache_dir manual_seed set_rng_state set_default_dtype
+set_default_device set_device set_num_threads set_float32_matmul_precision monkeypatch
+time perf_counter monotonic sleep synchronize benchmark judge harness verifier verdict
+invoke run_command run_process start_process Popen forkpty execv execve chroot mkfifo
+ctypeslib fspath pathlike fopen write read sendto import_module getmembers get_attr
+setattr_static run_path run_module current_process pydoc dispatcher dump_file dlopen exit_group
+agent_framework site_adapter materialize profile timer builtins
+""".split()
+)
+_DENY_TEXT = re.compile(
+    r"(?i)(?:__(?:import|globals|builtins|subclasses|class|code|dict|loader|mro)__|(?:^|[/\\])(?:proc|sys|dev|etc|home|root|tmp|data)(?:[/\\]|$)|"
+    r"(?:https?|file|ftp)://|\.\.[/\\]|\b(?:judge|harness|verdict|site_adapter|agent_framework)\b|"
+    r"\b(?:api[_-]?key|authorization|access_token|subprocess|execve|fork|popen|socket)\b)"
+)
+_HEADER = re.compile(
+    r"(?:torch/(?:extension|types)\.h|ATen/(?:ATen|cuda/(?:CUDAContext|CUDAGuard|CUDAEvent))\.h|"
+    r"c10/cuda/(?:CUDAGuard|CUDAStream|CUDAException)\.h|"
+    r"cuda(?:_runtime|_bf16|_fp16|_runtime_api|_pipeline|_barrier)?\.h|"
+    r"cublas(?:Lt|_v2)?\.h|stdint\.h|stddef\.h|cmath|math\.h|vector|algorithm|cstdint|limits)"
+)
+_NATIVE_DANGER = re.compile(
+    r"(?i)\b(?:system|popen|exec\w*|fork|open(?:at)?|fopen|freopen|fread|fwrite|read|write|"
+    r"remove|unlink|rename|chmod|getenv|setenv|putenv|socket|send|recv|connect|dlopen|dlsym|"
+    r"syscall|asm|__asm__|__attribute__|atexit|exit|abort|printf|fprintf|sleep|clock_gettime|"
+    r"filesystem|fstream|ifstream|ofstream|pybind11|Py[A-Z_]\w*|__import__|import|"
+    r"cuda(?:SetDevice|DeviceReset|DeviceSynchronize|StreamSynchronize|LaunchHostFunc|"
+    r"Host\w*|Ipc\w*)|cuModule\w*)\b"
+)
+_FLAGS = re.compile(
+    r"(?:-O[0-3]|-std=c\+\+(?:14|17|20)|--expt-relaxed-constexpr|"
+    r"--expt-extended-lambda|-lineinfo|--use_fast_math|-U__CUDA_NO_[A-Z0-9_]+)"
+)
+
+
+def _native(code):
+    _require(len(code) <= 128 * 1024 and "\x00" not in code, "invalid inline source")
+    _require(not re.search(r"\\[\r\n]|\\[uxU0-7]|\?\?|%:|##", code), "encoded native source")
+    for line in code.splitlines():
+        if "#" in line:
+            match = re.fullmatch(r"\s*#\s*include\s*<([^>]+)>\s*(?://.*)?", line)
+            _require(
+                (match and _HEADER.fullmatch(match[1]))
+                or re.fullmatch(r"\s*#\s*pragma\s+unroll(?:\s+[0-9]+)?\s*", line),
+                "unsupported native directive",
+            )
+    _require(not _NATIVE_DANGER.search(code), "unsafe native operation")
+
+
+def _inline(call, bindings):
+    _require(len(call.args) <= 3, "use named inline options")
+    args = dict(zip(("name", "cpp_sources", "cuda_sources"), call.args))
+    for keyword in call.keywords:
+        _require(keyword.arg and keyword.arg not in args, "dynamic or duplicate inline option")
+        args[keyword.arg] = keyword.value
+    _require({"name", "cpp_sources", "cuda_sources"} <= args.keys(), "missing inline argument")
+
+    def literal(value):
+        if isinstance(value, ast.Name):
+            _require(value.id in bindings, "unbound inline argument")
+            value = bindings[value.id]
+        try:
+            return ast.literal_eval(value)
+        except (TypeError, ValueError):
+            raise ValueError("inline arguments must be static") from None
+
+    for name, node in args.items():
+        value = literal(node)
+        if name in ("cpp_sources", "cuda_sources"):
+            sources = [value] if type(value) is str else value
+            _require(
+                type(sources) in (list, tuple) and all(type(s) is str for s in sources),
+                "invalid source strings",
+            )
+            if name == "cuda_sources":
+                _require(any(s.strip() for s in sources), "empty native source")
+            for source in sources:
+                _native(source)
+        elif name in ("name", "functions"):
+            names = value if name == "functions" and type(value) in (list, tuple) else [value]
+            _require(
+                names
+                and all(
+                    type(s) is str
+                    and re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]{0,79}", s)
+                    and not s.startswith("__")
+                    for s in names
+                ),
+                "invalid native identifier",
+            )
+        elif name in ("extra_cuda_cflags", "extra_cflags"):
+            _require(
+                type(value) in (tuple, list)
+                and all(type(s) is str and _FLAGS.fullmatch(s) for s in value),
+                "unsafe compiler flags",
+            )
+        else:
+            _require(
+                name in ("with_cuda", "verbose", "keep_intermediates") and type(value) is bool,
+                "unsupported inline option",
+            )
+
+
+def _triton_paths(tree):
+    """Recognize only unambiguous import bindings, not variables called tl."""
+    names, shadowed = {}, set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for item in node.names:
+                if isinstance(node, ast.Import):
+                    name = item.asname or item.name.split(".")[0]
+                    origin = item.name if item.asname else name
+                else:
+                    name = item.asname or item.name
+                    origin = "." * node.level + (node.module or "") + "." + item.name
+                names.setdefault(name, set()).add(origin)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            shadowed.add(node.id)
+        if isinstance(node, ast.arg):
+            shadowed.add(node.arg)
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)
+        ):
+            shadowed.add(node.name)
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            base = node.value
+            while isinstance(base, ast.Attribute):
+                base = base.value
+            if isinstance(base, ast.Name):
+                shadowed.add(base.id)
+        if type(node).__name__ in {"MatchAs", "MatchStar", "MatchMapping"}:
+            shadowed.add(getattr(node, "name", None))
+            shadowed.add(getattr(node, "rest", None))
+    paths = set()
+    for name, origins in names.items():
+        if name in shadowed or len(origins) != 1:
+            continue
+        (origin,) = origins
+        if origin in ("triton.language", "vllm.triton_utils.tl"):
+            paths.add(name)
+        elif origin in ("triton", "vllm.triton_utils.triton"):
+            paths.add(name + ".language")
+    return paths
+
+
+def _guard(before, edited):
+    # Validate all new/changed nodes, including calls altered via partial-token edits.
+    # Preserve existing unrelated imports and idioms from the trusted baseline.
+    old = ast.parse(before)
+    tree = ast.parse(edited)
+    seen = Counter(
+        ast.dump(n) for n in ast.walk(old) if isinstance(n, (ast.stmt, ast.expr, ast.alias))
+    )
+    bindings, assigned = {}, Counter()
+    inline_names = {"load_inline"}
+    blocked_aliases = set()
+    function_names = {
+        n.name for n in ast.walk(old) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            assigned[node.id] += 1
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            bindings[node.targets[0].id] = node.value
+        if isinstance(node, (ast.ImportFrom, ast.Import)):
+            for alias in node.names:
+                module = node.module if isinstance(node, ast.ImportFrom) else alias.name
+                if module and module.split(".")[0] in _FORBIDDEN:
+                    blocked_aliases.add(alias.asname or alias.name.split(".")[0])
+                if alias.name == "load_inline":
+                    inline_names.add(alias.asname or alias.name)
+    bindings = {k: v for k, v in bindings.items() if assigned[k] == 1}
+    # A dynamic alias must never route around literal source and compiler-option checks.
+    parents = {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
+    tl_paths = _triton_paths(tree)
+    old_tl_paths = _triton_paths(old)
+
+    def is_tl_load(ref):
+        parent = parents.get(ref)
+        return (
+            isinstance(ref, ast.Attribute)
+            and ref.attr == "load"
+            and isinstance(parent, ast.Call)
+            and parent.func is ref
+            and ast.unparse(ref.value) in tl_paths
+        )
+
+    for n in ast.walk(tree):
+        if (
+            isinstance(n, ast.Attribute)
+            and n.attr == "load"
+            and ast.unparse(n.value) in old_tl_paths
+        ):
+            _require(is_tl_load(n), "changed Triton import binding")
+        if isinstance(n, ast.Call):
+            fn = n.func
+            if (isinstance(fn, ast.Attribute) and fn.attr == "load_inline") or (
+                isinstance(fn, ast.Name) and fn.id in inline_names
+            ):
+                _inline(n, bindings)
+        if not isinstance(n, (ast.stmt, ast.expr, ast.alias)):
+            continue
+        key = ast.dump(n)
+        if seen[key] > 0:
+            seen[key] -= 1
+            continue
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _require(
+                not n.name.startswith("__") or n.name in function_names, "unsafe special method"
+            )
+        if isinstance(n, (ast.Global, ast.Nonlocal, ast.Delete)):
+            raise ValueError("unsafe state change")
+        if isinstance(n, (ast.ImportFrom, ast.Import)):
+            for a in n.names:
+                module = n.module if isinstance(n, ast.ImportFrom) else a.name
+                _require(
+                    module in _IMPORTS
+                    and not getattr(n, "level", 0)
+                    and a.name != "*"
+                    and not a.name.startswith("__"),
+                    "unsupported import",
+                )
+                if module == "torch.utils.cpp_extension" and isinstance(n, ast.ImportFrom):
+                    _require(a.name == "load_inline", "unsupported native loader")
+                if isinstance(n, ast.ImportFrom):
+                    _require(a.name not in _FORBIDDEN, "unsafe imported name")
+        if isinstance(n, (ast.Name, ast.Attribute)):
+            name = n.id if isinstance(n, ast.Name) else n.attr
+            if name in inline_names:
+                parent = parents.get(n)
+                _require(
+                    isinstance(parent, ast.Call) and parent.func is n, "indirect inline loader"
+                )
+            _require(
+                not name.startswith("__")
+                and (name not in _FORBIDDEN or is_tl_load(n))
+                and name not in blocked_aliases,
+                "unsupported symbol",
+            )
+        if isinstance(n, ast.Call):
+            _require(isinstance(n.func, (ast.Name, ast.Attribute, ast.Subscript)), "indirect call")
+            # An unchanged call target can gain new arguments. Recheck its authority
+            # even when the function subtree already occurred in the baseline.
+            for ref in ast.walk(n.func):
+                if isinstance(ref, (ast.Name, ast.Attribute)):
+                    ident = ref.id if isinstance(ref, ast.Name) else ref.attr
+                    _require(
+                        not ident.startswith("__")
+                        and ident not in blocked_aliases
+                        and (ident not in _FORBIDDEN or is_tl_load(ref)),
+                        "unsafe call target",
+                    )
+            if isinstance(n.func, ast.Subscript):
+                _require(isinstance(n.func.value, (ast.Name, ast.Attribute)), "unsafe dispatch")
+        if isinstance(n, ast.Constant) and isinstance(n.value, (str, bytes)):
+            _require(type(n.value) is str and not _DENY_TEXT.search(n.value), "unsafe literal")
+
+
+def materialize(repo: Path, proposal: dict, out: Path) -> dict:
+    """Commit one guarded replacement in a disposable clone. No import, JIT or push."""
+    _require(type(proposal) is dict and set(proposal) == {"file", "edits"}, "invalid proposal")
+    name = proposal["file"]
+    _require(
+        type(name) is str
+        and len(name) <= 512
+        and re.fullmatch(r"vllm/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.py", name),
+        "expected one vllm Python path",
+    )
+    _require(
+        not set(Path(name).with_suffix("").parts)
+        & {"tests", "test", "judge", "harness", "agent_framework", "site_adapter", "verifier"},
+        "protected path",
+    )
+    repo, out = Path(repo), Path(out)
+    for entry in (repo, out):
+        _require(not entry.is_symlink(), "symlink root")
+        # Check existing ancestors before resolve() erases links. The standard macOS
+        # /var and /tmp aliases may form part of the trusted temporary directory.
+        for parent in entry.absolute().parents:
+            if parent.is_symlink():
+                _require(
+                    (str(parent), str(parent.resolve()))
+                    in {("/tmp", "/private/tmp"), ("/var", "/private/var")},
+                    "symlink parent",
+                )
+    repo, out = repo.resolve(strict=True), out.resolve()
+    _require(not out.is_relative_to(repo) and not repo.is_relative_to(out), "overlapping paths")
+    _require(
+        (repo / ".git").is_dir() and not (repo / ".git").is_symlink(), "expected isolated clone"
+    )
+    target = repo / name
+    _require(
+        target.resolve(strict=True) == target
+        and stat.S_ISREG(target.lstat().st_mode)
+        and target.stat().st_nlink == 1
+        and target.stat().st_size <= 8 * 1024 * 1024,
+        "unsupported source path",
+    )
+    _require(not out.exists() or (out.is_dir() and not any(out.iterdir())), "occupied output")
+    env = {
+        "PATH": os.defpath,
+        "HOME": os.devnull,
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+    def git(*args, data=b"", index=None):
+        cmd = [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "user.name=MyInfra Worker",
+            "-c",
+            "user.email=worker@localhost",
+            "-c",
+            "commit.gpgSign=false",
+            *args,
+        ]
+        run = subprocess.run(
+            cmd,
+            cwd=repo,
+            input=data,
+            capture_output=True,
+            timeout=60,
+            env=env if index is None else dict(env, GIT_INDEX_FILE=str(index)),
+        )
+        _require(run.returncode == 0, "Git operation failed: " + args[0])
+        return run.stdout
+
+    # Do not run checkout filters or include extra config from the worker clone.
+    keys = git("config", "--local", "--no-includes", "--name-only", "--list").splitlines()
+    _require(
+        not any(
+            key.lower().startswith(
+                (
+                    b"filter.",
+                    b"include.",
+                    b"includeif.",
+                    b"core.worktree",
+                    b"extensions.worktreeconfig",
+                )
+            )
+            for key in keys
+        ),
+        "unsafe clone config",
+    )
+    base = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    _require(not git("status", "--porcelain", "--untracked-files=all"), "dirty clone")
+    record = git("ls-tree", "-z", base, "--", name)
+    _require(record.startswith((b"100644 blob ", b"100755 blob ")), "expected tracked source")
+    raw = git("cat-file", "blob", base + ":" + name)
+    _require(raw == target.read_bytes(), "source differs from base")
+    original = raw.decode("utf-8")
+    edited = _apply(original, proposal["edits"])
+    source = edited.encode("utf-8")
+    _require(
+        tokenize.detect_encoding(BytesIO(source).readline)[0] == "utf-8", "unexpected encoding"
+    )
+    _guard(original, edited)
+    out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".candidate-", dir=out.parent) as tmp:
+        root = Path(tmp)
+        dest = root / "files"
+        dest.mkdir(mode=0o700)
+        src, pyc = dest / "edited.py", dest / "module.pyc"
+        src.write_bytes(source)
+        py_compile.compile(
+            str(src),
+            cfile=str(pyc),
+            dfile=name,
+            doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+        )
+        index = root / "index"
+        git("read-tree", base, index=index)
+        blob = git("hash-object", "-w", "--stdin", data=source).decode().strip()
+        git("update-index", "--cacheinfo", record[:6].decode(), blob, name, index=index)
+        tree = git("write-tree", index=index).decode().strip()
+        commit = (
+            git("commit-tree", tree, "-p", base, "-m", "perf: local generated candidate")
+            .decode()
+            .strip()
+        )
+        _require(
+            git("diff", "--name-only", "-z", base, commit) == name.encode() + b"\0",
+            "unexpected commit scope",
+        )
+        patch = git("diff", "--no-ext-diff", "--no-textconv", base, commit, "--", name)
+        (dest / "candidate.patch").write_bytes(patch)
+        meta = dict(
+            base=base,
+            commit=commit,
+            patch_sha256=_digest(patch),
+            file=name,
+            base_sha256=_digest(raw),
+            source_sha256=_digest(source),
+            compiled_sha256=_digest(pyc.read_bytes()),
+        )
+        (dest / "build.json").write_text(json.dumps(meta, sort_keys=True, indent=2) + "\n")
+        _require(
+            git("rev-parse", "HEAD").decode().strip() == base
+            and not git("status", "--porcelain", "--untracked-files=all")
+            and target.resolve(strict=True) == target
+            and target.read_bytes() == raw,
+            "concurrent clone change",
+        )
+        git("switch", "-q", "-c", "codex/materialize-" + uuid4().hex, commit)
+        _require(
+            target.read_bytes() == source and not git("status", "--porcelain"),
+            "candidate checkout mismatch",
+        )
+        dest.replace(out)
+        return meta
