@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://myinfra.local/schemas/workload_spec.json",
+  "title": "WorkloadSpec",
+  "description": "Frozen benchmark workload specification with per-rank batch invariance (v2.0).",
+  "type": "object",
+  "required": [
+    "workload_id",
+    "revision",
+    "kind",
+    "engine_refs",
+    "model_ref",
+    "replay_ref",
+    "precision_policy",
+    "target_world_size",
+    "global_batch_size",
+    "per_rank_batch",
+    "timing_boundary",
+    "primary_metric",
+    "site_ref"
+  ],
+  "properties": {
+    "workload_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+    },
+    "revision": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+    },
+    "workload_ref": {
+      "type": ["string", "null"],
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["inference", "training"]
+    },
+    "engine_refs": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "model_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_profile": {
+      "description": "Model artifact, task and frozen input signature for a site-specific optimization.",
+      "type": "object",
+      "required": ["task", "model_source", "weights_sha256", "inputs"],
+      "properties": {
+        "task": {"type": "string", "minLength": 1},
+        "model_source": {"type": "string", "minLength": 1},
+        "weights_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+        "inputs": {"type": "object", "minProperties": 1}
+      }
+    },
+    "replay_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "precision_policy": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target_world_size": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "global_batch_size": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "per_rank_batch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "timing_boundary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "primary_metric": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "required": ["name", "higher_is_better"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "higher_is_better": {"type": "boolean"}
+          }
+        }
+      ]
+    },
+    "site_ref": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+    },
+    "stability_plan_ref": {
+      "type": ["string", "null"]
+    },
+    "quality_plan_ref": {
+      "type": ["string", "null"]
+    },
+    "slo": {
+      "type": ["object", "null"]
+    },
+    "score_centering": {
+      "type": ["boolean", "null"]
+    },
+    "num_sampler_logprobs": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "train_token_budget": {
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "seeds": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "integer"
+      }
+    }
+  },
+  "additionalProperties": true
+}

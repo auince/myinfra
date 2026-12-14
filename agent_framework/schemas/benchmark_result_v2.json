@@ -1,0 +1,333 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://myinfra.local/schemas/benchmark_result_v2.json",
+  "title": "BenchmarkResult v2.0",
+  "description": "Unified inference and training benchmark execution, provenance, and judge contract (v2.0).",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "sop_step",
+    "site_ref",
+    "workload_ref",
+    "experiment_id",
+    "run_id",
+    "engine_refs",
+    "provenance",
+    "workload",
+    "training",
+    "inference",
+    "memory_by_gpu_mib",
+    "weight_sync",
+    "quality",
+    "stability",
+    "judge",
+    "evidence_refs",
+    "status"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "2.0"
+    },
+    "sop_step": {
+      "type": "string",
+      "minLength": 1
+    },
+    "site_ref": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+    },
+    "workload_ref": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+    },
+    "experiment_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "engine_refs": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "comparison_run_id": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "provenance": {
+      "type": "object",
+      "required": [
+        "git_commits",
+        "gpu_uuids",
+        "env_manifest",
+        "constraints_file",
+        "compile_cache_state"
+      ],
+      "properties": {
+        "git_commits": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "import_paths": {
+          "type": ["object", "null"]
+        },
+        "loaded_extensions": {
+          "type": "array"
+        },
+        "env_manifest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "constraints_file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workload_snapshot": {
+          "type": ["string", "object", "null"]
+        },
+        "workload_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "description": "Canonical WorkloadSpec hash, mandatory for successful task_profile runs."
+        },
+        "dataset_hash": {
+          "type": ["string", "null"]
+        },
+        "seeds": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "gpu_uuids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "writable_mounts": {
+          "type": "array"
+        },
+        "build_ids": {
+          "type": "array"
+        },
+        "compile_cache_state": {
+          "type": "string",
+          "enum": ["cold", "warm", "mixed"]
+        },
+        "collector_versions": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": true
+    },
+    "workload": {
+      "type": "object",
+      "required": ["timing_boundary"],
+      "properties": {
+        "steps": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "target_world_size": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "global_batch_size": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "per_rank_batch": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "train_token_budget": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "timing_boundary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cache_state": {
+          "type": ["string", "null"]
+        }
+      },
+      "additionalProperties": true
+    },
+    "training": {
+      "type": ["object", "null"],
+      "properties": {
+        "loss_completion_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "wall_s": {"type": ["number", "null"], "minimum": 0},
+        "effective_completion_tok_s": {"type": ["number", "null"], "minimum": 0},
+        "rollouts_per_s": {"type": ["number", "null"], "minimum": 0},
+        "step_mean_s": {"type": ["number", "null"], "minimum": 0},
+        "step_p90_s": {"type": ["number", "null"], "minimum": 0},
+        "is_ratio_p05_p50_p95": {"type": ["array", "null"]},
+        "is_ratio_mean": {"type": ["number", "null"], "minimum": 0},
+        "clip_fraction": {"type": ["number", "null"], "minimum": 0},
+        "policy_lag_histogram": {"type": ["object", "array", "null"]},
+        "stale_drop_fraction": {"type": ["number", "null"], "minimum": 0},
+        "drop_counts_by_reason": {"type": ["object", "null"]},
+        "gpu_active_concurrency_frac": {"type": ["number", "null"], "minimum": 0},
+        "phase_times_ref": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "inference": {
+      "type": ["object", "null"],
+      "properties": {
+        "window_s": {"type": ["number", "null"], "minimum": 0},
+        "offered_requests": {"type": ["integer", "null"], "minimum": 0},
+        "successful_requests": {"type": ["integer", "null"], "minimum": 0},
+        "failed_requests": {"type": ["integer", "null"], "minimum": 0},
+        "timed_out_requests": {"type": ["integer", "null"], "minimum": 0},
+        "zero_token_requests": {"type": ["integer", "null"], "minimum": 0},
+        "error_rate": {"type": ["number", "null"], "minimum": 0},
+        "output_tok_s": {"type": ["number", "null"], "minimum": 0},
+        "ttft_p50_ms": {"type": ["number", "null"], "minimum": 0},
+        "ttft_p95_ms": {"type": ["number", "null"], "minimum": 0},
+        "ttft_p99_ms": {"type": ["number", "null"], "minimum": 0},
+        "tpot_p50_ms": {"type": ["number", "null"], "minimum": 0},
+        "tpot_p95_ms": {"type": ["number", "null"], "minimum": 0},
+        "tpot_p99_ms": {"type": ["number", "null"], "minimum": 0},
+        "itl_p95_ms": {"type": ["number", "null"], "minimum": 0},
+        "kv_cache_peak_util": {"type": ["number", "null"], "minimum": 0},
+        "prefix_cache_hit_rate": {"type": ["number", "null"], "minimum": 0},
+        "preemption_count": {"type": ["integer", "null"], "minimum": 0},
+        "slo_passed": {"type": ["boolean", "null"]},
+        "greedy_exact_match_rate": {"type": ["number", "null"], "minimum": 0},
+        "logprob_cos_sim_min": {"type": ["number", "null"], "minimum": -1.0, "maximum": 1.0},
+        "logprob_max_abs_diff": {"type": ["number", "null"], "minimum": 0}
+      },
+      "additionalProperties": true
+    },
+    "memory_by_gpu_mib": {
+      "type": "object"
+    },
+    "weight_sync": {
+      "type": "object",
+      "properties": {
+        "unique_payload_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "transfer_ms": {"type": ["number", "null"], "minimum": 0},
+        "exposed_sync_ms": {"type": ["number", "null"], "minimum": 0},
+        "publish_to_ready_ms": {"type": ["number", "null"], "minimum": 0},
+        "replica_acks_ref": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "quality": {
+      "type": "object",
+      "properties": {
+        "evaluation_plan": {"type": ["string", "object", "null"]},
+        "paired_scores_ref": {"type": ["string", "null"]},
+        "noninferiority_by_task": {"type": "object"},
+        "frozen_rollout_ref": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "stability": {
+      "type": "object",
+      "properties": {
+        "repeat_run_index": {"type": ["integer", "null"], "minimum": 0},
+        "oom_hang_nan": {"type": ["boolean", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "judge": {
+      "type": "object",
+      "required": [
+        "verdict",
+        "tier_measured",
+        "final_mode",
+        "invalid_run_signatures_hit"
+      ],
+      "properties": {
+        "verdict": {
+          "type": "string",
+          "enum": ["pending", "PASS", "INCORRECT", "INVALID", "ERROR", "no_benefit"]
+        },
+        "tier_measured": {
+          "type": ["string", "null"],
+          "enum": [null, "N0", "N1", "N2", "N3", "N4", "N5"]
+        },
+        "evaluator_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "final_mode": {
+          "type": "boolean"
+        },
+        "window_spread_pct": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "invalid_run_signatures_hit": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "real_path_passed": {
+          "type": ["boolean", "null"]
+        },
+        "power_clock_summary_ref": {
+          "type": ["string", "null"]
+        }
+      },
+      "additionalProperties": true
+    },
+    "evidence_refs": {
+      "type": "array"
+    },
+    "resource_usage": {
+      "type": "object"
+    },
+    "rollback_ref": {
+      "type": ["string", "null"]
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "succeeded",
+        "failed_retryable",
+        "failed_fatal",
+        "cancelled",
+        "blocked",
+        "invalid"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "succeeded"}}},
+      "then": {
+        "properties": {
+          "provenance": {"properties": {"gpu_uuids": {"minItems": 1}}},
+          "judge": {"properties": {"verdict": {"not": {"enum": ["INVALID", "ERROR"]}}}}
+        },
+        "anyOf": [
+          {"properties": {"training": {"type": "object", "minProperties": 1}}},
+          {"properties": {"inference": {"type": "object", "minProperties": 1}}}
+        ]
+      },
+      "else": {"properties": {"judge": {"properties": {"verdict": {"not": {"const": "PASS"}}}}}}
+    }
+  ],
+  "additionalProperties": true
+}
