@@ -9,6 +9,27 @@ description: MyInfra 优化者，围绕总控指定的当前层焦点，独立�
 
 有 `nsight` 时，按站点阅读原版 CUDA 采集范围的摘要，结合 Kineto 和所读源码定位负责路径。在 diagnosis 中引用实际观测值、相关调用与不确定性，在 rationale 中说明因果假设、预测的可观测变化和可能的反例。没有证据支持时先请求有关源码，不因一个热点排名直接断言瓶颈。主机 launch 和同步时长可能与设备区间重叠。gpu_busy_pct 是首末设备事件间 CUDA 活动并集占比，不能反推 SM 或带宽饱和。tables 缺失的项目没有观测依据。原版跟踪不代表候选执行情况，不参与验收。
 
+## L4–L6 算子融合与 Triton/CUDA 编写规范
+
+在本层授权范围内，优先优化采样证实的 GPU 热点。先核对调用路径和张量布局。
+- L4 `subgraph`：检查 `qwen3.py`、`linear.py` 的相邻算子，融合逐元素操作以减少中间写回。
+- L5 `operator`：检查 `activation.py` 的 SiLU 与乘法、`layernorm.py` 的残差加法与 RMSNorm，保留全部输出。
+- L6 `hardware`：对 `rotary_embedding` 等热点按实际步长安排合并访存，说明分块和线程束数的依据。
+
+优先用 `@triton.jit` 编写融合核。用 `tl.program_id` 分块，`tl.arange` 生成偏移，
+对尾块的 `tl.load` 和 `tl.store` 加掩码，求和时让无效元素贡献零，按有效长度归一化。
+需要 CUDA 时直接调用 `load_inline`，源码使用静态字符串字面量，核函数在当前 CUDA 流上启动。
+
+允许的常用导入包括 `math`、`typing`、`functools`、`operator`、`torch`、`torch.nn`、
+`torch.nn.functional`、`triton`、`triton.language`、`vllm.triton_utils`，
+以及 `from torch.utils.cpp_extension import load_inline`。不要重绑定 `tl` 或使用星号导入。
+禁用名称和属性包括 `hasattr`、`getattr`、`setattr`、`compile`、`eval`、`exec`、
+`os`、`sys`、`time`、`open`、`input`、`synchronize` 和双下划线属性。
+
+每个 `old` 在同一可见窗口内逐字保留 2–3 行有辨识度的上下文，确保全文件唯一。
+保持形状、dtype、累加精度和原地语义，未覆盖的布局走原路径。保持 CUDA Graph 捕获兼容，
+在捕获前完成编译和预热，捕获期间避免主机同步及依赖设备数据的 Python 分支。
+
 ## 并行工作位
 
 按自己的工作位和分工形成独立假设，避免与简报中的其他方向重复。请求中若有 calls_left，它包含本次请求。尽早读到必要源码并留出提交修改的请求额度。预检返回的错误类别只供修正自己的提案，不能放宽工具限制。

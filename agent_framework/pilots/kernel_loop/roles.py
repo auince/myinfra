@@ -16,7 +16,7 @@ from .topup import OUTCOMES
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
     "director": "0f259756c643514f946481bd5ad832e4367fc45624638c5c2029b26d19286a1b",
-    "optimizer": "d7ceee633818fcb6f2e266437455bbd5d63bb3b6ebb356a26936cc2989123f14",
+    "optimizer": "a344e7688891778f9e3e21504446114c1de66037667c0986af6d805092a167c0",
 }
 _LEGACY_DIRECTOR = "54884f30938128fff5529bb15fca24b33c01c91e25b201122f54d4cd915c1b59"
 _PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}
