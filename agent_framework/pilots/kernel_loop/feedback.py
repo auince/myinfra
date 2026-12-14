@@ -171,8 +171,12 @@ def project(snapshot):
         if "pipeline" in data["pacing"]:
             fresh = snapshot.get("fresh_parents")
             n = data["pacing"]["valid"]
-            ids = [r["node_id"] for r in snapshot["nodes"] if r["status"] in ("PASS", "REJECT")]
-            if type(fresh) is not list or len(fresh) != n or fresh != ids[len(ids)-n:]:
+            # Fast rejects count toward pacing but cannot be patch parents.
+            ids = [
+                r["node_id"] for r in snapshot["nodes"]
+                if r["status"] in ("PASS", "REJECT") and not r.get("fast_rejected")
+            ]
+            if type(fresh) is not list or len(fresh) > n or fresh != ids[len(ids) - len(fresh):]:
                 raise ValueError("unbound rolling frontier")
             result["fresh_parents"] = fresh
     return result

@@ -14,7 +14,7 @@ from unittest.mock import patch
 import test_kernel_adaptive as fixtures
 from test_kernel_pacing import sample
 
-from agent_framework.pilots.kernel_loop import council, feedback, runner
+from agent_framework.pilots.kernel_loop import council, feedback, roles, runner
 from agent_framework.pilots.kernel_loop.observe import save, sha
 
 
@@ -66,6 +66,8 @@ class KernelW6Wiring(unittest.TestCase):
         self.assertEqual(node, dict(decision_id=node["decision_id"], status="REJECT",
                                     fast_rejected=True))
         self.assertEqual(result["fresh_parents"], [])
+        payload = json.loads(roles.director_prompt(result).strip().splitlines()[-1])
+        self.assertEqual(payload["fresh_parents"], [])
         self.assertEqual(result["pacing"]["completed"], 1)
         nested = dict(status="REJECT", review=dict(status="REJECT", replayed=False,
                                                    fast_rejected=True))
