@@ -15,7 +15,8 @@ from typing import Callable
 
 
 _SECRET_RE = re.compile(
-    r"(?:Authorization\s*:\s*\S+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+)",
+    r"(?:Authorization\s*:\s*(?:(?:Bearer|Basic)\s+)?\S+|Bearer\s+\S+|sk-[A-Za-z0-9_-]{12,}|"
+    r"(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+)",
     re.IGNORECASE,
 )
 
@@ -73,7 +74,7 @@ class GrpoWorkloadSpec:
 
 
 def check_gpus_free(devices: tuple[str, ...], min_free_mem_mib: float) -> str | None:
-    """Return a diagnostic message if any target GPU has less than `min_free_mem_mib` free."""
+    """Require a valid free-memory reading for every target when the guard is enabled."""
     if min_free_mem_mib <= 0 or not devices:
         return None
     try:
@@ -81,21 +82,30 @@ def check_gpus_free(devices: tuple[str, ...], min_free_mem_mib: float) -> str | 
             ["nvidia-smi", "--query-gpu=index,memory.free,memory.used", "--format=csv,noheader,nounits"],
             text=True, timeout=5, stderr=subprocess.DEVNULL,
         )
-    except Exception:
-        return None
-    free_by_idx: dict[str, tuple[float, float]] = {}
+    except subprocess.TimeoutExpired:
+        return "nvidia-smi timed out while checking free memory"
+    except Exception as exc:
+        return f"nvidia-smi failed while checking free memory ({type(exc).__name__})"
+    readings: dict[str, tuple[float, str | None]] = {}
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 3:
-            try:
-                free_by_idx[parts[0]] = (float(parts[1]), float(parts[2]))
-            except ValueError:
-                continue
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        try:
+            free = float(parts[1])
+        except ValueError:
+            continue
+        if math.isfinite(free) and free >= 0:
+            used = parts[2] if len(parts) > 2 and parts[2].isdigit() else None
+            readings[parts[0]] = (free, used)
     busy = []
     for dev in devices:
-        info = free_by_idx.get(str(dev))
-        if info is not None and info[0] < min_free_mem_mib:
-            busy.append(f"GPU {dev}: free={info[0]:.0f}MiB < required={min_free_mem_mib:.0f}MiB (used={info[1]:.0f}MiB)")
+        free, used = readings.get(str(dev), (None, None))
+        if free is None:
+            busy.append(f"GPU {dev}: missing or invalid free memory from nvidia-smi")
+        elif free < min_free_mem_mib:
+            detail = f" (used={used}MiB)" if used is not None else ""
+            busy.append(f"GPU {dev}: free={free:.0f}MiB < required={min_free_mem_mib:.0f}MiB{detail}")
     return "; ".join(busy) if busy else None
 
 
@@ -112,6 +122,9 @@ class GrpoMeasurement:
     steady_tokens_per_s: float | None = None
     steady_step_time_ms: float | None = None
     profile: dict | None = None
+    trl_file: str | None = None
+    world_size: int | None = None
+    mode: str | None = None
 
 
 @dataclass
@@ -145,6 +158,7 @@ def evaluate_grpo_bcb(
     b1 = run_trial_fn(None)
     candidate = run_trial_fn(candidate_overlay)
     b2 = run_trial_fn(None)
+    arms = (b1, candidate, b2)
 
     drift_b1, drift_b2 = b1.tokens_per_s, b2.tokens_per_s
     use_steady = (
@@ -153,7 +167,7 @@ def evaluate_grpo_bcb(
             m.steady_tokens_per_s is not None
             and math.isfinite(m.steady_tokens_per_s)
             and m.steady_tokens_per_s > 0
-            for m in (b1, candidate, b2)
+            for m in arms
         )
     )
     if use_steady:
@@ -175,10 +189,28 @@ def evaluate_grpo_bcb(
     )
 
     reasons = []
+    if any(m.mode is not None and m.mode != spec.mode for m in arms):
+        reasons.append("mode_mismatch")
+    if spec.mode == "grpo-trainer" and any(
+        m.world_size is not None and m.world_size != len(spec.devices) for m in arms
+    ):
+        reasons.append("world_size_mismatch")
+    if spec.mode != "synthetic" and candidate_overlay is not None:
+        overlay = candidate_overlay.resolve()
+        if candidate.trl_file is not None and overlay not in Path(candidate.trl_file).resolve().parents:
+            reasons.append("candidate_source_mismatch")
+        if spec.trl_repo and any(
+            m.trl_file is not None and overlay in Path(m.trl_file).resolve().parents
+            for m in (b1, b2)
+        ):
+            reasons.append("control_source_mismatch")
+    if not all(m.steps_completed >= spec.max_steps for m in (b1, b2)):
+        reasons.append("incomplete_control_steps")
+    measurements_ok = not reasons
+
     if drift > spec.max_baseline_drift:
         reasons.append("baseline_drift")
-    if (any(not math.isfinite(m.tokens_per_s) or m.tokens_per_s < 0
-            for m in (b1, candidate, b2))
+    if (any(not math.isfinite(m.tokens_per_s) or m.tokens_per_s < 0 for m in arms)
             or min(b1.tokens_per_s, b2.tokens_per_s) <= 0
             or not math.isfinite(speedup)):
         reasons.append("invalid_throughput")
@@ -186,12 +218,9 @@ def evaluate_grpo_bcb(
 
     # In grpo-trainer mode with do_sample=True and beta=0.0, loss is near 0 and sampled completions
     # vary slightly under BF16 rounding; check finiteness instead of rigid 5% scalar diff.
-    if spec.mode == "grpo-trainer":
-        loss_ok = all(_finite_loss(m) for m in (b1, candidate, b2))
-    else:
-        loss_ok = all(_finite_loss(m) for m in (b1, candidate, b2)) and (
-            loss_rel_diff <= spec.max_loss_rel_diff
-        )
+    loss_ok = all(_finite_loss(m) for m in arms) and (
+        spec.mode == "grpo-trainer" or loss_rel_diff <= spec.max_loss_rel_diff
+    )
     steps_ok = candidate.steps_completed >= spec.max_steps
     if not loss_ok:
         reasons.append("loss_mismatch")
@@ -234,7 +263,7 @@ def evaluate_grpo_bcb(
     return GrpoVerdict(
         status="INVALID" if invalid else "REJECT" if reasons else "PASS",
         speedup=speedup,
-        correctness_ok=loss_ok and steps_ok and grad_ok,
+        correctness_ok=measurements_ok and loss_ok and steps_ok and grad_ok,
         grad_rel_diff=grad_rel_diff,
         mem_ratio=mem_ratio,
         loss_rel_diff=loss_rel_diff,

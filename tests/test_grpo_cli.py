@@ -9,7 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from agent_framework import skills_loader
 from agent_framework.pilots.grpo_loop import loop
+from agent_framework.pilots.qwen3_loop import api_trace
 
 
 class GrpoCliTests(unittest.TestCase):
@@ -62,6 +64,57 @@ class GrpoCliTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(traces))
         self.assertEqual(traces[1]["raw_response_len"], len(answer))
         self.assertEqual(traces[1]["parsed_proposal"]["edits"], self.data["edits"])
+
+    def test_astra_retains_private_receipts_across_failures_and_read_turns(self):
+        replies = iter([
+            None, "malformed",
+            json.dumps({"action": "read", "requests": [{"file": self.target}]}),
+            json.dumps(self.data),
+        ])
+
+        def complete(config, prompt, work):
+            trace = api_trace.Trace(work / "api-trace", {"model": "offline", "input": prompt},
+                                    "offline", prompt.encode())
+            answer = next(replies)
+            if answer is None:
+                trace.finish(reason="timeout")
+                raise RuntimeError("Authorization: private-credential")
+            trace.finish(answer=answer)
+            return answer
+
+        with patch("agent_framework.pilots.qwen3_loop.transport.complete", side_effect=complete):
+            propose = loop.astra_proposer(
+                self.repo, self.repo, trace_dir=self.work, inline_source_limit_bytes=0,
+            )
+            with self.assertRaises(RuntimeError):
+                propose(1, [], (self.target,))
+            with self.assertRaises(json.JSONDecodeError):
+                propose(1, [], (self.target,))
+            self.assertEqual(propose(1, [], (self.target,)).name, "tile")
+
+        for attempt, turn in ((1, 1), (2, 1), (3, 1), (3, 2)):
+            work = self.work / f"round_01_attempt_{attempt:02d}_turn_{turn:02d}"
+            self.assertEqual(work.stat().st_mode & 0o077, 0)
+            for name in ("input.json", "events.jsonl", "summary.json"):
+                self.assertTrue((work / "api-trace" / name).read_text())
+        for path in self.work.rglob("*"):
+            if path.is_file():
+                self.assertNotIn("private-credential", path.read_text())
+
+    def test_fast_path_guidance_uses_only_the_authorized_card(self):
+        name = "l40-trl-grpo-fast-paths"
+        with patch.object(skills_loader, "read_skill", wraps=skills_loader.read_skill) as read:
+            self.assertIn(name, loop._load_grpo_fast_path_skill())
+        read.assert_called_once()
+        context = read.call_args.kwargs["context"]
+        self.assertEqual(context.workload, "pilot-trl-grpo")
+        grant = skills_loader.SkillGrant(context, frozenset({name}))
+        self.assertEqual(read.call_args.kwargs["grant"], grant)
+        for failure in (PermissionError, ValueError):
+            with self.subTest(failure=failure), patch.object(
+                skills_loader, "read_skill", side_effect=failure,
+            ):
+                self.assertEqual(loop._load_grpo_fast_path_skill(), "")
 
     @patch.object(loop, "run_trl_subprocess")
     @patch.object(loop, "astra_proposer")

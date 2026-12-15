@@ -8,11 +8,12 @@ import json
 import math
 import re
 import shutil
-import subprocess
 import sys
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from agent_framework import skills_loader
 
 from .evaluator import (
     GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
@@ -77,6 +78,7 @@ class GrpoLoopSummary:
     best_speedup: float
     termination: str
     history: list[dict]
+    diagnostic: str | None = None
 
 
 def _validate_edit_list(edits: list[dict]) -> None:
@@ -89,6 +91,22 @@ def _validate_edit_list(edits: list[dict]) -> None:
             raise ValueError("expected old and new strings")
 
 
+def _validate_new_files(
+    new_files: dict[str, str], file_edits: dict[str, list[dict]], trl_repo: Path | None,
+) -> None:
+    if not isinstance(new_files, dict):
+        raise ValueError("invalid new_files")
+    for rel_path, content in new_files.items():
+        if not isinstance(rel_path, str) or not _NEW_KERNEL_FILE_RE.fullmatch(rel_path):
+            raise ValueError(f"new file must match trl/kernels/<name>.py: {rel_path}")
+        if rel_path in file_edits:
+            raise ValueError(f"new file conflicts with edits: {rel_path}")
+        if trl_repo is not None and (trl_repo / rel_path).exists():
+            raise ValueError(f"new file already exists: {rel_path}")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(f"empty new file content: {rel_path}")
+
+
 def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> Path:
     """Return the primary edited file in a fresh, importable copy of the TRL package."""
     file_edits = proposal.normalized_file_edits()
@@ -97,6 +115,7 @@ def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> 
         raise ValueError("expected an allowed target and nonempty edits")
     if proposal.target_file and proposal.target_file not in GRPO_TARGET_FILES:
         raise ValueError("expected an allowed target and nonempty edits")
+    _validate_new_files(new_files, file_edits, trl_repo)
 
     resolved_repo = trl_repo.resolve()
     edited_contents: dict[str, str] = {}
@@ -121,10 +140,6 @@ def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> 
         edited_contents[target] = edited
 
     for rel_path, content in new_files.items():
-        if not isinstance(rel_path, str) or not _NEW_KERNEL_FILE_RE.fullmatch(rel_path):
-            raise ValueError(f"new file must match trl/kernels/<name>.py: {rel_path}")
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError(f"empty new file content: {rel_path}")
         compile(content, rel_path, "exec")
         edited_contents[rel_path] = content
         any_changed = True
@@ -163,6 +178,16 @@ def _save(path, data):
     path.write_text(json.dumps(_safe_json(data), indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
+def _exception_diagnostic(exc: Exception) -> str | None:
+    # Transport exceptions may contain credentials. Only relay driver diagnostics and validation errors.
+    raw = getattr(exc, "diagnostic", None) or getattr(exc, "output", None)
+    if not raw and isinstance(exc, (ValueError, SyntaxError)):
+        raw = str(exc)
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    return sanitize_diagnostic(str(raw)) if raw else None
+
+
 def run_grpo_loop(
     spec: GrpoWorkloadSpec, work_dir: Path, propose_fn, *, run_trial_fn=None,
     config: GrpoLoopConfig | None = None,
@@ -183,21 +208,26 @@ def run_grpo_loop(
             return summary
         try:
             base_m = run_trl_subprocess(spec, work_dir / "baseline_profile", None)
-            base_prof = dict(
-                tokens_per_s=base_m.tokens_per_s,
-                steady_tokens_per_s=base_m.steady_tokens_per_s,
-                step_time_ms=base_m.step_time_ms,
-                steady_step_time_ms=base_m.steady_step_time_ms,
-                peak_mem_mib=base_m.peak_mem_mib,
-                grad_norm=base_m.grad_norm,
-                profile=base_m.profile,
+        except Exception as exc:
+            summary = GrpoLoopSummary(
+                0, 0, 0, 0, None, 0.0, "baseline_failed", [],
+                diagnostic=_exception_diagnostic(exc) or type(exc).__name__,
             )
-            _save(work_dir / "baseline_profile.json", base_prof)
-            set_profile = getattr(propose_fn, "set_baseline_profile", None)
-            if callable(set_profile):
-                set_profile(base_prof)
-        except Exception:
-            pass
+            _save(work_dir / "summary.json", asdict(summary))
+            return summary
+        base_prof = dict(
+            tokens_per_s=base_m.tokens_per_s,
+            steady_tokens_per_s=base_m.steady_tokens_per_s,
+            step_time_ms=base_m.step_time_ms,
+            steady_step_time_ms=base_m.steady_step_time_ms,
+            peak_mem_mib=base_m.peak_mem_mib,
+            grad_norm=base_m.grad_norm,
+            profile=base_m.profile,
+        )
+        _save(work_dir / "baseline_profile.json", base_prof)
+        set_profile = getattr(propose_fn, "set_baseline_profile", None)
+        if callable(set_profile):
+            set_profile(base_prof)
 
     history = []
     counts = dict(PASS=0, REJECT=0, INVALID=0)
@@ -285,19 +315,17 @@ def run_grpo_loop(
             if verdict.baseline.profile is not None:
                 row["baseline_profile"] = verdict.baseline.profile
         except Exception as exc:
-            # Provider and subprocess exception messages may include credentials; sanitize strictly.
             record["error"] = row["error"] = type(exc).__name__
-            raw_diag = getattr(exc, "output", None) or (str(exc) if isinstance(exc, (ValueError, SyntaxError)) else "")
-            if isinstance(raw_diag, bytes):
-                raw_diag = raw_diag.decode("utf-8", errors="replace")
-            diag = sanitize_diagnostic(str(raw_diag)) if raw_diag else None
-            if diag:
-                record["diagnostic"] = row["diagnostic"] = diag
+            record["diagnostic"] = row["diagnostic"] = _exception_diagnostic(exc)
 
         counts[row["status"]] += 1
         stagnant += 1
-        min_promote = (best_speedup * spec.min_speedup) if (config.chain_best and best_speedup > 0) else 0.0
-        if row["status"] == "PASS" and (best_name is None or row["speedup"] >= max(best_speedup, min_promote)):
+        if config.chain_best:
+            improved = row["speedup"] >= max(best_speedup, best_speedup * spec.min_speedup)
+        else:
+            improved = row["speedup"] > best_speedup
+        record["promoted"] = row["promoted"] = row["status"] == "PASS" and improved
+        if row["promoted"]:
             best_name, best_speedup = row["name"], row["speedup"]
             best_overlay = overlay
             stagnant = 0
@@ -343,7 +371,7 @@ def _read_window(source_root: Path, rel_file: str, start_line: int, end_line: in
     return "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1))
 
 
-def _parse_proposal_payload(data: dict) -> GrpoProposal:
+def _parse_proposal_payload(data: dict, source_root: Path | None = None) -> GrpoProposal:
     if isinstance(data.get("proposal"), dict):
         data = data["proposal"]
     allowed_keys = {"name", "target_file", "edits", "rationale", "diagnosis", "file_edits", "new_files"}
@@ -383,26 +411,25 @@ def _parse_proposal_payload(data: dict) -> GrpoProposal:
             if not isinstance(fpath, str):
                 raise ValueError("invalid file_edits key")
             _validate_edit_list(edits)
+    file_edits = proposal.normalized_file_edits()
     if proposal.new_files is not None:
-        if not isinstance(proposal.new_files, dict) or not all(
-            isinstance(k, str) and isinstance(v, str) for k, v in proposal.new_files.items()
-        ):
-            raise ValueError("invalid new_files")
-    if not proposal.normalized_file_edits() and not (proposal.new_files or {}):
+        _validate_new_files(proposal.new_files, file_edits, source_root)
+    if not file_edits and not proposal.new_files:
         raise ValueError("proposal contains no edits")
     return proposal
 
 
 def _load_grpo_fast_path_skill() -> str:
     """Load the repo's verified GRPO fast-path checklist skill when available."""
+    root = Path(__file__).resolve().parents[3] / "skills"
+    name = "l40-trl-grpo-fast-paths"
+    context = skills_loader.SkillContext(
+        task_id="grpo-loop", site_id="l40-frp@r1", workload="pilot-trl-grpo", stage="S4",
+    )
+    grant = skills_loader.SkillGrant(context, frozenset({name}))
     try:
-        from agent_framework.skills_loader import load_skill
-
-        return load_skill("l40-trl-grpo-fast-paths")
-    except Exception:
-        skill_path = Path(__file__).resolve().parents[3] / "skills" / "l40-trl-grpo-fast-paths" / "SKILL.md"
-        if skill_path.is_file():
-            return skill_path.read_text(encoding="utf-8")
+        return skills_loader.read_skill(root, name, context=context, grant=grant)
+    except (OSError, ValueError):
         return ""
 
 
@@ -434,7 +461,11 @@ def astra_proposer(
         nonlocal retry_feedback
         retry_feedback = message
 
-    def _call_model(payload_prompt: str) -> str:
+    def _call_model(payload_prompt: str, idx: int, attempt: int, turn: int) -> str:
+        if trace_dir is not None:
+            work = trace_dir / f"round_{idx:02d}_attempt_{attempt:02d}_turn_{turn:02d}"
+            work.mkdir(mode=0o700)
+            return complete(config_dir, payload_prompt, work)
         with TemporaryDirectory() as scratch:
             return complete(config_dir, payload_prompt, Path(scratch))
 
@@ -504,7 +535,7 @@ def astra_proposer(
                     if opened_windows:
                         body["opened_windows"] = opened_windows
 
-                answer = _call_model(header + json.dumps(_safe_json(body)))
+                answer = _call_model(header + json.dumps(_safe_json(body)), idx, attempt, turn)
                 trace["raw_response_len"] += len(answer)
                 fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", answer, re.I | re.S)
                 parsed = json.loads(fenced.group(1) if fenced else answer)
@@ -527,7 +558,7 @@ def astra_proposer(
                         })
                     continue
 
-                proposal = _parse_proposal_payload(parsed)
+                proposal = _parse_proposal_payload(parsed, source_root)
                 trace["parsed_proposal"] = asdict(proposal)
                 return proposal
 

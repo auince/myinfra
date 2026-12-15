@@ -24,6 +24,8 @@ def _rounds(work_dir):
         row = rows.setdefault(idx, {})
         row.setdefault("status", record.get("status") or verdict.get("status"))
         row.setdefault("speedup", verdict.get("speedup", 0.0))
+        if "promoted" in record:
+            row.setdefault("promoted", record["promoted"])
         row["reasons"] = set(row.get("reasons", [])) | set(verdict.get("reasons", []))
         row["reasons"].update(record.get("reasons", []))
         row.update(proposal)
@@ -34,8 +36,20 @@ def inspect_grpo_run(work_dir: Path) -> dict:
     rows = _rounds(work_dir)
     counts = Counter(row["status"] for row in rows)
     total, invalids = len(rows), counts["INVALID"]
-    best_speedup = max((row.get("speedup", 0.0) for row in rows if row["status"] == "PASS"),
-                       default=0.0)
+    best_speedup = promoted_speedup = 0.0
+    stagnant_rounds = 0
+    has_promotion_data = False
+    for row in rows:
+        # Older chained journals recorded a missed promotion only in the reasons.
+        missed_parent = "no_gain_over_parent" in row.get("reasons", [])
+        has_promotion_data |= "promoted" in row or "parent_best_speedup" in row or missed_parent
+        stagnant_rounds += 1
+        if row["status"] == "PASS":
+            speedup = row.get("speedup", 0.0)
+            best_speedup = max(best_speedup, speedup)
+            if row.get("promoted", not missed_parent and speedup > promoted_speedup):
+                promoted_speedup = speedup
+                stagnant_rounds = 0
     names = Counter(row["name"] for row in rows if row.get("name"))
     edits = Counter(
         (row["target_file"], json.dumps(row["edits"], sort_keys=True))
@@ -51,9 +65,9 @@ def inspect_grpo_run(work_dir: Path) -> dict:
     if any(n >= 2 for n in names.values()) or any(n >= 2 for n in edits.values()):
         flag("REPEATED_PROPOSAL", "WARN", "A proposal name or edit was repeated.",
              "Compare previous proposals and try a different optimization.")
-    if total >= 3 and all(row["status"] != "PASS" for row in rows[-3:]):
-        flag("STAGNATION", "WARN", "No pass in the last three rounds.",
-             "Review recent failures before choosing the next target.")
+    if stagnant_rounds >= 3:
+        flag("STAGNATION", "WARN", f"No promotion in the last {stagnant_rounds} rounds.",
+             "Review recent verdicts and gains over the current best.")
     if invalids >= 2 and invalids * 2 >= total:
         flag("HIGH_INVALID_RATE", "ALERT", f"{invalids} of {total} rounds were invalid.",
              "Check trial errors and baseline stability before continuing.")
@@ -69,9 +83,14 @@ def inspect_grpo_run(work_dir: Path) -> dict:
 
     critical = any(alert["severity"] == "ALERT" for alert in alerts)
     status = "ALERT" if critical else "WARN" if alerts else "HEALTHY"
-    return dict(run=work_dir.name, status=status, rounds=total, passes=counts["PASS"],
-                rejects=counts["REJECT"], invalids=invalids, best_speedup=best_speedup,
-                alerts=alerts, recommended_actions=actions)
+    report = dict(run=work_dir.name, status=status, rounds=total, passes=counts["PASS"],
+                  rejects=counts["REJECT"], invalids=invalids, best_speedup=best_speedup,
+                  alerts=alerts, recommended_actions=actions)
+    # Preserve the original report shape for runs without promotion metadata.
+    if has_promotion_data:
+        report.update(promoted_speedup=promoted_speedup, observed_best_speedup=best_speedup,
+                      stagnant_rounds=stagnant_rounds)
+    return report
 
 
 def main(argv=None):

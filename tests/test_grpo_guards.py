@@ -13,6 +13,104 @@ from agent_framework.pilots.grpo_loop import (
 )
 
 
+class GrpoGpuGuardTests(unittest.TestCase):
+    @patch.object(subprocess, "check_output", return_value="0, 24000, [N/A]\n1, 1000, [N/A]\n")
+    def test_free_memory_is_independent_of_used_memory(self, query):
+        self.assertIsNone(evaluator.check_gpus_free(("0",), 24000))
+        diagnostic = evaluator.check_gpus_free(("0", "1"), 24000)
+        self.assertIn("GPU 1", diagnostic)
+        self.assertIn("1000MiB", diagnostic)
+
+    @patch.object(subprocess, "check_output")
+    def test_requires_finite_readings_for_each_requested_gpu(self, query):
+        for row in ("", "1, [N/A], 0", "1, nan, 0", "1, inf, 0", "?, 30000, 0"):
+            with self.subTest(row=row):
+                query.return_value = "0, 30000, 0\n" + row
+                self.assertIn("GPU 1", evaluator.check_gpus_free(("0", "1"), 24000))
+
+    @patch.object(subprocess, "check_output")
+    def test_query_failure_blocks_only_when_enabled(self, query):
+        self.assertIsNone(evaluator.check_gpus_free(("0",), 0))
+        query.assert_not_called()
+        for error in (FileNotFoundError(), subprocess.CalledProcessError(1, "nvidia-smi"),
+                      subprocess.TimeoutExpired("nvidia-smi", 5)):
+            with self.subTest(error=error):
+                query.side_effect = error
+                self.assertIn("nvidia-smi", evaluator.check_gpus_free(("0",), 24000))
+
+
+class GrpoMeasurementTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.overlay = self.root / "overlay"
+        self.overlay.mkdir()
+        repo = self.root / "repo"
+        repo.mkdir()
+        self.spec = GrpoWorkloadSpec("model", "train", str(repo), sys.executable, mode="grpo-trainer")
+        self.control = GrpoMeasurement(
+            100, 10, 100, 1, [1] * 4, 4, mode=self.spec.mode, world_size=2,
+            trl_file=str(repo / "trl/__init__.py"),
+        )
+        self.candidate = replace(
+            self.control, tokens_per_s=120, trl_file=str(self.overlay / "trl/__init__.py"),
+        )
+
+    def evaluate(self, arm=None, **changes):
+        samples = [self.control, self.candidate, self.control]
+        if arm is not None:
+            samples[arm] = replace(samples[arm], **changes)
+        return evaluate_grpo_bcb(self.spec, Mock(side_effect=samples), self.overlay)
+
+    def test_driver_metrics_preserve_source_mode_and_world_size(self):
+        def driver(command, *args):
+            out = Path(command[command.index("--out") + 1])
+            out.write_text(json.dumps({**vars(self.control), "schema": "grpo-bench/v1"}))
+
+        with patch.object(evaluator, "_run_local_ranks", side_effect=driver):
+            sample = evaluator.run_trl_subprocess(self.spec, self.root)
+        self.assertEqual(sample, self.control)
+
+    def test_resolved_sources_must_separate_candidate_and_controls(self):
+        self.assertEqual(self.evaluate().status, "PASS")
+        link = self.overlay / "linked"
+        link.symlink_to(self.spec.trl_repo, target_is_directory=True)
+        for source in (self.control.trl_file, str(link / "trl/__init__.py")):
+            with self.subTest(source=source):
+                verdict = self.evaluate(1, trl_file=source)
+                self.assertEqual(verdict.status, "INVALID")
+                self.assertIn("candidate_source_mismatch", verdict.reasons)
+        for arm in (0, 2):
+            with self.subTest(arm=arm):
+                verdict = self.evaluate(arm, trl_file=self.candidate.trl_file)
+                self.assertEqual(verdict.status, "INVALID")
+                self.assertIn("control_source_mismatch", verdict.reasons)
+
+    def test_workload_metadata_checked_on_all_arms(self):
+        for arm in range(3):
+            for field, value in (("mode", "synthetic"), ("world_size", 1)):
+                with self.subTest(arm=arm, field=field):
+                    verdict = self.evaluate(arm, **{field: value})
+                    self.assertEqual(verdict.status, "INVALID")
+                    self.assertIn(f"{field}_mismatch", verdict.reasons)
+
+    def test_synthetic_run_does_not_require_a_loaded_package(self):
+        self.spec.mode = "synthetic"
+        self.control = replace(self.control, mode="synthetic", trl_file="", world_size=1)
+        self.candidate = replace(self.control, tokens_per_s=120)
+        self.assertEqual(self.evaluate().status, "PASS")
+
+    def test_incomplete_controls_invalidate_an_otherwise_passing_candidate(self):
+        for arm in (0, 2):
+            with self.subTest(arm=arm):
+                verdict = self.evaluate(arm, steps_completed=3)
+                self.assertEqual(verdict.status, "INVALID")
+                self.assertIn("incomplete_control_steps", verdict.reasons)
+                self.assertFalse(verdict.correctness_ok)
+        candidate = self.evaluate(1, steps_completed=3)
+        self.assertEqual(candidate.status, "REJECT")
+        self.assertEqual(candidate.reasons, ["incomplete_steps"])
+
+
 class GrpoWorkerTests(unittest.TestCase):
     def setUp(self):
         self.spec = GrpoWorkloadSpec("model", "train", "trl", sys.executable,

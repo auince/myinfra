@@ -5,10 +5,11 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 from agent_framework.pilots.grpo_loop import (
     GRPO_TARGET_FILES, GrpoLoopConfig, GrpoMeasurement, GrpoProposal,
-    GrpoWorkloadSpec, apply_overlay, evaluate_grpo_bcb, run_grpo_loop,
+    GrpoWorkloadSpec, apply_overlay, evaluate_grpo_bcb, loop, run_grpo_loop,
 )
 
 
@@ -79,6 +80,101 @@ class GrpoLoopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             apply_overlay(self.repo, proposal, self.work)
         self.assertEqual(self.source.read_text(), "x = 1\n")
+
+    def test_new_files_cannot_replace_edited_or_excluded_targets(self):
+        target, excluded = GRPO_TARGET_FILES[:2]
+        (self.repo / excluded).write_text("x = 2\n")
+        for path, edits in ((target, {target: [{"old": "1", "new": "3"}]}), (excluded, {})):
+            with self.subTest(path=path):
+                data = dict(name="overwrite", target_file="", edits=[], file_edits=edits,
+                            new_files={path: "x = 4\n"})
+                with self.assertRaisesRegex(ValueError, "new file"):
+                    loop._parse_proposal_payload(data, self.repo)
+                with self.assertRaisesRegex(ValueError, "new file"):
+                    apply_overlay(self.repo, GrpoProposal(**data), self.work)
+                self.assertFalse(self.work.exists())
+
+        overwrite = GrpoProposal("overwrite", "", [], new_files={excluded: "x = 4\n"})
+        trial = Mock()
+        summary = run_grpo_loop(
+            self.spec, self.work, Mock(return_value=overwrite), run_trial_fn=trial,
+            config=GrpoLoopConfig(max_rounds=1, director_retries=0, target_files=(target,)),
+        )
+        trial.assert_not_called()
+        self.assertEqual(summary.invalids, 1)
+
+    def test_new_files_cannot_replace_a_promoted_parent_helper(self):
+        helper = "trl/kernels/helper.py"
+        proposals = [GrpoProposal(f"p{i}", "", [], new_files={helper: f"x = {i}\n"}) for i in (1, 2)]
+        trial = Mock(side_effect=lambda overlay: measure(110 if overlay else 100))
+        summary = run_grpo_loop(
+            self.spec, self.work, Mock(side_effect=proposals), run_trial_fn=trial,
+            config=GrpoLoopConfig(max_rounds=2, director_retries=0, chain_best=True),
+        )
+        self.assertEqual(trial.call_count, 3)
+        self.assertEqual([row["status"] for row in summary.history], ["PASS", "INVALID"])
+        self.assertIn("already exists", summary.history[-1]["diagnostic"])
+        self.assertEqual((self.work / "round_01/overlay" / helper).read_text(), "x = 1\n")
+
+    @patch.object(loop, "run_trl_subprocess")
+    def test_failed_initial_baseline_stops_before_proposal_and_redacts_output(self, driver):
+        self.spec.mode = "grpo-trainer"
+        driver.side_effect = subprocess.CalledProcessError(
+            1, ["driver"], output=b"RuntimeError: training failed Authorization: Bearer private-key",
+        )
+        proposer = Mock()
+        result = run_grpo_loop(self.spec, self.work, proposer)
+        driver.assert_called_once_with(self.spec, self.work / "baseline_profile", None)
+        proposer.assert_not_called()
+        self.assertEqual(result.termination, "baseline_failed")
+        self.assertEqual((result.rounds_run, result.history), (0, []))
+        saved = json.loads((self.work / "summary.json").read_text())
+        self.assertEqual(saved["termination"], result.termination)
+        self.assertIn("training failed", saved["diagnostic"])
+        self.assertNotIn("private-key", json.dumps(saved))
+
+    def test_equal_scores_keep_first_winner_and_count_toward_stagnation(self):
+        summary = run_grpo_loop(
+            self.spec, self.work, propose, run_trial_fn=lambda overlay: measure(110 if overlay else 100),
+            config=GrpoLoopConfig(max_rounds=6, max_stagnant_rounds=3),
+        )
+        self.assertEqual((summary.rounds_run, summary.best_name), (4, "round-1"))
+        self.assertEqual(summary.termination, "max_stagnant_rounds")
+        self.assertEqual([r["promoted"] for r in summary.history], [True, False, False, False])
+        self.assertEqual(loop.inspect_grpo_run(self.work)["stagnant_rounds"], 3)
+
+    def test_monitor_distinguishes_passing_candidates_from_promoted_parent(self):
+        def chained(idx, history, files):
+            old = "1" if idx == 1 else "2"
+            return GrpoProposal(f"p{idx}", files[0], [{"old": old, "new": str(idx + 1)}])
+
+        rates = iter([110, 112, 112, 112])
+        summary = run_grpo_loop(
+            self.spec, self.work, chained,
+            run_trial_fn=lambda overlay: measure(next(rates) if overlay else 100),
+            config=GrpoLoopConfig(max_rounds=4, chain_best=True),
+        )
+        self.assertEqual((summary.passes, summary.best_speedup), (4, 1.1))
+        monitor = json.loads((self.work / "monitor.json").read_text())
+        self.assertEqual(monitor["promoted_speedup"], summary.best_speedup)
+        self.assertEqual(monitor["observed_best_speedup"], 1.12)
+        self.assertEqual(monitor["best_speedup"], 1.12)
+        self.assertEqual(monitor["stagnant_rounds"], 3)
+        self.assertIn("STAGNATION", [a["code"] for a in monitor["alerts"]])
+        (self.work / "journal.jsonl").unlink()
+        self.assertEqual(loop.inspect_grpo_run(self.work), monitor)
+
+    def test_monitor_recovers_promotions_from_legacy_journal_reasons(self):
+        self.work.mkdir()
+        rows = [
+            dict(status="PASS", speedup=1.10),
+            dict(status="PASS", speedup=1.12, reasons=["no_gain_over_parent"]),
+        ]
+        (self.work / "journal.jsonl").write_text("\n".join(map(json.dumps, rows)))
+        report = loop.inspect_grpo_run(self.work)
+        self.assertEqual(report["promoted_speedup"], 1.10)
+        self.assertEqual(report["observed_best_speedup"], 1.12)
+        self.assertEqual(report["stagnant_rounds"], 1)
 
     def test_run_grpo_loop_saves_trajectories_and_early_stops(self):
         candidates = iter([measure(110), measure(200, 2), measure(105)])
@@ -188,7 +284,6 @@ class GrpoLoopTests(unittest.TestCase):
         self.assertTrue(any("match exactly once" in fb for fb in seen_feedback))
 
     def test_astra_proposer_two_turn_read_and_propose(self):
-        from unittest.mock import patch
         from agent_framework.pilots.grpo_loop.loop import astra_proposer
 
         big_file = self.repo / "trl/trainer/grpo_trainer.py"
@@ -261,7 +356,6 @@ class GrpoLoopTests(unittest.TestCase):
         self.assertEqual(list(p1.normalized_file_edits().keys()), ["trl/models/utils.py"])
 
     def test_gpu_free_memory_guard_stops_before_api_spend(self):
-        from unittest.mock import patch
         from agent_framework.pilots.grpo_loop.evaluator import check_gpus_free
 
         nvidia_out = "0, 7722, 37736\n1, 12830, 32628\n"
