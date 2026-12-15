@@ -112,6 +112,7 @@ class RoundReport(unittest.TestCase):
             {
                 "elapsed_s": 3600,
                 "valid": 1,
+                "fast_rejected": 0,
                 "valid_per_hour": 1,
                 "valid_pct": 33.3333,
                 "node_valid_pct": 25,
@@ -163,6 +164,44 @@ class RoundReport(unittest.TestCase):
             rows[1]["history"] = False
             rows[0]["review"]["replayed"] = False
             self.assertIsNone(rr.report(self.root, self.sites)["kpi"]["verified_gain"])
+
+    def test_fast_reject_counts_as_a_job_without_diluting_replayed_gain(self):
+        fast = "c700001r1"
+        work = self.root / fast[:-2].upper()
+        work.mkdir()
+        self.log(1, "reserved", node=fast)
+        self.log(2, "device.start", device=A, node=fast)
+        self.log(8, "device.end", device=A, node=fast)
+        self.log(9, "node.finished", node=fast, status="REJECT")
+        _write(work / "outcome.json", dict(status="REJECT", label=fast, fast_rejected=True))
+        passed = self.job(2, 16, "PASS", 1)
+        self.log(3600, "director.finished")
+        skipped = dict(
+            node_id=fast,
+            status="REJECT",
+            history=False,
+            review=dict(status="REJECT", fast_rejected=True, replayed=False),
+        )
+        council = {"run_id": "C7", "nodes": [skipped, _passed(passed, 200, 220)]}
+        patches = {passed: {}}
+        with (
+            patch.object(rr.coverage, "_index", return_value={}),
+            patch.object(rr.recall, "read_council", return_value=(council, patches)),
+        ):
+            data = rr.report(self.root, self.sites)
+            kpi = data["kpi"]
+            self.assertEqual(data["gain_status"], "replayed")
+            self.assertEqual(kpi["verified_gain"], 0.10)
+            self.assertEqual((data["nodes"]["valid"], data["nodes"]["fast_rejected"]), (1, 1))
+            self.assertEqual((kpi["jobs"], kpi["fast_rejected"], kpi["valid"]), (2, 1, 1))
+            self.assertEqual(kpi["valid_per_hour"], 1)
+            self.assertEqual((kpi["valid_pct"], kpi["node_valid_pct"]), (50, 50))
+            self.assertEqual(kpi["unresolved_jobs"], 0)
+            self.assertEqual(data["devices"]["resolved"], 2)
+            self.assertEqual(data["devices"]["invalid"], 0)
+            self.assertNotIn("unbound_outcomes", data["issues"])
+            patches.clear()
+            self.assertEqual(rr.report(self.root, self.sites)["gain_status"], "unverified")
 
     def test_live_job_is_provisional_and_no_replay(self):
         self.job(1, 5, "PASS")

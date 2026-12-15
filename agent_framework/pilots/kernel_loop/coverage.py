@@ -20,19 +20,23 @@ from .coordinator import _outcome
 from .dispatch import Site
 from .evidence import artifacts
 from .layers import LAYERS
+from .memory import is_fast_rejected
 from .observe import sha
 from .planner import catalog
 from .recall import _file, _load, _sealed, read_council
 from .roles import validate_directive
 from .verifier import _digest
 
-_REVIEWED = ("PASS", "REJECT")
 _LAYERS = tuple(layer.key for layer in LAYERS)
 
 
 def _check(condition):
     if not condition:
         raise ValueError("inconsistent coverage evidence")
+
+
+def _reviewed(node):
+    return node["status"] in ("PASS", "REJECT") and not is_fast_rejected(node)
 
 
 def _lineage(data, own):
@@ -48,15 +52,17 @@ def _lineage(data, own):
     proofs = set()
     for n in own:
         key, status = n["node_id"], n["status"]
-        _outcome(key, status, n["metrics"], n["reasons"], n["review"])
+        # A skipped rollback has no judge threshold or verdict. Its dispatch still counts.
+        if not is_fast_rejected(n):
+            _outcome(key, status, n["metrics"], n["reasons"], n["review"])
         _check(n["parents"] == orders[n["decision_id"]]["parents"])
         for parent in n["parents"]:
             p = nodes[parent]
-            _check(parent == "root" or p["status"] in _REVIEWED)
+            _check(parent == "root" or _reviewed(p))
             _check(p["outcome_seq"] < n["outcome_seq"])
         files = n["files"]
         _check(type(files) is list and len(set(files)) == len(files))
-        if status in _REVIEWED:
+        if _reviewed(n):
             proof = n["review"]["verdict_sha256"]
             _check(files and proof not in proofs)
             proofs.add(proof)
@@ -147,7 +153,7 @@ def _replay(folder, sites, own, reviewed):
     }
     data, patches = read_council(folder, sites, _index(folder, sites))
     _check(patches.keys() == {n["node_id"] for n in reviewed})
-    _check([n for n in data["nodes"] if n["status"] in _REVIEWED] == reviewed)
+    _check([n for n in data["nodes"] if _reviewed(n)] == reviewed)
     totals = Counter()
     recovered = 0
     for n in data["nodes"]:
@@ -156,7 +162,7 @@ def _replay(folder, sites, own, reviewed):
         row = _load(work / "outcome.json")
         _check(sha(_file(work / "outcome.json")) == before[key])
         recovered += "recovery" in row
-        if n["status"] not in _REVIEWED:
+        if not _reviewed(n):
             continue
         (site,) = [s for s in sites if (s.root / ("proof-" + key)).exists()]
         _check(row["status"] == n["status"] and row["label"] == key)
@@ -200,7 +206,7 @@ def report(directory, sites=()):
         _check(re.fullmatch("[A-Z][0-9]{1,4}", folder.name))
         data, own = _sealed(folder)
         imported = _lineage(data, own)
-        reviewed = [n for n in own if n["status"] in _REVIEWED]
+        reviewed = [n for n in own if _reviewed(n)]
         site_results = _replay(folder, sites, own, reviewed) if sites else None
         layered = "current_layer" in data
         stages = {}
@@ -209,7 +215,7 @@ def report(directory, sites=()):
             stages[layer] = {
                 "directives": sum(d["layer"] == layer for d in data["decisions"]),
                 "assigned": len(nodes),
-                "reviewed": sum(n["status"] in _REVIEWED for n in nodes),
+                "reviewed": sum(_reviewed(n) for n in nodes),
                 "passed": sum(n["status"] == "PASS" for n in nodes),
             }
         return {

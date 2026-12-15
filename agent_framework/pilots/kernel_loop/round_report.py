@@ -1,6 +1,7 @@
 """Anonymous per-council observations. Never promote a trial or write to memory.
 
-A valid job has a unique closed device interval followed by PASS or REJECT.
+A valid job has a unique closed device interval followed by an independently
+reviewed PASS or REJECT. Fast rejects consume a device job without a replay.
 The job denominator includes incomplete executions. The node denominator also
 includes planning and build failures. Throughput gain is a fraction of one
 winner's own paired baseline, never a sum across branches or across rounds.
@@ -16,6 +17,7 @@ from statistics import mean
 from . import coverage, dimension_report, phases, quality, recall, utilization
 from .coordinator import _outcome
 from .dispatch import Site
+from .memory import is_fast_rejected
 from .planner import _REASONS
 from .startup import _collisions
 from .utilization import _events, _read
@@ -69,8 +71,7 @@ def _counts(root, now, devices):
         stamp, status = outcomes[key][0]
         if stop <= stamp and status in ("PASS", "REJECT", "INVALID"):
             resolved[key] = status
-    valid = {k: v for k, v in resolved.items() if v != "INVALID"}
-    return state, total, len(nodes), resolved, valid, outcomes
+    return state, total, len(nodes), resolved, outcomes
 
 
 def _failures(root, outcomes):
@@ -94,13 +95,22 @@ def _failures(root, outcomes):
     return {k: dict(v) for k, v in reasons.items()}
 
 
-def _gain(root, sites, valid):
+def _gain(root, sites, valid, fast):
     """Only the independent, frozen council replay can supply a gain."""
     data, patches = recall.read_council(root, sites, coverage._index(root, sites))
-    measured = {
-        n["node_id"]: n["status"] for n in data["nodes"] if n["status"] in ("PASS", "REJECT")
-    }
-    if data["run_id"] != root.name or measured != valid or patches.keys() != valid.keys():
+    measured = {}
+    skipped = set()
+    for n in data["nodes"]:
+        if is_fast_rejected(n):
+            skipped.add(n["node_id"])
+        elif n["status"] in ("PASS", "REJECT"):
+            measured[n["node_id"]] = n["status"]
+    if (
+        data["run_id"] != root.name
+        or skipped != fast
+        or measured != valid
+        or patches.keys() != valid.keys()
+    ):
         raise ValueError("inconsistent job records")
     winners = []
     for n in data["nodes"]:
@@ -150,9 +160,11 @@ def report(directory: Path, sites: list[Site], *, samples=None, now_ns=None, ind
         or len(set(slots)) != len(slots)
     ):
         raise ValueError("invalid site mapping")
-    quality_data = quality.report(root, sites=[s.root for s in sites], now_ns=now)
+    quality_data, fast = quality._collect(root, sites=[s.root for s in sites], now_ns=now)
     nodes, api = quality_data["nodes"], quality_data["api"]
-    state, jobs, assigned, resolved, measured, outcomes = _counts(root, now, set(devices))
+    state, jobs, assigned, resolved, outcomes = _counts(root, now, set(devices))
+    measured = {k: v for k, v in resolved.items() if v != "INVALID" and k not in fast}
+    fast_jobs = fast.intersection(resolved)
     issues = {"quality": quality_data["issues"]}
     elapsed = quality_data["elapsed_s"]
     valid = len(measured)
@@ -189,6 +201,7 @@ def report(directory: Path, sites: list[Site], *, samples=None, now_ns=None, ind
     kpi = {
         "elapsed_s": elapsed,
         "valid": valid,
+        "fast_rejected": len(fast_jobs),
         "valid_per_hour": round(3600 * valid / elapsed, 4) if elapsed else None,
         "valid_pct": _pct(valid, jobs),
         "node_valid_pct": _pct(valid, assigned),
@@ -212,7 +225,7 @@ def report(directory: Path, sites: list[Site], *, samples=None, now_ns=None, ind
                 or nodes["passed"] != list(measured.values()).count("PASS")
             ):
                 raise ValueError("unbound pass")
-            kpi.update(_gain(root, sites, measured))
+            kpi.update(_gain(root, sites, measured, fast_jobs))
             gain = "replayed"
         except _ERRORS:
             issues["gain_unverified"] = 1
@@ -239,7 +252,7 @@ def report(directory: Path, sites: list[Site], *, samples=None, now_ns=None, ind
             "duration_s": duration,
             "completed": quality_data["devices"]["completed"],
             "resolved": len(resolved),
-            "invalid": len(resolved) - valid,
+            "invalid": sum(status == "INVALID" for status in resolved.values()),
         },
         "api": dict(**api, during_jobs=usage.get("during_jobs"), mean=usage.get("mean")),
         "failure": {

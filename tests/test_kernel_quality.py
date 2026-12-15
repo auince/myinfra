@@ -73,6 +73,7 @@ class Quality(unittest.TestCase):
                 "completed": 6,
                 "passed": 1,
                 "rejected": 1,
+                "fast_rejected": 0,
                 "build_rejected": 1,
                 "invalid": 3,
                 "valid": 2,
@@ -97,6 +98,45 @@ class Quality(unittest.TestCase):
         self.assertEqual(q["request_conservation"]["attributed"], 0)
         self.assertEqual(q["api"]["provider_failed"], 1)
         self.assertEqual(q["api"]["tail_idle_s"], 3595)
+
+    def test_fast_reject_consumes_a_device_run_but_no_valid_budget_credit(self):
+        put(self.root / "director1/snapshot.json", {"remaining": 3})
+        self.event(5, "api.end", request=PRIVATE)
+        self.node(1, 10, "REJECT")
+        put(self.root / "C700001/outcome.json", {"status": "REJECT", "fast_rejected": True})
+        self.node(2, 20, "REJECT")
+        self.node(3, 30, "PASS")
+        self.event(3600, "director.finished")
+        live = quality.report(self.root, now_ns=20 * _NS)
+        self.assertEqual(live["nodes"]["fast_rejected"], 1)
+        self.assertEqual(live["nodes"]["valid"], 0)
+        q = quality.report(self.root)
+        self.assertEqual(q["issues"], {})
+        self.assertEqual(q["nodes"]["completed"], 3)
+        self.assertEqual(q["nodes"]["fast_rejected"], 1)
+        self.assertEqual(q["nodes"]["rejected"], 1)
+        self.assertEqual(q["nodes"]["valid"], 2)
+        self.assertEqual(q["nodes"]["valid_per_hour"], 2)
+        self.assertEqual(q["devices"]["resolved"], 3)
+        self.assertEqual(q["devices"]["invalid"], 0)
+        self.assertEqual(q["budget"]["devices_completed_at_limit"], 2)
+        self.assertEqual(q["budget"]["valid_at_limit"], 1)
+
+    def test_fast_markers_are_bound_to_finished_rejects_in_the_observation_window(self):
+        review = dict(status="REJECT", fast_rejected=True, replayed=False)
+        nodes = [
+            dict(node_id=key, status="REJECT", review=review)
+            for key in ("c700001r1", "c700003r1")
+        ]
+        put(self.root / "summary.json", {"nodes": nodes})
+        self.event(10, "node.finished", node="c700001r1", status="REJECT")
+        self.event(20, "node.finished", node="c700002r1", status="REJECT", fast_rejected=True)
+        self.event(30, "node.finished", node="c700003r1", status="REJECT")
+        q = quality.report(self.root, now_ns=25 * _NS)
+        self.assertEqual(q["nodes"]["completed"], 2)
+        self.assertEqual(q["nodes"]["fast_rejected"], 2)
+        self.assertEqual(q["nodes"]["valid"], 0)
+        self.assertNotIn("c700001r1", json.dumps(q))
 
     def test_real_inspector_crosses_prior_and_candidate_without_rejudging(self):
         self.batch()

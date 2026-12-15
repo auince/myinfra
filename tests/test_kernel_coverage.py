@@ -23,14 +23,14 @@ class Coverage(unittest.TestCase):
         target.setUp()
         return target
 
-    def sealed(self, *, layered=True):
+    def sealed(self, *, layered=True, fast_reject=False):
         f = self.fixture(test_kernel_recall.Recall)
         # test.py is reserved and cannot be accepted as a materialized source.
         original = f.root / "vllm" / f.name
         f.name = "vllm/v1/worker/fixture.py"
         f.index = {f.name: sha(original)}
         original.rename(f.root / "vllm" / f.name)
-        f.seal(layered=layered)
+        f.seal(layered=layered, fast_reject=fast_reject)
         self.enterContext(patch.object(coverage, "catalog", return_value=f.index))
         test_kernel_recall.change(
             f.work / "outcome.json", artifacts={"new_symbols": [], "compiled": []}
@@ -63,6 +63,19 @@ class Coverage(unittest.TestCase):
         self.assertTrue(all(type(v) is int and v == 0 for v in objects.values()))
         for field in (f.name, f.key, "CANARY", str(f.root), f.site.device, f.other.device):
             self.assertNotIn(field, json.dumps(output))
+
+    def test_fast_reject_is_assigned_but_needs_no_verdict_patch_or_rollback(self):
+        f = self.sealed(fast_reject=True)
+        for sites in ((), f.sites):
+            with self.subTest(site_replay=bool(sites)):
+                output = coverage.report(f.folder, sites)
+                self.assertEqual(output["assignments"]["nodes"], 2)
+                self.assertEqual(output["reviewed"]["nodes"], 1)
+                self.assertEqual(output["layers"]["logic"]["assigned"], 2)
+                self.assertEqual(output["layers"]["logic"]["reviewed"], 1)
+                if sites:
+                    self.assertEqual(output["site_replay"]["paired_rollbacks"], 1)
+        f.replay.assert_called_once_with(f.other.root, f.key)
 
     def test_flat_run_does_not_count_as_six_layers(self):
         f = self.sealed(layered=False)
