@@ -285,10 +285,13 @@ def run_grpo_loop(
 
         counts[row["status"]] += 1
         stagnant += 1
-        if row["status"] == "PASS" and (best_name is None or row["speedup"] > best_speedup):
+        min_promote = (best_speedup * spec.min_speedup) if (config.chain_best and best_speedup > 0) else 0.0
+        if row["status"] == "PASS" and (best_name is None or row["speedup"] >= max(best_speedup, min_promote)):
             best_name, best_speedup = row["name"], row["speedup"]
             best_overlay = overlay
             stagnant = 0
+        elif row["status"] == "PASS" and config.chain_best and best_speedup > 0:
+            row["reasons"] = [*row["reasons"], "no_gain_over_parent"]
         history.append(_safe_json(row))
         _save(trajectories / f"round_{idx:02d}.json", {**record, "status": row["status"]})
         with (work_dir / "journal.jsonl").open("a", encoding="utf-8") as journal:
@@ -405,6 +408,7 @@ def astra_proposer(
     source_root = trl_repo
     baseline_profile: dict | None = None
     retry_feedback: str | None = None
+    round_windows: dict[int, dict[str, list[dict]]] = {}
     skill_guidance = _load_grpo_fast_path_skill()
 
     def set_source_root(root: Path):
@@ -429,7 +433,7 @@ def astra_proposer(
         try:
             raw_sizes = {f: (source_root / f).stat().st_size for f in available_files}
             inline_mode = sum(raw_sizes.values()) <= inline_source_limit_bytes
-            opened_windows: dict[str, list[dict]] = {}
+            opened_windows: dict[str, list[dict]] = round_windows.setdefault(idx, {})
             outlines = None if inline_mode else {
                 f: {
                     "lines": len((source_root / f).read_text(encoding="utf-8").splitlines()),
@@ -448,7 +452,10 @@ def astra_proposer(
                     "1. In-place only: edit existing TRL modules (or add focused helper modules under trl/kernels/<name>.py); "
                     "do NOT add new public config fields, CLI modes, or wrapper layers.\n"
                     "2. Full-pipeline bottleneck coverage: use the supplied phase profile (rollout_pct, fwd_bwd_pct, optim_pct, "
-                    "embed_hooks_per_step, dynamo_recompiles, peak_mem_mib) to target BOTH rollout and training bottlenecks.\n"
+                    "embed_hooks_per_step, dynamo_recompiles, peak_mem_mib) AND fast_path_skill checklist to attack the "
+                    "HIGHEST-IMPACT rollout and training bottlenecks first (e.g., 2x rollout via StaticCache+compile + fixing "
+                    "embed_tokens GC hook leak in trl/models/utils.py; 4x+ optimizer via zero-alloc Triton Adafactor; "
+                    "chunked_logprob backward cache+kernel) rather than tiny <3% micro-tweaks.\n"
                     "3. Strict drop-in compatibility: preserve all public APIs, inputs, outputs, loss/gradient/token semantics, "
                     "and safe CPU/non-CUDA fallbacks so user scripts run unchanged.\n"
                     "4. Coordinated multi-file edits are supported via `file_edits: {path: [{old, new}, ...]}` and optional "
@@ -476,7 +483,8 @@ def astra_proposer(
                     history=history,
                     retry_feedback=retry_feedback,
                 )
-                if skill_guidance and turn == 1:
+                # Keep fast_path_skill in every stateless turn so the propose turn retains full guidance.
+                if skill_guidance:
                     body["fast_path_skill"] = skill_guidance
                 if inline_mode:
                     body["sources"] = sources
