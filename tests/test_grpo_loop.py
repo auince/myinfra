@@ -118,3 +118,125 @@ class GrpoLoopTests(unittest.TestCase):
         )
         demo = json.loads(output)
         self.assertEqual((demo["rounds_run"], demo["passes"], demo["invalids"]), (3, 2, 0))
+
+    def test_multifile_overlay_and_new_kernel_helper(self):
+        models_utils = self.repo / "trl/models/utils.py"
+        models_utils.parent.mkdir(parents=True, exist_ok=True)
+        models_utils.write_text("gc_flag = True\n", encoding="utf-8")
+
+        proposal = GrpoProposal(
+            name="coordinated-fix",
+            target_file="",
+            edits=[],
+            file_edits={
+                GRPO_TARGET_FILES[0]: [{"old": "x = 1", "new": "x = 42"}],
+                "trl/models/utils.py": [{"old": "gc_flag = True", "new": "gc_flag = False"}],
+            },
+            new_files={"trl/kernels/fused_helper.py": "def helper(v):\n    return v + 1\n"},
+        )
+        out = apply_overlay(self.repo, proposal, self.work)
+        self.assertTrue(out.is_file())
+        self.assertEqual((self.work / GRPO_TARGET_FILES[0]).read_text(), "x = 42\n")
+        self.assertEqual((self.work / "trl/models/utils.py").read_text(), "gc_flag = False\n")
+        self.assertIn("def helper", (self.work / "trl/kernels/fused_helper.py").read_text())
+
+        # Disallowed new file outside trl/kernels/ must fail
+        bad = GrpoProposal(
+            name="bad-new", target_file="", edits=[],
+            new_files={"trl/trainer/evil.py": "x = 1\n"},
+        )
+        with self.assertRaises(ValueError):
+            apply_overlay(self.repo, bad, self.work / "bad")
+
+    def test_steady_state_gate_and_compile_overhead_guard(self):
+        trainer_spec = GrpoWorkloadSpec("model", "train", str(self.repo), sys.executable, mode="grpo-trainer")
+        base = GrpoMeasurement(100.0, 100.0, 20000.0, 0.0, [0.0, 0.0], 4, grad_norm=4.0, steady_tokens_per_s=100.0)
+        # Candidate has 1.9x steady-state speedup even though step-0 compile lowers total TPS slightly
+        cand_good = GrpoMeasurement(85.0, 118.0, 18000.0, 0.0, [0.0, 0.0], 4, grad_norm=4.5, steady_tokens_per_s=190.0)
+        trials = iter([base, cand_good, base])
+        v_good = evaluate_grpo_bcb(trainer_spec, lambda _: next(trials))
+        self.assertEqual(v_good.status, "PASS")
+        self.assertAlmostEqual(v_good.steady_speedup, 1.9)
+        self.assertAlmostEqual(v_good.speedup, 1.9)
+
+        # Pathological compile overhead (< 0.45x total) is rejected even if steady_tokens_per_s is high
+        cand_bad = GrpoMeasurement(35.0, 285.0, 18000.0, 0.0, [0.0, 0.0], 4, grad_norm=4.2, steady_tokens_per_s=190.0)
+        trials2 = iter([base, cand_bad, base])
+        v_bad = evaluate_grpo_bcb(trainer_spec, lambda _: next(trials2))
+        self.assertEqual(v_bad.status, "REJECT")
+        self.assertIn("compile_overhead_regression", v_bad.reasons)
+
+    def test_retry_feedback_and_sanitized_crash_diagnostic(self):
+        from agent_framework.pilots.grpo_loop.evaluator import sanitize_diagnostic
+
+        self.assertNotIn("sk-secret1234567890", sanitize_diagnostic("Error: sk-secret1234567890 failed"))
+        seen_feedback = []
+
+        def self_correcting_propose(idx, history, files):
+            if not seen_feedback:
+                return GrpoProposal("bad-match", files[0], [{"old": "NON_EXISTENT", "new": "x = 2"}])
+            return GrpoProposal("fixed", files[0], [{"old": "x = 1", "new": "x = 2"}])
+
+        self_correcting_propose.set_retry_feedback = lambda msg: seen_feedback.append(msg) if msg else None
+        res = run_grpo_loop(
+            self.spec, self.work, self_correcting_propose,
+            run_trial_fn=lambda ov: measure(120 if ov else 100),
+            config=GrpoLoopConfig(max_rounds=1, director_retries=2),
+        )
+        self.assertEqual(res.passes, 1)
+        self.assertEqual(res.best_name, "fixed")
+        self.assertTrue(any("match exactly once" in fb for fb in seen_feedback))
+
+    def test_astra_proposer_two_turn_read_and_propose(self):
+        from unittest.mock import patch
+        from agent_framework.pilots.grpo_loop.loop import astra_proposer
+
+        big_file = self.repo / "trl/trainer/grpo_trainer.py"
+        big_file.parent.mkdir(parents=True, exist_ok=True)
+        body = "class GRPOTrainer:\n    def _generate_single_turn(self):\n        x = 1\n        return x\n"
+        big_file.write_text(body + ("# padding\n" * 6000), encoding="utf-8")
+
+        prompts_seen = []
+        replies = iter([
+            json.dumps({"action": "read", "requests": [{"file": "trl/trainer/grpo_trainer.py", "start_line": 1, "end_line": 10}]}),
+            json.dumps({
+                "name": "opt-rollout",
+                "diagnosis": "rollout bottleneck",
+                "rationale": "update x",
+                "file_edits": {"trl/trainer/grpo_trainer.py": [{"old": "        x = 1", "new": "        x = 2"}]},
+            }),
+        ])
+
+        def fake_complete(cfg, prompt, scratch):
+            prompts_seen.append(prompt)
+            return next(replies)
+
+        with patch("agent_framework.pilots.qwen3_loop.transport.complete", side_effect=fake_complete):
+            prop_fn = astra_proposer(self.work, self.repo, trace_dir=self.work / "traces")
+            prop_fn.set_baseline_profile({"profile": {"rollout_pct": 82.0}})
+            proposal = prop_fn(1, [], ("trl/trainer/grpo_trainer.py",))
+
+        self.assertEqual(proposal.name, "opt-rollout")
+        self.assertEqual(len(prompts_seen), 2)
+        self.assertIn("outlines", prompts_seen[0])
+        self.assertIn("GRPOTrainer", prompts_seen[0])
+        self.assertIn("opened_windows", prompts_seen[1])
+        self.assertIn("3:         x = 1", prompts_seen[1])
+
+    def test_build_grpo_profile(self):
+        from agent_framework.pilots.grpo_loop.bench_driver import _build_grpo_profile
+
+        timings = {
+            "rollout": [20.0, 4.0, 4.0, 4.0],
+            "train_step": [21.0, 4.8, 4.8, 4.8],
+            "logps": [0.2, 0.1, 0.1, 0.1],
+            "optim": [0.2, 0.2, 0.2, 0.2],
+        }
+        history = [{"reward": 1.2, "entropy": 0.3, "completions/mean_length": 256.0}]
+        prof, steady = _build_grpo_profile(timings, history, "Adafactor", [1, 3, 5, 7])
+        self.assertEqual(len(steady), 3)
+        self.assertAlmostEqual(prof["steady_rollout_s"], 4.0)
+        self.assertAlmostEqual(prof["steady_fwd_bwd_s"], 0.8)
+        self.assertAlmostEqual(prof["steady_optim_s"], 0.2)
+        self.assertAlmostEqual(prof["rollout_pct"], 80.0)
+        self.assertEqual(prof["embed_hooks_per_step"], [1, 3, 5, 7])

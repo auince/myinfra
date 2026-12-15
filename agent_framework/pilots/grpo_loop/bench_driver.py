@@ -37,11 +37,18 @@ def load_deterministic_prompts(train_file: Path, count: int) -> list[str]:
 
 
 def metrics(losses, steps, tokens, seconds, memory, trl_file, world_size, device, kernel_used,
-            grad_norm=None):
-    return dict(tokens_per_s=tokens / seconds, step_time_ms=1000 * seconds / steps,
-                peak_mem_mib=memory, final_loss=losses[-1], loss_curve=losses,
-                steps_completed=steps, trl_file=trl_file, world_size=world_size,
-                device=str(device), kernel_used=kernel_used, grad_norm=grad_norm)
+            grad_norm=None, *, steady_tokens_per_s=None, steady_step_time_ms=None, profile=None):
+    payload = dict(tokens_per_s=tokens / seconds, step_time_ms=1000 * seconds / steps,
+                   peak_mem_mib=memory, final_loss=losses[-1], loss_curve=losses,
+                   steps_completed=steps, trl_file=trl_file, world_size=world_size,
+                   device=str(device), kernel_used=kernel_used, grad_norm=grad_norm)
+    if steady_tokens_per_s is not None:
+        payload["steady_tokens_per_s"] = steady_tokens_per_s
+    if steady_step_time_ms is not None:
+        payload["steady_step_time_ms"] = steady_step_time_ms
+    if profile is not None:
+        payload["profile"] = profile
+    return payload
 
 
 def synthetic(args):
@@ -149,8 +156,76 @@ def format_reward(completions, **kwargs):
     scores = []
     for completion in completions:
         text = completion if isinstance(completion, str) else completion[-1]["content"]
-        scores.append(min(len(text.strip()), 128) / 128 + float("\\boxed{" in text))
+        words = text.split()
+        diversity = len(set(words)) / max(len(words), 1)
+        scores.append(min(len(text.strip()), 128) / 128 + 0.25 * diversity + float("\\boxed{" in text))
     return scores
+
+
+def _count_embed_hooks(model) -> int | None:
+    try:
+        unwrapped = getattr(model, "module", model)
+        base = getattr(unwrapped, "model", unwrapped)
+        embed = getattr(base, "embed_tokens", None)
+        hooks = getattr(embed, "_forward_hooks", None)
+        return len(hooks) if hooks is not None else None
+    except Exception:
+        return None
+
+
+def _build_grpo_profile(timings, history, optimizer_cls, embed_hooks):
+    rollout = timings["rollout"]
+    train_step = timings["train_step"]
+    optim = timings["optim"]
+    logps = timings["logps"]
+    n = min(len(rollout), len(train_step))
+    fwd_bwd = [max(0.0, train_step[i] - rollout[i]) for i in range(n)]
+    n_all = min(n, len(optim)) if optim else n
+    step_totals = [
+        rollout[i] + fwd_bwd[i] + (optim[i] if i < len(optim) else 0.0)
+        for i in range(n_all)
+    ]
+    sl = slice(1, None) if n_all >= 3 else slice(0, None)
+    steady_roll = rollout[sl] if rollout[sl] else rollout
+    steady_fb = fwd_bwd[sl] if fwd_bwd[sl] else fwd_bwd
+    steady_opt = optim[sl] if optim and optim[sl] else optim
+    steady_tot = step_totals[sl] if step_totals[sl] else step_totals
+
+    def _avg(xs):
+        return round(sum(xs) / len(xs), 4) if xs else 0.0
+
+    avg_r = _avg(steady_roll)
+    avg_fb = _avg(steady_fb)
+    avg_o = _avg(steady_opt)
+    avg_tot = max(_avg(steady_tot), 1e-9)
+    rewards = [float(r["reward"]) for r in history if isinstance(r.get("reward"), (int, float))]
+    entropies = [float(r["entropy"]) for r in history if isinstance(r.get("entropy"), (int, float))]
+    comp_lens = [
+        float(r["completions/mean_length"])
+        for r in history
+        if isinstance(r.get("completions/mean_length"), (int, float))
+    ]
+    profile = {
+        "rollout_s": [round(x, 3) for x in rollout],
+        "fwd_bwd_s": [round(x, 3) for x in fwd_bwd],
+        "logps_fwd_s": [round(x, 3) for x in logps],
+        "optim_s": [round(x, 3) for x in optim],
+        "steady_rollout_s": avg_r,
+        "steady_fwd_bwd_s": avg_fb,
+        "steady_optim_s": avg_o,
+        "steady_train_s": round(avg_fb + avg_o, 4),
+        "steady_step_s": round(avg_tot, 4),
+        "step0_s": round(step_totals[0], 3) if step_totals else 0.0,
+        "rollout_pct": round(100.0 * avg_r / avg_tot, 1),
+        "fwd_bwd_pct": round(100.0 * avg_fb / avg_tot, 1),
+        "optim_pct": round(100.0 * avg_o / avg_tot, 1),
+        "optimizer_cls": optimizer_cls,
+        "embed_hooks_per_step": embed_hooks,
+        "reward_mean": round(sum(rewards) / len(rewards), 4) if rewards else None,
+        "entropy_mean": round(sum(entropies) / len(entropies), 4) if entropies else None,
+        "mean_completion_len": round(sum(comp_lens) / len(comp_lens), 2) if comp_lens else None,
+    }
+    return profile, steady_tot
 
 
 def grpo_trainer(args):
@@ -177,41 +252,131 @@ def _train_grpo(args, output_dir):
         max_completion_length=args.max_completion_length, seed=args.seed,
         data_seed=args.seed, logging_steps=1, save_strategy="no", report_to="none",
     )
-    trainer = trl.GRPOTrainer(
-        model=args.model_dir, args=config, reward_funcs=format_reward,
-        train_dataset=Dataset.from_dict({"prompt": prompts}),
+
+    timings = {"rollout": [], "logps": [], "train_step": [], "optim": []}
+    embed_hooks: list[int] = []
+    cls = trl.GRPOTrainer
+    can_wrap = (
+        callable(getattr(cls, "_generate_and_score_completions", None))
+        and callable(getattr(cls, "training_step", None))
+        and not hasattr(cls, "assert_called")  # skip on unittest MagicMock
     )
-    device = trainer.accelerator.device
-    torch.cuda.synchronize(device)
-    torch.cuda.reset_peak_memory_stats(device)
-    trainer.accelerator.wait_for_everyone()
-    start = time.perf_counter()
-    result = trainer.train()
-    torch.cuda.synchronize(device)
-    trainer.accelerator.wait_for_everyone()
-    elapsed = time.perf_counter() - start
-    memory = torch.cuda.max_memory_allocated(device) / 2**20
-    if not trainer.is_world_process_zero():
-        return None
-    history = trainer.state.log_history
-    grad_norm = next(
-        (float(row["grad_norm"]) for row in reversed(history)
-         if type(row.get("grad_norm")) in (int, float)),
-        None,
-    )
-    losses = [float(row["loss"]) for row in history if "loss" in row]
-    tokens = max((row.get("num_tokens", 0) for row in history), default=0)
-    if not tokens:
-        tokens = trainer.state.num_input_tokens_seen
-    if not tokens:
-        tokens = args.batch_size * world * sum(
-            row.get("completions/mean_length", 0) for row in history if "loss" in row
+    saved_methods = {}
+    if can_wrap:
+        def _sync():
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+
+        for attr, key in (
+            ("_generate_and_score_completions", "rollout"),
+            ("_get_per_token_logps_and_entropies", "logps"),
+            ("training_step", "train_step"),
+        ):
+            orig = getattr(cls, attr, None)
+            if callable(orig):
+                saved_methods[attr] = orig
+
+                def _make_wrap(fn, bucket, record_hooks=False):
+                    def _wrapped(self, *a, **kw):
+                        _sync()
+                        t0 = time.perf_counter()
+                        res = fn(self, *a, **kw)
+                        _sync()
+                        timings[bucket].append(time.perf_counter() - t0)
+                        if record_hooks:
+                            hc = _count_embed_hooks(getattr(self, "model", None))
+                            if hc is not None:
+                                embed_hooks.append(hc)
+                        return res
+                    return _wrapped
+
+                setattr(cls, attr, _make_wrap(orig, key, record_hooks=(key == "rollout")))
+
+        orig_create_opt = getattr(cls, "create_optimizer", None)
+        if callable(orig_create_opt):
+            saved_methods["create_optimizer"] = orig_create_opt
+
+            def _wrapped_create_opt(self, *a, **kw):
+                opt = orig_create_opt(self, *a, **kw)
+                if opt is not None and not getattr(opt, "_myinfra_timed", False):
+                    orig_step = opt.step
+
+                    def _timed_step(*oa, **okw):
+                        _sync()
+                        t0 = time.perf_counter()
+                        out = orig_step(*oa, **okw)
+                        _sync()
+                        timings["optim"].append(time.perf_counter() - t0)
+                        return out
+
+                    opt.step = _timed_step
+                    opt._myinfra_timed = True
+                return opt
+
+            setattr(cls, "create_optimizer", _wrapped_create_opt)
+
+    try:
+        trainer = trl.GRPOTrainer(
+            model=args.model_dir, args=config, reward_funcs=format_reward,
+            train_dataset=Dataset.from_dict({"prompt": prompts}),
         )
-    if not tokens:
-        raise RuntimeError("TRL did not report token counts or completion lengths")
-    return metrics(losses or [float(result.training_loss)], trainer.state.global_step,
-                   tokens, elapsed, memory, trl.__file__, world, device, "grpo-trainer",
-                   grad_norm=grad_norm)
+        device = trainer.accelerator.device
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        trainer.accelerator.wait_for_everyone()
+        start = time.perf_counter()
+        result = trainer.train()
+        torch.cuda.synchronize(device)
+        trainer.accelerator.wait_for_everyone()
+        elapsed = time.perf_counter() - start
+        memory = torch.cuda.max_memory_allocated(device) / 2**20
+        if not trainer.is_world_process_zero():
+            return None
+        history = trainer.state.log_history
+        grad_norm = next(
+            (float(row["grad_norm"]) for row in reversed(history)
+             if type(row.get("grad_norm")) in (int, float)),
+            None,
+        )
+        losses = [float(row["loss"]) for row in history if "loss" in row]
+        tokens = max((row.get("num_tokens", 0) for row in history), default=0)
+        if not tokens:
+            tokens = trainer.state.num_input_tokens_seen
+        if not tokens:
+            tokens = args.batch_size * world * sum(
+                row.get("completions/mean_length", 0) for row in history if "loss" in row
+            )
+        if not tokens:
+            raise RuntimeError("TRL did not report token counts or completion lengths")
+
+        opt_obj = getattr(trainer, "optimizer", None)
+        inner_opt = getattr(opt_obj, "optimizer", opt_obj)
+        opt_cls_name = type(inner_opt).__name__ if inner_opt is not None else "unknown"
+        profile, steady_tot = (
+            _build_grpo_profile(timings, history, opt_cls_name, embed_hooks)
+            if timings["rollout"] and timings["train_step"]
+            else (None, [])
+        )
+        steady_tps = steady_step_ms = None
+        if steady_tot and sum(steady_tot) > 0:
+            steady_step_ms = 1000.0 * sum(steady_tot) / len(steady_tot)
+            # Estimate steady-state tokens proportionally from history or step share
+            step_rows = [r for r in history if "num_tokens" in r]
+            if len(step_rows) >= 3 and len(steady_tot) == len(step_rows) - 1:
+                steady_toks = max(float(step_rows[-1]["num_tokens"]) - float(step_rows[0]["num_tokens"]), 1.0)
+            else:
+                steady_toks = tokens * (len(steady_tot) / max(trainer.state.global_step, 1))
+            steady_tps = steady_toks / sum(steady_tot)
+
+        return metrics(
+            losses or [float(result.training_loss)], trainer.state.global_step,
+            tokens, elapsed, memory, trl.__file__, world, device, "grpo-trainer",
+            grad_norm=grad_norm, steady_tokens_per_s=steady_tps,
+            steady_step_time_ms=steady_step_ms, profile=profile,
+        )
+    finally:
+        for attr, orig in saved_methods.items():
+            setattr(cls, attr, orig)
 
 
 MODES = {"kernel-bench": kernel_bench, "grpo-trainer": grpo_trainer, "synthetic": synthetic}

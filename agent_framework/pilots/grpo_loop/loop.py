@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 import re
 import shutil
+import subprocess
 import sys
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .evaluator import GrpoMeasurement, GrpoWorkloadSpec, evaluate_grpo_bcb, run_trl_subprocess
+from .evaluator import (
+    GrpoMeasurement, GrpoWorkloadSpec, evaluate_grpo_bcb, run_trl_subprocess, sanitize_diagnostic,
+)
 from .monitor import inspect_grpo_run
 
 GRPO_TARGET_FILES = (
@@ -21,7 +25,11 @@ GRPO_TARGET_FILES = (
     "trl/kernels/chunked_divergence.py",
     "trl/generation/weight_transfer.py",
     "trl/trainer/grpo_trainer.py",
+    "trl/trainer/utils.py",
+    "trl/models/utils.py",
 )
+
+_NEW_KERNEL_FILE_RE = re.compile(r"^trl/kernels/[a-z][a-z0-9_]*\.py$")
 
 
 @dataclass
@@ -31,6 +39,17 @@ class GrpoProposal:
     edits: list[dict]
     rationale: str = ""
     diagnosis: str = ""
+    file_edits: dict[str, list[dict]] | None = None
+    new_files: dict[str, str] | None = None
+
+    def normalized_file_edits(self) -> dict[str, list[dict]]:
+        merged: dict[str, list[dict]] = {}
+        if self.target_file and self.edits:
+            merged[self.target_file] = list(self.edits)
+        if self.file_edits:
+            for path, edits in self.file_edits.items():
+                merged.setdefault(path, []).extend(edits)
+        return merged
 
 
 @dataclass
@@ -59,34 +78,73 @@ class GrpoLoopSummary:
     history: list[dict]
 
 
-def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> Path:
-    """Return the edited file in a fresh, importable copy of the TRL package."""
-    target = proposal.target_file
-    if target not in GRPO_TARGET_FILES or not proposal.edits:
-        raise ValueError("expected an allowed target and nonempty edits")
-    source = trl_repo / target
-    if not source.resolve().is_relative_to(trl_repo.resolve()):
-        raise ValueError("target outside repository")
-    original = edited = source.read_text(encoding="utf-8")
-    for edit in proposal.edits:
-        old, new = edit.get("old"), edit.get("new")
-        if not isinstance(old, str) or not old or not isinstance(new, str):
+def _validate_edit_list(edits: list[dict]) -> None:
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("expected nonempty edits")
+    for edit in edits:
+        if (not isinstance(edit, dict) or set(edit) != {"old", "new"}
+                or not isinstance(edit.get("old"), str) or not edit["old"]
+                or not isinstance(edit.get("new"), str)):
             raise ValueError("expected old and new strings")
-        if edited.count(old) != 1:
-            raise ValueError("edit must match exactly once")
-        edited = edited.replace(old, new, 1)
-    if edited == original:
+
+
+def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> Path:
+    """Return the primary edited file in a fresh, importable copy of the TRL package."""
+    file_edits = proposal.normalized_file_edits()
+    new_files = proposal.new_files or {}
+    if not file_edits and not new_files:
+        raise ValueError("expected an allowed target and nonempty edits")
+    if proposal.target_file and proposal.target_file not in GRPO_TARGET_FILES:
+        raise ValueError("expected an allowed target and nonempty edits")
+
+    resolved_repo = trl_repo.resolve()
+    edited_contents: dict[str, str] = {}
+    any_changed = False
+
+    for target, edits in file_edits.items():
+        if target not in GRPO_TARGET_FILES:
+            raise ValueError(f"disallowed target file: {target}")
+        _validate_edit_list(edits)
+        source = trl_repo / target
+        if not source.resolve().is_relative_to(resolved_repo):
+            raise ValueError("target outside repository")
+        original = edited = source.read_text(encoding="utf-8")
+        for edit in edits:
+            old, new = edit["old"], edit["new"]
+            if edited.count(old) != 1:
+                raise ValueError(f"edit must match exactly once in {target}")
+            edited = edited.replace(old, new, 1)
+        if edited != original:
+            any_changed = True
+        compile(edited, target, "exec")
+        edited_contents[target] = edited
+
+    for rel_path, content in new_files.items():
+        if not isinstance(rel_path, str) or not _NEW_KERNEL_FILE_RE.fullmatch(rel_path):
+            raise ValueError(f"new file must match trl/kernels/<name>.py: {rel_path}")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(f"empty new file content: {rel_path}")
+        compile(content, rel_path, "exec")
+        edited_contents[rel_path] = content
+        any_changed = True
+
+    if not any_changed:
         raise ValueError("unchanged candidate")
-    compile(edited, target, "exec")
 
     # A partial namespace tree would be shadowed by the baseline's __init__.py.
     package = trl_repo / "trl"
     if overlay_dir.resolve().is_relative_to(package.resolve()):
         raise ValueError("overlay inside source package")
+    if overlay_dir.exists():
+        shutil.rmtree(overlay_dir)
     shutil.copytree(package, overlay_dir / "trl", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    output = overlay_dir / target
-    output.write_text(edited, encoding="utf-8")
-    return output
+    for rel_path, content in edited_contents.items():
+        out_path = overlay_dir / rel_path
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(content, encoding="utf-8")
+
+    primary = proposal.target_file if proposal.target_file in edited_contents else next(iter(edited_contents))
+    return overlay_dir / primary
 
 
 def _safe_json(value):
@@ -114,6 +172,27 @@ def run_grpo_loop(
     available = tuple(f for f in targets if (repo / f).is_file())
     trajectories = work_dir / "trajectories"
     trajectories.mkdir(parents=True, exist_ok=True)
+
+    # Capture an initial baseline profile for grpo-trainer runs so Round 1 sees exact phase hotspots.
+    if spec.mode == "grpo-trainer" and run_trial_fn is None:
+        try:
+            base_m = run_trl_subprocess(spec, work_dir / "baseline_profile", None)
+            base_prof = dict(
+                tokens_per_s=base_m.tokens_per_s,
+                steady_tokens_per_s=base_m.steady_tokens_per_s,
+                step_time_ms=base_m.step_time_ms,
+                steady_step_time_ms=base_m.steady_step_time_ms,
+                peak_mem_mib=base_m.peak_mem_mib,
+                grad_norm=base_m.grad_norm,
+                profile=base_m.profile,
+            )
+            _save(work_dir / "baseline_profile.json", base_prof)
+            set_profile = getattr(propose_fn, "set_baseline_profile", None)
+            if callable(set_profile):
+                set_profile(base_prof)
+        except Exception:
+            pass
+
     history = []
     counts = dict(PASS=0, REJECT=0, INVALID=0)
     best_name, best_speedup = None, 0.0
@@ -128,9 +207,9 @@ def run_grpo_loop(
         def trial(path):
             return run_trl_subprocess(spec, root / next(arms), path)
 
-        record = dict(round=idx, proposal=None, verdict=None, overlay_path=None, error=None)
+        record = dict(round=idx, proposal=None, verdict=None, overlay_path=None, error=None, diagnostic=None)
         row = dict(round=idx, name=None, status="INVALID", speedup=0.0, reasons=[], error=None,
-                   candidate_peak_mem_mib=None, baseline_peak_mem_mib=None)
+                   diagnostic=None, candidate_peak_mem_mib=None, baseline_peak_mem_mib=None)
         base_repo = repo
         try:
             if config.chain_best and best_overlay is not None:
@@ -138,6 +217,10 @@ def run_grpo_loop(
                 set_source_root = getattr(propose_fn, "set_source_root", None)
                 if callable(set_source_root):
                     set_source_root(base_repo)
+            set_feedback = getattr(propose_fn, "set_retry_feedback", None)
+            if callable(set_feedback):
+                set_feedback(None)
+            overlay_path = None
             for attempt in range(config.director_retries + 1):
                 try:
                     proposal = propose_fn(idx, history, available)
@@ -145,28 +228,57 @@ def run_grpo_loop(
                         proposal = GrpoProposal(**proposal)
                     if not isinstance(proposal, GrpoProposal) or not isinstance(proposal.name, str):
                         raise ValueError("invalid proposal")
-                    if proposal.target_file not in available:
-                        raise ValueError("proposal outside available targets")
+                    touched = list(proposal.normalized_file_edits().keys())
+                    if not touched and not (proposal.new_files or {}):
+                        raise ValueError("proposal has no edits")
+                    for tf in touched:
+                        if tf not in available:
+                            raise ValueError(f"proposal outside available targets: {tf}")
                     record["proposal"] = asdict(proposal)
                     json.dumps(record["proposal"])
+                    overlay_path = apply_overlay(base_repo, proposal, overlay)
                     break
-                except Exception:
+                except Exception as prop_exc:
                     record["proposal"] = None
+                    if callable(set_feedback):
+                        detail = (
+                            f": {sanitize_diagnostic(str(prop_exc), max_chars=400)}"
+                            if isinstance(prop_exc, (ValueError, SyntaxError))
+                            else ""
+                        )
+                        set_feedback(f"{type(prop_exc).__name__}{detail}")
                     if attempt == config.director_retries:
                         raise
-            row.update(name=proposal.name, target_file=proposal.target_file)
-            record["overlay_path"] = str(apply_overlay(base_repo, proposal, overlay))
+            touched_files = list(proposal.normalized_file_edits().keys()) + list((proposal.new_files or {}).keys())
+            row.update(
+                name=proposal.name,
+                target_file=proposal.target_file or (touched_files[0] if touched_files else ""),
+                files=touched_files,
+            )
+            record["overlay_path"] = str(overlay_path)
             verdict = evaluate_grpo_bcb(spec, run_trial_fn or trial, overlay)
             record["verdict"] = asdict(verdict)
             row.update(status=verdict.status, speedup=verdict.speedup, reasons=verdict.reasons,
                        loss_rel_diff=verdict.loss_rel_diff,
                        candidate_peak_mem_mib=verdict.candidate.peak_mem_mib,
                        baseline_peak_mem_mib=verdict.baseline.peak_mem_mib)
+            if getattr(verdict, "steady_speedup", None) is not None:
+                row["steady_speedup"] = verdict.steady_speedup
             if getattr(verdict, "grad_rel_diff", None) is not None:
                 row["grad_rel_diff"] = verdict.grad_rel_diff
+            if verdict.candidate.profile is not None:
+                row["candidate_profile"] = verdict.candidate.profile
+            if verdict.baseline.profile is not None:
+                row["baseline_profile"] = verdict.baseline.profile
         except Exception as exc:
-            # Provider and subprocess exception messages may include credentials.
+            # Provider and subprocess exception messages may include credentials; sanitize strictly.
             record["error"] = row["error"] = type(exc).__name__
+            raw_diag = getattr(exc, "output", None) or (str(exc) if isinstance(exc, (ValueError, SyntaxError)) else "")
+            if isinstance(raw_diag, bytes):
+                raw_diag = raw_diag.decode("utf-8", errors="replace")
+            diag = sanitize_diagnostic(str(raw_diag)) if raw_diag else None
+            if diag:
+                record["diagnostic"] = row["diagnostic"] = diag
 
         counts[row["status"]] += 1
         stagnant += 1
@@ -189,8 +301,63 @@ def run_grpo_loop(
     return summary
 
 
+def _outline_source(text: str) -> list[str]:
+    """Return compact class/function line ranges so large files don't overflow prompt context."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return [f"lines 1-{len(text.splitlines())}"]
+    items: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            items.append(f"def {node.name} (L{node.lineno}-L{node.end_lineno})")
+        elif isinstance(node, ast.ClassDef):
+            items.append(f"class {node.name} (L{node.lineno}-L{node.end_lineno})")
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    items.append(f"  .{child.name} (L{child.lineno}-L{child.end_lineno})")
+    return items
+
+
+def _read_window(source_root: Path, rel_file: str, start_line: int, end_line: int, max_lines: int = 260) -> str:
+    lines = (source_root / rel_file).read_text(encoding="utf-8").splitlines()
+    lo = max(1, int(start_line))
+    hi = min(len(lines), max(lo, int(end_line)), lo + max_lines - 1)
+    return "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1))
+
+
+def _parse_proposal_payload(data: dict) -> GrpoProposal:
+    allowed_keys = {"name", "target_file", "edits", "rationale", "diagnosis", "file_edits", "new_files"}
+    filtered = {k: v for k, v in data.items() if k in allowed_keys}
+    filtered.setdefault("target_file", "")
+    filtered.setdefault("edits", [])
+    proposal = GrpoProposal(**filtered)
+    if not all(isinstance(v, str) for v in (
+        proposal.name, proposal.target_file, proposal.diagnosis, proposal.rationale
+    )) or not isinstance(proposal.edits, list):
+        raise ValueError("invalid proposal fields")
+    if proposal.edits:
+        _validate_edit_list(proposal.edits)
+    if proposal.file_edits is not None:
+        if not isinstance(proposal.file_edits, dict):
+            raise ValueError("invalid file_edits")
+        for fpath, edits in proposal.file_edits.items():
+            if not isinstance(fpath, str):
+                raise ValueError("invalid file_edits key")
+            _validate_edit_list(edits)
+    if proposal.new_files is not None:
+        if not isinstance(proposal.new_files, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in proposal.new_files.items()
+        ):
+            raise ValueError("invalid new_files")
+    if not proposal.normalized_file_edits() and not (proposal.new_files or {}):
+        raise ValueError("proposal contains no edits")
+    return proposal
+
+
 def astra_proposer(
     config_dir: Path, trl_repo: Path, *, trace_dir: Path | None = None, workload_hint: str = "",
+    max_read_turns: int = 3, inline_source_limit_bytes: int = 45_000,
 ):
     from agent_framework.pilots.qwen3_loop.transport import complete
 
@@ -199,45 +366,115 @@ def astra_proposer(
         trace_dir.mkdir(parents=True, exist_ok=True)
 
     source_root = trl_repo
+    baseline_profile: dict | None = None
+    retry_feedback: str | None = None
 
     def set_source_root(root: Path):
         nonlocal source_root
         source_root = root
 
-    def request(idx, history, available_files):
-        sources = {f: (source_root / f).read_text(encoding="utf-8") for f in available_files}
-        prompt = (
-            "Optimize Qwen3-4B TRL GRPO throughput on L40 GPUs IN-PLACE on TRL's existing "
-            "implementation without adding framework complexity. Cover both rollout and training "
-            "hotspots as applicable while keeping public APIs, inputs, outputs, loss, and "
-            "training semantics 100% drop-in compatible with official TRL. Return only one JSON "
-            "object with name, target_file, diagnosis, rationale and edits (array of exact unique "
-            "old/new string pairs). Edit the supplied sources. Avoid repeated attempts.\n"
-            + json.dumps(dict(round=idx, workload=workload_hint, history=history, sources=sources))
-        )
+    def set_baseline_profile(profile: dict | None):
+        nonlocal baseline_profile
+        baseline_profile = profile
+
+    def set_retry_feedback(message: str | None):
+        nonlocal retry_feedback
+        retry_feedback = message
+
+    def _call_model(payload_prompt: str) -> str:
         with TemporaryDirectory() as scratch:
-            return complete(config_dir, prompt, Path(scratch))
+            return complete(config_dir, payload_prompt, Path(scratch))
 
     def propose(idx, history, available_files):
         attempt = attempts[idx] = attempts.get(idx, 0) + 1
-        trace = dict(round=idx, attempt=attempt, target_files=available_files, raw_response_len=0)
+        trace = dict(round=idx, attempt=attempt, target_files=available_files, turns=[], raw_response_len=0)
         try:
-            answer = request(idx, history, available_files)
-            trace["raw_response_len"] = len(answer)
-            fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", answer, re.I | re.S)
-            proposal = GrpoProposal(**json.loads(fenced.group(1) if fenced else answer))
-            # Only retain proposal fields, never transport metadata or extra edit keys.
-            if not all(isinstance(v, str) for v in (
-                proposal.name, proposal.target_file, proposal.diagnosis, proposal.rationale
-            )) or not isinstance(proposal.edits, list):
-                raise ValueError("invalid proposal fields")
-            for edit in proposal.edits:
-                if (not isinstance(edit, dict) or set(edit) != {"old", "new"}
-                        or not all(isinstance(v, str) for v in edit.values())):
-                    raise ValueError("invalid proposal edit")
-            trace["parsed_proposal"] = asdict(proposal)
-            return proposal
+            raw_sizes = {f: (source_root / f).stat().st_size for f in available_files}
+            inline_mode = sum(raw_sizes.values()) <= inline_source_limit_bytes
+            opened_windows: dict[str, list[dict]] = {}
+            outlines = None if inline_mode else {
+                f: {
+                    "lines": len((source_root / f).read_text(encoding="utf-8").splitlines()),
+                    "symbols": _outline_source((source_root / f).read_text(encoding="utf-8")),
+                }
+                for f in available_files
+            }
+            sources = {f: (source_root / f).read_text(encoding="utf-8") for f in available_files} if inline_mode else None
+
+            for turn in range(1, max_read_turns + 2):
+                must_propose = inline_mode or turn > max_read_turns
+                header = (
+                    "Optimize TRL GRPO end-to-end throughput on L40 GPUs IN-PLACE on TRL's existing "
+                    "implementation without adding framework complexity.\n"
+                    "MANDATORY CONSTRAINTS:\n"
+                    "1. In-place only: edit existing TRL modules (or add focused helper modules under trl/kernels/<name>.py); "
+                    "do NOT add new public config fields, CLI modes, or wrapper layers.\n"
+                    "2. Full-pipeline bottleneck coverage: use the supplied phase profile (rollout_pct, fwd_bwd_pct, optim_pct, "
+                    "embed_hooks_per_step, dynamo_recompiles, peak_mem_mib) to target BOTH rollout and training bottlenecks.\n"
+                    "3. Strict drop-in compatibility: preserve all public APIs, inputs, outputs, loss/gradient/token semantics, "
+                    "and safe CPU/non-CUDA fallbacks so user scripts run unchanged.\n"
+                    "4. Coordinated multi-file edits are supported via `file_edits: {path: [{old, new}, ...]}` and optional "
+                    "`new_files: {'trl/kernels/<name>.py': '<code>'}` (or single-file `target_file` + `edits`).\n"
+                )
+                if must_propose:
+                    header += (
+                        "Return ONLY one JSON object with keys: name, diagnosis, rationale, and either "
+                        "(target_file + edits) or (file_edits and optional new_files). Every old string must match "
+                        "the exact file text once. Avoid repeating failed attempts.\n"
+                    )
+                else:
+                    header += (
+                        f"Turn {turn}/{max_read_turns + 1}: you may either request exact source windows by returning "
+                        "ONLY JSON `{\"action\": \"read\", \"requests\": [{\"file\": \"...\", \"start_line\": 1, \"end_line\": 200}]}` "
+                        "(up to 4 windows per turn, 260 lines each), OR submit your final proposal JSON directly with "
+                        "name, diagnosis, rationale, and (file_edits / new_files / target_file+edits).\n"
+                    )
+                body = dict(
+                    round=idx,
+                    attempt=attempt,
+                    workload=workload_hint,
+                    available_files=list(available_files),
+                    baseline_profile=baseline_profile,
+                    history=history,
+                    retry_feedback=retry_feedback,
+                )
+                if inline_mode:
+                    body["sources"] = sources
+                else:
+                    body["outlines"] = outlines
+                    if opened_windows:
+                        body["opened_windows"] = opened_windows
+
+                answer = _call_model(header + json.dumps(_safe_json(body)))
+                trace["raw_response_len"] += len(answer)
+                fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", answer, re.I | re.S)
+                parsed = json.loads(fenced.group(1) if fenced else answer)
+                trace["turns"].append({"turn": turn, "action": parsed.get("action", "propose"), "len": len(answer)})
+
+                if isinstance(parsed, dict) and parsed.get("action") == "read" and not must_propose:
+                    reqs = parsed.get("requests")
+                    if not isinstance(reqs, list) or not reqs:
+                        raise ValueError("empty read requests")
+                    for req in reqs[:4]:
+                        fpath = req.get("file")
+                        if fpath not in available_files:
+                            raise ValueError(f"disallowed read file: {fpath}")
+                        s_line = int(req.get("start_line", 1))
+                        e_line = int(req.get("end_line", s_line + 200))
+                        opened_windows.setdefault(fpath, []).append({
+                            "start_line": s_line,
+                            "end_line": e_line,
+                            "content": _read_window(source_root, fpath, s_line, e_line),
+                        })
+                    continue
+
+                proposal = _parse_proposal_payload(parsed)
+                trace["parsed_proposal"] = asdict(proposal)
+                return proposal
+
+            raise ValueError("proposer exceeded read turns without submitting a proposal")
         except Exception as exc:
+            # Provider transport exceptions may carry credentials; never persist raw exception text in traces.
             trace["error_type"] = type(exc).__name__
             raise
         finally:
@@ -245,6 +482,8 @@ def astra_proposer(
                 _save(trace_dir / f"api_round_{idx:02d}_attempt_{attempt:02d}.json", trace)
 
     propose.set_source_root = set_source_root
+    propose.set_baseline_profile = set_baseline_profile
+    propose.set_retry_feedback = set_retry_feedback
     return propose
 
 

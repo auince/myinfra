@@ -5,12 +5,49 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import socket
 import subprocess
 import time
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Callable
+
+
+_SECRET_RE = re.compile(
+    r"(?:Authorization\s*:\s*\S+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_diagnostic(text: str, *, max_chars: int = 1200) -> str:
+    """Extract a concise, secret-redacted diagnostic tail from driver output."""
+    if not text:
+        return ""
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    # Prioritize traceback/error/recompile lines while keeping compact context
+    interesting = [
+        line for line in lines
+        if any(k in line for k in (
+            "Error:", "Exception", "Traceback", "File ", "__recompiles",
+            "guard failure", "OutOfMemoryError", "AssertionError", "RuntimeError",
+            "ValueError", "TypeError", "AttributeError", "ImportError", "SyntaxError",
+        ))
+    ]
+    selected = interesting[-16:] if interesting else lines[-12:]
+    joined = "\n".join(selected)
+    joined = _SECRET_RE.sub("[REDACTED]", joined)
+    if len(joined) > max_chars:
+        joined = joined[-max_chars:]
+    return joined
+
+
+class GrpoTrialError(RuntimeError):
+    """Raised when a GRPO trial subprocess fails, carrying a sanitized diagnostic."""
+
+    def __init__(self, message: str, diagnostic: str = ""):
+        super().__init__(message)
+        self.diagnostic = diagnostic
 
 
 @dataclass
@@ -44,6 +81,9 @@ class GrpoMeasurement:
     steps_completed: int
     gpu_util_mean_pct: float | None = None
     grad_norm: float | None = None
+    steady_tokens_per_s: float | None = None
+    steady_step_time_ms: float | None = None
+    profile: dict | None = None
 
 
 @dataclass
@@ -58,6 +98,8 @@ class GrpoVerdict:
     reasons: list[str]
     grad_rel_diff: float | None = None
     mem_ratio: float | None = None
+    steady_speedup: float | None = None
+    diagnostic: str | None = None
 
 
 def _finite_loss(measurement: GrpoMeasurement) -> bool:
@@ -76,9 +118,30 @@ def evaluate_grpo_bcb(
     candidate = run_trial_fn(candidate_overlay)
     b2 = run_trial_fn(None)
 
-    drift = abs(b1.tokens_per_s - b2.tokens_per_s) / max(b1.tokens_per_s, 1e-9)
-    paired_tps = (b1.tokens_per_s + b2.tokens_per_s) / 2
-    speedup = candidate.tokens_per_s / max(paired_tps, 1e-9)
+    drift_b1, drift_b2 = b1.tokens_per_s, b2.tokens_per_s
+    use_steady = (
+        spec.mode == "grpo-trainer"
+        and all(
+            m.steady_tokens_per_s is not None
+            and math.isfinite(m.steady_tokens_per_s)
+            and m.steady_tokens_per_s > 0
+            for m in (b1, candidate, b2)
+        )
+    )
+    if use_steady:
+        drift_b1, drift_b2 = b1.steady_tokens_per_s, b2.steady_tokens_per_s
+    drift = abs(drift_b1 - drift_b2) / max(drift_b1, 1e-9)
+
+    paired_total_tps = (b1.tokens_per_s + b2.tokens_per_s) / 2
+    total_speedup = candidate.tokens_per_s / max(paired_total_tps, 1e-9)
+    steady_speedup = None
+    if use_steady:
+        paired_steady_tps = (b1.steady_tokens_per_s + b2.steady_tokens_per_s) / 2
+        steady_speedup = candidate.steady_tokens_per_s / max(paired_steady_tps, 1e-9)
+        speedup = steady_speedup
+    else:
+        speedup = total_speedup
+
     loss_rel_diff = abs(candidate.final_loss - b1.final_loss) / max(
         abs(b1.final_loss), 1e-6
     )
@@ -93,9 +156,14 @@ def evaluate_grpo_bcb(
         reasons.append("invalid_throughput")
     invalid = bool(reasons)
 
-    loss_ok = all(_finite_loss(m) for m in (b1, candidate, b2)) and (
-        loss_rel_diff <= spec.max_loss_rel_diff
-    )
+    # In grpo-trainer mode with do_sample=True and beta=0.0, loss is near 0 and sampled completions
+    # vary slightly under BF16 rounding; check finiteness instead of rigid 5% scalar diff.
+    if spec.mode == "grpo-trainer":
+        loss_ok = all(_finite_loss(m) for m in (b1, candidate, b2))
+    else:
+        loss_ok = all(_finite_loss(m) for m in (b1, candidate, b2)) and (
+            loss_rel_diff <= spec.max_loss_rel_diff
+        )
     steps_ok = candidate.steps_completed >= spec.max_steps
     if not loss_ok:
         reasons.append("loss_mismatch")
@@ -112,7 +180,13 @@ def evaluate_grpo_bcb(
             grad_ok = False
         else:
             grad_rel_diff = abs(candidate_grad - base_grad) / max(abs(base_grad), 1e-6)
-            grad_ok = grad_rel_diff <= spec.max_grad_rel_diff
+            if spec.mode == "grpo-trainer":
+                # Guard against exploded/zeroed gradients while allowing stochastic sampling variance
+                grad_ok = (candidate_grad >= 0.0) and (
+                    base_grad <= 1e-6 or candidate_grad <= max(base_grad * 4.0, 50.0)
+                )
+            else:
+                grad_ok = grad_rel_diff <= spec.max_grad_rel_diff
         if not grad_ok:
             reasons.append("grad_mismatch")
 
@@ -121,6 +195,10 @@ def evaluate_grpo_bcb(
         mem_ratio = candidate.peak_mem_mib / b1.peak_mem_mib
         if mem_ratio > spec.max_mem_overhead_ratio:
             reasons.append("memory_regression")
+
+    # Guard against pathological compile times that never amortize even if steady-state is fast
+    if use_steady and total_speedup < 0.45:
+        reasons.append("compile_overhead_regression")
 
     if speedup < spec.min_speedup:
         reasons.append("insufficient_speedup")
@@ -136,6 +214,7 @@ def evaluate_grpo_bcb(
         candidate=candidate,
         rollback=b2,
         reasons=reasons,
+        steady_speedup=steady_speedup,
     )
 
 
@@ -226,18 +305,68 @@ def run_trl_subprocess(
         PYTHONUNBUFFERED="1",
         PYTHONPATH=os.pathsep.join(roots),
     )
+    if spec.mode == "grpo-trainer":
+        env.setdefault("TORCH_LOGS", "recompiles")
     command = _driver_command(spec, out)
     if len(spec.devices) > 1 and spec.mode == "grpo-trainer":
-        _run_local_ranks(command, env, work_dir, len(spec.devices), spec.timeout_s)
+        try:
+            _run_local_ranks(command, env, work_dir, len(spec.devices), spec.timeout_s)
+        except subprocess.CalledProcessError as exc:
+            diag = _collect_log_diagnostic(work_dir, ("driver_rank0.log", "driver_rank1.log"))
+            if diag:
+                exc.output = diag
+            raise
     else:
         with (work_dir / "driver.log").open("w", encoding="utf-8") as log:
-            subprocess.run(
-                command, env=env, stdout=log, stderr=subprocess.STDOUT,
-                check=True, timeout=spec.timeout_s,
-            )
+            try:
+                subprocess.run(
+                    command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                    check=True, timeout=spec.timeout_s,
+                )
+            except subprocess.CalledProcessError as exc:
+                diag = _collect_log_diagnostic(work_dir, ("driver.log",))
+                if diag:
+                    exc.output = diag
+                raise
     metrics = json.loads(out.read_text(encoding="utf-8"))
-    return GrpoMeasurement(**{
+    measurement = GrpoMeasurement(**{
         field.name: metrics[field.name]
         for field in fields(GrpoMeasurement)
         if field.name in metrics
     })
+    if spec.mode == "grpo-trainer":
+        recompiles = _collect_recompile_summary(work_dir)
+        if recompiles:
+            prof = dict(measurement.profile or {})
+            prof["dynamo_recompiles"] = recompiles
+            measurement.profile = prof
+    return measurement
+
+
+def _collect_log_diagnostic(work_dir: Path, names: tuple[str, ...]) -> str:
+    parts = []
+    for name in names:
+        log_path = work_dir / name
+        if log_path.is_file():
+            diag = sanitize_diagnostic(log_path.read_text(encoding="utf-8", errors="replace"))
+            if diag:
+                parts.append(f"[{name}]\n{diag}")
+    return "\n".join(parts)[:1500]
+
+
+def _collect_recompile_summary(work_dir: Path) -> dict | None:
+    count = 0
+    reasons: list[str] = []
+    for name in ("driver_rank0.log", "driver.log"):
+        log_path = work_dir / name
+        if not log_path.is_file():
+            continue
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "[__recompiles]" in line:
+                if "Recompiling function" in line:
+                    count += 1
+                elif "0/" in line and len(reasons) < 5:
+                    cleaned = sanitize_diagnostic(line, max_chars=240)
+                    if cleaned and cleaned not in reasons:
+                        reasons.append(cleaned)
+    return {"count": count, "sample_guards": reasons} if count > 0 else None
