@@ -7,12 +7,13 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from .memory import is_fast_rejected
 from .recovery import supplemental_first
 from .utilization import _SECOND, _events, _read
 from .verifier import inspect_baseline
 
 _PHASES = ("prior", "candidate", "rollback")
-_VALID = ("PASS", "REJECT")
+_TRIAL_STATUSES = ("PASS", "REJECT")
 _FAILURE = ["request_conservation"]
 
 
@@ -22,6 +23,31 @@ def _seconds(ns):
 
 def _directory(path):
     return path.is_dir() and not path.is_symlink()
+
+
+def _fast_marker(row):
+    # Runner outcomes carry the flag directly. Ledger nodes carry a review instead.
+    return row.get("status") == "REJECT" and (
+        row.get("fast_rejected") is True
+        or (isinstance(row.get("review"), dict) and is_fast_rejected(row))
+    )
+
+
+def _fast_in_summary(summary):
+    nodes = summary.get("nodes") if isinstance(summary, dict) else None
+    if not isinstance(nodes, list):
+        return set()
+    return {
+        n["node_id"]
+        for n in nodes
+        if isinstance(n, dict) and isinstance(n.get("node_id"), str) and _fast_marker(n)
+    }
+
+
+def _fast_outcome(root, key):
+    work = root / key[:-2].upper()
+    row = _read(work / "outcome.json") if _directory(work) else None
+    return isinstance(row, dict) and row.get("label", key) == key and _fast_marker(row)
 
 
 def _phases(work, sites, issues):
@@ -93,10 +119,9 @@ def _diagnose(root, invalid, sites, issues):
     )
 
 
-def _budget(root, reserved, valid, jobs, start, issues):
+def _budget(root, summary, reserved, valid, jobs, start, issues):
     director = root / "director1"
     snap = _read(director / "snapshot.json") if _directory(director) else None
-    summary = _read(root / "summary.json")
     plan = summary.get("scheduling") if isinstance(summary, dict) else None
     limits = {
         n
@@ -130,6 +155,12 @@ def _budget(root, reserved, valid, jobs, start, issues):
 
 
 def report(directory, *, sites=(), now_ns=None):
+    data, _ = _collect(directory, sites=sites, now_ns=now_ns)
+    return data
+
+
+def _collect(directory, *, sites, now_ns):
+    """Keep node identities private while sharing the same observation with round_report."""
     root = Path(directory)
     sites = tuple(map(Path, sites))
     if not re.fullmatch(r"[A-Z][0-9]{1,4}", root.name) or not all(
@@ -145,7 +176,9 @@ def report(directory, *, sites=(), now_ns=None):
         k: {}
         for k in ("api.start", "api.end", "device.start", "device.end", "reserved", "node.finished")
     }
-    outcomes = {}
+    summary = _read(root / "summary.json")
+    marked = _fast_in_summary(summary)
+    outcomes, fast = {}, set()
     start = end = None
     director_failures = director_timeouts = 0
     for t, row in _events(root, issues):
@@ -176,10 +209,14 @@ def report(directory, *, sites=(), now_ns=None):
                 continue
             if event == "node.finished":
                 status = row.get("status")
-                if status not in (*_VALID, "INVALID", "BUILD_REJECT"):
+                if status not in (*_TRIAL_STATUSES, "INVALID", "BUILD_REJECT"):
                     issues["unknown_status"] += 1
                     continue
                 outcomes[item] = status
+                if status == "REJECT" and (
+                    item in marked or _fast_marker(row) or _fast_outcome(root, item)
+                ):
+                    fast.add(item)
             rows[event][item] = t
     if start is None:
         raise ValueError("missing council events")
@@ -187,7 +224,7 @@ def report(directory, *, sites=(), now_ns=None):
     end = end if sealed else now
     elapsed = end - start
     finished = rows["node.finished"]
-    valid = [finished[k] for k, v in outcomes.items() if v in _VALID]
+    valid = [finished[k] for k, v in outcomes.items() if v in _TRIAL_STATUSES and k not in fast]
     invalid = {k for k, v in outcomes.items() if v == "INVALID"}
     failed, timeout, diagnosis = _diagnose(root, invalid, sites, issues)
     calls, done = rows["api.start"], rows["api.end"]
@@ -208,14 +245,15 @@ def report(directory, *, sites=(), now_ns=None):
     if sealed and len(resolved) != len(jobs):
         issues["unfinished_outcomes"] += len(jobs) - len(resolved)
     counts = Counter(outcomes.values())
-    return {
+    data = {
         "state": "finished" if sealed else "unsealed",
         "elapsed_s": _seconds(elapsed),
         "nodes": {
             "completed": len(outcomes),
             "valid": len(valid),
             "passed": counts["PASS"],
-            "rejected": counts["REJECT"],
+            "rejected": counts["REJECT"] - len(fast),
+            "fast_rejected": len(fast),
             "build_rejected": counts["BUILD_REJECT"],
             "invalid": len(invalid),
             "valid_per_hour": round(len(valid) * 3600 * _SECOND / elapsed, 4) if elapsed else None,
@@ -234,9 +272,10 @@ def report(directory, *, sites=(), now_ns=None):
             "capacity_timeout": timeout + director_timeouts,
         },
         "request_conservation": diagnosis,
-        "budget": _budget(root, rows["reserved"], valid, jobs, start, issues),
+        "budget": _budget(root, summary, rows["reserved"], valid, jobs, start, issues),
         "issues": dict(issues),
     }
+    return data, fast
 
 
 def main():
