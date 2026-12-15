@@ -7,6 +7,35 @@ import time
 from pathlib import Path
 
 
+SEALED_TERMINATIONS = ("budget", "director", "stagnation")
+
+
+def opening_epoch(summary, events):
+    """Reconcile the summary with the original previous_epoch-only resume event."""
+    starts = [summary["start_epoch"]] if "start_epoch" in summary else []
+    requested = resumed = False
+    for row in events:
+        if row["event"] == "director.request":
+            requested = True
+        if row["event"] != "director.resumed":
+            continue
+        if requested or resumed:
+            raise ValueError("unexpected resume event")
+        resumed = True
+        if "previous_epoch" in row:
+            previous = row["previous_epoch"]
+            if type(previous) is not int or previous < 0:
+                raise ValueError("invalid previous_epoch")
+            starts.append(previous + 1)
+        if "start_epoch" in row or "previous_epoch" not in row:
+            starts.append(row.get("start_epoch"))
+    if not starts:
+        return 1
+    if not all(type(n) is int and n > 0 and n == starts[0] for n in starts):
+        raise ValueError("inconsistent start_epoch")
+    return starts[0]
+
+
 def consult_with_retry(
     fn,
     *,
@@ -80,9 +109,7 @@ def _validate(data):
         or ids != sorted(set(ids))
     ):
         raise ValueError("invalid checkpoint parent_ids")
-    if data["termination"] not in (
-        None, "director_failed", "operator", "budget", "director", "stagnation",
-    ):
+    if data["termination"] not in (None, "director_failed", "operator", *SEALED_TERMINATIONS):
         raise ValueError("invalid checkpoint termination")
     return data
 

@@ -8,10 +8,12 @@ half-open and gap offsets are measured from the first journal timestamp.
 
 import argparse
 import json
+import re
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from .resilience import opening_epoch
 from .topup import extra_suffix
 from .utilization import _SECOND, _during_jobs, _events, _handoffs, _read
 
@@ -171,7 +173,15 @@ def _feedback(records, end, *, parents=False):
     explicitly disclose a subset of newly reviewed parents. Count at snapshot time, excluding failed or
     incomplete consultations and results that arrived during the request.
     """
-    done = {r["request"] for _, r in records if r["event"] == "api.end"}
+    done = set()
+    for _, row in records:
+        if row["event"] in ("director.retry", "director.validation_retry"):
+            # A failed paid attempt is incomplete until its replacement finishes.
+            done.discard(f"director{row['epoch']}")
+        elif row["event"] == "api.end" and row.get("role", "director") == "director":
+            request = row["request"]
+            match = re.fullmatch(r"(director[1-9][0-9]*)-attempt([1-9][0-9]*)", request)
+            done.add(match[1] if match and match[2] != "1" else request)
     failed = {
         (r["epoch"], r.get("consultation", 0))
         for _, r in records
@@ -245,8 +255,9 @@ def report(directory, *, now_ns=None, devices=None):
     try:
         changes, calls, jobs, ready, complete, pending = _series(records, end, bool(finishes))
         batches = [(t, r["epoch"]) for t, r in records if r["event"] == "director.request"]
-        _check([k for t, k in batches] == list(range(1, len(batches) + 1)))
-        boundaries = {t: k for t, k in batches}
+        start = opening_epoch({}, (row for _, row in records))
+        _check([k for t, k in batches] == list(range(start, start + len(batches))))
+        boundaries = {t: i for i, (t, _) in enumerate(batches, 1)}
         _check(len(boundaries) == len(batches))
         windows = [_Window() for _ in range(len(batches) + 1)]
         total = _Window()
@@ -261,7 +272,7 @@ def report(directory, *, now_ns=None, devices=None):
             previous = t
         waves = []
         last = None
-        for i, window in enumerate(windows[1:], 1):
+        for i, window in enumerate(windows[1:], start):
             gap = window.first - last if last is not None and window.first is not None else None
             waves.append(
                 dict(

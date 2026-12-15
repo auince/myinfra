@@ -6,6 +6,8 @@ import json
 import os
 import re
 import shutil
+import sqlite3
+import subprocess
 import threading
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
@@ -40,7 +42,13 @@ from .multi_evidence import entries
 from .observe import TrialFailed, collect, event, launch, save, sha
 from .planner import PreflightError, _check_disclosure, catalog, load, propose
 from .recovery import recover
-from .resilience import StagnationTracker, consult_with_retry, resume_plan, save_checkpoint
+from .resilience import (
+    SEALED_TERMINATIONS,
+    StagnationTracker,
+    consult_with_retry,
+    resume_plan,
+    save_checkpoint,
+)
 from .resources import ResourceMonitor
 from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
 from .runner import prepare, prepare_with_cache, run_one
@@ -196,6 +204,62 @@ def restore_history(ledger, root, run, parents):
             **description(decision),
             **checked_trial(root, row),
         )
+
+
+def _restore_parents(ledger, folder, keys, parents, sites, index):
+    """Re-judge checkpoint parents without treating an interrupted tree as experience."""
+    from .recall import _Archive, _load
+
+    missing = set(keys) - parents.keys()  # Explicit histories have already been audited.
+    if not missing:
+        return
+    if any(not re.fullmatch(r"[a-z][0-9]+r[0-9]+", key) for key in missing):
+        raise ValueError("invalid checkpoint parent reference")
+    folder = Path(folder).resolve()
+    key = min(missing)
+    try:
+        with _Archive(folder) as source:
+            nodes = source.snapshot()["nodes"]
+        # Ledger insertion order keeps ancestors ahead of their descendants.
+        for node in nodes:
+            if node["node_id"] not in missing:
+                continue
+            key = node["node_id"]
+            (site,) = [s for s in sites if (s.root / ("proof-" + key)).is_dir()]
+            plan = _load(site.root / ("proof-" + key) / "plan.json")
+            if plan["gpu_uuid"] != site.device or node["status"] not in ("PASS", "REJECT"):
+                raise ValueError
+            row = dict(node, label=key)
+            if not node["history"]:
+                row = _load(folder / key[:-2].upper() / "outcome.json")
+                if row["label"] != key or row["status"] != node["status"]:
+                    raise ValueError
+            result = checked_trial(site.root, row)
+            record = patch_record(site.root, key)
+            files = record["files"] if "files" in record else [record["file"]]
+            if (
+                any(node[k] != v for k, v in result.items())
+                or node["files"] != files
+                or not set(files) <= index.keys()
+                or (not node["history"] and row["source_sha256"] != record["source_sha256"])
+                or not result["review"]["replayed"]
+            ):
+                raise ValueError
+            ledger.import_trial(
+                key,
+                **{k: node[k] for k in ("optimizer", "parents", "principle", "files", "summary")},
+                **result,
+            )
+            parents[key] = record
+            missing.remove(key)
+        if missing:
+            key = min(missing)
+            raise ValueError
+    except (
+        OSError, ValueError, TypeError, KeyError, AttributeError, IndexError,
+        sqlite3.Error, subprocess.SubprocessError,
+    ):
+        raise ValueError(f"missing or invalid checkpoint parent evidence for {key}") from None
 
 
 def _layer_settings(start_layer):
@@ -543,6 +607,16 @@ def run(
         if resume is None:
             raise ValueError(f"missing checkpoint in {resume_from}")
         budget = min(budget, resume["remaining_budget"])
+        if layered and start_layer is None:
+            start_layer = resume["stage"]
+            if start_layer is not None and start_layer not in LAYER_KEYS:
+                raise ValueError("invalid checkpoint stage")
+    start_epoch = resume["start_epoch"] if resume else 1
+    opening = dict(
+        start_epoch=start_epoch,
+        start_layer=(start_layer or LAYER_KEYS[0]) if layered else None,
+        resumed_from=resume["stage"] if resume else None,
+    )
     dest.mkdir(mode=0o700)
     source = sites[0].root.parents[1] / "vllm"
     record_run_snapshot(
@@ -566,7 +640,7 @@ def run(
     if resume:
         event(
             dest, "director.resumed", from_dir=str(resume_from),
-            previous_epoch=resume["start_epoch"] - 1, remaining_budget=budget,
+            previous_epoch=start_epoch - 1, remaining_budget=budget, **opening,
         )
     with ThreadPoolExecutor(max_workers=len(sites)) as pool:
         observations = [
@@ -689,6 +763,10 @@ def run(
         ledger.finish("root", status="BASELINE", metrics={"tps": mean(x["tps"] for x in inputs)})
         for site, name in histories:
             restore_history(ledger, site, name, parents)
+        if resume and resume["parent_ids"]:
+            keys = resume["parent_ids"]
+            _restore_parents(ledger, resume_from, keys, parents, sites, index)
+            opening["resume_parents"] = {key: parents[key]["sha256"] for key in keys}
         for record in parents.values():
             previous.append({"source_sha256": record["source_sha256"]})
         from . import supplement_recovery
@@ -700,9 +778,8 @@ def run(
         if monitor is not None and not (dest / "STOP").exists():
             monitor.prime()
         tracker = StagnationTracker(max_stagnant_epochs) if max_stagnant_epochs > 0 else None
-        start_epoch = resume["start_epoch"] if resume else 1
         epoch = start_epoch - 1
-        stage = None
+        active_layer = opening["start_layer"]
 
         def snapshot():
             data = ledger.snapshot()
@@ -724,7 +801,7 @@ def run(
         def checkpoint(termination=None):
             if (director_retries > 0 or tracker or resume) and dest.exists():
                 save_checkpoint(
-                    dest, epoch=epoch, stage=stage["key"] if stage else None,
+                    dest, epoch=epoch, stage=active_layer,
                     used=used, budget=budget, parents=parents, termination=termination,
                 )
 
@@ -774,8 +851,8 @@ def run(
             wave_width = state["queue"]["width"]
             if lookahead and reserve:
                 state.update(lookahead=lookahead, defer_interval=len(sites))
-            if resume:
-                state["resumed_from"] = resume["stage"]
+            if epoch == start_epoch:
+                state.update(opening)
             stage = state.get("stage")
             event(dest, "director.request", epoch=epoch)
             director = optimizer = None
@@ -890,6 +967,7 @@ def run(
 
             jobs = allocate(directives)
             if directives[0]["action"] == "advance":
+                active_layer = stage["next"]
                 event(
                     dest,
                     "layer.changed",
@@ -1213,12 +1291,14 @@ def run(
             dest / "summary.json",
             dict(
                 snapshot(),
+                **opening,
                 termination=reason,
                 scheduling=dict(
                     width=width,
                     reserve=reserve,
                     lookahead=lookahead,
                     budget=budget,
+                    **({"max_stagnant_epochs": max_stagnant_epochs} if tracker else {}),
                     **({"attest": True} if attest else {}),
                     **(
                         {"low_water": True, "admission_version": admission.CURRENT_VERSION}
@@ -1246,7 +1326,7 @@ def run(
             ),
         )
         event(dest, "director.finished", jobs=used, reason=reason)
-    if library and reason in ("budget", "director") and used:
+    if library and reason in SEALED_TERMINATIONS and used:
         library.publish(dest)
     return reason
 

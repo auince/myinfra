@@ -77,12 +77,12 @@ class ResumeEarlyStopTest(unittest.TestCase):
 
     def test_council_resume_from_caps_budget_and_emits_event(self):
         prev = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        save_checkpoint(prev, epoch=3, stage="compute", used=14, budget=16,
+        save_checkpoint(prev, epoch=3, stage="hardware", used=14, budget=16,
                         parents={}, termination="director_failed")
         self.assertEqual(self.exercise(20, resume_from=prev), "budget")
         resumed = [e for e in self.events if e["event"] == "director.resumed"]
         self.assertEqual([(e["from_dir"], e["previous_epoch"], e["remaining_budget"]) for e in resumed],
                          [(str(prev), 3, 2)])
-        self.assertEqual(load(self.dest / "director4/snapshot.json")["resumed_from"], "compute")
+        self.assertEqual(load(self.dest / "director4/snapshot.json")["resumed_from"], "hardware")
         summary = load(self.dest / "summary.json")
         self.assertEqual((summary["used"], summary["scheduling"]["budget"]), (2, 2))

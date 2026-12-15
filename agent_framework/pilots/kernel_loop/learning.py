@@ -19,6 +19,7 @@ from .memory import deliveries, is_fast_rejected
 from .observe import sha
 from .planner import catalog
 from .recall import _file, _load, read_council
+from .resilience import SEALED_TERMINATIONS, opening_epoch
 from .trace_archive import director_request
 
 _RUN = re.compile(r"[A-Z][0-9]{1,4}")
@@ -61,7 +62,7 @@ def _open(folder, sites):
     summary = _load(folder / "summary.json")
     policy = _load(folder / "memory-policy.json")
     _require(policy == summary["memory"] and type(policy["enabled"]) is bool)
-    _require(summary["termination"] in ("budget", "director"))
+    _require(summary["termination"] in SEALED_TERMINATIONS)
     archived = _load(folder / "sites.json")
     by_device = {s.device: s for s in sites}
     _require(len(archived) == len(sites) == len(by_device))
@@ -103,28 +104,42 @@ def _epoch(key):
     return int(re.fullmatch(r"d([1-9][0-9]*)-.*", key)[1])
 
 
+def _has_retry_receipt(folder, base):
+    """A timeout can leave a snapshot, but no evidence of a second API call."""
+    receipts = ("role.json", "request.json", "proposal.json", "transport.json")
+    return any(
+        (path / name).exists()
+        for pattern in (f"failed-{base}-*", f"{base}-attempt*")
+        for path in folder.glob(pattern)
+        for name in receipts
+    )
+
+
 def _requests(tree):
     """Bind API calls and node completions to the same accounting windows."""
     nodes = {n["node_id"]: n for n in tree.state["nodes"]}
     periods, calls, closed, results = {}, {}, set(), {}
     selection = {}
     folders = {}
-    attempt = 0
+    first = opening_epoch(tree.summary, tree.events)
+    current = first - 1
     for row in tree.events:
         kind, stamp = row["event"], row["ts_ns"]
         _require(type(stamp) is int and 0 < stamp <= tree.events[-1]["ts_ns"])
         if kind == "director.request":
-            _require(row["epoch"] == len(periods) + 1)
-            periods[row["epoch"]] = stamp
+            current += 1
+            _require(type(row["epoch"]) is int and row["epoch"] == current)
+            periods[current] = stamp
+            base = f"director{current}"
             attempt = 0
+            director_started = legacy_retry = False
         elif kind in ("director.retry", "director.validation_retry"):
-            _require(periods and row["epoch"] == len(periods))
-            base = f"director{len(periods)}"
+            _require(periods and row["epoch"] == current and not legacy_retry)
             key = director_request(base, attempt)
             attempt += 1
-            if key not in calls:
+            if kind == "director.retry" and row["reason"] == "CapacityTimeout":
                 # Waiting for capacity can time out before a billable call starts.
-                _require(kind == "director.retry" and row["reason"] == "CapacityTimeout")
+                _require(key not in calls)
                 continue
             _require(key in closed)
             suffix = f"val{row['attempt'] + 1}" if kind == "director.validation_retry" else attempt
@@ -136,17 +151,23 @@ def _requests(tree):
             key = row["request"]
             _require(periods and key not in calls)
             if row["role"] == "director":
-                epoch = len(periods)
-                base = f"director{epoch}"
+                epoch = current
+                _require(not legacy_retry)
                 if key == director_request(base, attempt):
                     folders[key] = base
+                elif key == base and attempt:
+                    # Before attempt IDs, a wait-only retry kept the original name.
+                    # A second director receipt would make that attribution ambiguous.
+                    _require(not director_started and not _has_retry_receipt(tree.path, base))
+                    legacy_retry = True
                 else:
                     _require(re.fullmatch(rf"{base}-extra[0-9]*", key))
+                director_started = True
             else:
                 match = re.fullmatch(r"([A-Z][0-9]{6,9})/round1-call[1-4]", key)
                 _require(match and row["role"] == "optimizer")
                 epoch = _epoch(nodes[match[1].lower() + "r1"]["decision_id"])
-            _require(epoch == len(periods))
+            _require(epoch == current)
             calls[key] = (epoch, row["role"], stamp)
         elif kind == "api.end":
             key = row["request"]
@@ -155,17 +176,18 @@ def _requests(tree):
                 key not in closed
                 and start <= stamp
                 and role == row["role"]
-                and epoch == len(periods)
+                and epoch == current
             )
             closed.add(key)
         elif kind == "node.finished":
             label = row["node"]
-            _require(label not in results and _epoch(nodes[label]["decision_id"]) == len(periods))
+            _require(periods and label not in results)
+            _require(_epoch(nodes[label]["decision_id"]) == current)
             results[label] = row["status"]
     _require(results == {key: n["status"] for key, n in nodes.items()})
     _require(calls.keys() == closed and len(calls) == tree.state["costs"]["calls"])
     _require(periods and selection.keys() == (periods.keys() if tree.policy["enabled"] else set()))
-    periods[1] = tree.events[0]["ts_ns"]
+    periods[first] = tree.events[0]["ts_ns"]
     ends = list(periods.values())[1:] + [tree.events[-1]["ts_ns"]]
     for (number, start), end in zip(periods.items(), ends, strict=True):
         _require(end > start)
