@@ -98,11 +98,38 @@ class GrpoCliTests(unittest.TestCase):
         spec = run.call_args.args[0]
         config = run.call_args.kwargs["config"]
         self.assertEqual(spec.devices, ("0", "1"))
+        self.assertEqual((spec.per_device_batch_size, spec.num_generations), (2, 4))
         self.assertEqual(spec.mode, "grpo-trainer")
         self.assertEqual(spec.min_free_mem_mib, 24000)
         self.assertTrue(config.chain_best)
         self.assertEqual(config.target_files, (self.target, self.other))
         self.assertEqual(astra.call_args.args[0], Path("/home/user/.config/myinfra"))
+
+    def test_l40_batch_size_and_generations(self):
+        for devices, generations, batch, expected in (
+            ("0", "4", None, "4"),
+            ("1", "6", None, "6"),
+            ("1", "4", "8", "8"),
+            ("1,0", "6", "3", "3"),
+        ):
+            with self.subTest(devices=devices, generations=generations, batch=batch):
+                env = dict(MYINFRA_GRPO_DEVICES=devices, MYINFRA_GRPO_NUM_GENERATIONS=generations)
+                if batch is not None:
+                    env["MYINFRA_GRPO_BATCH_SIZE"] = batch
+                args = self.l40_dry_run(**env)
+                self.assertEqual(args[args.index("--batch-size") + 1], expected)
+                self.assertEqual(args[args.index("--num-generations") + 1], generations)
+
+    def test_l40_rejects_invalid_batches_before_launch(self):
+        for devices, batch, generations in (
+            ("0", "2", "4"), ("0,1", "3", "4"), ("1", "4", "0"), ("0", "2+2", "4"),
+        ):
+            with self.subTest(devices=devices, batch=batch, generations=generations):
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    self.l40_dry_run(MYINFRA_GRPO_DEVICES=devices, MYINFRA_GRPO_BATCH_SIZE=batch,
+                                     MYINFRA_GRPO_NUM_GENERATIONS=generations)
+                self.assertEqual(error.exception.returncode, 2)
+                self.assertEqual(error.exception.output, "")
 
     def test_l40_dry_run_overrides(self):
         args = self.l40_dry_run(MYINFRA_GRPO_MODE="kernel-bench", MYINFRA_GRPO_CHAIN_BEST="0",

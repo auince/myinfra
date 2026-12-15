@@ -25,6 +25,7 @@ weights=${MYINFRA_WARM_WEIGHTS_DIR:-/data/ycj/projects/ckpts/Qwen3-4B}
 budget=${MYINFRA_BUDGET:-48}
 retries=${MYINFRA_RETRIES:-3}
 stagnant=${MYINFRA_MAX_STAGNANT:-0}
+nsys_id=${MYINFRA_NSYS_ID:-}
 stop=$sprint/STOP_CONTINUOUS
 export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -45,7 +46,40 @@ idle() {
     [[ -z $apps ]]
 }
 
+resume_if_safe() {
+    local pause=$1/PAUSED.json
+    [[ -e $pause || -L $pause ]] || return 0
+    # Idleness alone cannot resolve SiteUnsafe or control_recovery_failed.
+    "$python" -B - "$pause" <<'PY'
+import json
+import stat
+import sys
+from pathlib import Path
+
+pause = Path(sys.argv[1])
+try:
+    before = pause.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        sys.exit(1)
+    data = json.loads(pause.read_bytes())
+    transient = ("idle", "external", "gpu_busy", "operator_pause")
+    if not isinstance(data, dict) or data.get("reason") not in transient:
+        sys.exit(1)
+    after = pause.lstat()
+    if (before.st_ino, before.st_ctime_ns) != (after.st_ino, after.st_ctime_ns):
+        sys.exit(1)
+    pause.unlink()
+except (OSError, ValueError):
+    sys.exit(1)
+PY
+}
+
 [[ ! -e $stop ]] || exit 0
+# Council accepts one letter and at most eight digits. Reserve four for C1..C9999.
+if [[ -n $nsys_id && ! $nsys_id =~ ^[A-Z][0-9]{1,4}$ ]]; then
+    echo "MYINFRA_NSYS_ID must be an uppercase letter followed by 1-4 digits" >&2
+    exit 2
+fi
 sites=("$sprint"/sites/*/)
 if (( ! ${#sites[@]} )); then
     sites=("$sprint"/*/)
@@ -99,7 +133,10 @@ while [[ ! -e $stop ]]; do
     if [[ -n ${MYINFRA_WARM_WEIGHTS_DIR:-} || -d $weights ]]; then
         cmd+=(--warm-weights-dir "$weights")
     fi
-    [[ -z ${MYINFRA_NSYS_ID:-} ]] || cmd+=(--nsys "$MYINFRA_NSYS_ID")
+    if [[ -n $nsys_id ]]; then
+        printf -v capture '%s%04d' "$nsys_id" "$number"
+        cmd+=(--nsys "$capture")
+    fi
     [[ -z $vault ]] || cmd+=(--trace-archive "$vault")
     [[ $stagnant == 0 ]] || cmd+=(--max-stagnant-epochs "$stagnant")
     [[ -z ${MYINFRA_START_LAYER:-} ]] || cmd+=(--start-layer "$MYINFRA_START_LAYER")
@@ -113,7 +150,10 @@ while [[ ! -e $stop ]]; do
         if (( ! dry )); then
             idle "$uuid" || continue
             [[ ! -e $stop ]] || exit 0
-            rm -f -- "$site/PAUSED.json"
+            if ! resume_if_safe "$site"; then
+                echo "Keeping site paused pending review: $site" >&2
+                continue
+            fi
         fi
         # All selected sites must support bundles. Council verifies the launcher digests.
         [[ -f $site/bundle-release.json ]] || max_files=1

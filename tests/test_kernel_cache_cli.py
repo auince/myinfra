@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -11,7 +12,10 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-import test_kernel_adaptive as fixtures
+if __package__:
+    from . import test_kernel_adaptive as fixtures
+else:
+    import test_kernel_adaptive as fixtures
 
 from agent_framework.pilots.kernel_loop import council
 from agent_framework.pilots.kernel_loop.observe import sha
@@ -73,7 +77,7 @@ class ContinuousL40Tests(unittest.TestCase):
     def dry_run(self, **overrides):
         env = dict(PATH=os.environ["PATH"], MYINFRA_SPRINT_DIR=str(self.root), **overrides)
         return shlex.split(subprocess.check_output(
-            [self.script, "--dry-run"], env=env, text=True, timeout=2,
+            [self.script, "--dry-run"], env=env, stderr=subprocess.PIPE, text=True, timeout=2,
         ))
 
     def test_continuous_defaults(self):
@@ -96,15 +100,61 @@ class ContinuousL40Tests(unittest.TestCase):
     def test_continuous_script_syntax_and_dry_run(self):
         subprocess.run(["bash", "-n", self.script], check=True)
         args = self.dry_run(MYINFRA_BUILD_CACHE="shared cache", MYINFRA_MAX_STAGNANT="4",
-                            MYINFRA_AUTO_PREFLIGHT="0", MYINFRA_NSYS_ID="N4")
+                            MYINFRA_AUTO_PREFLIGHT="0")
         self.assertNotIn("--auto-preflight", args)
-        self.assertEqual(args[args.index("--nsys") + 1], "N4")
         for site, uuid in self.bindings.items():
             self.assertEqual(args[args.index(str(site)) + 1], uuid)
             self.assertTrue((site / "PAUSED.json").exists())
         for flag, value in [("--budget", "48"), ("--director-retries", "3"),
                             ("--build-cache-dir", "shared cache"), ("--max-stagnant-epochs", "4")]:
             self.assertEqual(args[args.index(flag) + 1], value)
+
+    def test_nsys_capture_tracks_round_observation(self):
+        for number in (1, 2):
+            args = self.dry_run(MYINFRA_NSYS_ID="N4")
+            self.assertEqual(args[args.index("--nsys") + 1], f"N4{number:04d}")
+            for site in self.bindings:
+                self.assertEqual(args[args.index(str(site)) + 2], f"D{number}")
+            (self.root / f"C{number}").mkdir()
+
+    def test_nsys_prefix_must_leave_room_for_round(self):
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.dry_run(MYINFRA_NSYS_ID="N12345")
+        self.assertEqual(error.exception.returncode, 2)
+        self.assertIn("MYINFRA_NSYS_ID", error.exception.stderr)
+
+    def test_idle_recovery_preserves_unresolved_pauses(self):
+        smi = self.root / "nvidia-smi"
+        smi.write_text('#!/bin/sh\ncase "$3" in --query-gpu=memory.used) echo 0;; esac\n')
+        # Execute the real pause check and stop after the first simulated council.
+        python = self.root / "python"
+        python.write_text(
+            '#!/bin/sh\n'
+            'if [ "$2" = "-m" ]; then\n'
+            '    touch "$MYINFRA_SPRINT_DIR/STOP_CONTINUOUS"\n'
+            'else\n'
+            '    exec "$TEST_PYTHON" "$@"\n'
+            'fi\n'
+        )
+        for executable in (smi, python):
+            executable.chmod(0o700)
+        env = dict(PATH=f"{self.root}:{os.environ['PATH']}", MYINFRA_SPRINT_DIR=str(self.root),
+                   MYINFRA_PYTHON=str(python), TEST_PYTHON=sys.executable)
+        blocked, ready = self.bindings
+        for reason in ("SiteUnsafe", "TimeoutExpired", "control_recovery_failed",
+                       "rollback_conflict", "provenance_mismatch", None):
+            with self.subTest(reason=reason):
+                (self.root / "STOP_CONTINUOUS").unlink(missing_ok=True)
+                marker = json.dumps({"task": "UBD1", "reason": reason}) if reason else "{"
+                (blocked / "PAUSED.json").write_text(marker)
+                (ready / "PAUSED.json").write_text(json.dumps({"reason": "gpu_busy"}))
+                args = shlex.split(subprocess.check_output(
+                    [self.script], env=env, stderr=subprocess.PIPE, text=True, timeout=5,
+                ))
+                self.assertEqual((blocked / "PAUSED.json").read_text(), marker)
+                self.assertNotIn(str(blocked), args)
+                self.assertFalse((ready / "PAUSED.json").exists())
+                self.assertIn(str(ready), args)
 
     def test_multi_file_requires_bundle_support_on_every_site(self):
         for site, expected in zip(self.bindings, ("1", "3")):

@@ -32,10 +32,24 @@ case "$mode" in
 esac
 
 devices=${MYINFRA_GRPO_DEVICES:-0,1}
+num_generations=${MYINFRA_GRPO_NUM_GENERATIONS:-4}
 case "$devices" in
-    0|1|0,1|1,0) ;;
+    0|1) default_batch_size=$num_generations ;;
+    0,1|1,0) default_batch_size=2 ;;
     *) echo "Only GPUs 0 and 1 are allowed" >&2; exit 2 ;;
 esac
+IFS=, read -ra selected <<< "$devices"
+batch_size=${MYINFRA_GRPO_BATCH_SIZE:-$default_batch_size}
+# Leave room for the two-device product in Bash's signed arithmetic.
+positive_int='^[1-9][0-9]{0,17}$'
+if [[ ! $batch_size =~ $positive_int || ! $num_generations =~ $positive_int ]]; then
+    echo "MYINFRA_GRPO_BATCH_SIZE and MYINFRA_GRPO_NUM_GENERATIONS must be positive integers (up to 18 digits)" >&2
+    exit 2
+fi
+if (( batch_size * ${#selected[@]} % num_generations != 0 )); then
+    echo "Batch size ($batch_size) times device count (${#selected[@]}) must be divisible by num_generations ($num_generations)" >&2
+    exit 2
+fi
 
 work=${work:-artifacts/grpo_l40_$(date +%Y%m%d_%H%M%S)}
 cmd=(python3 -m agent_framework.pilots.grpo_loop.loop --run "$work"
@@ -45,6 +59,7 @@ cmd=(python3 -m agent_framework.pilots.grpo_loop.loop --run "$work"
     --train-file "${MYINFRA_TRAIN_FILE:-/data/lch/Projects/GRPO/data/train_mixed.jsonl}"
     --python "${MYINFRA_TRAIN_PYTHON:-/data/lch/Projects/MyInfra/artifacts/source21.QCjMgfYu/train/bin/python}"
     --devices "$devices" --mode "$mode"
+    --batch-size "$batch_size" --num-generations "$num_generations"
     --min-free-mem-mib "${MYINFRA_MIN_FREE_MEM_MIB:-24000}"
     --kernel "${MYINFRA_GRPO_KERNEL:-auto}"
     --targets "${MYINFRA_GRPO_TARGETS:-trl/kernels/chunked_logprob.py,trl/kernels/logprob_entropy.py}")
@@ -57,7 +72,6 @@ if "$dry_run"; then
 fi
 
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$devices"
-IFS=, read -ra selected <<< "$devices"
 while true; do
     ready=true
     for gpu in "${selected[@]}"; do
