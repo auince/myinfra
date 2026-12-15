@@ -65,7 +65,7 @@ class GrpoCliTests(unittest.TestCase):
 
     @patch.object(loop, "run_trl_subprocess")
     @patch.object(loop, "astra_proposer")
-    def test_run_and_l40_dry_run(self, astra, trial):
+    def test_run(self, astra, trial):
         astra.return_value.return_value = self.data
         trial.side_effect = [loop.GrpoMeasurement(r, 10, 0, 1, [1] * 4, 4) for r in (100, 110, 100)]
         with redirect_stdout(io.StringIO()) as out:
@@ -76,14 +76,57 @@ class GrpoCliTests(unittest.TestCase):
         self.assertEqual(summary["passes"], 1)
         self.assertEqual(trial.call_count, 3)
         self.assertEqual(trial.call_args.args[0].devices, ("0", "1"))
+
+    def l40_dry_run(self, *args, **env):
         command = subprocess.check_output(
-            ["scripts/run_grpo_l40.sh", "--dry-run", "work dir"], env={"PATH": "/usr/bin:/bin"},
-            text=True,
+            ["scripts/run_grpo_l40.sh", "--dry-run", *args],
+            env={"PATH": "/usr/bin:/bin", **env}, stderr=subprocess.PIPE, text=True, timeout=2,
         )
-        args = shlex.split(command)
+        return shlex.split(command)
+
+    def test_l40_dry_run_defaults(self):
+        args = self.l40_dry_run("work dir")
         self.assertEqual(args[:5], ["python3", "-m", loop.__name__, "--run", "work dir"])
-        flags = dict(zip(args[5::2], args[6::2]))
-        self.assertEqual(flags["--devices"], "0,1")
-        self.assertEqual(flags["--mode"], "kernel-bench")
-        self.assertEqual(flags["--targets"], f"{self.target},{self.other}")
-        self.assertEqual(flags["--config"], "/home/user/.config/myinfra")
+        self.assertEqual(args.count("--chain-best"), 1)
+        summary = loop.GrpoLoopSummary(0, 0, 0, 0, None, 0.0, "done", [])
+        with (
+            patch.object(loop, "astra_proposer") as astra,
+            patch.object(loop, "run_grpo_loop", return_value=summary) as run,
+            redirect_stdout(io.StringIO()),
+        ):
+            loop.main(args[3:])
+        spec = run.call_args.args[0]
+        config = run.call_args.kwargs["config"]
+        self.assertEqual(spec.devices, ("0", "1"))
+        self.assertEqual(spec.mode, "grpo-trainer")
+        self.assertEqual(spec.min_free_mem_mib, 24000)
+        self.assertTrue(config.chain_best)
+        self.assertEqual(config.target_files, (self.target, self.other))
+        self.assertEqual(astra.call_args.args[0], Path("/home/user/.config/myinfra"))
+
+    def test_l40_dry_run_overrides(self):
+        args = self.l40_dry_run(MYINFRA_GRPO_MODE="kernel-bench", MYINFRA_GRPO_CHAIN_BEST="0",
+                                MYINFRA_MIN_FREE_MEM_MIB="16000")
+        self.assertRegex(args[4], r"^artifacts/grpo_l40_\d{8}_\d{6}$")
+        self.assertEqual(args[args.index("--mode") + 1], "kernel-bench")
+        self.assertEqual(args[args.index("--min-free-mem-mib") + 1], "16000")
+        self.assertNotIn("--chain-best", args)
+
+        args = self.l40_dry_run("work dir", "--mode", "synthetic", "--no-chain-best",
+                                MYINFRA_GRPO_MODE="kernel-bench")
+        self.assertEqual(args.count("--mode"), 1)
+        self.assertEqual(args[args.index("--mode") + 1], "synthetic")
+        self.assertNotIn("--chain-best", args)
+        self.assertNotIn("--no-chain-best", args)
+
+        args = self.l40_dry_run("--mode=kernel-bench", "--chain-best", "work dir",
+                                MYINFRA_GRPO_CHAIN_BEST="0")
+        self.assertEqual(args[4], "work dir")
+        self.assertEqual(args[args.index("--mode") + 1], "kernel-bench")
+        self.assertEqual(args.count("--chain-best"), 1)
+
+    def test_l40_rejects_invalid_arguments(self):
+        for args in (("--mode",), ("--mode", "unknown"), ("work", "extra"), ("--devices", "2")):
+            with self.subTest(args=args), self.assertRaises(subprocess.CalledProcessError) as error:
+                self.l40_dry_run(*args)
+            self.assertEqual(error.exception.returncode, 2)
