@@ -226,7 +226,11 @@ def overview(ledger, profile, slots, remaining, epoch, index=None, *, start_laye
     }
 
 
-def consult(root, config, snapshot, delivery=None, *, attempt=0):
+class _DirectiveValidationError(ValueError):
+    pass
+
+
+def consult(root, config, snapshot, delivery=None, *, attempt=0, feedback_note: str | None = None):
     suffix = extra_suffix(snapshot.get("consultation", 1)) if "progress" in snapshot else ""
     folder = root / ("director%d%s" % (snapshot["round"], suffix))
     folder.mkdir(mode=0o700)
@@ -240,17 +244,18 @@ def consult(root, config, snapshot, delivery=None, *, attempt=0):
             digest=sha(folder / "snapshot.json"),
             **snapshot["pacing"],
         )
-    return parse_batch(
-        send(
-            config,
-            "director",
-            director_prompt(snapshot, delivery=delivery),
-            folder,
-            delivery,
-            attempt=attempt,
-        ),
-        snapshot,
-    )
+    prompt = director_prompt(snapshot, delivery=delivery)
+    if feedback_note:
+        prompt += (
+            f"\n宿主校验提示：上次指令未通过校验（{feedback_note}）。请修正后仅返回合法 JSON；"
+            "带有 fast_rejected: true 的节点仅可作为 advance/stop 的 evidence，"
+            "不可作为 continue/merge 的 parents。\n"
+        )
+    reply = send(config, "director", prompt, folder, delivery, attempt=attempt)
+    try:
+        return parse_batch(reply, snapshot)
+    except ValueError as exc:
+        raise _DirectiveValidationError(str(exc)) from None
 
 
 def plan_job(
@@ -455,6 +460,7 @@ def run(
     attest=False,
     low_water=False,
     director_retries=0,
+    director_validation_retries: int = 0,
     director_backoff_s=2.0,
     max_stagnant_epochs=0,
     build_cache_dir: Path | None = None,
@@ -463,6 +469,8 @@ def run(
     resume_from: Path | None = None,
     _sleep=time.sleep,
 ):
+    if director_validation_retries < 0:
+        raise ValueError("director_validation_retries must be non-negative")
     if start_layer is not None:
         layer_index(start_layer)
     prebuild_job = partial(prebuild, auto_preflight=True) if auto_preflight else prebuild
@@ -757,11 +765,14 @@ def run(
                     optimizer=optimizer.receipt(),
                 )
 
+            # Ledger charge IDs share one sequence across transport and validation retries.
             attempt_number = 0
+            val_attempt = 0
+            feedback_note = None
 
             def on_retry(attempt, exc, delay_s):
                 nonlocal attempt_number
-                attempt_number = attempt + 1
+                attempt_number += 1
                 # Each consultation writes exclusive files. Preserve failed evidence.
                 folder = dest / f"director{epoch}"
                 if folder.exists():
@@ -772,14 +783,33 @@ def run(
                 )
 
             try:
-                directives = consult_with_retry(
-                    lambda: consult(dest, cfg, state, director, attempt=attempt_number),
-                    retries=director_retries,
-                    backoff_s=director_backoff_s,
-                    transient_errors=(CapacityTimeout, TransportError),
-                    sleep=_sleep,
-                    on_retry=on_retry,
-                )
+                while True:
+                    try:
+                        directives = consult_with_retry(
+                            lambda: consult(
+                                dest, cfg, state, director, attempt=attempt_number,
+                                feedback_note=feedback_note,
+                            ),
+                            retries=director_retries,
+                            backoff_s=director_backoff_s,
+                            transient_errors=(CapacityTimeout, TransportError),
+                            sleep=_sleep,
+                            on_retry=on_retry,
+                        )
+                        break
+                    except _DirectiveValidationError as exc:
+                        if val_attempt >= director_validation_retries:
+                            raise ValueError(str(exc)) from None
+                        folder = dest / f"director{epoch}"
+                        if folder.exists():
+                            folder.rename(dest / f"failed-director{epoch}-val{val_attempt + 1}")
+                        feedback_note = str(exc)[:120]
+                        event(
+                            dest, "director.validation_retry", epoch=epoch,
+                            attempt=val_attempt, reason=feedback_note,
+                        )
+                        val_attempt += 1
+                        attempt_number += 1
             except (CapacityTimeout, TransportError, ValueError) as exc:
                 finish_prefetch()
                 reason = "director_failed"
@@ -1206,6 +1236,7 @@ def main():
     parser.add_argument("--build-cache-dir", type=Path, default=None)
     parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--director-retries", type=int, default=0)
+    parser.add_argument("--director-validation-retries", type=int, default=0)
     parser.add_argument("--director-backoff", type=float, default=2.0)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--site", nargs=3, action="append", required=True)
@@ -1314,6 +1345,7 @@ def main():
         auto_preflight=args.auto_preflight,
         resume_from=args.resume_from,
         director_retries=args.director_retries,
+        director_validation_retries=args.director_validation_retries,
         director_backoff_s=args.director_backoff,
         layered=not args.flat,
         start_layer=args.start_layer,
