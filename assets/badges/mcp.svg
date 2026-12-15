@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="22" role="img" aria-label="MCP: 2.3.0">
+  <rect width="44" height="22" rx="4" fill="#1E293B"/>
+  <rect x="40" width="56" height="22" rx="4" fill="#0369A1"/>
+  <rect x="40" width="4" height="22" fill="#0369A1"/>
+  <g fill="#F8FAFC" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" text-anchor="middle">
+    <text x="21" y="14.5">MCP</text>
+    <text x="68" y="14.5">2.3.0</text>
+  </g>
+</svg>

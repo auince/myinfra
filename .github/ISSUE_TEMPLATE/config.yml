@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Milestones & Roadmap
+    url: https://github.com/auince/myinfra/milestones
+    about: Track active milestones, pilot baselines, and task dependencies.
+  - name: Repository Home & Docs
+    url: https://github.com/auince/myinfra
+    about: Browse README, architecture docs, and pilot acceptance guides.

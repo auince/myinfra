@@ -1,0 +1,52 @@
+name: Bug Report
+description: Report a bug in the control plane, sandbox, frozen judge, pilots, or web monitor.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Control Plane / Drivers (Codex / Responses API)
+        - MCP Server & Site Runner
+        - Sandbox & Frozen Judge (bwrap / judge.sha256)
+        - Pilot — vLLM Inference / Qwen3 Loop
+        - Pilot — TRL GRPO Baseline / Loop
+        - Pilot — Kernel Loop / Vision Pilot
+        - Optimization Tree & Experience Library
+        - Skills Loader & Domain Skills
+        - Monitoring Service & Web Dashboard
+        - Documentation / CI
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the Bug
+      description: Clear and concise description of what went wrong.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Commands, flags, or minimal script to reproduce the issue.
+      placeholder: |
+        1. Run `python3.11 -m unittest ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & Evidence
+      description: Include site profile, Python/Node version, commit SHA, and audit/judge digest if applicable (never include API keys or secrets).
+      placeholder: |
+        - Commit SHA:
+        - Site / GPU: (e.g., l40-frp, GPU 0)
+        - Python / Node version:
+        - Audit Ref / Judge SHA-256:

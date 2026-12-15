@@ -1,0 +1,32 @@
+name: Feature / Pilot Proposal
+description: Propose a new optimization pilot, skill card, driver capability, or framework enhancement.
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation & Scope
+      description: What problem does this solve, and what is the expected delivery scope?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Outline architecture changes, contracts, or new skills/pilots.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria & Dependencies
+      description: List required unit tests, L40 hardware evidence, numerical gates (N0–N5), or prerequisite Issues.
+      placeholder: |
+        - [ ] Unit tests pass (`python3.11 -m unittest discover -s tests -v`)
+        - [ ] Frozen manifest verification passes
+        - [ ] Depends on #
+    validations:
+      required: true
