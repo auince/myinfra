@@ -173,6 +173,20 @@ class GrpoCliTests(unittest.TestCase):
                 self.assertEqual(args[args.index("--batch-size") + 1], expected)
                 self.assertEqual(args[args.index("--num-generations") + 1], generations)
 
+    def test_l40_single_process_batches_ignore_device_count(self):
+        for mode in ("kernel-bench", "synthetic"):
+            for devices in ("0", "0,1", "2,3,4,5"):
+                with self.subTest(mode=mode, devices=devices):
+                    env = dict(MYINFRA_GRPO_DEVICES=devices)
+                    if devices == "2,3,4,5":
+                        env["MYINFRA_GRPO_ALLOW_ANY_DEVICES"] = "1"
+                    args = self.l40_dry_run("--mode", mode, **env)
+                    self.assertEqual(args[args.index("--batch-size") + 1], "2")
+                    self.assertEqual(args[args.index("--num-generations") + 1], "4")
+            args = self.l40_dry_run("--mode", mode, MYINFRA_GRPO_DEVICES="0",
+                                    MYINFRA_GRPO_BATCH_SIZE="3")
+            self.assertEqual(args[args.index("--batch-size") + 1], "3")
+
     def test_l40_rejects_invalid_batches_before_launch(self):
         for devices, batch, generations in (
             ("0", "2", "4"), ("0,1", "3", "4"), ("1", "4", "0"), ("0", "2+2", "4"),

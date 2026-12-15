@@ -83,6 +83,8 @@ class ContinuousL40Tests(unittest.TestCase):
     def test_continuous_defaults(self):
         args = self.dry_run()
         self.assertEqual(args[3], council.__name__)
+        self.assertEqual(args[args.index("--config") + 1], str(self.root / "config"))
+        self.assertFalse((self.root / "config").exists())
         for flag in ("--auto-preflight", "--monitor-report", "--build-cache-dir",
                      "--adaptive", "--low-water", "--prefetch"):
             self.assertEqual(args.count(flag), 1, flag)
@@ -117,6 +119,28 @@ class ContinuousL40Tests(unittest.TestCase):
                 self.assertEqual(args[args.index(str(site)) + 2], f"D{number}")
             (self.root / f"C{number}").mkdir()
 
+    def test_skips_partial_observations_without_nsys(self):
+        first, second = self.bindings
+        (second / "D1").mkdir()
+        (first / "UBD2.control").touch()
+        (second / "UPROFD3.control").touch()
+        args = self.dry_run()
+        self.assertIn(str(self.root / "C4"), args)
+        self.assertEqual(args.count("D4"), len(self.bindings))
+
+    def test_skips_partial_nsys_captures_on_any_site(self):
+        first, second = self.bindings
+        (second / "UNSYSN40001.control").write_text(self.bindings[second])
+        (first / "nsys-N40002").mkdir()
+        (second / "UNSYSN40003.log").touch()
+        (first / "UNSYSN40004.mem").touch()
+        (second / "scratch/UNSYSN40005").mkdir(parents=True)
+        args = self.dry_run(MYINFRA_NSYS_ID="N4")
+        self.assertEqual(args[args.index("--nsys") + 1], "N40006")
+        self.assertIn(str(self.root / "C6"), args)
+        self.assertEqual(args.count("D6"), len(self.bindings))
+        self.assertIn(str(self.root / "C1"), self.dry_run())
+
     def test_nsys_prefix_must_leave_room_for_round(self):
         with self.assertRaises(subprocess.CalledProcessError) as error:
             self.dry_run(MYINFRA_NSYS_ID="N12345")
@@ -124,6 +148,7 @@ class ContinuousL40Tests(unittest.TestCase):
         self.assertIn("MYINFRA_NSYS_ID", error.exception.stderr)
 
     def test_idle_recovery_preserves_unresolved_pauses(self):
+        (self.root / "config").mkdir()
         smi = self.root / "nvidia-smi"
         smi.write_text('#!/bin/sh\ncase "$3" in --query-gpu=memory.used) echo 0;; esac\n')
         # Execute the real pause check and stop after the first simulated council.
