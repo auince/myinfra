@@ -38,6 +38,28 @@ def _require(ok):
         raise ValueError("unsafe or inconsistent private archive")
 
 
+def director_request(name, attempt):
+    """Use the original request name for the first (zero-based) attempt."""
+    return f"{name}-attempt{attempt + 1}" if attempt else name
+
+
+def _request_path(relative, role):
+    """Keep the same vault path even when a live director receipt is moved on retry."""
+    if not relative or role.get("role") != "director" or "request" not in role:
+        return relative
+    request = role["request"]
+    if request == relative[-1]:
+        return relative
+    _require(isinstance(request, str))
+    match = re.fullmatch(r"(director[1-9][0-9]*)(?:-attempt([1-9][0-9]*))?", request)
+    _require(match and match[2] != "1")
+    _require(
+        relative[-1] == match[1]
+        or re.fullmatch(rf"failed-{match[1]}-(?:val)?[1-9][0-9]*", relative[-1])
+    )
+    return (*relative[:-1], request)
+
+
 def _path(value):
     path = Path(value)
     _require(".." not in path.parts)
@@ -347,6 +369,7 @@ def archive(output, roots, *, only_run=None):
             journals = {}
             with _directory(None, root.parts[1:]) as src:
                 for relative, (files, objects, pending) in _jobs(src, only_run=only_run):
+                    relative = _request_path(relative, objects.get("role.json", {}))
                     # Optimizers live one level below the council. Standalone
                     # calls with no matching journal carry no invented timing.
                     depth = (

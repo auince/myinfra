@@ -3,14 +3,65 @@
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from hashlib import sha256
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_framework.pilots.kernel_loop import learning, memory
+import test_kernel_adaptive as fixtures
+
+from agent_framework.pilots.kernel_loop import council, learning, memory
 from agent_framework.pilots.kernel_loop.dispatch import Site
 from agent_framework.pilots.kernel_loop.library import digest, scope_key
 from agent_framework.pilots.kernel_loop.memory import deliveries
 from agent_framework.pilots.kernel_loop.observe import save, sha
+
+
+class DirectorRetryLearning(unittest.TestCase):
+    def test_recovered_council_counts_every_paid_attempt(self):
+        fixture = fixtures.AdaptiveCouncil()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        attempts = iter(("invalid", "transport", "success"))
+
+        def complete(config, prompt, out):
+            digest = sha256(prompt.encode()).hexdigest()
+            save(out / "request.json", {"model": "test", "prompt_sha256": digest})
+            if out.name == "director1":
+                attempt = next(attempts)
+                if attempt == "invalid":
+                    save(out / "proposal.json", {"text": "[]"})
+                    return "[]"
+                if attempt == "transport":
+                    save(out / "transport.json", {"billing": "unconfirmed"})
+                    raise council.TransportError()
+            return fixture.complete(config, prompt, out)
+
+        self.enterContext(patch.object(learning, "catalog", return_value=fixture.index))
+        with patch.object(council, "complete", side_effect=complete), redirect_stdout(StringIO()):
+            result = council.run(
+                fixture.path, [fixture.site], fixture.root / "cfg", [], 1, 1,
+                director_validation_retries=1, director_retries=1, _sleep=lambda _: None,
+            )
+        self.assertEqual(result, "budget")
+        report = learning.report(fixture.root, [fixture.site])
+        self.assertEqual(report["excluded"], {})
+        (wave,) = report["waves"]
+        self.assertEqual(
+            wave["api"], {"director_calls": 3, "optimizer_calls": 2, "unconfirmed_calls": 1}
+        )
+        (batch,) = report["strata"]
+        self.assertEqual(batch["groups"]["cold"]["calls"], 5)
+        self.assertEqual(batch["groups"]["cold"]["assigned"], 1)
+
+        # The successful director's receipt cannot stand in for the failed validation.
+        archived = fixture.path / "failed-director1-val1" / "role.json"
+        role = json.loads(archived.read_bytes())
+        archived.write_text(json.dumps(dict(role, request="director1-attempt3")))
+        report = learning.report(fixture.root, [fixture.site])
+        self.assertEqual(report["excluded"], {fixture.path.name: "unverified_exposure"})
+        self.assertFalse(report["waves"])
 
 
 class Learning(unittest.TestCase):

@@ -3,8 +3,12 @@
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
+
+import test_kernel_adaptive as fixtures
 
 from agent_framework.pilots.kernel_loop import council, recall
 from agent_framework.pilots.kernel_loop.coordinator import Ledger
@@ -186,7 +190,7 @@ class Recall(unittest.TestCase):
         save(self.work / "outcome.json", result)
         return decision, council.checked_trial(self.other.root, result)
 
-    def seal(self, *, layered=True, legacy=False, fast_reject=False):
+    def seal(self, *, layered=True, legacy=False, fast_reject=False, start_layer=None):
         action = dict(
             action="brainstorm", count=2, parents=["root"], reason="test", instructions="assign"
         )
@@ -205,8 +209,9 @@ class Recall(unittest.TestCase):
                 reasons=["unsupported import"],
                 review=None,
             )
+            settings = {} if start_layer is None else {"start_layer": start_layer}
             snapshot = council.overview(
-                ledger, {"pct": {}}, 2, 2, 1, self.index if layered else None
+                ledger, {"pct": {}}, 2, 2, 1, self.index if layered else None, **settings
             )
             save(director / "snapshot.json", snapshot)
             save(director / "proposal.json", dict(text=json.dumps(action)))
@@ -249,7 +254,7 @@ class Recall(unittest.TestCase):
                 council._finish_trial(ledger, key, result)
             data = ledger.snapshot()
         if layered:
-            data = annotate(data)
+            data = dict(annotate(data, **settings), **settings)
         if legacy:
             for n in data["nodes"]:
                 del n["outcome_seq"]
@@ -267,6 +272,7 @@ class Recall(unittest.TestCase):
 
     def test_legacy_budget_is_final_and_device_order_is_not_identity(self):
         self.seal(legacy=True)
+        self.assertNotIn("start_layer", load(self.folder / "summary.json"))
         db = self.folder / "tree.db"
         before = sha(db)
         data, patches = self.read()
@@ -279,6 +285,52 @@ class Recall(unittest.TestCase):
         self.assertNotIn("CANARY", json.dumps(data))
         self.assertEqual([n["layer"] for n in data["nodes"]], ["logic", "logic"])
         self.assertEqual(self.other.first, "UBF2")
+
+    def test_replay_from_hardware_checks_the_start_layer(self):
+        self.seal(start_layer="hardware")
+        data, patches = self.read()
+        self.assertEqual(list(patches), [self.key])
+        self.assertEqual(data["start_layer"], "hardware")
+        self.assertEqual([n["layer"] for n in data["nodes"]], ["hardware", "hardware"])
+        summary = self.folder / "summary.json"
+        original = load(summary)
+        del original["start_layer"]
+        summary.write_text(json.dumps(original))
+        self.assertEqual(self.read()[0]["start_layer"], "hardware")
+        for layer in ("logic", "unknown", None):
+            with self.subTest(layer=layer):
+                change(summary, start_layer=layer)
+                with self.assertRaisesRegex(ValueError, "invalid council history"):
+                    self.read()
+
+    def test_run_preserves_start_layer_after_advancing(self):
+        fixture = fixtures.AdaptiveCouncil()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+
+        def complete(config, prompt, out):
+            if out.name != "director1":
+                return fixture.complete(config, prompt, out)
+            # The fixture's worker file is eligible only in the next of these two layers.
+            advance = dict(
+                action="advance", parents=[], count=0, reason="empty scope",
+                instructions="", evidence=["scope"],
+            )
+            text = json.dumps(advance)
+            save(out / "proposal.json", {"text": text})
+            return text
+
+        with patch.object(council, "complete", side_effect=complete), redirect_stdout(StringIO()):
+            result = council.run(
+                fixture.path, [fixture.site], fixture.root / "cfg", [], 1, 1,
+                memory=False, start_layer="operator",
+            )
+        self.assertEqual(result, "budget")
+        for name in ("epoch1.json", "epoch2.json", "summary.json"):
+            self.assertEqual(load(fixture.path / name)["start_layer"], "operator")
+        data, _ = fixture.replay()
+        self.assertEqual(data["current_layer"], "hardware")
+        self.assertEqual([d["layer"] for d in data["decisions"]], ["operator", "hardware"])
 
     def test_flat_recall(self):
         self.seal(layered=False)

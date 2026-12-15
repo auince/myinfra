@@ -44,6 +44,7 @@ from .roles import director_prompt, optimizer_prompt, parse_batch, skill_sha256
 from .runner import prepare, prepare_with_cache, run_one
 from .warm_weights import warm_model_weights
 from .topup import extra_prefix, extra_suffix, rolling, supplement
+from .trace_archive import director_request
 from .verifier import inspect_baseline
 
 _reserve = threading.Lock()
@@ -65,19 +66,23 @@ def send(config, role, prompt, dest, delivery=None, *, attempt=0):
 
     check()
     with capacity(config / "kernel-api-slots", check=check):
+        request = dest.relative_to(tree).as_posix()
         with _reserve, Ledger(tree / "tree.db", tree.name) as charges:
             check()
-            charge_id = dest.relative_to(tree).as_posix().replace("/", ":")
+            charge_id = request.replace("/", ":")
             if attempt:
                 charge_id += f":retry{attempt}"
             charges.charge(charge_id, calls=1)
         receipt = dict(role=role, skill_sha256=skill_sha256(role))
+        if role == "director":
+            # The retry loop may move this receipt and reuse the original directory.
+            request = director_request(request, attempt)
+            receipt["request"] = request
         receipt["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
         if delivery:
             save(dest / "memory.json", delivery.read(role))
             receipt["memory"] = delivery.receipt()
         save(dest / "role.json", receipt)
-        request = dest.relative_to(tree).as_posix()
         event(tree, "api.start", request=request, role=role)
         try:
             return complete(config, prompt, dest)
@@ -191,6 +196,10 @@ def restore_history(ledger, root, run, parents):
         )
 
 
+def _layer_settings(start_layer):
+    return {} if start_layer in (None, LAYER_KEYS[0]) else {"start_layer": start_layer}
+
+
 def overview(ledger, profile, slots, remaining, epoch, index=None, *, start_layer: str | None = None):
     data = ledger.snapshot()
     stage = None
@@ -216,7 +225,7 @@ def overview(ledger, profile, slots, remaining, epoch, index=None, *, start_laye
             row["fast_rejected"] = True
         nodes.append(row)
     return {
-        **({"stage": stage} if stage else {}),
+        **({"stage": stage, **_layer_settings(start_layer)} if stage else {}),
         "nodes": nodes,
         "no_gain_streak": stage["streak"] if stage else data["no_gain_streak"],
         "slots": slots,
@@ -681,11 +690,15 @@ def run(
         epoch = start_epoch - 1
         stage = None
 
+        def snapshot():
+            data = ledger.snapshot()
+            if layered:
+                data = annotate(data, start_layer=start_layer)
+                data.update(_layer_settings(start_layer))
+            return data
+
         def save_epoch():
-            save(
-                dest / f"epoch{epoch}.json",
-                annotate(ledger.snapshot(), start_layer=start_layer) if layered else ledger.snapshot(),
-            )
+            save(dest / f"epoch{epoch}.json", snapshot())
             if monitor_report:
                 report = inspect_live_run(dest, site_dirs=[s.root for s in sites])
                 save(dest / f"monitor-epoch{epoch}.json", report)
@@ -753,10 +766,7 @@ def run(
             event(dest, "director.request", epoch=epoch)
             director = optimizer = None
             if library:
-                sealed = ledger.snapshot()
-                if layered:
-                    sealed = annotate(sealed, start_layer=start_layer)
-                director, optimizer = deliveries(sealed, parents, library.sources, stage, index)
+                director, optimizer = deliveries(snapshot(), parents, library.sources, stage, index)
                 event(
                     dest,
                     "memory.selected",
@@ -1188,7 +1198,7 @@ def run(
         save(
             dest / "summary.json",
             dict(
-                annotate(ledger.snapshot(), start_layer=start_layer) if layered else ledger.snapshot(),
+                snapshot(),
                 termination=reason,
                 scheduling=dict(
                     width=width,

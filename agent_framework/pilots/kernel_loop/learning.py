@@ -19,6 +19,7 @@ from .memory import deliveries, is_fast_rejected
 from .observe import sha
 from .planner import catalog
 from .recall import _file, _load, read_council
+from .trace_archive import director_request
 
 _RUN = re.compile(r"[A-Z][0-9]{1,4}")
 _HASH = re.compile("[0-9a-f]{64}")
@@ -107,22 +108,40 @@ def _requests(tree):
     nodes = {n["node_id"]: n for n in tree.state["nodes"]}
     periods, calls, closed, results = {}, {}, set(), {}
     selection = {}
+    folders = {}
+    attempt = 0
     for row in tree.events:
         kind, stamp = row["event"], row["ts_ns"]
         _require(type(stamp) is int and 0 < stamp <= tree.events[-1]["ts_ns"])
         if kind == "director.request":
             _require(row["epoch"] == len(periods) + 1)
             periods[row["epoch"]] = stamp
+            attempt = 0
+        elif kind in ("director.retry", "director.validation_retry"):
+            _require(periods and row["epoch"] == len(periods))
+            base = f"director{len(periods)}"
+            key = director_request(base, attempt)
+            attempt += 1
+            if key not in calls:
+                # Waiting for capacity can time out before a billable call starts.
+                _require(kind == "director.retry" and row["reason"] == "CapacityTimeout")
+                continue
+            _require(key in closed)
+            suffix = f"val{row['attempt'] + 1}" if kind == "director.validation_retry" else attempt
+            folders[key] = f"failed-{base}-{suffix}"
         elif kind == "memory.selected":
             _require(row["epoch"] not in selection)
             selection[row["epoch"]] = row
         elif kind == "api.start":
             key = row["request"]
-            _require(key not in calls)
+            _require(periods and key not in calls)
             if row["role"] == "director":
-                match = re.fullmatch(r"director([1-9][0-9]*)(?:-extra[0-9]*)?", key)
-                _require(match)
-                epoch = int(match[1])
+                epoch = len(periods)
+                base = f"director{epoch}"
+                if key == director_request(base, attempt):
+                    folders[key] = base
+                else:
+                    _require(re.fullmatch(rf"{base}-extra[0-9]*", key))
             else:
                 match = re.fullmatch(r"([A-Z][0-9]{6,9})/round1-call[1-4]", key)
                 _require(match and row["role"] == "optimizer")
@@ -150,8 +169,12 @@ def _requests(tree):
     ends = list(periods.values())[1:] + [tree.events[-1]["ts_ns"]]
     for (number, start), end in zip(periods.items(), ends, strict=True):
         _require(end > start)
-        wave = [(key, role) for key, (epoch, role, _) in calls.items() if epoch == number]
-        _require((f"director{number}", "director") in wave)
+        wave = [
+            (key, role, folders.get(key, key))
+            for key, (epoch, role, _) in calls.items()
+            if epoch == number
+        ]
+        _require(any(folder == f"director{number}" for _, _, folder in wave))
         yield number, end - start, wave, selection.get(number)
 
 
@@ -182,9 +205,10 @@ def _exposure(tree, epoch, sources, chosen, calls):
             ]
     stats = Counter()
     versions = set()
-    for key, role in calls:
-        path = tree.path / key
+    for key, role, folder in calls:
+        path = tree.path / folder
         receipt, request = _load(path / "role.json"), _load(path / "request.json")
+        _require(receipt.get("request", folder) == key)
         _require(receipt["role"] == role and _HASH.fullmatch(receipt["skill_sha256"]))
         _require(_HASH.fullmatch(request["prompt_sha256"]))
         if "prompt_sha256" in receipt:

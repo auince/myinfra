@@ -3,10 +3,12 @@
 import json
 import os
 import shlex
+import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -14,7 +16,8 @@ from unittest.mock import patch
 import test_kernel_adaptive as fixtures
 import test_kernel_fast_reject_advance as fast_reject
 
-from agent_framework.pilots.kernel_loop import council
+from agent_framework.pilots.kernel_loop import council, trace_archive, trace_report, utilization
+from agent_framework.pilots.kernel_loop.observe import save
 
 
 INVALID = json.dumps(dict(action="continue", parents=["l1r2"], count=1,
@@ -60,6 +63,47 @@ class DirectorValidationRetry(unittest.TestCase):
         self.assertEqual(result, "director_failed")
         self.assertEqual(len(self.prompts), 2)
         self.assertEqual(len(self.retries), 1)
+
+    def test_retry_preserves_timing_billing_and_archived_replies(self):
+        vault = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "vault"
+        replies = iter((INVALID, STOP))
+
+        def complete(config, prompt, out):
+            reply = next(replies)
+            digest = sha256(prompt.encode()).hexdigest()
+            save(out / "request.json", {"model": "test", "prompt_sha256": digest})
+            save(out / "proposal.json", {"text": reply})
+            if reply == INVALID:
+                # A scan while the first call is live must survive its subsequent rename.
+                trace_archive.archive(vault, [self.dest.parent], only_run=self.dest.name)
+            return reply
+
+        self.assertEqual(self.exercise(complete, director_validation_retries=1), "director")
+        events = list(map(json.loads, (self.dest / "journal.jsonl").read_text().splitlines()))
+        starts = {r["request"]: r["ts_ns"] for r in events if r["event"] == "api.start"}
+        ends = {r["request"]: r["ts_ns"] for r in events if r["event"] == "api.end"}
+        self.assertEqual(list(starts), ["director1", "director1-attempt2"])
+        self.assertEqual(list(ends), list(starts))
+        timeline = utilization.report(self.dest)
+        self.assertEqual(timeline["api"]["requests"], 2)
+        self.assertEqual(timeline["api"]["untimed"], 0)
+        self.assertNotIn("duplicate_events", timeline["issues"])
+        with closing(sqlite3.connect(self.dest / "tree.db")) as db:
+            self.assertEqual(
+                dict(db.execute("SELECT id, calls FROM charges")),
+                {"director1": 1, "director1:retry1": 1},
+            )
+
+        trace_archive.archive(vault, [self.dest.parent], only_run=self.dest.name)
+        rows = map(json.loads, (vault / "index.jsonl").read_text().splitlines())
+        latest = {r["request"]: r for r in rows}
+        self.assertEqual(latest.keys(), starts.keys())
+        for key, reply in zip(starts, (INVALID, STOP), strict=True):
+            row = latest[key]
+            self.assertEqual((row["start_ns"], row["end_ns"]), (starts[key], ends[key]))
+            proposal = json.loads((vault / row["path"] / "proposal.json").read_text())
+            self.assertEqual(proposal["text"], reply)
+        self.assertEqual(trace_report.report(vault)["archive"]["verified"], 2)
 
     def test_disabled_by_default(self):
         self.assertEqual(self.exercise([INVALID]), "director_failed")
