@@ -81,7 +81,7 @@
       "description": "Site-scoped Fast-Path Inventory checklist for trl@3dc70fba + vllm@5df63a7203 GRPO on l40-frp (N4 isolation, kernels, IPC, NUMA).",
       "scope": "site:l40-frp",
       "scripts": [],
-      "sha256": "c0b63c19040de52dd095ed1d0f32190bd25a1e280c3f0b5d973a4f52ca70ef55",
+      "sha256": "ec5a5d2f0c01408b3251039aa6da0cd9710548362d88f1e372becfe4fd999ddc",
       "script_sha256": {},
       "site_revision": "r1",
       "workload": "pilot-trl-grpo",

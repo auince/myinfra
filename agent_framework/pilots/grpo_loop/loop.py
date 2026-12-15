@@ -262,6 +262,9 @@ def run_grpo_loop(
                        loss_rel_diff=verdict.loss_rel_diff,
                        candidate_peak_mem_mib=verdict.candidate.peak_mem_mib,
                        baseline_peak_mem_mib=verdict.baseline.peak_mem_mib)
+            if config.chain_best and best_speedup > 0:
+                row["parent_best_speedup"] = best_speedup
+                row["speedup_vs_parent"] = round(verdict.speedup / best_speedup, 4)
             if getattr(verdict, "steady_speedup", None) is not None:
                 row["steady_speedup"] = verdict.steady_speedup
             if getattr(verdict, "grad_rel_diff", None) is not None:
@@ -355,6 +358,19 @@ def _parse_proposal_payload(data: dict) -> GrpoProposal:
     return proposal
 
 
+def _load_grpo_fast_path_skill() -> str:
+    """Load the repo's verified GRPO fast-path checklist skill when available."""
+    try:
+        from agent_framework.skills_loader import load_skill
+
+        return load_skill("l40-trl-grpo-fast-paths")
+    except Exception:
+        skill_path = Path(__file__).resolve().parents[3] / "skills" / "l40-trl-grpo-fast-paths" / "SKILL.md"
+        if skill_path.is_file():
+            return skill_path.read_text(encoding="utf-8")
+        return ""
+
+
 def astra_proposer(
     config_dir: Path, trl_repo: Path, *, trace_dir: Path | None = None, workload_hint: str = "",
     max_read_turns: int = 3, inline_source_limit_bytes: int = 45_000,
@@ -368,6 +384,7 @@ def astra_proposer(
     source_root = trl_repo
     baseline_profile: dict | None = None
     retry_feedback: str | None = None
+    skill_guidance = _load_grpo_fast_path_skill()
 
     def set_source_root(root: Path):
         nonlocal source_root
@@ -438,6 +455,8 @@ def astra_proposer(
                     history=history,
                     retry_feedback=retry_feedback,
                 )
+                if skill_guidance and turn == 1:
+                    body["fast_path_skill"] = skill_guidance
                 if inline_mode:
                     body["sources"] = sources
                 else:

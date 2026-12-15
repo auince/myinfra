@@ -103,7 +103,7 @@ def parse_frontmatter(markdown_text: str) -> dict[str, Any]:
 # Pin the reviewed source catalog. A filtered HOME snapshot is a delivery
 # artifact, never a new authority for list/read or future installations.
 INDEX_VERSION = "2.0"
-INDEX_SHA256 = "6cf81943c9f6e80f38ef31001f88506eacb37bdf6c36edef439a43e9a31d8951"
+INDEX_SHA256 = "2ffb781c59b07421e568ee24dbc96d2dca66870455ac30804f08127a4cb13d33"
 _MARKER = ".myinfra-skills"
 
 
