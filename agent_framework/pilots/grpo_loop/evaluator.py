@@ -9,9 +9,9 @@ import re
 import socket
 import subprocess
 import time
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 
 _SECRET_RE = re.compile(
@@ -125,6 +125,12 @@ class GrpoMeasurement:
     trl_file: str | None = None
     world_size: int | None = None
     mode: str | None = None
+    kernel_used: str | None = None
+    device: str | None = None
+    grad_norms: list[float] | None = None
+    nonzero_grad_steps: int | None = None
+    # The launcher supplies provenance independently of the measured values.
+    from_driver: bool = field(default=False, compare=False)
 
 
 @dataclass
@@ -141,6 +147,11 @@ class GrpoVerdict:
     mem_ratio: float | None = None
     steady_speedup: float | None = None
     diagnostic: str | None = None
+    overall_speedup: float = 0.0
+    metric_basis: Literal["steady", "overall"] = "overall"
+
+
+GrpoTrialResult = GrpoVerdict
 
 
 def _finite_loss(measurement: GrpoMeasurement) -> bool:
@@ -149,11 +160,44 @@ def _finite_loss(measurement: GrpoMeasurement) -> bool:
     )
 
 
+def _has_positive_gradient(m: GrpoMeasurement) -> bool:
+    return (
+        (m.nonzero_grad_steps or 0) > 0
+        or any(math.isfinite(g) and g > 0 for g in m.grad_norms or ())
+        or (m.grad_norm is not None and math.isfinite(m.grad_norm) and m.grad_norm > 0)
+    )
+
+
+def _zero_grad_collapse(b1: GrpoMeasurement, candidate: GrpoMeasurement, b2: GrpoMeasurement) -> bool:
+    if candidate.steps_completed < 2 or not all(_has_positive_gradient(m) for m in (b1, b2)):
+        return False
+    # A zero final step alone says nothing about earlier updates.
+    if candidate.nonzero_grad_steps is not None:
+        return candidate.nonzero_grad_steps == 0
+    return bool(candidate.grad_norms) and all(g <= 0 for g in candidate.grad_norms)
+
+
+def _source_inside(source: str, root: Path) -> bool:
+    try:
+        return root in Path(source).resolve().parents
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _matches_driver_identity(m: GrpoMeasurement, spec: GrpoWorkloadSpec) -> bool:
+    expected_world = 1 if spec.mode == "kernel-bench" else len(spec.devices)
+    return (
+        isinstance(m.trl_file, str) and bool(m.trl_file.strip())
+        and m.mode == spec.mode
+        and type(m.world_size) is int and m.world_size == expected_world
+    )
+
+
 def evaluate_grpo_bcb(
     spec: GrpoWorkloadSpec,
     run_trial_fn: Callable[[Path | None], GrpoMeasurement],
     candidate_overlay: Path | None = None,
-) -> GrpoVerdict:
+) -> GrpoTrialResult:
     """Call the trial with an overlay root, or None for unmodified TRL."""
     b1 = run_trial_fn(None)
     candidate = run_trial_fn(candidate_overlay)
@@ -189,23 +233,36 @@ def evaluate_grpo_bcb(
     )
 
     reasons = []
+    if spec.mode != "synthetic" and any(
+        m.from_driver and not _matches_driver_identity(m, spec) for m in arms
+    ):
+        reasons.append("missing_driver_identity")
+    if (spec.mode == "kernel-bench" and candidate.kernel_used == "torch_fallback"
+            and getattr(spec, "kernel", "auto") != "torch_fallback"):
+        reasons.append("kernel_fallback")
     if any(m.mode is not None and m.mode != spec.mode for m in arms):
         reasons.append("mode_mismatch")
     if spec.mode == "grpo-trainer" and any(
         m.world_size is not None and m.world_size != len(spec.devices) for m in arms
     ):
         reasons.append("world_size_mismatch")
+    if spec.trl_repo:
+        repo = Path(spec.trl_repo).resolve()
+        if any(m.trl_file and not _source_inside(m.trl_file, repo) for m in (b1, b2)):
+            reasons.append("control_trl_source_mismatch")
     if spec.mode != "synthetic" and candidate_overlay is not None:
         overlay = candidate_overlay.resolve()
-        if candidate.trl_file is not None and overlay not in Path(candidate.trl_file).resolve().parents:
+        if candidate.trl_file is not None and not _source_inside(candidate.trl_file, overlay):
             reasons.append("candidate_source_mismatch")
         if spec.trl_repo and any(
-            m.trl_file is not None and overlay in Path(m.trl_file).resolve().parents
+            m.trl_file and _source_inside(m.trl_file, overlay)
             for m in (b1, b2)
         ):
             reasons.append("control_source_mismatch")
     if not all(m.steps_completed >= spec.max_steps for m in (b1, b2)):
         reasons.append("incomplete_control_steps")
+    if spec.mode == "grpo-trainer" and _zero_grad_collapse(b1, candidate, b2):
+        reasons.append("zero_grad_collapse")
     measurements_ok = not reasons
 
     if drift > spec.max_baseline_drift:
@@ -238,7 +295,7 @@ def evaluate_grpo_bcb(
         else:
             grad_rel_diff = abs(candidate_grad - base_grad) / max(abs(base_grad), 1e-6)
             if spec.mode == "grpo-trainer":
-                # Guard against exploded/zeroed gradients while allowing stochastic sampling variance
+                # Individual sampled steps can have zero gradient.
                 grad_ok = (candidate_grad >= 0.0) and (
                     base_grad <= 1e-6 or candidate_grad <= max(base_grad * 4.0, 50.0)
                 )
@@ -271,7 +328,9 @@ def evaluate_grpo_bcb(
         candidate=candidate,
         rollback=b2,
         reasons=reasons,
+        overall_speedup=total_speedup,
         steady_speedup=steady_speedup,
+        metric_basis="steady" if use_steady else "overall",
     )
 
 
@@ -386,6 +445,7 @@ def run_trl_subprocess(
                     exc.output = diag
                 raise
     metrics = json.loads(out.read_text(encoding="utf-8"))
+    metrics["from_driver"] = True
     measurement = GrpoMeasurement(**{
         field.name: metrics[field.name]
         for field in fields(GrpoMeasurement)

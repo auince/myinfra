@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import random
 import tempfile
@@ -333,11 +334,14 @@ def _train_grpo(args, output_dir):
         if not trainer.is_world_process_zero():
             return None
         history = trainer.state.log_history
-        grad_norm = next(
-            (float(row["grad_norm"]) for row in reversed(history)
-             if type(row.get("grad_norm")) in (int, float)),
-            None,
-        )
+        grad_norm = None
+        grad_norms = []
+        for row in history:
+            value = row.get("grad_norm")
+            if type(value) in (int, float):
+                grad_norm = float(value)
+                if math.isfinite(grad_norm):
+                    grad_norms.append(grad_norm)
         losses = [float(row["loss"]) for row in history if "loss" in row]
         tokens = max((row.get("num_tokens", 0) for row in history), default=0)
         if not tokens:
@@ -368,12 +372,15 @@ def _train_grpo(args, output_dir):
                 steady_toks = tokens * (len(steady_tot) / max(trainer.state.global_step, 1))
             steady_tps = steady_toks / sum(steady_tot)
 
-        return metrics(
+        payload = metrics(
             losses or [float(result.training_loss)], trainer.state.global_step,
             tokens, elapsed, memory, trl.__file__, world, device, "grpo-trainer",
             grad_norm=grad_norm, steady_tokens_per_s=steady_tps,
             steady_step_time_ms=steady_step_ms, profile=profile,
         )
+        payload["grad_norms"] = grad_norms
+        payload["nonzero_grad_steps"] = sum(g > 0 for g in grad_norms)
+        return payload
     finally:
         for attr, orig in saved_methods.items():
             setattr(cls, attr, orig)
@@ -385,7 +392,8 @@ MODES = {"kernel-bench": kernel_bench, "grpo-trainer": grpo_trainer, "synthetic"
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--kernel", default="auto",
-                        choices=("auto", "chunked_logprob", "logprob_entropy", "both", "torch"))
+                        choices=("auto", "chunked_logprob", "logprob_entropy", "both", "torch",
+                                 "torch_fallback"))
     parser.add_argument("--mode", choices=tuple(MODES), default="kernel-bench")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--model-dir", default="")
