@@ -135,6 +135,35 @@ class GrpoReviewTests(unittest.TestCase):
                 self.assertEqual(verdict.status, "INVALID")
                 self.assertIn("control_trl_source_mismatch", verdict.reasons)
 
+    def _assert_cuda_kernel_dtype(self, capability, bf16_ok, expected):
+        args = bench_driver.parse_args([
+            "--out", "unused", "--kernel", "torch", "--max-steps", "1",
+            "--max-completion-length", "1",
+        ])
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                torch, trl = MagicMock(), MagicMock()
+                trl.__file__ = str(self.repo / "trl/__init__.py")
+                torch.cuda.is_available.return_value = True
+                probe = torch.cuda.is_bf16_supported
+                probe.return_value = bf16_ok
+                if legacy:
+                    probe.side_effect = TypeError
+                    torch.cuda.get_device_capability.return_value = capability
+                with patch.dict(sys.modules, torch=torch, trl=trl):
+                    bench_driver.kernel_bench(args)
+                probe.assert_called_once_with(including_emulation=False)
+                if not legacy:
+                    torch.cuda.get_device_capability.assert_not_called()
+                for allocate in (torch.nn.Linear, torch.randn):
+                    self.assertIs(allocate.call_args.kwargs["dtype"], getattr(torch, expected))
+
+    def test_kernel_bench_uses_bfloat16_with_native_support(self):
+        self._assert_cuda_kernel_dtype((8, 0), True, "bfloat16")
+
+    def test_kernel_bench_uses_float16_without_native_support(self):
+        self._assert_cuda_kernel_dtype((6, 1), False, "float16")
+
     def test_only_explicitly_requested_torch_fallback_is_valid(self):
         self.spec.mode = "kernel-bench"
         candidate = replace(self.candidate, kernel_used="torch_fallback")

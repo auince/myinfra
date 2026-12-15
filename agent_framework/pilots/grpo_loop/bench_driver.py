@@ -98,7 +98,13 @@ def kernel_bench(args):
 
     cuda = torch.cuda.is_available()
     device = "cuda" if cuda else "cpu"
-    dtype = torch.bfloat16 if cuda else torch.float32
+    bf16_ok = False
+    if cuda:
+        try:
+            bf16_ok = torch.cuda.is_bf16_supported(including_emulation=False)
+        except TypeError:  # Older PyTorch lacks the including_emulation argument.
+            bf16_ok = torch.cuda.get_device_capability()[0] >= 8
+    dtype = torch.bfloat16 if bf16_ok else (torch.float16 if cuda else torch.float32)
     hidden, vocab = (2560, 151936) if cuda else (64, 512)
     batch = args.batch_size * args.num_generations
     seq = args.max_completion_length
