@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the sprint directory (sites/*/UNSYS*.control, config.json).
+# Run from the sprint directory with sites/*/UNSYS*.control and a config/ directory.
 # Dry runs show all bindings without checking GPU availability or changing files.
 set -euo pipefail
 shopt -s nullglob
@@ -18,7 +18,7 @@ fi
 python=${MYINFRA_PYTHON:-python3.11}
 sprint=${MYINFRA_SPRINT_DIR:-$PWD}
 code=${MYINFRA_CODE_DIR:-$(cd "$(dirname "$0")/.." && pwd)}
-config=${MYINFRA_CONFIG:-$sprint/config.json}
+config=${MYINFRA_CONFIG:-$sprint/config}
 vault=${MYINFRA_VAULT:-}
 cache=${MYINFRA_BUILD_CACHE:-$sprint/build-cache}
 weights=${MYINFRA_WARM_WEIGHTS_DIR:-/data/ycj/projects/ckpts/Qwen3-4B}
@@ -75,6 +75,10 @@ PY
 }
 
 [[ ! -e $stop ]] || exit 0
+if (( ! dry )) && [[ ! -d $config ]]; then
+    echo "Expected an existing config directory. Create config/ in the sprint directory or set MYINFRA_CONFIG." >&2
+    exit 2
+fi
 # Council accepts one letter and at most eight digits. Reserve four for C1..C9999.
 if [[ -n $nsys_id && ! $nsys_id =~ ^[A-Z][0-9]{1,4}$ ]]; then
     echo "MYINFRA_NSYS_ID must be an uppercase letter followed by 1-4 digits" >&2
@@ -107,23 +111,36 @@ if (( ! ${#bindings[@]} )); then
 fi
 
 occupied() {
-    local index directory
-    local -a matches
-    [[ ! -e $sprint/C$1 ]] || return 0
+    local number=$1 capture=$2 index directory artifact
+    local -a matches artifacts
+    [[ ! -e $sprint/C$number ]] || return 0
+    artifacts=("D$number" "UBD${number}.control" "UPROFD${number}.control")
+    if [[ -n $capture ]]; then
+        artifacts+=("nsys-$capture" "UNSYS${capture}.control" "UNSYS${capture}.log"
+                    "UNSYS${capture}.mem" "scratch/UNSYS${capture}")
+    fi
     for ((index=0; index<${#bindings[@]}; index+=2)); do
         directory=${bindings[index]}
-        matches=("$directory/build-c$1"* "$directory/checkout-c$1"*)
+        matches=("$directory/build-c$number"* "$directory/checkout-c$number"*)
         (( ${#matches[@]} == 0 )) || return 0
+        for artifact in "${artifacts[@]}"; do
+            [[ -e $directory/$artifact || -L $directory/$artifact ]] && return 0
+        done
     done
     return 1
 }
 
 number=1
 while [[ ! -e $stop ]]; do
-    while occupied "$number"; do
+    while true; do
+        (( number <= 9999 )) || exit 1
+        capture=
+        if [[ -n $nsys_id ]]; then
+            printf -v capture '%s%04d' "$nsys_id" "$number"
+        fi
+        occupied "$number" "$capture" || break
         ((number+=1))
     done
-    (( number <= 9999 )) || exit 1
     cmd=("$python" -B -m agent_framework.pilots.kernel_loop.council "$sprint/C$number"
          --config "$config" --budget "$budget" --director-retries "$retries"
          --director-validation-retries "${MYINFRA_DIRECTOR_VALIDATION_RETRIES:-2}"
@@ -133,10 +150,7 @@ while [[ ! -e $stop ]]; do
     if [[ -n ${MYINFRA_WARM_WEIGHTS_DIR:-} || -d $weights ]]; then
         cmd+=(--warm-weights-dir "$weights")
     fi
-    if [[ -n $nsys_id ]]; then
-        printf -v capture '%s%04d' "$nsys_id" "$number"
-        cmd+=(--nsys "$capture")
-    fi
+    [[ -z $capture ]] || cmd+=(--nsys "$capture")
     [[ -z $vault ]] || cmd+=(--trace-archive "$vault")
     [[ $stagnant == 0 ]] || cmd+=(--max-stagnant-epochs "$stagnant")
     [[ -z ${MYINFRA_START_LAYER:-} ]] || cmd+=(--start-layer "$MYINFRA_START_LAYER")

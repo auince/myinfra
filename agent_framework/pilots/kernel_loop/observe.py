@@ -76,8 +76,10 @@ def launch(root, task, checkout=None, *, probe=None):
         cmd.append(str(checkout.resolve(strict=True)))
     if (root / "PAUSED.json").exists():
         raise SiteUnsafe("site paused pending cleanup")
+    launch_attempted = False
     try:
         with launching(root, task), (root / (task + ".control")).open("xb") as out:
+            launch_attempted = True
             proc = subprocess.run(
                 cmd,
                 cwd=root,
@@ -88,6 +90,9 @@ def launch(root, task, checkout=None, *, probe=None):
             )
         require_cleanup(root, task, proc.returncode)
     except (SiteUnsafe, subprocess.TimeoutExpired, OSError) as error:
+        if not launch_attempted and isinstance(error, FileExistsError):
+            # A control name collision leaves no device process to clean up.
+            raise
         save(root / "PAUSED.json", {"task": task, "reason": type(error).__name__})
         raise SiteUnsafe("site paused pending cleanup") from None
 

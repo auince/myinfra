@@ -63,21 +63,24 @@ if [[ ! $num_generations =~ $positive_int || ( -n $batch_size && ! $batch_size =
     echo "MYINFRA_GRPO_BATCH_SIZE and MYINFRA_GRPO_NUM_GENERATIONS must be positive integers (up to 18 digits)" >&2
     exit 2
 fi
-# A valid per-device batch is a multiple of generations / gcd(generations, devices).
-# Reducing first avoids overflowing Bash's signed integers on large device groups.
-gcd=$num_generations
-divisor=${#selected[@]}
-while (( divisor )); do
-    remainder=$((gcd % divisor))
-    gcd=$divisor
-    divisor=$remainder
-done
-default_batch_size=$((num_generations / gcd))
-batch_size=${batch_size:-$default_batch_size}
-if (( batch_size % default_batch_size != 0 )); then
-    echo "Batch size ($batch_size) times device count (${#selected[@]}) must be divisible by num_generations ($num_generations)" >&2
-    exit 2
+default_batch_size=2
+if [[ $mode == grpo-trainer ]]; then
+    # A valid per-device batch is a multiple of generations / gcd(generations, devices).
+    # Reducing first avoids overflowing Bash's signed integers on large device groups.
+    gcd=$num_generations
+    divisor=${#selected[@]}
+    while (( divisor )); do
+        remainder=$((gcd % divisor))
+        gcd=$divisor
+        divisor=$remainder
+    done
+    default_batch_size=$((num_generations / gcd))
+    if [[ -n $batch_size ]] && (( batch_size % default_batch_size != 0 )); then
+        echo "Batch size ($batch_size) times device count (${#selected[@]}) must be divisible by num_generations ($num_generations)" >&2
+        exit 2
+    fi
 fi
+batch_size=${batch_size:-$default_batch_size}
 
 work=${work:-artifacts/grpo_l40_$(date +%Y%m%d_%H%M%S)}
 cmd=(python3 -m agent_framework.pilots.grpo_loop.loop --run "$work"
