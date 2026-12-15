@@ -55,7 +55,10 @@ def _checked(source):
             _require(seen <= w["api"].get(role + "_calls", 0) and (not seen or mode == "replayed"))
         for s in w["samples"]:
             _require(s["status"] in ("PASS", "REJECT", "BUILD_REJECT", "INVALID"))
-            valid = s["status"] in ("PASS", "REJECT")
+            fast = s.get("fast_rejected", False)
+            _require(type(fast) is bool and (not fast or s["status"] == "REJECT"))
+            valid = s["status"] in ("PASS", "REJECT") and not fast
+            _require(s.get("replayed", valid) is valid)
             _require(("verdict_sha256" in s) == valid)
             if valid:
                 key = s["verdict_sha256"]
@@ -80,7 +83,8 @@ def _runs(waves):
         counts["history"] += w["api"].get("optimizer_history_calls", 0)
         for s in w["samples"]:
             counts["assigned"] += 1
-            counts["valid"] += s["status"] in ("PASS", "REJECT")
+            counts["fast_rejected"] += s.get("fast_rejected", False)
+            counts["valid"] += "verdict_sha256" in s
             counts["passed"] += s["status"] == "PASS"
             counts["build_rejected"] += s["status"] == "BUILD_REJECT"
     return result
@@ -153,6 +157,7 @@ def report(source):
                 groups[mode] = dict(
                     item["groups"][mode],
                     run_ids=sorted(by_run),
+                    fast_rejected=sum(c["fast_rejected"] for c in by_run.values()),
                     valid_runs=sum(c["valid"] > 0 for c in by_run.values()),
                     exposed_runs=sum(c["history"] > 0 for c in by_run.values()),
                     contexts=sorted({w["context"] for w in subset}),
@@ -184,7 +189,7 @@ def report(source):
             "strata": strata,
             "notes": [
                 "差值按前组减后组计算，百分率差值的单位为百分点。请求数包含计费未确认的调用，不能换算为金额。",
-                "有效结果为独立复判后的 PASS 和 REJECT。通过率分母为有效结果数。每小时产量使用累计总控时间。",
+                "有效结果为独立复判后的 PASS 和 REJECT。快速拒绝单独计数。通过率分母为有效结果数。每小时产量使用累计总控时间。",
                 "敏感性范围每次剔除一棵树在本层的全部记录，保留其他树已经接收的经验。该范围不能当作置信区间。",
                 "运行可能共享历史。投递无法证明采纳，观察差异不能证明因果，也不能外推至其他任务或环境。",
             ],

@@ -121,6 +121,43 @@ class ExperienceReport(unittest.TestCase):
         self.assertEqual(spread["valid_per_hour"], {"min": 1, "max": 3})
         self.assertEqual(spread["pass_pct"], {"min": 16.666667, "max": 50})
 
+    def test_fast_rejects_count_as_assignments_only_and_do_not_qualify_a_run(self):
+        rows = matched()
+        fast = dict(status="REJECT", fast_rejected=True)
+        rows[-1]["samples"].append(fast)
+        item = experience_report.report(archive(rows))["strata"][0]
+        group = item["groups"]["replayed"]
+        self.assertEqual((group["assigned"], group["valid"], group["fast_rejected"]), (7, 6, 1))
+        self.assertEqual((group["valid_per_hour"], group["pass_pct"]), (3, 50))
+        self.assertEqual(item["groups"]["cold"]["fast_rejected"], 0)
+        comparison = item["comparisons"]["replayed_minus_disabled"]
+        self.assertEqual(comparison["difference"]["valid_per_hour"], 2)
+        self.assertEqual(comparison["leave_one_run_out"]["valid_per_hour"], {"min": 1, "max": 3})
+
+        rows[-1]["samples"] = [fast]
+        item = experience_report.report(archive(rows))["strata"][0]
+        group = item["groups"]["replayed"]
+        self.assertEqual(
+            (group["valid_runs"], group["valid_per_hour"], group["calls_per_valid"]), (1, 1, 4)
+        )
+        self.assertEqual(item["comparisons"]["replayed_minus_disabled"]["state"], "withheld")
+
+    def test_fast_reject_flag_cannot_replace_or_contradict_a_replayed_verdict(self):
+        for change in (
+            dict(status="PASS", fast_rejected=True),
+            dict(status="REJECT", fast_rejected=True, replayed=True),
+            dict(status="REJECT", fast_rejected=1),
+            dict(status="REJECT", replayed=False),
+        ):
+            rows = matched()
+            rows[-1]["samples"].append(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                experience_report.report(archive(rows))
+        rows = matched()
+        rows[-1]["samples"][-1]["fast_rejected"] = True
+        with self.assertRaises(ValueError):
+            experience_report.report(archive(rows))
+
     def test_empty_waves_and_failed_runs_contribute_time_and_requests(self):
         rows = matched()
         rows += [wave(6, "replayed", 0, 0, 1, 2, epoch=2), wave(7, "replayed", 0, 0, 1, 2)]
