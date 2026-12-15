@@ -15,6 +15,8 @@ from itertools import islice
 from pathlib import Path
 from statistics import mean
 
+from agent_framework.env_snapshot import record_run_snapshot
+
 from ..qwen3_loop.transport import TransportError, complete
 from . import admission, feedback, nsys_probe
 from .artifact_cache import ContentAddressedBuildCache
@@ -542,6 +544,19 @@ def run(
             raise ValueError(f"missing checkpoint in {resume_from}")
         budget = min(budget, resume["remaining_budget"])
     dest.mkdir(mode=0o700)
+    source = sites[0].root.parents[1] / "vllm"
+    record_run_snapshot(
+        dest, track="vllm", devices=[s.device for s in sites], repo_dirs={"vllm": source},
+        sandbox={
+            "isolation_mode": "bwrap_site",
+            "sites": [dict(root=s.root, device=s.device, observation=s.observation) for s in sites],
+        },
+        workload=dict(
+            budget=budget, width=width, layered=layered, start_layer=start_layer,
+            max_files=max_files, reserve=reserve, lookahead=lookahead, adaptive=adaptive,
+            fast_reject_margin=fast_reject_margin, prefetch=prefetch, attest=attest,
+        ),
+    )
     if warm_weights_dir is not None:
         report = warm_model_weights(Path(warm_weights_dir))
         event(dest, "weights.warmed", **report)
@@ -595,7 +610,6 @@ def run(
         save(dest / "nsight.json", dict(capture=nsys, sites=evidence))
     one = sites[0]
     trace = load(one.root / one.observation / "profile.json")
-    source = one.root.parents[1] / "vllm"
     save(
         dest / "sites.json",
         [

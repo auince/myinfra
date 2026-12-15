@@ -31,22 +31,50 @@ case "$mode" in
     *) usage ;;
 esac
 
-devices=${MYINFRA_GRPO_DEVICES:-0,1}
+devices=${MYINFRA_GRPO_DEVICES-0,1}
 num_generations=${MYINFRA_GRPO_NUM_GENERATIONS:-4}
-case "$devices" in
-    0|1) default_batch_size=$num_generations ;;
-    0,1|1,0) default_batch_size=2 ;;
-    *) echo "Only GPUs 0 and 1 are allowed" >&2; exit 2 ;;
-esac
+if [[ ${MYINFRA_GRPO_ALLOW_ANY_DEVICES:-0} == 1 ]]; then
+    if [[ ! $devices =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+        echo "Expected comma-separated GPU indices" >&2
+        exit 2
+    fi
+    # Compare decimal indices as strings, including aliases like 0 and 00.
+    IFS=, read -ra indices <<< "$devices"
+    devices=
+    for gpu in "${indices[@]}"; do
+        gpu=${gpu#"${gpu%%[!0]*}"}
+        gpu=${gpu:-0}
+        if [[ ,$devices, == *",$gpu,"* ]]; then
+            echo "Duplicate GPU index" >&2
+            exit 2
+        fi
+        devices+="${devices:+,}$gpu"
+    done
+else
+    case "$devices" in
+        0|1|0,1) ;;
+        *) echo "Expected 0, 1 or 0,1 on L40" >&2; exit 2 ;;
+    esac
+fi
 IFS=, read -ra selected <<< "$devices"
-batch_size=${MYINFRA_GRPO_BATCH_SIZE:-$default_batch_size}
-# Leave room for the two-device product in Bash's signed arithmetic.
 positive_int='^[1-9][0-9]{0,17}$'
-if [[ ! $batch_size =~ $positive_int || ! $num_generations =~ $positive_int ]]; then
+batch_size=${MYINFRA_GRPO_BATCH_SIZE:-}
+if [[ ! $num_generations =~ $positive_int || ( -n $batch_size && ! $batch_size =~ $positive_int ) ]]; then
     echo "MYINFRA_GRPO_BATCH_SIZE and MYINFRA_GRPO_NUM_GENERATIONS must be positive integers (up to 18 digits)" >&2
     exit 2
 fi
-if (( batch_size * ${#selected[@]} % num_generations != 0 )); then
+# A valid per-device batch is a multiple of generations / gcd(generations, devices).
+# Reducing first avoids overflowing Bash's signed integers on large device groups.
+gcd=$num_generations
+divisor=${#selected[@]}
+while (( divisor )); do
+    remainder=$((gcd % divisor))
+    gcd=$divisor
+    divisor=$remainder
+done
+default_batch_size=$((num_generations / gcd))
+batch_size=${batch_size:-$default_batch_size}
+if (( batch_size % default_batch_size != 0 )); then
     echo "Batch size ($batch_size) times device count (${#selected[@]}) must be divisible by num_generations ($num_generations)" >&2
     exit 2
 fi

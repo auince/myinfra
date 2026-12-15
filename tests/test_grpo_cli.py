@@ -163,7 +163,7 @@ class GrpoCliTests(unittest.TestCase):
             ("0", "4", None, "4"),
             ("1", "6", None, "6"),
             ("1", "4", "8", "8"),
-            ("1,0", "6", "3", "3"),
+            ("0,1", "6", "3", "3"),
         ):
             with self.subTest(devices=devices, generations=generations, batch=batch):
                 env = dict(MYINFRA_GRPO_DEVICES=devices, MYINFRA_GRPO_NUM_GENERATIONS=generations)

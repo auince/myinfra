@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from agent_framework import skills_loader
+from agent_framework.env_snapshot import record_run_snapshot
 
 from .evaluator import (
     GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
@@ -198,6 +199,18 @@ def run_grpo_loop(
     available = tuple(f for f in targets if (repo / f).is_file())
     trajectories = work_dir / "trajectories"
     trajectories.mkdir(parents=True, exist_ok=True)
+    record_run_snapshot(
+        work_dir, track="grpo", python_bin=spec.python_bin, devices=list(spec.devices),
+        repo_dirs={"trl": spec.trl_repo},
+        sandbox={"isolation_mode": "isolated_overlay_subprocess"},
+        workload=dict(
+            mode=spec.mode, model_dir=spec.model_dir, train_file=spec.train_file,
+            max_steps=spec.max_steps, per_device_batch_size=spec.per_device_batch_size,
+            num_generations=spec.num_generations, max_completion_length=spec.max_completion_length,
+            chain_best=config.chain_best, target_files=targets,
+        ),
+        probe_external=spec.mode != "synthetic" and run_trial_fn is None,
+    )
 
     # Capture an initial baseline profile for grpo-trainer runs so Round 1 sees exact phase hotspots.
     if spec.mode == "grpo-trainer" and run_trial_fn is None:
