@@ -12,7 +12,7 @@ from .coordinator import Ledger
 from .dispatch import Site
 from .layers import LAYERS, annotate, stage_view
 from .materialize import _apply
-from .memory import replay_bundle
+from .memory import is_fast_rejected, replay_bundle
 from .observe import sha
 from .planner import _feedback, decode, fetch
 from .recovery import receipt, reuse_marker, reused_receipt
@@ -513,6 +513,13 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
                     _require(digest == patches[parent]["sha256"])
             rollback = "UR" + work.name + "R1"
             recovered = _recover_control(sites, controls, row, key, work)
+            if row.get("fast_rejected") is True:
+                # Keep the assignment for accounting, without a patch or a new control.
+                _require(is_fast_rejected(node) and node["reasons"] == row["reasons"])
+                for site in sites:
+                    _require(not (site.root / ("proof-" + key)).exists())
+                    _require(not (site.root / "scratch" / rollback).exists())
+                continue
             if "dimension_review" in row or (work / "dimensions.json").exists():
                 from .dimension_review import verify_saved
 

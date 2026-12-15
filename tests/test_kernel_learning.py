@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_framework.pilots.kernel_loop import learning
+from agent_framework.pilots.kernel_loop import learning, memory
 from agent_framework.pilots.kernel_loop.dispatch import Site
 from agent_framework.pilots.kernel_loop.library import digest, scope_key
 from agent_framework.pilots.kernel_loop.memory import deliveries
@@ -184,6 +184,25 @@ class Learning(unittest.TestCase):
         self.assertEqual(all_on["pass_pct"], 50)
         self.assertEqual(layer["replayed_minus_cold"]["difference"]["pass_pct"], 100)
         self.assertIn("single_run", layer["replayed_minus_cold"]["limitations"])
+
+    @patch.object(memory, "select_methods", return_value=[])
+    def test_fast_reject_preserves_source_tree_and_replayed_examples(self, _methods):
+        self.tree("C1", ("PASS", "REJECT"))
+        state, patches = self.states["C1"]
+        fast = state["nodes"][1]
+        fast["review"] = dict(status="REJECT", replayed=False, fast_rejected=True)
+        fast["metrics"] = dict(speedup=0.98)
+        del patches[fast["node_id"]]
+        self.tree("C2", refs=["C1"])
+        report = self.report()
+        self.assertEqual(report["excluded"], {})
+        cold, replayed = report["waves"]
+        self.assertEqual(
+            cold["samples"][1], dict(node=fast["node_id"], status="REJECT", fast_rejected=True)
+        )
+        self.assertTrue(replayed["samples"][0]["repeated_example"])
+        group = report["strata"][0]["groups"]["cold"]
+        self.assertEqual((group["assigned"], group["valid"], group["valid_per_hour"]), (2, 1, 1))
 
     def test_no_pooling_scopes_or_layers(self):
         self.tree("C1", enabled=False)

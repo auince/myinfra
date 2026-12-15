@@ -153,6 +153,27 @@ class Roles(unittest.TestCase):
                 if case in ("imported", "pending", "unreviewed"):
                     self.assertEqual(d.receipt()["records"], 0)
 
+    def test_fast_reject_is_skipped_without_losing_replayed_siblings(self):
+        db, patches = packet(status="PASS")
+        rejected, other = packet(key="b", proof="4" * 64, source="5" * 64)
+        fast = council.checked_trial(
+            None, dict(status="REJECT", fast_rejected=True, reasons=["slow"], speedup=0.98)
+        )
+        db["nodes"].extend([dict(node_id="slow", decision_id="d1-1", **fast), *rejected["nodes"]])
+        # A projected flag also prevents a stale patch and verdict from becoming a lesson.
+        stale, extra = packet(key="c", proof="6" * 64)
+        stale["nodes"][0]["fast_rejected"] = True
+        db["nodes"].extend(stale["nodes"])
+        with patch.object(memory, "select_methods", return_value=[]):
+            d, w = memory.deliveries(EMPTY, {}, [(db, patches | other | extra)], STAGE, INDEX)
+        (strategy,) = d.read("director")["lessons"]
+        self.assertEqual(
+            (strategy["attempts"], strategy["measured"], strategy["passed"]), (2, 2, 1)
+        )
+        self.assertEqual(
+            [item["use"] for item in w.read("optimizer")["lessons"]], ["retest", "counterexample"]
+        )
+
     def test_build_failures_only_contribute_constraints(self):
         db, patches = packet(status="BUILD_REJECT")
         db["nodes"][0]["reasons"] = ["unsupported import", "NEVER_REASON"]

@@ -186,7 +186,7 @@ class Recall(unittest.TestCase):
         save(self.work / "outcome.json", result)
         return decision, council.checked_trial(self.other.root, result)
 
-    def seal(self, *, layered=True, legacy=False):
+    def seal(self, *, layered=True, legacy=False, fast_reject=False):
         action = dict(
             action="brainstorm", count=2, parents=["root"], reason="test", instructions="assign"
         )
@@ -211,7 +211,7 @@ class Recall(unittest.TestCase):
             save(director / "snapshot.json", snapshot)
             save(director / "proposal.json", dict(text=json.dumps(action)))
             ledger.decide("d1-1", action)
-            for i in [1, 2]:
+            for i in ([2, 1] if fast_reject else [1, 2]):
                 work = self.folder / f"C2{i:05d}"
                 work.mkdir()
                 key = work.name.lower() + "r1"
@@ -223,9 +223,22 @@ class Recall(unittest.TestCase):
                     decision, result = self.measured()
                 else:
                     decision = dict(diagnosis="CANARY", rationale="CANARY")
-                    result = dict(status="BUILD_REJECT", reasons=["unsupported import"])
-                    save(work / "outcome.json", result)
-                    result.update(metrics={})
+                    row = dict(status="BUILD_REJECT", reasons=["unsupported import"])
+                    if fast_reject:
+                        decision["file"] = self.name
+                        row = dict(
+                            status="REJECT",
+                            fast_rejected=True,
+                            label=key,
+                            launched=True,
+                            turn=1,
+                            reasons=["fast_reject_insufficient_speedup"],
+                            baseline_tps=100,
+                            candidate_tps=98,
+                            speedup=0.98,
+                        )
+                    save(work / "outcome.json", row)
+                    result = council.checked_trial(self.other.root, row)
                 ledger.add(
                     key,
                     parents=["root"],
@@ -233,7 +246,7 @@ class Recall(unittest.TestCase):
                     optimizer="worker-" + key,
                     **council.description(decision),
                 )
-                ledger.finish(key, **result)
+                council._finish_trial(ledger, key, result)
             data = ledger.snapshot()
         if layered:
             data = annotate(data)
@@ -272,6 +285,23 @@ class Recall(unittest.TestCase):
         data, _ = self.read()
         self.assertEqual(data["nodes"][0]["layer"], "flat")
         self.assertEqual(data["decisions"][0]["layer"], "flat")
+
+    def test_fast_reject_needs_no_rollback_or_patch_but_ordinary_reject_still_does(self):
+        self.seal(fast_reject=True)
+        data, patches = self.read()
+        self.replay.assert_called_once_with(self.other.root, self.key)
+        self.assertEqual(list(patches), [self.key])
+        self.assertEqual(
+            data["nodes"][0]["review"], dict(status="REJECT", fast_rejected=True, replayed=False)
+        )
+        outcome = self.folder / "C200002/outcome.json"
+        change(outcome, fast_rejected=False)
+        with self.assertRaises(ValueError):
+            self.read()
+        change(outcome, fast_rejected=True)
+        (self.proof / "verdict.json").unlink()
+        with self.assertRaises(ValueError):
+            self.read()
 
     def test_reject_drift_without_disclosing_local_contents(self):
         self.seal()

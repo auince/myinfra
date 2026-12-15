@@ -15,7 +15,7 @@ from statistics import median
 
 from .dispatch import Site
 from .library import MAX_RUNS, digest, scope_key
-from .memory import deliveries
+from .memory import deliveries, is_fast_rejected
 from .observe import sha
 from .planner import catalog
 from .recall import _file, _load, read_council
@@ -89,9 +89,12 @@ def _open(folder, sites):
     events = list(map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines()))
     _require([r["run"] for r in events if r["event"] == "memory.replayed"] == refs)
     _require(events and type(events[-1]["ts_ns"]) is int)
-    _require(
-        set(patches) == {n["node_id"] for n in state["nodes"] if n["status"] in ("PASS", "REJECT")}
-    )
+    measured = {
+        n["node_id"]
+        for n in state["nodes"]
+        if n["status"] in ("PASS", "REJECT") and not is_fast_rejected(n)
+    }
+    _require(set(patches) == measured)
     return _Tree(folder, scope, index, state, patches, summary, events)
 
 
@@ -220,7 +223,7 @@ def _samples(tree, epoch, layer, expected, historic, delivered):
         _implementation(tree.scope, n, patches[n["node_id"]])
         for state, patches in historic
         for n in state["nodes"]
-        if n.get("review") and n["review"]["verdict_sha256"] in examples
+        if n["node_id"] in patches and n["review"]["verdict_sha256"] in examples
     }
     for node in tree.state["nodes"]:
         if _epoch(node["decision_id"]) != epoch:
@@ -228,7 +231,9 @@ def _samples(tree, epoch, layer, expected, historic, delivered):
         _require(node["layer"] == layer)
         key, status = node["node_id"], node["status"]
         row = {"node": key, "status": status}
-        if status in ("PASS", "REJECT"):
+        if is_fast_rejected(node):
+            row["fast_rejected"] = True
+        elif status in ("PASS", "REJECT"):
             proof = node["review"]
             _require(proof["replayed"] is True and proof["status"] == status)
             patch = tree.patches[key]
@@ -421,7 +426,7 @@ def report(directory, sites):
             tree = _open(folder, sites)
             archive[folder.name] = tree
             for node in tree.state["nodes"]:
-                if node["review"]:
+                if node["node_id"] in tree.patches:
                     proofs[node["review"]["verdict_sha256"]].add(folder.name)
         except _INVALID:
             excluded[folder.name] = "unverified_tree"

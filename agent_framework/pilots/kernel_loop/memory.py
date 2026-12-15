@@ -291,6 +291,17 @@ def _examples(rows, files, layer="flat"):
     return chosen, dict(constraints.most_common(6))
 
 
+def is_fast_rejected(node):
+    """A skipped rollback has an explicit review marker instead of a verdict."""
+    proof = node.get("review") or {}
+    return (
+        node["status"] == proof.get("status") == "REJECT"
+        and proof.get("fast_rejected") is True
+        and proof.get("replayed") is False
+        and "verdict_sha256" not in proof
+    )
+
+
 def deliveries(state, patches, sources, stage, index):
     """One immutable pair per decision barrier. No sibling can observe in-flight work."""
     layer = stage["key"] if stage else "flat"
@@ -325,6 +336,8 @@ def deliveries(state, patches, sources, stage, index):
             status = node["status"]
             if status in ("PASS", "REJECT"):
                 proof = node.get("review") or {}
+                if node.get("fast_rejected") is True or proof.get("fast_rejected") is True:
+                    continue
                 key = proof.get("verdict_sha256")
                 if (
                     not key
