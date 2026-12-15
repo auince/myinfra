@@ -43,6 +43,7 @@ def window(
     device_results=0,
     valid=0,
     queued=0,
+    opening_limit=MAX_API,
 ):
     """Bound the next director request, returning slots=0 to drain or defer.
 
@@ -62,11 +63,13 @@ def window(
         device_results,
         valid,
         queued,
+        opening_limit,
     )
     if (
         any(type(n) is not int or n < 0 for n in counts)
         or not 1 <= width <= width + reserve <= MAX_API
         or not 1 <= devices <= MAX_API
+        or not 1 <= opening_limit <= MAX_API
         or not valid <= device_results <= completed <= assigned <= min(MAX_API, remaining)
         or queued > assigned - completed
     ):
@@ -80,7 +83,7 @@ def window(
     # justify further clones if every device already has multiple jobs ready.
     depth = {"light": 6, "normal": 4, "unknown": 4, "busy": 3, "memory_pressure": 2}[pressure]
     inflight_limit = min(wave_limit, depth * devices)
-    initial = min(width + reserve, inflight_limit)
+    initial = min(width + reserve, inflight_limit, opening_limit)
     active = assigned - completed
     standby = 0
     slots = 0

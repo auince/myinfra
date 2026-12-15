@@ -142,7 +142,13 @@ while [[ ! -e $stop ]]; do
         ((number+=1))
     done
     cmd=("$python" -B -m agent_framework.pilots.kernel_loop.council "$sprint/C$number"
-         --config "$config" --budget "$budget" --director-retries "$retries"
+         --config "$config")
+    if [[ -z ${MYINFRA_DURATION:-} || -n ${MYINFRA_BUDGET:-} ]]; then
+        cmd+=(--budget "$budget")
+    fi
+    [[ -z ${MYINFRA_DURATION:-} ]] || cmd+=(--duration "$MYINFRA_DURATION")
+    [[ -z ${MYINFRA_GRACE_S:-} ]] || cmd+=(--grace-s "$MYINFRA_GRACE_S")
+    cmd+=(--director-retries "$retries"
          --director-validation-retries "${MYINFRA_DIRECTOR_VALIDATION_RETRIES:-2}"
          --build-cache-dir "$cache" --monitor-report
          --adaptive --low-water --lookahead 16 --prefetch)

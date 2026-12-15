@@ -49,6 +49,7 @@ def window(
     device_results=0,
     valid=0,
     queued=0,
+    opening_limit=MAX_API,
 ):
     """Bound one consultation using the original queue and a fresh sample.
 
@@ -68,6 +69,7 @@ def window(
         device_results=device_results,
         valid=valid,
         queued=queued,
+        opening_limit=opening_limit,
     )
     if (
         type(policy_version) is not int

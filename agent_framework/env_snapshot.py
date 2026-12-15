@@ -233,6 +233,19 @@ def record_run_snapshot(run_dir: Path, **kwargs) -> None:
         logging.getLogger(__name__).warning("Could not record environment snapshot")
 
 
+def update_run_workload(run_dir: Path, **fields) -> None:
+    """Finalize workload counters without re-probing or changing capture time."""
+    path = run_dir / "env_snapshot.json"
+    try:
+        if not path.is_file() or path.is_symlink():
+            return
+        snapshot = json.loads(path.read_bytes())
+        snapshot["workload"].update(_safe(fields))
+        write_env_snapshot(path, snapshot)
+    except Exception:
+        logging.getLogger(__name__).warning("Could not update environment snapshot")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)

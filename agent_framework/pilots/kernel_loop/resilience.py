@@ -7,7 +7,14 @@ import time
 from pathlib import Path
 
 
-SEALED_TERMINATIONS = ("budget", "director", "stagnation")
+SEALED_TERMINATIONS = ("budget", "director", "stagnation", "time_budget")
+
+
+def call_limit(budget, layer_count, director_attempts=1):
+    """Four optimizer calls per node, plus director consultations and layer transitions."""
+    if type(director_attempts) is not int or director_attempts < 1:
+        raise ValueError("invalid director attempt limit")
+    return 4 * budget + director_attempts * (budget + layer_count)
 
 
 def opening_epoch(summary, events):

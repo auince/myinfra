@@ -186,6 +186,10 @@ def _requests(tree):
             results[label] = row["status"]
     _require(results == {key: n["status"] for key, n in nodes.items()})
     _require(calls.keys() == closed and len(calls) == tree.state["costs"]["calls"])
+    if not periods and tree.summary["termination"] == "time_budget":
+        # A deadline during setup produces no exposure or trial samples.
+        _require(not selection and not nodes and not calls)
+        return
     _require(periods and selection.keys() == (periods.keys() if tree.policy["enabled"] else set()))
     periods[first] = tree.events[0]["ts_ns"]
     ends = list(periods.values())[1:] + [tree.events[-1]["ts_ns"]]
@@ -329,7 +333,8 @@ def _waves(tree, archive):
             "methods": methods,
             "context": digest(
                 [
-                    tree.summary["scheduling"],
+                    # Actual elapsed time is an outcome, not a scheduling parameter.
+                    {k: v for k, v in tree.summary["scheduling"].items() if k != "elapsed_s"},
                     versions,
                     "guidance" in tree.summary,
                     bool(tree.summary.get("guidance", {}).get("capture")),
