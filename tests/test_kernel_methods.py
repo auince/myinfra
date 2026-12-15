@@ -86,7 +86,34 @@ class MethodTests(unittest.TestCase):
                             methods.select_methods("optimizer", "hardware")
                         file.write_bytes(data)
 
-    def test_catalog_rotation_and_sensitive_excerpts_fail_closed(self):
+    def test_catalog_update_accepts_site_change_but_requires_generic_card_review(self):
+        expected = methods.select_methods("director", "logic")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "methods"
+            shutil.copytree(methods._ROOT, root)
+            index = root / "index.json"
+            catalog = json.loads(index.read_bytes())
+
+            def update_card(name):
+                # Simulate a loader-approved catalog update, including the new file hash.
+                card = next(item for item in catalog["skills"] if item["name"] == name)
+                path = root / card["path"]
+                path.write_bytes(path.read_bytes() + b"\nUpdated guidance.\n")
+                card["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                index.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+                return hashlib.sha256(index.read_bytes()).hexdigest()
+
+            with patch.object(methods, "_ROOT", root):
+                site_update = update_card("l40-trl-grpo-fast-paths")
+                with patch.object(skills_loader, "INDEX_SHA256", site_update):
+                    self.assertEqual(methods.select_methods("director", "logic"), expected)
+
+                generic_update = update_card("tiered-profiling")
+                with patch.object(skills_loader, "INDEX_SHA256", generic_update):
+                    with self.assertRaisesRegex(ValueError, "method excerpts require card review"):
+                        methods.select_methods("director", "logic")
+
+    def test_invalid_index_pin_and_sensitive_excerpts_fail_closed(self):
         with patch.object(skills_loader, "INDEX_SHA256", "0" * 64):
             with self.assertRaises(ValueError):
                 methods.select_methods("director", "logic")

@@ -8,9 +8,16 @@ from .layers import LAYERS
 from .planner import _check_disclosure
 
 _ROOT = Path(__file__).resolve().parents[3] / "skills"
-# Line numbers refer to this specific revision. Re-review the selections when the
-# source catalog changes, even if the loader already accepts the new revision.
-_REVIEWED_INDEX = "6cf81943c9f6e80f38ef31001f88506eacb37bdf6c36edef439a43e9a31d8951"
+# The loader verifies the catalog, card bytes and declared scripts. These line
+# ranges also require review whenever their source card changes.
+_REVIEWED_SHA256 = {
+    "action-ladder": "1396e271991dfa86cff4073bcc8ed6eccdf9d5494ef6f0a471b05a89f508c6d1",
+    "fusion-patterns": "e5f5d013c636c376e7303145411fbfd96ef5d12e16cbcbe1da876217ed09b848",
+    "kernel-utilization-analysis": "44a1d56631a09c1eac5f6e2a7aa3b0c9b41cc02593c69a3a5f87fa29b28b3038",
+    "measurement-and-fingerprints": "3b77030d2dc52134573e8ffbd1d751e198c302b2ac20cfd708b10018ef0bbdc4",
+    "numerics-validation": "9383f5501af9fd6467e4e4d68d5022d662470de4b166ecd79b72f13773ecf620",
+    "tiered-profiling": "177e3ef1f9941ece3967af3ff6ed2362bffc5043bd501ff23219c6608d45db4f",
+}
 
 _TIMING = ("measurement-and-fingerprints", 22, 22)
 _DIRECTOR = {
@@ -44,23 +51,21 @@ def select_methods(role: str, layer: str) -> list[dict]:
         raise ValueError("unknown method role")
     if type(layer) is not str or layer not in ("flat", *(item.key for item in LAYERS)):
         raise ValueError("unknown method layer")
-    if skills_loader.INDEX_SHA256 != _REVIEWED_INDEX:
-        raise ValueError("method excerpts require catalog review")
 
     selections = (_TIMING, _DIRECTOR[layer]) if role == "director" else _OPTIMIZER[layer]
     context = skills_loader.SkillContext(
         f"kernel-loop-{role}", "generic", "pilot-vllm-infer", layer
     )
     grant = skills_loader.SkillGrant(context, frozenset(name for name, _, _ in selections))
-    cards = {
-        entry["name"]: entry
-        for entry in skills_loader.list_skills(_ROOT, context=context, grant=grant)
-        if entry["scope"] == "generic"
-    }
-    if cards.keys() != grant.names:
-        raise PermissionError("missing authorized method")
+    entries = skills_loader.list_skills(_ROOT, context=context, grant=grant)
+    hashes = {item["name"]: item["sha256"] for item in entries if item["scope"] == "generic"}
+    if hashes.keys() != grant.names or len(entries) != len(hashes):
+        raise PermissionError("missing or ambiguous authorized method")
+
     result = []
     for name, start, end in selections:
+        if hashes[name] != _REVIEWED_SHA256.get(name):
+            raise ValueError("method excerpts require card review")
         source = skills_loader.read_skill(_ROOT, name, context=context, grant=grant)
         lines = source.splitlines()
         if not 1 <= start <= end <= len(lines):
@@ -68,6 +73,6 @@ def select_methods(role: str, layer: str) -> list[dict]:
         text = "\n".join(lines[start - 1 : end])
         _check_disclosure(text)
         result.append(
-            dict(skill_id=name, sha256=cards[name]["sha256"], lines=[start, end], text=text)
+            dict(skill_id=name, sha256=hashes[name], lines=[start, end], text=text)
         )
     return result
