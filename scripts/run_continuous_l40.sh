@@ -90,7 +90,8 @@ while [[ ! -e $stop ]]; do
     done
     (( number <= 9999 )) || exit 1
     cmd=("$python" -B -m agent_framework.pilots.kernel_loop.council "$sprint/C$number"
-         --config "$config" --budget "$budget" --director-retries "$retries")
+         --config "$config" --budget "$budget" --director-retries "$retries"
+         --director-validation-retries "${MYINFRA_DIRECTOR_VALIDATION_RETRIES:-2}" --monitor-report)
     [[ -z $cache ]] || cmd+=(--build-cache-dir "$cache")
     [[ -z $vault ]] || cmd+=(--trace-archive "$vault")
     [[ $stagnant == 0 ]] || cmd+=(--max-stagnant-epochs "$stagnant")
