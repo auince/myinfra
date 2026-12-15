@@ -330,10 +330,31 @@ def _read_window(source_root: Path, rel_file: str, start_line: int, end_line: in
 
 
 def _parse_proposal_payload(data: dict) -> GrpoProposal:
+    if isinstance(data.get("proposal"), dict):
+        data = data["proposal"]
     allowed_keys = {"name", "target_file", "edits", "rationale", "diagnosis", "file_edits", "new_files"}
     filtered = {k: v for k, v in data.items() if k in allowed_keys}
-    filtered.setdefault("target_file", "")
-    filtered.setdefault("edits", [])
+    # LLMs frequently emit JSON null for unused single-file fields when returning multi-file `file_edits`.
+    if filtered.get("target_file") is None:
+        filtered["target_file"] = ""
+    if filtered.get("edits") is None:
+        filtered["edits"] = []
+    if filtered.get("rationale") is None:
+        filtered["rationale"] = ""
+    if filtered.get("diagnosis") is None:
+        filtered["diagnosis"] = ""
+    # Normalize `file_edits` if emitted as list of {file/path, edits} objects
+    if isinstance(filtered.get("file_edits"), list):
+        by_file: dict[str, list[dict]] = {}
+        for item in filtered["file_edits"]:
+            if not isinstance(item, dict):
+                raise ValueError("invalid file_edits entry")
+            fp = item.get("file") or item.get("path") or item.get("target_file")
+            ed = item.get("edits")
+            if not isinstance(fp, str) or not isinstance(ed, list):
+                raise ValueError("invalid file_edits entry")
+            by_file.setdefault(fp, []).extend(ed)
+        filtered["file_edits"] = by_file
     proposal = GrpoProposal(**filtered)
     if not all(isinstance(v, str) for v in (
         proposal.name, proposal.target_file, proposal.diagnosis, proposal.rationale

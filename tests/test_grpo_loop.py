@@ -240,3 +240,22 @@ class GrpoLoopTests(unittest.TestCase):
         self.assertAlmostEqual(prof["steady_optim_s"], 0.2)
         self.assertAlmostEqual(prof["rollout_pct"], 80.0)
         self.assertEqual(prof["embed_hooks_per_step"], [1, 3, 5, 7])
+
+    def test_parse_proposal_accepts_null_single_file_fields_and_wrapped_payload(self):
+        from agent_framework.pilots.grpo_loop.loop import _parse_proposal_payload
+
+        p1 = _parse_proposal_payload({
+            "action": "propose",
+            "proposal": {
+                "name": "multi-null",
+                "target_file": None,
+                "edits": None,
+                "diagnosis": None,
+                "rationale": None,
+                "file_edits": {"trl/models/utils.py": [{"old": "a", "new": "b"}]},
+            },
+        })
+        self.assertEqual(p1.name, "multi-null")
+        self.assertEqual(p1.target_file, "")
+        self.assertEqual(p1.edits, [])
+        self.assertEqual(list(p1.normalized_file_edits().keys()), ["trl/models/utils.py"])
