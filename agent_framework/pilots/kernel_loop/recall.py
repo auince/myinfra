@@ -10,7 +10,7 @@ from pathlib import Path
 from . import admission, feedback, nsys_probe, supplement_recovery
 from .coordinator import Ledger
 from .dispatch import Site
-from .layers import LAYERS, annotate, stage_view
+from .layers import LAYERS, LAYER_KEYS, annotate, stage_view
 from .materialize import _apply
 from .memory import is_fast_rejected, replay_bundle
 from .observe import sha
@@ -58,7 +58,12 @@ def _sealed(folder):
     summary = _load(folder / "summary.json")
     layered = "current_layer" in summary
     if layered:
-        data = annotate(data)
+        # An opening snapshot can carry the explicit setting even if the summary omits it.
+        opening = folder / "director1" / "snapshot.json"
+        settings = _load(opening) if "start_layer" not in summary and opening.is_file() else summary
+        start_layer = settings.get("start_layer", LAYER_KEYS[0])
+        _require(start_layer in LAYER_KEYS)
+        data = annotate(data, start_layer=start_layer)
     # Old releases did not serialize outcome_seq. Retain SQLite's ordering internally.
     for name, value in data.items():
         if name == "nodes" and all("outcome_seq" not in n for n in summary[name]):
@@ -92,7 +97,9 @@ def _sealed(folder):
         {n["node_id"] for n in own}
         == {folder.name.lower() + f"{num:05d}r1" for num in range(1, used + 1)}
     )
-    if not layered:
+    if layered:
+        data["start_layer"] = start_layer
+    else:
         for row in own + data["decisions"]:
             row["layer"] = "flat"
     data.update(termination=reason, used=used)
@@ -140,11 +147,15 @@ def _orders(folder, data, own, index):
     orders = {}
     prior = dict(nodes=[], decisions=[])
     epoch = 1
+    start_layer = data.get("start_layer", LAYER_KEYS[0])
     groups = Counter(n["decision_id"] for n in own)
     while len(orders) < len(data["decisions"]):
         director = folder / f"director{epoch}"
         snapshot = _load(director / "snapshot.json")
-        stage = stage_view(prior, index) if "current_layer" in data else None
+        stage = (
+            stage_view(prior, index, start_layer=start_layer) if "current_layer" in data else None
+        )
+        _require(snapshot.get("start_layer", start_layer) == start_layer)
         _require(snapshot["round"] == epoch and snapshot.get("stage") == stage)
         batch = parse_batch(_load(director / "proposal.json")["text"], snapshot)
         _require("progress" not in snapshot and batch)
