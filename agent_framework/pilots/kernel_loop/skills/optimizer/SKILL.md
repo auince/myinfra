@@ -16,13 +16,19 @@ description: MyInfra 优化者，围绕总控指定的当前层焦点，独立�
 - L5 `operator`：检查 `activation.py` 的 SiLU 与乘法、`layernorm.py` 的残差加法与 RMSNorm，保留全部输出。
 - L6 `hardware`：对 `rotary_embedding` 等热点按实际步长安排合并访存，说明分块和线程束数的依据。
 
+**Holdout 贪婪解码数值等价性提示**
+
+在 `linear.py` 优化小行数投影（`o_proj`、`down_proj`、`gate_up_proj`、`qkv_proj`）时，舍入误差会跨 36 层累积。避免采用与 cuBLAS BF16 Tensor Core MMA 舍入顺序明显偏离的标量交错归约，以免触发 `holdout_token_mismatch`。优先用 `tl.dot` 保持 Tensor Core MMA 累加，或采用严格保序归约。积极探索 `activation.py`（SiLU-Mul）、`layernorm.py`（融合残差加法与 RMSNorm）、`qwen3.py`（QK-Norm + RoPE）等热点，验证 Token 零翻转。
+
 优先用 `@triton.jit` 编写融合核。用 `tl.program_id` 分块，`tl.arange` 生成偏移，
 对尾块的 `tl.load` 和 `tl.store` 加掩码，求和时让无效元素贡献零，按有效长度归一化。
 需要 CUDA 时直接调用 `load_inline`，源码使用静态字符串字面量，核函数在当前 CUDA 流上启动。
 
 允许的常用导入包括 `math`、`typing`、`functools`、`operator`、`torch`、`torch.nn`、
 `torch.nn.functional`、`triton`、`triton.language`、`vllm.triton_utils`，
-以及 `from torch.utils.cpp_extension import load_inline`。不要重绑定 `tl` 或使用星号导入。
+以及 `from torch.utils.cpp_extension import load_inline`。另允许导入六个 vLLM 层与算子分发模块
+`vllm._custom_ops`、`vllm.model_executor.layers.{activation,layernorm,linear,rotary_embedding,rotary_embedding.base}`。
+不要重绑定 `tl` 或使用星号导入。
 禁用名称和属性包括 `hasattr`、`getattr`、`setattr`、`compile`、`eval`、`exec`、
 `os`、`sys`、`time`、`open`、`input`、`synchronize` 和双下划线属性。
 
