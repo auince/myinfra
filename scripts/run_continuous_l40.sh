@@ -20,7 +20,8 @@ sprint=${MYINFRA_SPRINT_DIR:-$PWD}
 code=${MYINFRA_CODE_DIR:-$(cd "$(dirname "$0")/.." && pwd)}
 config=${MYINFRA_CONFIG:-$sprint/config.json}
 vault=${MYINFRA_VAULT:-}
-cache=${MYINFRA_BUILD_CACHE:-}
+cache=${MYINFRA_BUILD_CACHE:-$sprint/build-cache}
+weights=${MYINFRA_WARM_WEIGHTS_DIR:-/data/ycj/projects/ckpts/Qwen3-4B}
 budget=${MYINFRA_BUDGET:-48}
 retries=${MYINFRA_RETRIES:-3}
 stagnant=${MYINFRA_MAX_STAGNANT:-0}
@@ -91,17 +92,21 @@ while [[ ! -e $stop ]]; do
     (( number <= 9999 )) || exit 1
     cmd=("$python" -B -m agent_framework.pilots.kernel_loop.council "$sprint/C$number"
          --config "$config" --budget "$budget" --director-retries "$retries"
-         --director-validation-retries "${MYINFRA_DIRECTOR_VALIDATION_RETRIES:-2}" --monitor-report)
-    [[ -z $cache ]] || cmd+=(--build-cache-dir "$cache")
+         --director-validation-retries "${MYINFRA_DIRECTOR_VALIDATION_RETRIES:-2}"
+         --build-cache-dir "$cache" --monitor-report
+         --adaptive --low-water --lookahead 16 --prefetch)
+    [[ ${MYINFRA_AUTO_PREFLIGHT:-1} == 0 ]] || cmd+=(--auto-preflight)
+    if [[ -n ${MYINFRA_WARM_WEIGHTS_DIR:-} || -d $weights ]]; then
+        cmd+=(--warm-weights-dir "$weights")
+    fi
+    [[ -z ${MYINFRA_NSYS_ID:-} ]] || cmd+=(--nsys "$MYINFRA_NSYS_ID")
     [[ -z $vault ]] || cmd+=(--trace-archive "$vault")
     [[ $stagnant == 0 ]] || cmd+=(--max-stagnant-epochs "$stagnant")
-
-    [[ -z ${MYINFRA_WARM_WEIGHTS_DIR:-} ]] || cmd+=(--warm-weights-dir "$MYINFRA_WARM_WEIGHTS_DIR")
-    [[ ${MYINFRA_AUTO_PREFLIGHT:-} != 1 ]] || cmd+=(--auto-preflight)
     [[ -z ${MYINFRA_START_LAYER:-} ]] || cmd+=(--start-layer "$MYINFRA_START_LAYER")
     [[ -z ${MYINFRA_FAST_REJECT_MARGIN:-} ]] || cmd+=(--fast-reject-margin "$MYINFRA_FAST_REJECT_MARGIN")
 
     ready=0
+    max_files=3
     for ((i=0; i<${#bindings[@]}; i+=2)); do
         site=${bindings[i]}
         uuid=${bindings[i+1]}
@@ -110,10 +115,13 @@ while [[ ! -e $stop ]]; do
             [[ ! -e $stop ]] || exit 0
             rm -f -- "$site/PAUSED.json"
         fi
+        # All selected sites must support bundles. Council verifies the launcher digests.
+        [[ -f $site/bundle-release.json ]] || max_files=1
         cmd+=(--site "$site" "$uuid" "D$number")
         ready=1
     done
     if (( ready )); then
+        cmd+=(--max-files "$max_files")
         printf '%q ' "${cmd[@]}"
         printf '\n'
         (( ! dry )) || exit 0
