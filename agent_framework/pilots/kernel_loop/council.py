@@ -799,7 +799,7 @@ def run(
                         break
                     except _DirectiveValidationError as exc:
                         if val_attempt >= director_validation_retries:
-                            raise
+                            raise ValueError(str(exc)) from None
                         folder = dest / f"director{epoch}"
                         if folder.exists():
                             folder.rename(dest / f"failed-director{epoch}-val{val_attempt + 1}")
