@@ -1,0 +1,259 @@
+"""Collect private, best-effort host and workload metadata for a trajectory."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import logging
+import math
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+_PRIVATE_KEY = re.compile(
+    r"api[_-]?key|secret|token|passw(?:or)?d|credential|authorization|cookie|private[_-]?key|"
+    r"(?:^|[_-])(?:env(?:iron(?:ment)?)?|config|key|auth)(?:$|[_-])", re.I,
+)
+_PRIVATE_VALUE = re.compile(
+    r"\b(?:bearer|basic)\s+\S|\bsk-[\w-]{12,}|://[^/\s]+@|"
+    r"(?:api[_-]?key|token|secret|password|authorization)\s*[:=]", re.I,
+)
+
+
+def _safe(value):
+    """Copy JSON data without serializing arbitrary objects, configs or credentials."""
+    if isinstance(value, dict):
+        return {
+            k: _safe(v) for k, v in value.items()
+            if isinstance(k, str) and not _PRIVATE_KEY.search(k) and not _PRIVATE_VALUE.search(k)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_safe(item) for item in value]
+    if isinstance(value, Path):
+        value = str(value)
+    if isinstance(value, str):
+        return None if _PRIVATE_VALUE.search(value) else value
+    if isinstance(value, (bool, int)) or isinstance(value, float) and math.isfinite(value):
+        return value
+    return None
+
+
+def _probe(*args: str, timeout: int = 5) -> str | None:
+    # Do not inherit API credentials or propagate diagnostics into the snapshot.
+    env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH") if key in os.environ}
+    try:
+        result = subprocess.run(
+            args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, check=True,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip()
+
+
+def _proc_field(file: str, field: str) -> str | None:
+    try:
+        with Path(file).open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                name, _, value = line.partition(":")
+                if name.strip() == field:
+                    return value.strip()
+    except OSError:
+        pass
+    return None
+
+
+def _host(probe_external: bool) -> dict:
+    system = platform.system()
+    cpu_model = _proc_field("/proc/cpuinfo", "model name")
+    if not cpu_model:
+        # platform.processor() may shell out to uname on non-Linux hosts.
+        cpu_model = platform.processor() if probe_external else platform.machine()
+    ram = _proc_field("/proc/meminfo", "MemTotal") if system == "Linux" else None
+    match = re.fullmatch(r"(\d+)\s+kB", ram or "")
+    return dict(
+        hostname=platform.node(), platform=system, kernel=platform.release(),
+        arch=platform.machine(), cpu_count=os.cpu_count(), cpu_model=cpu_model,
+        ram_total_mib=int(match[1]) // 1024 if match else None,
+    )
+
+
+def _gpus(devices, probe_external: bool) -> dict:
+    result = dict(devices=[], selected_devices=[str(d) for d in devices or ()])
+    if not probe_external:
+        return result
+    output = _probe(
+        "nvidia-smi", "--query-gpu=index,name,uuid,memory.total,driver_version,compute_cap",
+        "--format=csv,noheader,nounits",
+    )
+    try:
+        for row in csv.reader((output or "").splitlines(), skipinitialspace=True):
+            if len(row) != 6 or not row[0].strip().isdigit():
+                continue
+            index, name, uuid, memory, driver, capability = map(str.strip, row)
+            result["devices"].append(dict(
+                index=index, name=name, uuid=uuid,
+                memory_total_mib=int(memory) if memory.isdecimal() else None,
+                driver_version=driver, compute_cap=capability,
+            ))
+    except (ValueError, csv.Error):
+        pass
+    if not result["devices"]:
+        result["nvidia_smi_error"] = "nvidia-smi unavailable, failed or returned no GPU records"
+    return result
+
+
+_VERSION_FIELDS = (
+    "torch.__version__", "torch.version.cuda", "triton.__version__", "vllm.__version__",
+    "transformers.__version__", "trl.__version__", "accelerate.__version__",
+)
+_VERSION_PROBE = """
+import importlib, json, platform, sys
+versions = {"python_version": platform.python_version()}
+for field in sys.argv[1:]:
+    module, *attrs = field.split(".")
+    try:
+        value = importlib.import_module(module)
+        for attr in attrs:
+            value = getattr(value, attr)
+        versions[field] = value if isinstance(value, str) else None
+    except Exception:
+        versions[field] = None
+print(json.dumps(versions))
+"""
+
+
+def _target_python(python_bin: str) -> dict:
+    output = _probe(python_bin, "-c", _VERSION_PROBE, *_VERSION_FIELDS, timeout=20)
+    try:
+        # Imports can print banners. Only consume the requested version fields.
+        versions = json.loads(output.splitlines()[-1]) if output else {}
+    except ValueError:
+        versions = {}
+    target = {"executable": python_bin}
+    for field in ("python_version", *_VERSION_FIELDS):
+        version = versions.get(field) if isinstance(versions, dict) else None
+        target[field] = (
+            version if isinstance(version, str) and re.fullmatch(r"v?\d[\w.+-]{0,99}", version)
+            else None
+        )
+    return target
+
+
+def _git(path: str | Path, probe_external: bool) -> dict:
+    root = Path(path).resolve()
+    info = dict(path=str(root), commit=None, branch=None, dirty=False)
+    if not probe_external or not (root / ".git").exists():
+        return info
+    # One read for branch, commit and tracked/untracked changes. Never retain filenames.
+    status = _probe("git", "--no-optional-locks", "-C", str(root), "-c", "core.fsmonitor=false",
+                    "status", "--porcelain=v2", "--branch")
+    for line in (status or "").splitlines():
+        if line.startswith("# branch.oid "):
+            oid = line.removeprefix("# branch.oid ")
+            if re.fullmatch(r"[a-f0-9]{40,64}", oid):
+                info["commit"] = oid
+        elif line.startswith("# branch.head "):
+            branch = line.removeprefix("# branch.head ")
+            info["branch"] = None if branch == "(detached)" else branch
+        elif not line.startswith("# "):
+            info["dirty"] = True
+    return info
+
+
+def _sandbox(probe_external: bool) -> dict:
+    path = shutil.which("bwrap")
+    version = _probe(path, "--version") if path and probe_external else None
+    match = re.search(r"\b\d+(?:\.\d+)+", version or "")
+    usable = None
+    if path and probe_external and platform.system() == "Linux":
+        usable = _probe(path, "--ro-bind", "/", "/", "true", timeout=5) is not None
+    return dict(bwrap_path=path, bwrap_version=match[0] if match else None, bwrap_usable=usable)
+
+
+def collect_env_snapshot(
+    *, track: str, run_id: str, python_bin: str | None = None,
+    devices: tuple[str, ...] | list[str] | None = None,
+    repo_dirs: dict[str, str | Path] | None = None, sandbox: dict | None = None,
+    workload: dict | None = None, probe_external: bool = True,
+) -> dict:
+    """Collect explicit metadata only. Callers should supply safe workload fields."""
+    captured = datetime.now(timezone.utc).isoformat()
+    repos = {**(repo_dirs or {}), "myinfra": _ROOT}
+    nvcc = _probe("nvcc", "--version") if probe_external else None
+    release = re.search(r"\brelease\s+(\d+(?:\.\d+)+)", nvcc or "")
+    return _safe({
+        "schema": "myinfra-env-snapshot/v1", "captured_at_utc": captured,
+        "track": track, "run_id": run_id,
+        "host": _host(probe_external),
+        "gpus": _gpus(devices, probe_external),
+        "cuda": {"nvcc_version": release[1] if release else None},
+        "runtime": {
+            "controller_python": {"executable": sys.executable, "version": platform.python_version()},
+            "target_python": _target_python(python_bin) if python_bin and probe_external else None,
+        },
+        "git": {name: _git(path, probe_external) for name, path in repos.items()},
+        "sandbox": {**(sandbox or {}), **_sandbox(probe_external)},
+        "workload": workload or {},
+    })
+
+
+def write_env_snapshot(path: Path, snapshot: dict) -> Path:
+    """Publish a complete private JSON file, preserving any prior file on failure."""
+    data = json.dumps(snapshot, ensure_ascii=False, allow_nan=False, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as tmp:
+        temp_path = Path(tmp.name)
+        try:
+            os.fchmod(tmp.fileno(), 0o600)
+            tmp.write(data + "\n")
+            tmp.close()
+            os.replace(temp_path, path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+    return path
+
+
+def record_run_snapshot(run_dir: Path, **kwargs) -> None:
+    """Optional telemetry must never interrupt a run or log exception contents."""
+    try:
+        snapshot = collect_env_snapshot(run_id=run_dir.name, **kwargs)
+        write_env_snapshot(run_dir / "env_snapshot.json", snapshot)
+    except Exception:
+        logging.getLogger(__name__).warning("Could not record environment snapshot")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--track", choices=("vllm", "grpo", "host"), required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--python")
+    parser.add_argument("--devices", nargs="+", default=[])
+    parser.add_argument("--repo", action="extend", nargs="+", default=[], metavar="NAME=PATH")
+    args = parser.parse_args(argv)
+    repos = {}
+    for item in args.repo:
+        name, _, path = item.partition("=")
+        if not name or not path or name in repos or name == "myinfra":
+            parser.error("expected a unique --repo NAME=PATH (myinfra is automatic)")
+        repos[name] = path
+    snapshot = collect_env_snapshot(
+        track=args.track, run_id=args.run_id, python_bin=args.python, repo_dirs=repos,
+        devices=[d.strip() for item in args.devices for d in item.split(",") if d.strip()],
+    )
+    write_env_snapshot(args.out, snapshot)
+
+
+if __name__ == "__main__":
+    main()

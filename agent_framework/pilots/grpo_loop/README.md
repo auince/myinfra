@@ -29,12 +29,15 @@ scripts/run_grpo_l40.sh artifacts/l40-01
 ```
 
 启动真实 Astra 请求的 Python 需支持 `tomllib`（Python 3.11+）。每次使用新目录。运行结束时打印 JSON 摘要并写入 `summary.json`，每次 Astra 请求的提案或错误类型保存在 `traces/`。
+启动时会尝试写入仅当前用户可读写的 `env_snapshot.json`，记录主机、设备、运行时、代码版本和训练参数。合成任务和传入 `run_trial_fn` 的测试跳过外部探测。
 `--targets` 限制发送和可修改的文件，省略时使用所有存在的允许文件。
 `--kernel` 提示 Astra 优化方向，评测器支持该字段时也会收到此参数。离线演示可单独用 `--demo`。
 
 L40 脚本默认只评测上述两个内核文件。省略目录时自动生成带时间戳的路径。
 `--dry-run` 只打印命令。实际运行前等待所选卡各自显存占用低于 500 MiB。
-可用 `MYINFRA_GRPO_DEVICES`（仅限卡 0、1）、`MYINFRA_GRPO_MODE` 和 `MYINFRA_GRPO_TARGETS` 覆盖默认值。
+可用 `MYINFRA_GRPO_DEVICES`（默认只接受 `0`、`1`、`0,1`）、`MYINFRA_GRPO_MODE` 和 `MYINFRA_GRPO_TARGETS` 覆盖默认值。
+其他主机可显式放开设备限制，例如 `MYINFRA_GRPO_ALLOW_ANY_DEVICES=1 MYINFRA_GRPO_DEVICES=2,3 scripts/run_grpo_l40.sh --dry-run`。
+卡号必须是互不重复的非负整数。每卡批量默认为使总批量能被 `MYINFRA_GRPO_NUM_GENERATIONS` 整除的最小正整数。通过 `MYINFRA_GRPO_BATCH_SIZE` 指定每卡批量时也须满足整除条件。
 
 ## 单独运行评测驱动
 
