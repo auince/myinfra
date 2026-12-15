@@ -207,10 +207,12 @@ def astra_proposer(
     def request(idx, history, available_files):
         sources = {f: (source_root / f).read_text(encoding="utf-8") for f in available_files}
         prompt = (
-            "Optimize Qwen3-4B TRL GRPO throughput on L40 GPUs while preserving loss, "
-            "training semantics and measurement integrity. Return only one JSON object with "
-            "name, target_file, diagnosis, rationale and edits (array of exact unique old/new "
-            "string pairs). Edit the supplied sources. Avoid repeated attempts.\n"
+            "Optimize Qwen3-4B TRL GRPO throughput on L40 GPUs IN-PLACE on TRL's existing "
+            "implementation without adding framework complexity. Cover both rollout and training "
+            "hotspots as applicable while keeping public APIs, inputs, outputs, loss, and "
+            "training semantics 100% drop-in compatible with official TRL. Return only one JSON "
+            "object with name, target_file, diagnosis, rationale and edits (array of exact unique "
+            "old/new string pairs). Edit the supplied sources. Avoid repeated attempts.\n"
             + json.dumps(dict(round=idx, workload=workload_hint, history=history, sources=sources))
         )
         with TemporaryDirectory() as scratch:
