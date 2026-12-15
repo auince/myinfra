@@ -9,6 +9,7 @@ import math
 import re
 import shutil
 import sys
+from contextlib import suppress
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -175,8 +176,10 @@ def _safe_json(value):
     return value
 
 
-def _save(path, data):
-    path.write_text(json.dumps(_safe_json(data), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+def _save(path, data, *, exclusive=False):
+    content = json.dumps(_safe_json(data), indent=2, allow_nan=False) + "\n"
+    with path.open("x" if exclusive else "w", encoding="utf-8") as stream:
+        stream.write(content)
 
 
 def _exception_diagnostic(exc: Exception) -> str | None:
@@ -193,12 +196,15 @@ def run_grpo_loop(
     spec: GrpoWorkloadSpec, work_dir: Path, propose_fn, *, run_trial_fn=None,
     config: GrpoLoopConfig | None = None,
 ) -> GrpoLoopSummary:
+    if work_dir.exists() and any(work_dir.iterdir()):
+        raise FileExistsError(f"run directory already populated: {work_dir}")
+    # Claim even a pre-created empty run directory before taking a snapshot.
+    trajectories = work_dir / "trajectories"
+    trajectories.mkdir(parents=True)
     config = config or GrpoLoopConfig()
     repo = Path(spec.trl_repo)
     targets = GRPO_TARGET_FILES if config.target_files is None else config.target_files
     available = tuple(f for f in targets if (repo / f).is_file())
-    trajectories = work_dir / "trajectories"
-    trajectories.mkdir(parents=True, exist_ok=True)
     record_run_snapshot(
         work_dir, track="grpo", python_bin=spec.python_bin, devices=list(spec.devices),
         repo_dirs={"trl": spec.trl_repo},
@@ -244,7 +250,10 @@ def run_grpo_loop(
 
     history = []
     counts = dict(PASS=0, REJECT=0, INVALID=0)
-    best_name, best_speedup = None, 0.0
+    best_name = None
+    best_overall_speedup = 0.0
+    best_steady_speedup = None
+    best_metric_basis = "overall"
     best_overlay = None
     stagnant = 0
     termination = "max_rounds"
@@ -263,6 +272,7 @@ def run_grpo_loop(
 
         record = dict(round=idx, proposal=None, verdict=None, overlay_path=None, error=None, diagnostic=None)
         row = dict(round=idx, name=None, status="INVALID", speedup=0.0, reasons=[], error=None,
+                   overall_speedup=None, steady_speedup=None, metric_basis=None,
                    diagnostic=None, candidate_peak_mem_mib=None, baseline_peak_mem_mib=None)
         base_repo = repo
         try:
@@ -313,14 +323,11 @@ def run_grpo_loop(
             verdict = evaluate_grpo_bcb(spec, run_trial_fn or trial, overlay)
             record["verdict"] = asdict(verdict)
             row.update(status=verdict.status, speedup=verdict.speedup, reasons=verdict.reasons,
+                       overall_speedup=verdict.overall_speedup, steady_speedup=verdict.steady_speedup,
+                       metric_basis=verdict.metric_basis,
                        loss_rel_diff=verdict.loss_rel_diff,
                        candidate_peak_mem_mib=verdict.candidate.peak_mem_mib,
                        baseline_peak_mem_mib=verdict.baseline.peak_mem_mib)
-            if config.chain_best and best_speedup > 0:
-                row["parent_best_speedup"] = best_speedup
-                row["speedup_vs_parent"] = round(verdict.speedup / best_speedup, 4)
-            if getattr(verdict, "steady_speedup", None) is not None:
-                row["steady_speedup"] = verdict.steady_speedup
             if getattr(verdict, "grad_rel_diff", None) is not None:
                 row["grad_rel_diff"] = verdict.grad_rel_diff
             if verdict.candidate.profile is not None:
@@ -333,16 +340,34 @@ def run_grpo_loop(
 
         counts[row["status"]] += 1
         stagnant += 1
-        if config.chain_best:
-            improved = row["speedup"] >= max(best_speedup, best_speedup * spec.min_speedup)
-        else:
-            improved = row["speedup"] > best_speedup
+        improved = row["speedup"] > 0
+        if best_name is not None and row["metric_basis"] is not None:
+            # A trial's own verdict may use a different metric from the incumbent.
+            if best_metric_basis == "steady":
+                parent_speedup, child_speedup = best_steady_speedup, row["steady_speedup"]
+            else:
+                parent_speedup, child_speedup = best_overall_speedup, row["overall_speedup"]
+            if config.chain_best:
+                row.update(parent_best_speedup=parent_speedup, parent_metric_basis=best_metric_basis)
+            if child_speedup is None:
+                improved = False
+                row["promotion_blocked_reason"] = "missing_steady_metric"
+                record["promotion_blocked_reason"] = row["promotion_blocked_reason"]
+            elif config.chain_best:
+                ratio = child_speedup / parent_speedup
+                row["speedup_vs_parent"] = round(ratio, 4)
+                improved = ratio >= max(1.0, spec.min_speedup)
+            else:
+                improved = child_speedup > parent_speedup
         record["promoted"] = row["promoted"] = row["status"] == "PASS" and improved
         if row["promoted"]:
-            best_name, best_speedup = row["name"], row["speedup"]
+            best_name = row["name"]
+            best_overall_speedup = row["overall_speedup"]
+            best_steady_speedup = row["steady_speedup"]
+            best_metric_basis = row["metric_basis"]
             best_overlay = overlay
             stagnant = 0
-        elif row["status"] == "PASS" and config.chain_best and best_speedup > 0:
+        elif row["status"] == "PASS" and "speedup_vs_parent" in row:
             row["reasons"] = [*row["reasons"], "no_gain_over_parent"]
         history.append(_safe_json(row))
         _save(trajectories / f"round_{idx:02d}.json", {**record, "status": row["status"]})
@@ -353,6 +378,7 @@ def run_grpo_loop(
             termination = "max_stagnant_rounds"
             break
 
+    best_speedup = best_steady_speedup if best_metric_basis == "steady" else best_overall_speedup
     summary = GrpoLoopSummary(len(history), counts["PASS"], counts["REJECT"], counts["INVALID"],
                               best_name, best_speedup, termination, history)
     _save(work_dir / "summary.json", asdict(summary))
@@ -453,8 +479,6 @@ def astra_proposer(
     from agent_framework.pilots.qwen3_loop.transport import complete
 
     attempts = {}
-    if trace_dir is not None:
-        trace_dir.mkdir(parents=True, exist_ok=True)
 
     source_root = trl_repo
     baseline_profile: dict | None = None
@@ -484,6 +508,8 @@ def astra_proposer(
 
     def propose(idx, history, available_files):
         attempt = attempts[idx] = attempts.get(idx, 0) + 1
+        if trace_dir is not None:
+            trace_dir.mkdir(parents=True, exist_ok=True)
         trace = dict(round=idx, attempt=attempt, target_files=available_files, turns=[], raw_response_len=0)
         try:
             raw_sizes = {f: (source_root / f).stat().st_size for f in available_files}
@@ -582,7 +608,10 @@ def astra_proposer(
             raise
         finally:
             if trace_dir is not None:
-                _save(trace_dir / f"api_round_{idx:02d}_attempt_{attempt:02d}.json", trace)
+                # A failed attempt to reuse a turn must leave its original trace intact.
+                with suppress(FileExistsError):
+                    _save(trace_dir / f"api_round_{idx:02d}_attempt_{attempt:02d}.json", trace,
+                          exclusive=True)
 
     propose.set_source_root = set_source_root
     propose.set_baseline_profile = set_baseline_profile
