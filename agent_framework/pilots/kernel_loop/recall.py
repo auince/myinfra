@@ -16,6 +16,7 @@ from .memory import is_fast_rejected, replay_bundle
 from .observe import sha
 from .planner import _feedback, decode, fetch
 from .recovery import receipt, reuse_marker, reused_receipt
+from .resilience import SEALED_TERMINATIONS, StagnationTracker, opening_epoch
 from .roles import parse_batch
 from .topup import OUTCOMES, extra_prefix, extra_suffix, rolling, supplement
 from .verifier import JUDGE_SHA256, MAX_JSON, ROLES, _Invalid, _reason, inspect_baseline
@@ -52,17 +53,99 @@ class _Archive(Ledger):
             raise
 
 
-def _sealed(folder):
+def _stagnation(folder, summary, data, journal, epochs):
+    """Check the first threshold crossing against every sealed completion prefix."""
+    stops = [i for i, r in enumerate(journal) if r["event"] == "director.early_stop"]
+    _require(len(stops) == 1 and epochs)
+    position = stops[0]
+    stop = journal[position]
+    # Prefetch can still drain after the final decision, but no work may follow.
+    _require(all(r["event"].startswith("cache.") for r in journal[position + 1 : -1]))
+    count = stop.get("stagnant_epochs")
+    limit = summary.get("scheduling", {}).get("max_stagnant_epochs", count)
+    _require(
+        stop.get("reason") == "stagnation"
+        and type(stop.get("epoch")) is int
+        and stop["epoch"] == epochs[-1]
+        and type(limit) is int
+        and type(count) is int
+        and limit == count > 0
+    )
+    if (folder / "checkpoint.json").exists():
+        checkpoint = _load(folder / "checkpoint.json")
+        _require(
+            checkpoint.get("termination") == "stagnation"
+            and checkpoint.get("epoch") == epochs[-1]
+            and checkpoint.get("used") == summary["used"]
+        )
+    completed = {}
+    current = None
+    for row in journal[:position]:
+        kind = row["event"]
+        if kind == "director.request":
+            current = row["epoch"]
+        elif kind == "node.finished":
+            _require(row["node"] not in completed)
+            completed[row["node"]] = (current, row["status"])
+    own = [n for n in data["nodes"] if n["decision_id"]]
+    _require(len(completed) == len(own))
+    counts = Counter(n["decision_id"] for n in own)
+    tracker = StagnationTracker(limit)
+    decisions = []
+    nodes = [n for n in data["nodes"] if not n["decision_id"]]
+    for epoch in epochs:
+        prefix = f"d{epoch}-"
+        wave = [d for d in data["decisions"] if d["decision_id"].startswith(prefix)]
+        results = [n for n in own if n["decision_id"].startswith(prefix)]
+        _require(wave and all(counts[d["decision_id"]] == d["count"] for d in wave))
+        _require(all(completed.get(n["node_id"]) == (epoch, n["status"]) for n in results))
+        decisions.extend(wave)
+        nodes.extend(results)
+        sealed = _load(folder / f"epoch{epoch}.json")
+        _require(sealed.get("decisions") == decisions and sealed.get("nodes") == nodes)
+        passed = sum(n["status"] == "PASS" for n in results)
+        _require(tracker.record_epoch(passed) == (epoch == epochs[-1]))
+    _require(all(sealed.get(k) == v for k, v in data.items()))
+
+
+def _opening(folder, summary, journal, start_epoch):
+    path = folder / f"director{start_epoch}" / "snapshot.json"
+    opening = _load(path) if path.is_file() else {}
+    if "start_epoch" in opening:
+        _require(type(opening["start_epoch"]) is int and opening["start_epoch"] == start_epoch)
+    resumed = next((r for r in journal if r["event"] == "director.resumed"), {})
+    if "resumed_from" in summary or "resumed_from" in resumed:
+        source = summary.get("resumed_from", resumed.get("resumed_from"))
+        _require(opening.get("resumed_from") == source == resumed.get("resumed_from", source))
+    _require(summary.get("resume_parents") == opening.get("resume_parents"))
+    if "current_layer" not in summary:
+        return None
+    # Old snapshots predate start_layer. The stage is only a candidate: the
+    # ledger projection and every transition in _orders must still agree.
+    if opening:
+        _require(isinstance(opening.get("stage"), dict))
+        candidate = opening["stage"].get("key")
+    else:
+        # Ledger-only coverage predates director snapshots.
+        candidate = LAYER_KEYS[0]
+    start_layer = summary.get("start_layer", opening.get("start_layer", candidate))
+    _require(start_layer in LAYER_KEYS)
+    _require(not opening or candidate == start_layer)
+    _require(opening.get("start_layer", start_layer) == start_layer)
+    _require(resumed.get("start_layer", start_layer) == start_layer)
+    return start_layer
+
+
+def _sealed(folder, *, audit=False):
     with _Archive(folder) as ledger:
         data = ledger.snapshot()
     summary = _load(folder / "summary.json")
-    layered = "current_layer" in summary
+    journal = list(map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines()))
+    _require(journal and sum(r["event"] == "director.finished" for r in journal) == 1)
+    start_epoch = opening_epoch(summary, journal)
+    start_layer = _opening(folder, summary, journal, start_epoch)
+    layered = start_layer is not None
     if layered:
-        # An opening snapshot can carry the explicit setting even if the summary omits it.
-        opening = folder / "director1" / "snapshot.json"
-        settings = _load(opening) if "start_layer" not in summary and opening.is_file() else summary
-        start_layer = settings.get("start_layer", LAYER_KEYS[0])
-        _require(start_layer in LAYER_KEYS)
         data = annotate(data, start_layer=start_layer)
     # Old releases did not serialize outcome_seq. Retain SQLite's ordering internally.
     for name, value in data.items():
@@ -74,22 +157,34 @@ def _sealed(folder):
     limit = summary.get("scheduling", {}).get("max_files", 1)
     _require(type(limit) is int and 1 <= limit <= (3 if layered else 1))
     _require(all(len(n["files"]) <= limit for n in own))
-    journal = _file(folder / "journal.jsonl").read_bytes().splitlines()
-    end = json.loads(journal[-1])
+    end = journal[-1]
     reason = summary["termination"]
     _require(
         end["event"] == "director.finished"
         and end["jobs"] == summary["used"] == used
         and end["reason"] == reason
-        and reason in ("budget", "operator", "director", "director_failed")
+        and (reason in SEALED_TERMINATIONS or (audit and reason == "director_failed"))
     )
+    epochs = [r["epoch"] for r in journal if r["event"] == "director.request"]
+    _require(all(type(i) is int and i == start_epoch + n for n, i in enumerate(epochs)))
+    _require(not any(r["event"] == "queue.cancelled" for r in journal))
+    _require(sum(r["event"] == "director.failed" for r in journal) == (reason == "director_failed"))
+    if start_epoch != 1 or reason == "stagnation":
+        # A stop directive or failed consultation does not produce an epoch file.
+        completed = epochs[:-1] if reason in ("director", "director_failed") else epochs
+        files = {p.name for p in folder.glob("epoch*.json")}
+        _require(epochs and files == {f"epoch{i}.json" for i in completed})
     if reason == "director_failed":
-        failure = json.loads(journal[-2])
+        failure = journal[-2]
         _require(
             failure["event"] == "director.failed"
             and failure["reason"] in ("ValueError", "TransportError", "CapacityTimeout")
         )
-        _require(failure["epoch"] == 1 + len(list(folder.glob("epoch*.json"))))
+        _require(failure["epoch"] == start_epoch + len(list(folder.glob("epoch*.json"))))
+    if reason == "stagnation":
+        _stagnation(folder, summary, data, journal, epochs)
+    else:
+        _require(not any(r["event"] == "director.early_stop" for r in journal))
     _require((reason == "director") == (data["state"] == "stopped"))
     _require(reason != "budget" or data["limits"]["calls"] == 5 * used + len(LAYERS))
     _require(all(n["status"] in ("PASS", "REJECT", "BUILD_REJECT", "INVALID") for n in own))
@@ -102,7 +197,13 @@ def _sealed(folder):
     else:
         for row in own + data["decisions"]:
             row["layer"] = "flat"
-    data.update(termination=reason, used=used)
+    if "resume_parents" in summary:
+        parents = summary["resume_parents"]
+        history = {n["node_id"] for n in data["nodes"] if n["history"]}
+        _require(isinstance(parents, dict) and parents.keys() <= history)
+        _require(all(re.fullmatch("[0-9a-f]{64}", h) for h in parents.values()))
+        data["resume_parents"] = parents
+    data.update(termination=reason, used=used, start_epoch=start_epoch)
     return data, own
 
 
@@ -146,7 +247,7 @@ def _orders(folder, data, own, index):
     reopened = supplement_recovery.recoveries(journal)
     orders = {}
     prior = dict(nodes=[], decisions=[])
-    epoch = 1
+    epoch = data["start_epoch"]
     start_layer = data.get("start_layer", LAYER_KEYS[0])
     groups = Counter(n["decision_id"] for n in own)
     while len(orders) < len(data["decisions"]):
@@ -155,7 +256,8 @@ def _orders(folder, data, own, index):
         stage = (
             stage_view(prior, index, start_layer=start_layer) if "current_layer" in data else None
         )
-        _require(snapshot.get("start_layer", start_layer) == start_layer)
+        if stage:
+            _require(snapshot.get("start_layer", start_layer) == start_layer)
         _require(snapshot["round"] == epoch and snapshot.get("stage") == stage)
         batch = parse_batch(_load(director / "proposal.json")["text"], snapshot)
         _require("progress" not in snapshot and batch)
@@ -283,6 +385,11 @@ def _orders(folder, data, own, index):
         prior["nodes"] = [n for n in own if n["decision_id"] in orders]
         epoch += 1
     _require(not reopened)
+    requests = sum(r["event"] == "director.request" for r in journal)
+    if requests or data["start_epoch"] != 1:
+        _require(
+            requests == epoch - data["start_epoch"] + (data["termination"] == "director_failed")
+        )
     return orders
 
 
@@ -500,7 +607,8 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
     try:
         folder = folder.absolute()
         _require(re.fullmatch("[A-Z][0-9]{1,4}", folder.name))
-        data, own = _sealed(folder)
+        # Failed directors remain inspectable for audit, never for publishing or learning.
+        data, own = _sealed(folder, audit=True)
         controls = _controls(folder, sites)
         traces = _guidance(folder, sites)
         orders = _orders(folder, data, own, index)
@@ -522,6 +630,8 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
             for parent, digest in zip(inputs, lineage["inputs"], strict=True):
                 if parent in patches:
                     _require(digest == patches[parent]["sha256"])
+                elif parent in data.get("resume_parents", {}):
+                    _require(digest == data["resume_parents"][parent])
             rollback = "UR" + work.name + "R1"
             recovered = _recover_control(sites, controls, row, key, work)
             if row.get("fast_rejected") is True:
