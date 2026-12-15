@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 
@@ -15,9 +16,10 @@ from .topup import OUTCOMES
 # These are private to the pilot, never installed in the frozen method catalog.
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
-    "director": "1f09554572ca66af5e00e9aec2ee41a02c23d2e78bae63e50e45dbbe0baa9372",
+    "director": "2c87cc69f005108a867dfe3ecf9fa1347d748ab565698148ff8d8a73a6a3654d",
     "optimizer": "fa2a3cd5cefe6ffb76865709c5f1ddc8853b5db64e35b97e033841f56fda9083",
 }
+_PREVIOUS_DIRECTOR = "1f09554572ca66af5e00e9aec2ee41a02c23d2e78bae63e50e45dbbe0baa9372"
 _LEGACY_DIRECTOR = "54884f30938128fff5529bb15fca24b33c01c91e25b201122f54d4cd915c1b59"
 _PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}
 _CONTROL = ("advance", "stop")
@@ -161,6 +163,30 @@ def _node(node):
     return row
 
 
+def _time_budget(value):
+    """Expose only host counters and the known pacing vocabulary."""
+    if type(value) is not dict or value.get("mode") != "persistent":
+        raise ValueError("invalid time budget")
+    phase = value.get("phase")
+    if phase not in ("explore", "exploit", "wrap_up"):
+        raise ValueError("invalid time budget phase")
+    keys = ("target_s", "elapsed_s", "remaining_s", "estimated_remaining_trials", "grace_s")
+    result = {k: _number(value.get(k)) for k in keys}
+    target = result["target_s"]
+    # Elapsed and remaining are rounded independently to whole seconds.
+    remaining = max(0, target - result["elapsed_s"])
+    if not target or result["remaining_s"] > target or abs(result["remaining_s"] - remaining) > 1:
+        raise ValueError("invalid time budget duration")
+    for key in ("progress_pct", "avg_trial_s"):
+        x = value.get(key)
+        if type(x) not in (int, float) or not math.isfinite(x):
+            raise ValueError("invalid time budget metric")
+        result[key] = float(x)
+    if not 0 <= result["progress_pct"] <= 100 or result["avg_trial_s"] <= 0:
+        raise ValueError("invalid time budget metric")
+    return dict(result, mode="persistent", phase=phase)
+
+
 def _snapshot(snapshot):
     from .planner import _FAMILIES, _metrics
 
@@ -171,6 +197,8 @@ def _snapshot(snapshot):
         raise ValueError("duplicate node ID")
     budget = {k: _number(snapshot.get(k)) for k in _BUDGET}
     state = dict(budget, nodes=nodes, profile=_metrics(snapshot.get("profile"), _FAMILIES))
+    if "time_budget" in snapshot:
+        state["time_budget"] = _time_budget(snapshot["time_budget"])
     if "queue" in snapshot:
         q = snapshot["queue"]
         if type(q) is not dict:
@@ -267,7 +295,7 @@ def _check_batch(batch, snapshot):
     stage = state.get("stage")
     if stage:
         for item in batch:
-            gate(stage, item)
+            gate(stage, item, allow_early_stop="time_budget" in state)
     elif batch[0]["action"] == "advance":
         raise ValueError("no next stage")
     elif not set(batch[0].get("evidence", [])).issubset(n["node_id"] for n in state["nodes"]):
@@ -361,13 +389,19 @@ def director_prompt(snapshot: dict, *, delivery=None) -> str:
 
 
 def replay_director(snapshot, digest, *, delivery=None):
-    """Only archived, pre-streaming receipts may use the retired instructions."""
+    """Reproduce the exact pinned prompt for each historical protocol."""
     current = director_prompt(snapshot, delivery=delivery)
     if digest == _PINS["director"]:
         return current
-    if digest != _LEGACY_DIRECTOR or snapshot.get("admission", {}).get("version", 1) >= 4:
+    if "time_budget" in snapshot:
         raise ValueError("unrecognized director version")
-    archived = _verified(_ROOT, "director/director-v3.md", digest).decode("utf-8")
+    if digest == _PREVIOUS_DIRECTOR:
+        path = "director/director-v4.md"
+    elif digest == _LEGACY_DIRECTOR and snapshot.get("admission", {}).get("version", 1) < 4:
+        path = "director/director-v3.md"
+    else:
+        raise ValueError("unrecognized director version")
+    archived = _verified(_ROOT, path, digest).decode("utf-8")
     prefix = f"{_skill('director')}\nskill_sha256={_PINS['director']}\n"
     return f"{archived}\nskill_sha256={digest}\n" + current.removeprefix(prefix)
 

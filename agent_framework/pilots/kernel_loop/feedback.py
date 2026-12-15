@@ -41,6 +41,9 @@ def choose(
     }
     policy = window
     opts = {}
+    if not assigned and "time_budget" in snapshot:
+        # Bound the opening queue as well as slots, including during replay.
+        opts["opening_limit"] = snapshot["slots"]
     if "admission" in snapshot:
         routing = snapshot["admission"]
         if bool(assigned) != ("progress" in snapshot):

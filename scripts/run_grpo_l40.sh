@@ -95,6 +95,8 @@ cmd=(python3 -m agent_framework.pilots.grpo_loop.loop --run "$work"
     --kernel "${MYINFRA_GRPO_KERNEL:-auto}"
     --targets "${MYINFRA_GRPO_TARGETS:-trl/kernels/chunked_logprob.py,trl/kernels/logprob_entropy.py}")
 [[ $chain_best == 0 ]] || cmd+=(--chain-best)
+[[ -z ${MYINFRA_DURATION:-} ]] || cmd+=(--duration "$MYINFRA_DURATION")
+[[ -z ${MYINFRA_GRACE_S:-} ]] || cmd+=(--grace-s "$MYINFRA_GRACE_S")
 if "$dry_run"; then
     printf '%q' "${cmd[0]}"
     printf ' %q' "${cmd[@]:1}"

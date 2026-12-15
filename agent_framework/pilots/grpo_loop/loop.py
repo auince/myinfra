@@ -9,13 +9,15 @@ import math
 import re
 import shutil
 import sys
+import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from agent_framework import skills_loader
-from agent_framework.env_snapshot import record_run_snapshot
+from agent_framework.env_snapshot import record_run_snapshot, update_run_workload
+from agent_framework.time_budget import TimeBudgetController, parse_duration_s
 
 from .evaluator import (
     GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
@@ -63,6 +65,8 @@ class GrpoLoopConfig:
     director_retries: int = 2
     target_files: tuple[str, ...] | None = None
     chain_best: bool = False
+    duration_s: int | None = None
+    grace_s: int | None = None
 
     def __post_init__(self):
         for path in self.target_files or ():
@@ -81,6 +85,13 @@ class GrpoLoopSummary:
     termination: str
     history: list[dict]
     diagnostic: str | None = None
+
+
+@dataclass(kw_only=True)
+class _TimedGrpoLoopSummary(GrpoLoopSummary):
+    """Keep the legacy dataclass and its serialized shape unchanged for untimed runs."""
+
+    time_budget: dict
 
 
 def _validate_edit_list(edits: list[dict]) -> None:
@@ -194,7 +205,7 @@ def _exception_diagnostic(exc: Exception) -> str | None:
 
 def run_grpo_loop(
     spec: GrpoWorkloadSpec, work_dir: Path, propose_fn, *, run_trial_fn=None,
-    config: GrpoLoopConfig | None = None,
+    config: GrpoLoopConfig | None = None, clock=time.monotonic,
 ) -> GrpoLoopSummary:
     if work_dir.exists() and any(work_dir.iterdir()):
         raise FileExistsError(f"run directory already populated: {work_dir}")
@@ -202,6 +213,22 @@ def run_grpo_loop(
     trajectories = work_dir / "trajectories"
     trajectories.mkdir(parents=True)
     config = config or GrpoLoopConfig()
+    # A distributed B-C-B uses all configured GPUs for one serial trial.
+    controller = (
+        TimeBudgetController(config.duration_s, grace_s=config.grace_s, clock=clock)
+        if config.duration_s is not None else None
+    )
+
+    def finish(summary):
+        if controller is not None:
+            summary = _TimedGrpoLoopSummary(**vars(summary), time_budget=controller.snapshot_dict())
+            update_run_workload(
+                work_dir, duration_s=controller.target_s, grace_s=controller.grace_s,
+                elapsed_s=summary.time_budget["elapsed_s"],
+            )
+        _save(work_dir / "summary.json", asdict(summary))
+        return summary
+
     repo = Path(spec.trl_repo)
     targets = GRPO_TARGET_FILES if config.target_files is None else config.target_files
     available = tuple(f for f in targets if (repo / f).is_file())
@@ -214,6 +241,7 @@ def run_grpo_loop(
             max_steps=spec.max_steps, per_device_batch_size=spec.per_device_batch_size,
             num_generations=spec.num_generations, max_completion_length=spec.max_completion_length,
             chain_best=config.chain_best, target_files=targets,
+            **(controller.scheduling() if controller else {}),
         ),
         probe_external=spec.mode != "synthetic" and run_trial_fn is None,
     )
@@ -223,8 +251,7 @@ def run_grpo_loop(
         gpu_busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
         if gpu_busy:
             summary = GrpoLoopSummary(0, 0, 0, 0, None, 0.0, f"gpu_busy_external: {gpu_busy}", [])
-            _save(work_dir / "summary.json", asdict(summary))
-            return summary
+            return finish(summary)
         try:
             base_m = run_trl_subprocess(spec, work_dir / "baseline_profile", None)
         except Exception as exc:
@@ -232,8 +259,7 @@ def run_grpo_loop(
                 0, 0, 0, 0, None, 0.0, "baseline_failed", [],
                 diagnostic=_exception_diagnostic(exc) or type(exc).__name__,
             )
-            _save(work_dir / "summary.json", asdict(summary))
-            return summary
+            return finish(summary)
         base_prof = dict(
             tokens_per_s=base_m.tokens_per_s,
             steady_tokens_per_s=base_m.steady_tokens_per_s,
@@ -258,6 +284,9 @@ def run_grpo_loop(
     stagnant = 0
     termination = "max_rounds"
     for idx in range(1, config.max_rounds + 1):
+        if controller is not None and controller.should_stop_before_epoch():
+            termination = "time_budget"
+            break
         if run_trial_fn is None and spec.min_free_mem_mib > 0:
             gpu_busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
             if gpu_busy:
@@ -287,8 +316,19 @@ def run_grpo_loop(
             overlay_path = None
             for attempt in range(config.director_retries + 1):
                 try:
+                    if controller is not None:
+                        set_budget = getattr(propose_fn, "set_time_budget", None)
+                        if callable(set_budget):
+                            set_budget(controller.snapshot_dict())
                     proposal = propose_fn(idx, history, available)
                     if isinstance(proposal, dict):
+                        if proposal.get("action") == "stop":
+                            if (set(proposal) != {"action", "reason"}
+                                    or not isinstance(proposal["reason"], str)
+                                    or not proposal["reason"].strip()):
+                                raise ValueError("invalid stop proposal")
+                            termination = "director"
+                            break
                         proposal = GrpoProposal(**proposal)
                     if not isinstance(proposal, GrpoProposal) or not isinstance(proposal.name, str):
                         raise ValueError("invalid proposal")
@@ -313,6 +353,8 @@ def run_grpo_loop(
                         set_feedback(f"{type(prop_exc).__name__}{detail}")
                     if attempt == config.director_retries:
                         raise
+            if termination == "director":
+                break
             touched_files = list(proposal.normalized_file_edits().keys()) + list((proposal.new_files or {}).keys())
             row.update(
                 name=proposal.name,
@@ -320,7 +362,11 @@ def run_grpo_loop(
                 files=touched_files,
             )
             record["overlay_path"] = str(overlay_path)
+            if controller is not None:
+                start = clock()
             verdict = evaluate_grpo_bcb(spec, run_trial_fn or trial, overlay)
+            if controller is not None:
+                controller.record_trial(clock() - start)
             record["verdict"] = asdict(verdict)
             row.update(status=verdict.status, speedup=verdict.speedup, reasons=verdict.reasons,
                        overall_speedup=verdict.overall_speedup, steady_speedup=verdict.steady_speedup,
@@ -381,8 +427,7 @@ def run_grpo_loop(
     best_speedup = best_steady_speedup if best_metric_basis == "steady" else best_overall_speedup
     summary = GrpoLoopSummary(len(history), counts["PASS"], counts["REJECT"], counts["INVALID"],
                               best_name, best_speedup, termination, history)
-    _save(work_dir / "summary.json", asdict(summary))
-    return summary
+    return finish(summary)
 
 
 def _outline_source(text: str) -> list[str]:
@@ -483,6 +528,7 @@ def astra_proposer(
     source_root = trl_repo
     baseline_profile: dict | None = None
     retry_feedback: str | None = None
+    time_budget: dict | None = None
     round_windows: dict[int, dict[str, list[dict]]] = {}
     skill_guidance = _load_grpo_fast_path_skill()
 
@@ -493,6 +539,10 @@ def astra_proposer(
     def set_baseline_profile(profile: dict | None):
         nonlocal baseline_profile
         baseline_profile = profile
+
+    def set_time_budget(snapshot: dict | None):
+        nonlocal time_budget
+        time_budget = snapshot
 
     def set_retry_feedback(message: str | None):
         nonlocal retry_feedback
@@ -564,6 +614,13 @@ def astra_proposer(
                     history=history,
                     retry_feedback=retry_feedback,
                 )
+                if time_budget is not None:
+                    body["time_budget"] = time_budget
+                    header += (
+                        "Use time_budget.phase to explore, exploit or wrap up. Allow time for a full "
+                        "baseline-candidate-rollback trial. If verified results show no worthwhile "
+                        'headroom, you may instead return {"action":"stop","reason":"..."}.\n'
+                    )
                 # Keep fast_path_skill in every stateless turn so the propose turn retains full guidance.
                 if skill_guidance:
                     body["fast_path_skill"] = skill_guidance
@@ -597,6 +654,8 @@ def astra_proposer(
                         })
                     continue
 
+                if parsed.get("action") == "stop":
+                    return parsed
                 proposal = _parse_proposal_payload(parsed, source_root)
                 trace["parsed_proposal"] = asdict(proposal)
                 return proposal
@@ -616,6 +675,7 @@ def astra_proposer(
     propose.set_source_root = set_source_root
     propose.set_baseline_profile = set_baseline_profile
     propose.set_retry_feedback = set_retry_feedback
+    propose.set_time_budget = set_time_budget
     return propose
 
 
@@ -653,7 +713,9 @@ def main(argv=None):
                         default="kernel-bench")
     parser.add_argument("--kernel", default="auto")
     parser.add_argument("--targets", help="comma-separated TRL source paths")
-    parser.add_argument("--max-rounds", type=int, default=6)
+    parser.add_argument("--max-rounds", type=int)
+    parser.add_argument("--duration", type=parse_duration_s, help="soft time budget, e.g. 1h30m")
+    parser.add_argument("--grace-s", type=int, help="grace period for in-flight work in seconds")
     parser.add_argument("--chain-best", action="store_true",
                         help="Apply proposals on top of the fastest passing overlay")
     parser.add_argument("--max-stagnant-rounds", type=int, default=3)
@@ -674,7 +736,10 @@ def main(argv=None):
             parser.error("--run requires --config")
         targets = None if args.targets is None else tuple(t.strip() for t in args.targets.split(","))
         try:
+            if args.max_rounds is None:
+                args.max_rounds = 200 if args.duration is not None else 6
             config = GrpoLoopConfig(max_rounds=args.max_rounds,
+                                    duration_s=args.duration, grace_s=args.grace_s,
                                     max_stagnant_rounds=args.max_stagnant_rounds,
                                     target_files=targets, chain_best=args.chain_best)
         except ValueError as exc:

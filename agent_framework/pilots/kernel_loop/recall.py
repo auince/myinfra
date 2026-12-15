@@ -16,8 +16,8 @@ from .memory import is_fast_rejected, replay_bundle
 from .observe import sha
 from .planner import _feedback, decode, fetch
 from .recovery import receipt, reuse_marker, reused_receipt
-from .resilience import SEALED_TERMINATIONS, StagnationTracker, opening_epoch
-from .roles import parse_batch
+from .resilience import SEALED_TERMINATIONS, StagnationTracker, call_limit, opening_epoch
+from .roles import _time_budget, parse_batch
 from .topup import OUTCOMES, extra_prefix, extra_suffix, rolling, supplement
 from .verifier import JUDGE_SHA256, MAX_JSON, ROLES, _Invalid, _reason, inspect_baseline
 
@@ -53,29 +53,43 @@ class _Archive(Ledger):
             raise
 
 
-def _stagnation(folder, summary, data, journal, epochs):
-    """Check the first threshold crossing against every sealed completion prefix."""
-    stops = [i for i, r in enumerate(journal) if r["event"] == "director.early_stop"]
-    _require(len(stops) == 1 and epochs)
+def _host_stop(folder, summary, data, journal, epochs, start_epoch):
+    """Verify the final host decision against every sealed completion prefix."""
+    reason = summary["termination"]
+    kind = "director.time_budget" if reason == "time_budget" else "director.early_stop"
+    stops = [i for i, r in enumerate(journal) if r["event"] == kind]
+    _require(len(stops) == 1)
     position = stops[0]
     stop = journal[position]
+    last = start_epoch + len(epochs) - 1
+    _require(type(stop.get("epoch")) is int and stop["epoch"] == last)
     # Prefetch can still drain after the final decision, but no work may follow.
     _require(all(r["event"].startswith("cache.") for r in journal[position + 1 : -1]))
-    count = stop.get("stagnant_epochs")
-    limit = summary.get("scheduling", {}).get("max_stagnant_epochs", count)
-    _require(
-        stop.get("reason") == "stagnation"
-        and type(stop.get("epoch")) is int
-        and stop["epoch"] == epochs[-1]
-        and type(limit) is int
-        and type(count) is int
-        and limit == count > 0
-    )
+    scheduling = summary.get("scheduling", {})
+    tracker = None
+    if reason == "time_budget":
+        target, elapsed, grace = (stop.get(k) for k in ("target_s", "elapsed_s", "grace_s"))
+        _require(
+            all(type(n) is int for n in (target, elapsed, grace))
+            and elapsed >= target > 0 and grace >= 0
+            and all(type(scheduling.get(k)) is int for k in ("duration_s", "elapsed_s", "grace_s"))
+            and scheduling["duration_s"] == target
+            and scheduling["grace_s"] == grace
+            and scheduling["elapsed_s"] >= elapsed
+        )
+    else:
+        count = stop.get("stagnant_epochs")
+        limit = scheduling.get("max_stagnant_epochs", count)
+        _require(
+            epochs and stop.get("reason") == "stagnation"
+            and type(limit) is int and type(count) is int and limit == count > 0
+        )
+        tracker = StagnationTracker(limit)
     if (folder / "checkpoint.json").exists():
         checkpoint = _load(folder / "checkpoint.json")
         _require(
-            checkpoint.get("termination") == "stagnation"
-            and checkpoint.get("epoch") == epochs[-1]
+            checkpoint.get("termination") == reason
+            and checkpoint.get("epoch") == last
             and checkpoint.get("used") == summary["used"]
         )
     completed = {}
@@ -90,7 +104,10 @@ def _stagnation(folder, summary, data, journal, epochs):
     own = [n for n in data["nodes"] if n["decision_id"]]
     _require(len(completed) == len(own))
     counts = Counter(n["decision_id"] for n in own)
-    tracker = StagnationTracker(limit)
+    if not epochs:
+        # Setup can consume the entire duration before a director request.
+        _require(not own and not data["decisions"] and not data["costs"]["calls"])
+        return
     decisions = []
     nodes = [n for n in data["nodes"] if not n["decision_id"]]
     for epoch in epochs:
@@ -103,8 +120,9 @@ def _stagnation(folder, summary, data, journal, epochs):
         nodes.extend(results)
         sealed = _load(folder / f"epoch{epoch}.json")
         _require(sealed.get("decisions") == decisions and sealed.get("nodes") == nodes)
-        passed = sum(n["status"] == "PASS" for n in results)
-        _require(tracker.record_epoch(passed) == (epoch == epochs[-1]))
+        if tracker is not None:
+            passed = sum(n["status"] == "PASS" for n in results)
+            _require(tracker.record_epoch(passed) == (epoch == epochs[-1]))
     _require(all(sealed.get(k) == v for k, v in data.items()))
 
 
@@ -114,10 +132,14 @@ def _opening(folder, summary, journal, start_epoch):
     if "start_epoch" in opening:
         _require(type(opening["start_epoch"]) is int and opening["start_epoch"] == start_epoch)
     resumed = next((r for r in journal if r["event"] == "director.resumed"), {})
-    if "resumed_from" in summary or "resumed_from" in resumed:
-        source = summary.get("resumed_from", resumed.get("resumed_from"))
-        _require(opening.get("resumed_from") == source == resumed.get("resumed_from", source))
-    _require(summary.get("resume_parents") == opening.get("resume_parents"))
+    if not opening and summary["termination"] == "time_budget":
+        _require(not any(r["event"] == "director.request" for r in journal))
+        _require(summary.get("resumed_from") == resumed.get("resumed_from"))
+    else:
+        if "resumed_from" in summary or "resumed_from" in resumed:
+            source = summary.get("resumed_from", resumed.get("resumed_from"))
+            _require(opening.get("resumed_from") == source == resumed.get("resumed_from", source))
+        _require(summary.get("resume_parents") == opening.get("resume_parents"))
     if "current_layer" not in summary:
         return None
     # Old snapshots predate start_layer. The stage is only a candidate: the
@@ -169,11 +191,12 @@ def _sealed(folder, *, audit=False):
     _require(all(type(i) is int and i == start_epoch + n for n, i in enumerate(epochs)))
     _require(not any(r["event"] == "queue.cancelled" for r in journal))
     _require(sum(r["event"] == "director.failed" for r in journal) == (reason == "director_failed"))
-    if start_epoch != 1 or reason == "stagnation":
+    if start_epoch != 1 or reason in ("stagnation", "time_budget"):
         # A stop directive or failed consultation does not produce an epoch file.
         completed = epochs[:-1] if reason in ("director", "director_failed") else epochs
         files = {p.name for p in folder.glob("epoch*.json")}
-        _require(epochs and files == {f"epoch{i}.json" for i in completed})
+        _require(epochs or reason == "time_budget")
+        _require(files == {f"epoch{i}.json" for i in completed})
     if reason == "director_failed":
         failure = journal[-2]
         _require(
@@ -181,12 +204,17 @@ def _sealed(folder, *, audit=False):
             and failure["reason"] in ("ValueError", "TransportError", "CapacityTimeout")
         )
         _require(failure["epoch"] == start_epoch + len(list(folder.glob("epoch*.json"))))
-    if reason == "stagnation":
-        _stagnation(folder, summary, data, journal, epochs)
-    else:
+    if reason in ("stagnation", "time_budget"):
+        _host_stop(folder, summary, data, journal, epochs, start_epoch)
+    if reason != "stagnation":
         _require(not any(r["event"] == "director.early_stop" for r in journal))
+    if reason != "time_budget":
+        _require(not any(r["event"] == "director.time_budget" for r in journal))
     _require((reason == "director") == (data["state"] == "stopped"))
-    _require(reason != "budget" or data["limits"]["calls"] == 5 * used + len(LAYERS))
+    if reason == "budget":
+        scheduling = summary.get("scheduling", {})
+        attempts = scheduling.get("director_attempts", 1) if "duration_s" in scheduling else 1
+        _require(data["limits"]["calls"] == call_limit(used, len(LAYERS), attempts))
     _require(all(n["status"] in ("PASS", "REJECT", "BUILD_REJECT", "INVALID") for n in own))
     _require(
         {n["node_id"] for n in own}
@@ -250,6 +278,21 @@ def _orders(folder, data, own, index):
     epoch = data["start_epoch"]
     start_layer = data.get("start_layer", LAYER_KEYS[0])
     groups = Counter(n["decision_id"] for n in own)
+    scheduling = _load(folder / "summary.json").get("scheduling", {})
+    elapsed = 0
+
+    def verify_time(snapshot):
+        nonlocal elapsed
+        _require(("time_budget" in snapshot) == ("duration_s" in scheduling))
+        if "time_budget" in snapshot:
+            timing = _time_budget(snapshot["time_budget"])
+            _require(
+                timing["target_s"] == scheduling["duration_s"]
+                and timing["grace_s"] == scheduling["grace_s"]
+                and elapsed <= timing["elapsed_s"] <= scheduling["elapsed_s"]
+            )
+            elapsed = timing["elapsed_s"]
+
     while len(orders) < len(data["decisions"]):
         director = folder / f"director{epoch}"
         snapshot = _load(director / "snapshot.json")
@@ -259,6 +302,7 @@ def _orders(folder, data, own, index):
         if stage:
             _require(snapshot.get("start_layer", start_layer) == start_layer)
         _require(snapshot["round"] == epoch and snapshot.get("stage") == stage)
+        verify_time(snapshot)
         batch = parse_batch(_load(director / "proposal.json")["text"], snapshot)
         _require("progress" not in snapshot and batch)
         wave = {}
@@ -353,6 +397,10 @@ def _orders(folder, data, own, index):
                         == [(1,)]
                     )
                 expected["after_failure"] = extra["after_failure"]
+            # Wall time and trial durations are observed again at consultation.
+            verify_time(extra)
+            if "time_budget" in extra:
+                expected["time_budget"] = extra["time_budget"]
             _require(extra == expected)
             if number == recovery - 1:
                 _require(number != target and "defer_interval" in snapshot)
@@ -568,7 +616,8 @@ def _guidance(folder, sites):
     digests = {
         path.parent.name: sha(_file(path)) for path in folder.glob("director*/snapshot.json")
     }
-    _require(digests and digests == binding["snapshots"])
+    _require(digests or (settings["termination"] == "time_budget" and not settings["used"]))
+    _require(digests == binding["snapshots"])
     _require(Counter(v["digest"] for v in samples) == Counter(digests.values()))
     by_digest = {v["digest"]: v for v in samples}
     for key in digests:

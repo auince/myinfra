@@ -17,7 +17,8 @@ from itertools import islice
 from pathlib import Path
 from statistics import mean
 
-from agent_framework.env_snapshot import record_run_snapshot
+from agent_framework.env_snapshot import record_run_snapshot, update_run_workload
+from agent_framework.time_budget import TimeBudgetController, parse_duration_s
 
 from ..qwen3_loop.transport import TransportError, complete
 from . import admission, feedback, nsys_probe
@@ -45,6 +46,7 @@ from .recovery import recover
 from .resilience import (
     SEALED_TERMINATIONS,
     StagnationTracker,
+    call_limit,
     consult_with_retry,
     resume_plan,
     save_checkpoint,
@@ -542,6 +544,9 @@ def run(
     warm_weights_dir: Path | None = None,
     auto_preflight: bool = False,
     resume_from: Path | None = None,
+    duration_s: int | None = None,
+    grace_s: int | None = None,
+    _clock=time.monotonic,
     _sleep=time.sleep,
 ):
     if director_validation_retries < 0:
@@ -611,6 +616,10 @@ def run(
             start_layer = resume["stage"]
             if start_layer is not None and start_layer not in LAYER_KEYS:
                 raise ValueError("invalid checkpoint stage")
+    controller = (
+        TimeBudgetController(duration_s, grace_s=grace_s, devices=len(sites), clock=_clock)
+        if duration_s is not None else None
+    )
     start_epoch = resume["start_epoch"] if resume else 1
     opening = dict(
         start_epoch=start_epoch,
@@ -629,6 +638,7 @@ def run(
             budget=budget, width=width, layered=layered, start_layer=start_layer,
             max_files=max_files, reserve=reserve, lookahead=lookahead, adaptive=adaptive,
             fast_reject_margin=fast_reject_margin, prefetch=prefetch, attest=attest,
+            **(controller.scheduling() if controller else {}),
         ),
     )
     if warm_weights_dir is not None:
@@ -720,12 +730,17 @@ def run(
     seen = Seen()
     from .warm_pool import WarmPool
 
+    # Each validation retry may itself use the full transport retry allowance.
+    director_attempts = 1
+    if controller is not None:
+        director_attempts = (1 + director_retries) * (1 + director_validation_retries)
+    limits = {"calls": call_limit(budget, len(LAYERS), director_attempts)}
     warmer = WarmPool(stop_file=dest / "STOP") if prefetch else nullcontext()
     sampler = ResourceMonitor([site.device for site in sites]) if adaptive else nullcontext()
     with (
         sampler as monitor,
         warmer as cache_pool,
-        Ledger(dest / "tree.db", dest.name, limits={"calls": 5 * budget + len(LAYERS)}) as ledger,
+        Ledger(dest / "tree.db", dest.name, limits=limits) as ledger,
     ):
         hints = {}
         if cache_pool is not None:
@@ -789,7 +804,10 @@ def run(
             return data
 
         def save_epoch():
-            save(dest / f"epoch{epoch}.json", snapshot())
+            sealed = snapshot()
+            if controller is not None:
+                sealed["time_budget"] = controller.snapshot_dict()
+            save(dest / f"epoch{epoch}.json", sealed)
             if monitor_report:
                 report = inspect_live_run(dest, site_dirs=[s.root for s in sites])
                 save(dest / f"monitor-epoch{epoch}.json", report)
@@ -799,7 +817,7 @@ def run(
                 )
 
         def checkpoint(termination=None):
-            if (director_retries > 0 or tracker or resume) and dest.exists():
+            if (controller or director_retries > 0 or tracker or resume) and dest.exists():
                 save_checkpoint(
                     dest, epoch=epoch, stage=active_layer,
                     used=used, budget=budget, parents=parents, termination=termination,
@@ -820,14 +838,25 @@ def run(
             if (dest / "STOP").exists():
                 reason = "operator"
                 break
+            target = min(width + reserve, budget - used)
+            if controller is not None:
+                target = controller.recommended_wave_slots(width + reserve, budget - used)
+                if controller.should_stop_before_epoch():
+                    event(
+                        dest, "director.time_budget", epoch=epoch, target_s=duration_s,
+                        elapsed_s=round(controller.elapsed_s()), grace_s=controller.grace_s,
+                    )
+                    reason = "time_budget"
+                    break
             if used >= budget:
                 break
             epoch = next_epoch
-            target = min(width + reserve, budget - used)
             state = overview(
                 ledger, trace, target, budget - used, epoch, index if layered else None,
                 start_layer=start_layer,
             )
+            if controller is not None:
+                state["time_budget"] = controller.snapshot_dict()
             state["queue"] = dict(
                 width=min(width, target),
                 reserve=max(0, target - width),
@@ -1083,9 +1112,18 @@ def run(
             completed = []
             device_results = 0
 
+            def timed_evaluation(site, job):
+                start = _clock()
+                answer = evaluate_job(site, job)
+                return (*answer, _clock() - start)
+
             def receive(answer):
                 nonlocal device_results
-                key, work, decision, root, row = answer
+                # Prebuild failures skip evaluation. Record device wall time on
+                # the dispatcher thread, excluding queue and receipt latency.
+                key, work, decision, root, row, *timing = answer
+                if controller is not None and timing:
+                    controller.record_trial(timing[0])
                 save(work / "outcome.json", row)
                 if "dimension_review" in row:
                     dimension_status[key] = row["dimension_review"]["status"]
@@ -1127,9 +1165,13 @@ def run(
                 nonlocal consultations, next_result, previous_valid, waiting, recovery_spent
                 if (dest / "STOP").exists():
                     return []
+                # Standby jobs already belong to a sealed directive. Drain them
+                # before closing admission to new mid-wave consultations.
                 more = list(islice(standby, room))
                 if more:
                     return admit_more(more)
+                if controller is not None and controller.should_stop_refill():
+                    return []
                 if (
                     supplement_failed
                     # Keep one director debit per assigned node at most. The
@@ -1169,6 +1211,8 @@ def run(
                     )
                 if not extra or extra["slots"] > room:
                     return []
+                if controller is not None:
+                    extra["time_budget"] = controller.snapshot_dict()
                 binding = {}
                 if waiting is not None:
                     ticket, failed = waiting
@@ -1221,7 +1265,11 @@ def run(
 
                 def accept(orders):
                     nonlocal supplement_failed, next_result, waiting
-                    if orders is None or (dest / "STOP").exists():
+                    if (
+                        orders is None
+                        or (dest / "STOP").exists()
+                        or (controller is not None and controller.should_stop_refill())
+                    ):
                         supplement_failed = True
                         return []
                     if isinstance(orders, dict):
@@ -1266,7 +1314,7 @@ def run(
                 sites,
                 wave_width,
                 plan,
-                evaluate_job,
+                timed_evaluation if controller is not None else evaluate_job,
                 receive,
                 queue_entry,
                 refill=refill,
@@ -1287,6 +1335,10 @@ def run(
             checkpoint()
         checkpoint(reason)
         finish_prefetch()
+        timing = controller.scheduling() if controller else {}
+        if controller is not None:
+            update_run_workload(dest, **timing)
+            timing["director_attempts"] = director_attempts
         save(
             dest / "summary.json",
             dict(
@@ -1298,6 +1350,7 @@ def run(
                     reserve=reserve,
                     lookahead=lookahead,
                     budget=budget,
+                    **timing,
                     **({"max_stagnant_epochs": max_stagnant_epochs} if tracker else {}),
                     **({"attest": True} if attest else {}),
                     **(
@@ -1366,6 +1419,8 @@ def main():
         type=int,
         help="total proposals, default 48 in layered mode or 4 in flat mode",
     )
+    parser.add_argument("--duration", type=parse_duration_s, help="soft time budget, e.g. 1h30m")
+    parser.add_argument("--grace-s", type=int, help="grace period for in-flight work in seconds")
     parser.add_argument("--start-layer", choices=LAYER_KEYS, default=None)
     parser.add_argument("--fast-reject-margin", type=float, default=None)
     parser.add_argument("--monitor-report", action="store_true")
@@ -1428,7 +1483,10 @@ def main():
     if args.cold_memory and (args.no_memory or args.history or args.recall):
         parser.error("--cold-memory cannot be combined with --no-memory, --history or --recall")
     if args.budget is None:
-        args.budget = 4 if args.flat else 8 * len(LAYERS)
+        if args.duration is not None:
+            args.budget = max(48, min(1000, int((args.duration / 30.0) * len(args.site))))
+        else:
+            args.budget = 4 if args.flat else 8 * len(LAYERS)
     os.umask(0o077)
     sites = [Site(Path(p).resolve(), d, n, "") for p, d, n in args.site]
     if args.trace_archive is not None:
@@ -1443,6 +1501,8 @@ def main():
         [(Path(p).resolve(), n) for p, n in args.history],
         args.width,
         args.budget,
+        duration_s=args.duration,
+        grace_s=args.grace_s,
         max_stagnant_epochs=args.max_stagnant_epochs,
         build_cache_dir=args.build_cache_dir,
         warm_weights_dir=args.warm_weights_dir,
