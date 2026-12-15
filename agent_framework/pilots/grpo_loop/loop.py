@@ -15,7 +15,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .evaluator import (
-    GrpoMeasurement, GrpoWorkloadSpec, evaluate_grpo_bcb, run_trl_subprocess, sanitize_diagnostic,
+    GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
+    run_trl_subprocess, sanitize_diagnostic,
 )
 from .monitor import inspect_grpo_run
 
@@ -175,6 +176,11 @@ def run_grpo_loop(
 
     # Capture an initial baseline profile for grpo-trainer runs so Round 1 sees exact phase hotspots.
     if spec.mode == "grpo-trainer" and run_trial_fn is None:
+        gpu_busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
+        if gpu_busy:
+            summary = GrpoLoopSummary(0, 0, 0, 0, None, 0.0, f"gpu_busy_external: {gpu_busy}", [])
+            _save(work_dir / "summary.json", asdict(summary))
+            return summary
         try:
             base_m = run_trl_subprocess(spec, work_dir / "baseline_profile", None)
             base_prof = dict(
@@ -200,6 +206,11 @@ def run_grpo_loop(
     stagnant = 0
     termination = "max_rounds"
     for idx in range(1, config.max_rounds + 1):
+        if run_trial_fn is None and spec.min_free_mem_mib > 0:
+            gpu_busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
+            if gpu_busy:
+                termination = f"gpu_busy_external: {gpu_busy}"
+                break
         root = work_dir / f"round_{idx:02d}"
         overlay = root / "overlay"
         arms = iter(("baseline", "candidate", "rollback"))
@@ -578,6 +589,8 @@ def main(argv=None):
     parser.add_argument("--num-generations", type=int, default=4)
     parser.add_argument("--max-completion-length", type=int, default=128)
     parser.add_argument("--min-speedup", type=float, default=1.03)
+    parser.add_argument("--min-free-mem-mib", type=float, default=0.0,
+                        help="Abort cleanly before API spend if any target GPU has less free VRAM (MiB)")
     parser.add_argument("--timeout-s", type=float, default=420.0)
     args = parser.parse_args(argv)
     if args.demo:
@@ -601,7 +614,8 @@ def main(argv=None):
             python_bin=args.python, devices=tuple(d.strip() for d in args.devices.split(",")),
             mode=args.mode, max_steps=args.max_steps, per_device_batch_size=args.batch_size,
             num_generations=args.num_generations, max_completion_length=args.max_completion_length,
-            min_speedup=args.min_speedup, timeout_s=args.timeout_s, **options,
+            min_speedup=args.min_speedup, min_free_mem_mib=args.min_free_mem_mib,
+            timeout_s=args.timeout_s, **options,
         )
         propose = astra_proposer(
             args.config, args.trl_repo, trace_dir=args.run / "traces",

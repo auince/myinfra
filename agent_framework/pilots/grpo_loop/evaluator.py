@@ -69,6 +69,34 @@ class GrpoWorkloadSpec:
     kernel: str = "auto"
     max_grad_rel_diff: float = 0.05
     max_mem_overhead_ratio: float = 1.25
+    min_free_mem_mib: float = 0.0
+
+
+def check_gpus_free(devices: tuple[str, ...], min_free_mem_mib: float) -> str | None:
+    """Return a diagnostic message if any target GPU has less than `min_free_mem_mib` free."""
+    if min_free_mem_mib <= 0 or not devices:
+        return None
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,memory.free,memory.used", "--format=csv,noheader,nounits"],
+            text=True, timeout=5, stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+    free_by_idx: dict[str, tuple[float, float]] = {}
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3:
+            try:
+                free_by_idx[parts[0]] = (float(parts[1]), float(parts[2]))
+            except ValueError:
+                continue
+    busy = []
+    for dev in devices:
+        info = free_by_idx.get(str(dev))
+        if info is not None and info[0] < min_free_mem_mib:
+            busy.append(f"GPU {dev}: free={info[0]:.0f}MiB < required={min_free_mem_mib:.0f}MiB (used={info[1]:.0f}MiB)")
+    return "; ".join(busy) if busy else None
 
 
 @dataclass

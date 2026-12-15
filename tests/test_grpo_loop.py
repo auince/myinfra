@@ -259,3 +259,30 @@ class GrpoLoopTests(unittest.TestCase):
         self.assertEqual(p1.target_file, "")
         self.assertEqual(p1.edits, [])
         self.assertEqual(list(p1.normalized_file_edits().keys()), ["trl/models/utils.py"])
+
+    def test_gpu_free_memory_guard_stops_before_api_spend(self):
+        from unittest.mock import patch
+        from agent_framework.pilots.grpo_loop.evaluator import check_gpus_free
+
+        nvidia_out = "0, 7722, 37736\n1, 12830, 32628\n"
+        with patch("subprocess.check_output", return_value=nvidia_out):
+            busy = check_gpus_free(("0", "1"), 24000.0)
+            self.assertIsNotNone(busy)
+            self.assertIn("GPU 0", busy)
+            self.assertIn("GPU 1", busy)
+            self.assertIsNone(check_gpus_free(("1",), 10000.0))
+
+        called = []
+        busy_spec = GrpoWorkloadSpec(
+            "model", "train", str(self.repo), sys.executable,
+            mode="grpo-trainer", devices=("0",), min_free_mem_mib=24000.0,
+        )
+        with patch("subprocess.check_output", return_value=nvidia_out):
+            res = run_grpo_loop(
+                busy_spec, self.work / "busy",
+                lambda *a: called.append(a),
+                config=GrpoLoopConfig(max_rounds=2),
+            )
+        self.assertEqual(called, [])
+        self.assertEqual(res.rounds_run, 0)
+        self.assertTrue(res.termination.startswith("gpu_busy_external:"))
