@@ -1,10 +1,12 @@
 """Standalone GRPO benchmark. Keep imports lightweight for synthetic CI runs."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import random
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -115,6 +117,7 @@ def kernel_bench(args):
     head = torch.nn.Linear(hidden, vocab, bias=False, device=device, dtype=dtype)
     x = torch.randn(batch, seq, hidden, device=device, dtype=dtype, requires_grad=True)
     labels = torch.randint(vocab, (batch, seq), device=device)
+    calls = {}
 
     def step():
         head.zero_grad(set_to_none=True)
@@ -124,6 +127,7 @@ def kernel_bench(args):
             logps, *_ = chunked(
                 x.reshape(-1, hidden), head.weight, None, labels.reshape(-1), 1.0, chunk_size
             )
+            calls["chunked_logprob"] = calls.get("chunked_logprob", 0) + 1
             loss = -logps.float().mean()
             loss.backward()
             total += loss.detach()
@@ -137,12 +141,14 @@ def kernel_bench(args):
                 logps = logits.float().log_softmax(-1).gather(-1, ids.unsqueeze(-1)).squeeze(-1)
             else:
                 logps, _ = selective(logits, ids, 1.0)
+                calls["logprob_entropy"] = calls.get("logprob_entropy", 0) + 1
             loss = -logps.float().sum() / labels.numel()
             loss.backward()
             total += loss.detach()
         return total
 
     step()
+    calls.clear()  # Exclude warmup from execution evidence.
     if cuda:
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -155,8 +161,19 @@ def kernel_bench(args):
     # Audit the final backward pass outside the timing and peak memory measurements.
     grads = [g for g in (x.grad, head.weight.grad) if g is not None]
     grad_norm = sum(g.detach().float().pow(2).sum().item() for g in grads) ** 0.5
-    return metrics([v.item() for v in losses], len(losses), labels.numel() * len(losses),
-                   elapsed, memory, trl.__file__, 1, device, kernel_used, grad_norm=grad_norm)
+    payload = metrics([v.item() for v in losses], len(losses), labels.numel() * len(losses),
+                      elapsed, memory, trl.__file__, 1, device, kernel_used, grad_norm=grad_norm)
+    # Bind the measured entry points to the actual imported module, not the
+    # package __init__ alone. A missing source is not valid execution evidence.
+    evidence = {}
+    for name, count in calls.items():
+        source = getattr(sys.modules.get("trl.kernels." + name), "__file__", None)
+        if source:
+            path = Path(source).resolve()
+            evidence[name] = dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                                  calls=count)
+    payload.update(dtype=str(dtype), shape=[batch, seq, hidden, vocab], kernel_calls=evidence)
+    return payload
 
 
 def format_reward(completions, **kwargs):
@@ -342,17 +359,28 @@ def _train_grpo(args, output_dir):
         history = trainer.state.log_history
         grad_norm = None
         grad_norms = []
-        for row in history:
+        nonfinite_grad_steps = []
+        missing_grad_steps = []
+        train_rows = [r for r in history if "loss" in r or "grad_norm" in r]
+        for index, row in enumerate(train_rows, 1):
             value = row.get("grad_norm")
             if type(value) in (int, float):
-                grad_norm = float(value)
-                if math.isfinite(grad_norm):
+                if math.isfinite(value):
+                    grad_norm = float(value)
                     grad_norms.append(grad_norm)
+                else:
+                    nonfinite_grad_steps.append(row.get("step", index))
+            else:
+                missing_grad_steps.append(row.get("step", index))
+        missing_grad_steps.extend(range(len(train_rows) + 1, trainer.state.global_step + 1))
         losses = [float(row["loss"]) for row in history if "loss" in row]
+        token_source = "num_tokens"
         tokens = max((row.get("num_tokens", 0) for row in history), default=0)
         if not tokens:
+            token_source = "num_input_tokens_seen"
             tokens = trainer.state.num_input_tokens_seen
         if not tokens:
+            token_source = "completion_length_estimate"
             tokens = args.batch_size * world * sum(
                 row.get("completions/mean_length", 0) for row in history if "loss" in row
             )
@@ -367,16 +395,22 @@ def _train_grpo(args, output_dir):
             if timings["rollout"] and timings["train_step"]
             else (None, [])
         )
-        steady_tps = steady_step_ms = None
-        if steady_tot and sum(steady_tot) > 0:
+        steady_tps = steady_step_ms = steady_source = steady_toks = None
+        # A partial profile is not a steady-state measurement. Never compare a
+        # subset of an incomplete run against the full post-warmup window.
+        if (trainer.state.global_step >= 3 and len(steady_tot) == trainer.state.global_step - 1
+                and sum(steady_tot) > 0):
             steady_step_ms = 1000.0 * sum(steady_tot) / len(steady_tot)
             # Estimate steady-state tokens proportionally from history or step share
             step_rows = [r for r in history if "num_tokens" in r]
-            if len(step_rows) >= 3 and len(steady_tot) == len(step_rows) - 1:
-                steady_toks = max(float(step_rows[-1]["num_tokens"]) - float(step_rows[0]["num_tokens"]), 1.0)
+            if token_source == "num_tokens" and len(steady_tot) == len(step_rows) - 1:
+                steady_source = "num_tokens_delta"
+                steady_toks = float(step_rows[-1]["num_tokens"]) - float(step_rows[0]["num_tokens"])
             else:
+                steady_source = token_source + "_prorated"
                 steady_toks = tokens * (len(steady_tot) / max(trainer.state.global_step, 1))
-            steady_tps = steady_toks / sum(steady_tot)
+            if steady_toks > 0:
+                steady_tps = steady_toks / sum(steady_tot)
 
         payload = metrics(
             losses or [float(result.training_loss)], trainer.state.global_step,
@@ -386,6 +420,15 @@ def _train_grpo(args, output_dir):
         )
         payload["grad_norms"] = grad_norms
         payload["nonzero_grad_steps"] = sum(g > 0 for g in grad_norms)
+        payload["nonfinite_grad_steps"] = nonfinite_grad_steps
+        payload["missing_grad_steps"] = missing_grad_steps
+        payload["token_accounting"] = dict(
+            source=token_source, tokens=tokens, steady_source=steady_source,
+            steady_tokens=steady_toks, steady_steps=len(steady_tot) if steady_tps else 0,
+        )
+        model = getattr(trainer.model, "module", trainer.model)
+        dtype = str(getattr(model, "dtype", ""))
+        payload["dtype"] = dtype if dtype.startswith("torch.") else None
         return payload
     finally:
         for attr, orig in saved_methods.items():

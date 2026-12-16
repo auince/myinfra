@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -9,7 +10,7 @@ import re
 import socket
 import subprocess
 import time
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -73,6 +74,27 @@ class GrpoWorkloadSpec:
     min_free_mem_mib: float = 0.0
 
 
+_KERNEL_IDS = {
+    "chunked_logprob": "ChunkedLogProbFunction",
+    "logprob_entropy": "selective_log_softmax_and_entropy",
+}
+_TORCH_ALIASES = ("torch", "torch_fallback")
+
+
+def bind_kernel_spec(spec: GrpoWorkloadSpec, touched_files) -> GrpoWorkloadSpec:
+    """Select the *same* benchmark for all arms based on this round's edits."""
+    if spec.mode != "kernel-bench":
+        return spec
+    edits = set(touched_files)
+    targets = {f"trl/kernels/{name}.py": name for name in _KERNEL_IDS}
+    if not edits or not edits.issubset(targets):
+        raise ValueError("kernel-bench requires edits to chunked_logprob.py or logprob_entropy.py")
+    kernel = "both" if len(edits) == 2 else targets[next(iter(edits))]
+    if spec.kernel not in ("auto", kernel, "both"):
+        raise ValueError(f"kernel {spec.kernel} cannot exercise {kernel} edits")
+    return replace(spec, kernel=kernel) if spec.kernel == "auto" else spec
+
+
 def check_gpus_free(devices: tuple[str, ...], min_free_mem_mib: float) -> str | None:
     """Require a valid free-memory reading for every target when the guard is enabled."""
     if min_free_mem_mib <= 0 or not devices:
@@ -131,6 +153,14 @@ class GrpoMeasurement:
     nonzero_grad_steps: int | None = None
     # The launcher supplies provenance independently of the measured values.
     from_driver: bool = field(default=False, compare=False)
+    dtype: str | None = None
+    shape: list[int] | None = None
+    kernel_calls: dict | None = None
+    token_accounting: dict | None = None
+    nonfinite_grad_steps: list[int] | None = None
+    missing_grad_steps: list[int] | None = None
+    # Only the launcher can decide whether an actual driver receipt is complete.
+    receipt_errors: list[str] = field(default_factory=list, compare=False)
 
 
 @dataclass
@@ -149,6 +179,10 @@ class GrpoVerdict:
     diagnostic: str | None = None
     overall_speedup: float = 0.0
     metric_basis: Literal["steady", "overall"] = "overall"
+    overall_drift: float | None = None
+    steady_drift: float | None = None
+    overall_valid: bool = False
+    steady_valid: bool = False
 
 
 GrpoTrialResult = GrpoVerdict
@@ -193,6 +227,87 @@ def _matches_driver_identity(m: GrpoMeasurement, spec: GrpoWorkloadSpec) -> bool
     )
 
 
+def _receipt_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement, source_root: Path) -> list[str]:
+    """Check the external driver's proof against the launcher's workload and paths."""
+    if spec.mode == "synthetic":
+        return []
+    errors = []
+    if not m.device or not m.dtype or not m.kernel_used or m.steps_completed != spec.max_steps:
+        errors.append("missing_execution_identity")
+    if spec.mode == "grpo-trainer":
+        accounting = m.token_accounting or {}
+        if (not accounting.get("source") or not (accounting.get("tokens") or 0) > 0
+                or (m.steady_tokens_per_s is not None and (
+                    not accounting.get("steady_source") or not (accounting.get("steady_tokens") or 0) > 0
+                    or accounting.get("steady_steps") != spec.max_steps - 1))):
+            errors.append("missing_token_accounting")
+        if len(m.grad_norms or ()) != spec.max_steps:
+            errors.append("incomplete_gradient_evidence")
+        return errors
+
+    cuda = (m.device or "").split(":")[0] == "cuda"
+    dims = [2560, 151936] if cuda else [64, 512]
+    expected = [spec.per_device_batch_size * spec.num_generations, spec.max_completion_length, *dims]
+    if m.shape != expected or m.dtype not in (("torch.bfloat16", "torch.float16") if cuda else ("torch.float32",)):
+        errors.append("invalid_kernel_geometry")
+    names = {name for name, symbol in _KERNEL_IDS.items() if m.kernel_used in (symbol, "both")}
+    calls = m.kernel_calls or {}
+    if set(calls) != names or (not names and spec.kernel not in _TORCH_ALIASES):
+        errors.append("missing_kernel_evidence")
+        return errors
+    for name in names:
+        proof = calls[name]
+        count = spec.max_steps
+        if name == "logprob_entropy":
+            count *= math.ceil(spec.max_completion_length / 32)
+        path = source_root / "trl/kernels" / f"{name}.py"
+        if (not isinstance(proof, dict) or proof.get("calls") != count
+                or proof.get("path") != str(path.resolve()) or not path.is_file()
+                or not _source_inside(str(path), source_root)
+                or proof.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest()):
+            errors.append("kernel_execution_mismatch")
+            break
+    return errors
+
+
+def _measurement_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement) -> list[str]:
+    errors = list(m.receipt_errors)
+    if spec.mode != "synthetic" and m.from_driver and not _matches_driver_identity(m, spec):
+        errors.append("missing_driver_identity")
+    if spec.mode == "grpo-trainer":
+        if m.nonfinite_grad_steps or any(not math.isfinite(g) for g in m.grad_norms or ()):
+            errors.append("nonfinite_gradient")
+        if m.missing_grad_steps:
+            errors.append("missing_gradient")
+    if spec.mode == "kernel-bench" and m.kernel_used is not None:
+        expected = "torch_fallback" if spec.kernel in _TORCH_ALIASES else _KERNEL_IDS.get(spec.kernel, spec.kernel)
+        if "torch_fallback" in m.kernel_used and expected != "torch_fallback":
+            errors.append("kernel_fallback")
+        elif expected != "auto" and m.kernel_used != expected:
+            errors.append("kernel_target_mismatch")
+        elif expected == "auto" and m.kernel_used not in _KERNEL_IDS.values():
+            errors.append("kernel_target_mismatch")
+    return errors
+
+
+def validate_baseline(spec: GrpoWorkloadSpec, measurement: GrpoMeasurement) -> None:
+    """Reject an invalid training profile before it can trigger paid proposals."""
+    m = measurement
+    errors = _measurement_errors(spec, m)
+    if not _matches_driver_identity(m, spec):
+        errors.append("missing_driver_identity")
+    if spec.trl_repo and not _source_inside(m.trl_file, Path(spec.trl_repo).resolve()):
+        errors.append("control_trl_source_mismatch")
+    if m.steps_completed != spec.max_steps:
+        errors.append("incomplete_control_steps")
+    if not math.isfinite(m.tokens_per_s) or m.tokens_per_s <= 0:
+        errors.append("invalid_throughput")
+    if not _finite_loss(m) or (m.grad_norm is not None and not math.isfinite(m.grad_norm)):
+        errors.append("invalid_control_numerics")
+    if errors:
+        raise ValueError(", ".join(dict.fromkeys(errors)))
+
+
 def evaluate_grpo_bcb(
     spec: GrpoWorkloadSpec,
     run_trial_fn: Callable[[Path | None], GrpoMeasurement],
@@ -204,7 +319,7 @@ def evaluate_grpo_bcb(
     b2 = run_trial_fn(None)
     arms = (b1, candidate, b2)
 
-    drift_b1, drift_b2 = b1.tokens_per_s, b2.tokens_per_s
+    overall_drift = abs(b1.tokens_per_s - b2.tokens_per_s) / max(b1.tokens_per_s, 1e-9)
     use_steady = (
         spec.mode == "grpo-trainer"
         and all(
@@ -214,9 +329,11 @@ def evaluate_grpo_bcb(
             for m in arms
         )
     )
-    if use_steady:
-        drift_b1, drift_b2 = b1.steady_tokens_per_s, b2.steady_tokens_per_s
-    drift = abs(drift_b1 - drift_b2) / max(drift_b1, 1e-9)
+    steady_drift = (
+        abs(b1.steady_tokens_per_s - b2.steady_tokens_per_s) / b1.steady_tokens_per_s
+        if use_steady else None
+    )
+    drift = steady_drift if use_steady else overall_drift
 
     paired_total_tps = (b1.tokens_per_s + b2.tokens_per_s) / 2
     total_speedup = candidate.tokens_per_s / max(paired_total_tps, 1e-9)
@@ -232,14 +349,17 @@ def evaluate_grpo_bcb(
         abs(b1.final_loss), 1e-6
     )
 
-    reasons = []
-    if spec.mode != "synthetic" and any(
-        m.from_driver and not _matches_driver_identity(m, spec) for m in arms
-    ):
-        reasons.append("missing_driver_identity")
-    if (spec.mode == "kernel-bench" and candidate.kernel_used == "torch_fallback"
-            and getattr(spec, "kernel", "auto") != "torch_fallback"):
-        reasons.append("kernel_fallback")
+    reasons = list(dict.fromkeys(reason for m in arms for reason in _measurement_errors(spec, m)))
+    if spec.mode != "synthetic":
+        for key in ("device", "dtype", "shape", "kernel_used"):
+            values = [getattr(m, key) for m in arms if m.from_driver or getattr(m, key) is not None]
+            if any(value != values[0] for value in values[1:]):
+                reasons.append(key + "_mismatch")
+    if spec.mode == "grpo-trainer":
+        account_fields = ("source", "steady_source", "steady_steps") if use_steady else ("source",)
+        if any((m.token_accounting or {}).get(key) != (b1.token_accounting or {}).get(key)
+               for key in account_fields for m in (candidate, b2)):
+            reasons.append("token_accounting_mismatch")
     if any(m.mode is not None and m.mode != spec.mode for m in arms):
         reasons.append("mode_mismatch")
     if spec.mode == "grpo-trainer" and any(
@@ -269,7 +389,7 @@ def evaluate_grpo_bcb(
         reasons.append("baseline_drift")
     if (any(not math.isfinite(m.tokens_per_s) or m.tokens_per_s < 0 for m in arms)
             or min(b1.tokens_per_s, b2.tokens_per_s) <= 0
-            or not math.isfinite(speedup)):
+            or not math.isfinite(total_speedup) or not math.isfinite(speedup)):
         reasons.append("invalid_throughput")
     invalid = bool(reasons)
 
@@ -331,6 +451,10 @@ def evaluate_grpo_bcb(
         overall_speedup=total_speedup,
         steady_speedup=steady_speedup,
         metric_basis="steady" if use_steady else "overall",
+        overall_drift=overall_drift,
+        steady_drift=steady_drift,
+        overall_valid=not invalid and overall_drift <= spec.max_baseline_drift,
+        steady_valid=not invalid and use_steady and steady_drift <= spec.max_baseline_drift,
     )
 
 
@@ -366,15 +490,17 @@ def _run_local_ranks(command, env, work_dir, world, timeout):
             rank_env = dict(shared, RANK=str(rank), LOCAL_RANK=str(rank))
             with (work_dir / f"driver_rank{rank}.log").open("w", encoding="utf-8") as log:
                 workers.append(subprocess.Popen(
-                    command, env=rank_env, stdout=log, stderr=subprocess.STDOUT,
+                    command, cwd=work_dir, env=rank_env, stdout=log, stderr=subprocess.STDOUT,
                 ))
 
         # A failed peer can leave rank zero blocked in a collective.
         while True:
             codes = [worker.poll() for worker in workers]
-            for code in codes:
+            for rank, code in enumerate(codes):
                 if code:
-                    raise subprocess.CalledProcessError(code, command)
+                    error = subprocess.CalledProcessError(code, command)
+                    error.rank = rank
+                    raise error
             if None not in codes:
                 return
             remaining = deadline - time.monotonic()
@@ -400,15 +526,27 @@ def run_trl_subprocess(
     overlay_dir: Path | None = None,
 ) -> GrpoMeasurement:
     """Run one isolated driver invocation and require a fresh metrics file."""
+    work_dir = work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     out = work_dir / "metrics.json"
     out.unlink(missing_ok=True)
 
-    roots = [str(spec.trl_repo)]
+    # The launcher's cwd can contain an unrelated vllm/ or trl/ checkout. Use
+    # the trial directory for imports and anchor relative inputs beforehand.
+    # Do not resolve symlinks on the venv executable.
+    spec = replace(
+        spec,
+        trl_repo=str(Path(spec.trl_repo).resolve()),
+        python_bin=str(Path(spec.python_bin).absolute()) if os.sep in spec.python_bin else spec.python_bin,
+        model_dir=str(Path(spec.model_dir).absolute()) if spec.model_dir and Path(spec.model_dir).exists() else spec.model_dir,
+        train_file=str(Path(spec.train_file).absolute()) if spec.train_file else "",
+    )
+    roots = [spec.trl_repo, str(Path(__file__).resolve().parents[3])]
     if overlay_dir is not None:
-        roots.insert(0, str(overlay_dir))
-    if os.environ.get("PYTHONPATH"):
-        roots.append(os.environ["PYTHONPATH"])
+        roots.insert(0, str(overlay_dir.resolve()))
+    for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        if entry and Path(entry).resolve() != Path.cwd():
+            roots.append(str(Path(entry).absolute()))
     env = dict(
         os.environ,
         CUDA_VISIBLE_DEVICES=",".join(spec.devices),
@@ -428,7 +566,9 @@ def run_trl_subprocess(
         try:
             _run_local_ranks(command, env, work_dir, len(spec.devices), spec.timeout_s)
         except subprocess.CalledProcessError as exc:
-            diag = _collect_log_diagnostic(work_dir, ("driver_rank0.log", "driver_rank1.log"))
+            failed = getattr(exc, "rank", None)
+            ranks = sorted(range(len(spec.devices)), key=lambda rank: rank != failed)
+            diag = _collect_log_diagnostic(work_dir, tuple(f"driver_rank{r}.log" for r in ranks))
             if diag:
                 exc.output = diag
             raise
@@ -436,7 +576,7 @@ def run_trl_subprocess(
         with (work_dir / "driver.log").open("w", encoding="utf-8") as log:
             try:
                 subprocess.run(
-                    command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                    command, cwd=work_dir, env=env, stdout=log, stderr=subprocess.STDOUT,
                     check=True, timeout=spec.timeout_s,
                 )
             except subprocess.CalledProcessError as exc:
@@ -451,6 +591,7 @@ def run_trl_subprocess(
         for field in fields(GrpoMeasurement)
         if field.name in metrics
     })
+    measurement.receipt_errors = _receipt_errors(spec, measurement, Path(roots[0]))
     if spec.mode == "grpo-trainer":
         recompiles = _collect_recompile_summary(work_dir)
         if recompiles:

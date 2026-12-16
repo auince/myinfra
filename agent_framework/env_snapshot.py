@@ -120,7 +120,12 @@ _VERSION_FIELDS = (
 _VERSION_PROBE = """
 import importlib, json, platform, sys
 versions = {"python_version": platform.python_version()}
-for field in sys.argv[1:]:
+# Match the driver import root, excluding the launcher's working directory.
+if sys.path and sys.path[0] == "":
+    sys.path.pop(0)
+if sys.argv[1]:
+    sys.path.insert(0, sys.argv[1])
+for field in sys.argv[2:]:
     module, *attrs = field.split(".")
     try:
         value = importlib.import_module(module)
@@ -133,8 +138,9 @@ print(json.dumps(versions))
 """
 
 
-def _target_python(python_bin: str) -> dict:
-    output = _probe(python_bin, "-c", _VERSION_PROBE, *_VERSION_FIELDS, timeout=20)
+def _target_python(python_bin: str, trl_repo=None) -> dict:
+    root = str(Path(trl_repo).resolve()) if trl_repo else ""
+    output = _probe(python_bin, "-c", _VERSION_PROBE, root, *_VERSION_FIELDS, timeout=20)
     try:
         # Imports can print banners. Only consume the requested version fields.
         versions = json.loads(output.splitlines()[-1]) if output else {}
@@ -200,7 +206,10 @@ def collect_env_snapshot(
         "cuda": {"nvcc_version": release[1] if release else None},
         "runtime": {
             "controller_python": {"executable": sys.executable, "version": platform.python_version()},
-            "target_python": _target_python(python_bin) if python_bin and probe_external else None,
+            "target_python": (
+                _target_python(python_bin, repos.get("trl") if track == "grpo" else None)
+                if python_bin and probe_external else None
+            ),
         },
         "git": {name: _git(path, probe_external) for name, path in repos.items()},
         "sandbox": {**(sandbox or {}), **_sandbox(probe_external)},
@@ -224,11 +233,12 @@ def write_env_snapshot(path: Path, snapshot: dict) -> Path:
     return path
 
 
-def record_run_snapshot(run_dir: Path, **kwargs) -> None:
+def record_run_snapshot(run_dir: Path, **kwargs) -> dict | None:
     """Optional telemetry must never interrupt a run or log exception contents."""
     try:
         snapshot = collect_env_snapshot(run_id=run_dir.name, **kwargs)
         write_env_snapshot(run_dir / "env_snapshot.json", snapshot)
+        return snapshot
     except Exception:
         logging.getLogger(__name__).warning("Could not record environment snapshot")
 

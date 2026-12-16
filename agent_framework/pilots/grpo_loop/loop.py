@@ -21,7 +21,7 @@ from agent_framework.time_budget import TimeBudgetController, parse_duration_s
 
 from .evaluator import (
     GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
-    run_trl_subprocess, sanitize_diagnostic,
+    run_trl_subprocess, sanitize_diagnostic, bind_kernel_spec, validate_baseline,
 )
 from .monitor import inspect_grpo_run
 
@@ -203,6 +203,19 @@ def _exception_diagnostic(exc: Exception) -> str | None:
     return sanitize_diagnostic(str(raw)) if raw else None
 
 
+class _TimeExpired(Exception):
+    """A proposal or source read finished too late to admit more work."""
+
+
+def _device_context(snapshot, devices):
+    # Pass only relevant, non-identifying properties to the model.
+    rows = (snapshot or {}).get("gpus", {}).get("devices", [])
+    return [
+        {k: row.get(k) for k in ("name", "compute_cap", "memory_total_mib")}
+        for device in devices for row in rows if row.get("index") == str(device)
+    ]
+
+
 def run_grpo_loop(
     spec: GrpoWorkloadSpec, work_dir: Path, propose_fn, *, run_trial_fn=None,
     config: GrpoLoopConfig | None = None, clock=time.monotonic,
@@ -232,7 +245,13 @@ def run_grpo_loop(
     repo = Path(spec.trl_repo)
     targets = GRPO_TARGET_FILES if config.target_files is None else config.target_files
     available = tuple(f for f in targets if (repo / f).is_file())
-    record_run_snapshot(
+    if spec.mode == "kernel-bench" and run_trial_fn is None:
+        if spec.kernel in ("auto", "both"):
+            allowed = GRPO_TARGET_FILES[:2]
+        else:
+            allowed = (f"trl/kernels/{spec.kernel}.py",)
+        available = tuple(f for f in available if f in allowed)
+    snapshot = record_run_snapshot(
         work_dir, track="grpo", python_bin=spec.python_bin, devices=list(spec.devices),
         repo_dirs={"trl": spec.trl_repo},
         sandbox={"isolation_mode": "isolated_overlay_subprocess"},
@@ -241,10 +260,21 @@ def run_grpo_loop(
             max_steps=spec.max_steps, per_device_batch_size=spec.per_device_batch_size,
             num_generations=spec.num_generations, max_completion_length=spec.max_completion_length,
             chain_best=config.chain_best, target_files=targets,
+            **({"kernel": spec.kernel, "available_targets": available} if spec.mode == "kernel-bench" else {}),
             **(controller.scheduling() if controller else {}),
         ),
         probe_external=spec.mode != "synthetic" and run_trial_fn is None,
     )
+
+    def admission():
+        if controller is not None and controller.should_stop_before_epoch():
+            raise _TimeExpired
+
+    configure = getattr(propose_fn, "configure_run", None)
+    if callable(configure):
+        configure(spec.mode, _device_context(snapshot, spec.devices), controller)
+    if spec.mode == "kernel-bench" and run_trial_fn is None and not available:
+        return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, "no_kernel_target", []))
 
     # Capture an initial baseline profile for grpo-trainer runs so Round 1 sees exact phase hotspots.
     if spec.mode == "grpo-trainer" and run_trial_fn is None:
@@ -253,7 +283,10 @@ def run_grpo_loop(
             summary = GrpoLoopSummary(0, 0, 0, 0, None, 0.0, f"gpu_busy_external: {gpu_busy}", [])
             return finish(summary)
         try:
+            if controller is not None and controller.should_stop_before_epoch():
+                return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, "time_budget", []))
             base_m = run_trl_subprocess(spec, work_dir / "baseline_profile", None)
+            validate_baseline(spec, base_m)
         except Exception as exc:
             summary = GrpoLoopSummary(
                 0, 0, 0, 0, None, 0.0, "baseline_failed", [],
@@ -281,6 +314,7 @@ def run_grpo_loop(
     best_steady_speedup = None
     best_metric_basis = "overall"
     best_overlay = None
+    best_kernel = None
     stagnant = 0
     termination = "max_rounds"
     for idx in range(1, config.max_rounds + 1):
@@ -297,13 +331,14 @@ def run_grpo_loop(
         arms = iter(("baseline", "candidate", "rollback"))
 
         def trial(path):
-            return run_trl_subprocess(spec, root / next(arms), path)
+            return run_trl_subprocess(trial_spec, root / next(arms), path)
 
         record = dict(round=idx, proposal=None, verdict=None, overlay_path=None, error=None, diagnostic=None)
         row = dict(round=idx, name=None, status="INVALID", speedup=0.0, reasons=[], error=None,
                    overall_speedup=None, steady_speedup=None, metric_basis=None,
                    diagnostic=None, candidate_peak_mem_mib=None, baseline_peak_mem_mib=None)
         base_repo = repo
+        trial_spec = spec
         try:
             if config.chain_best and best_overlay is not None:
                 base_repo = best_overlay
@@ -320,7 +355,9 @@ def run_grpo_loop(
                         set_budget = getattr(propose_fn, "set_time_budget", None)
                         if callable(set_budget):
                             set_budget(controller.snapshot_dict())
+                    admission()
                     proposal = propose_fn(idx, history, available)
+                    admission()
                     if isinstance(proposal, dict):
                         if proposal.get("action") == "stop":
                             if (set(proposal) != {"action", "reason"}
@@ -341,8 +378,16 @@ def run_grpo_loop(
                     record["proposal"] = asdict(proposal)
                     json.dumps(record["proposal"])
                     overlay_path = apply_overlay(base_repo, proposal, overlay)
+                    if spec.mode == "kernel-bench" and run_trial_fn is None:
+                        changed = [f for f in touched if (base_repo / f).read_bytes() != (overlay / f).read_bytes()]
+                        trial_spec = bind_kernel_spec(spec, changed)
+                        if best_kernel and trial_spec.kernel != best_kernel:
+                            raise ValueError(f"parent was measured with {best_kernel}, keep the same benchmark")
                     break
+                except _TimeExpired:
+                    raise
                 except Exception as prop_exc:
+                    admission()
                     record["proposal"] = None
                     if callable(set_feedback):
                         detail = (
@@ -362,15 +407,24 @@ def run_grpo_loop(
                 files=touched_files,
             )
             record["overlay_path"] = str(overlay_path)
+            admission()
+            if run_trial_fn is None and spec.min_free_mem_mib > 0:
+                busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
+                if busy:
+                    termination = f"gpu_busy_external: {busy}"
+                    _save(root / "not_started.json", dict(reason=termination, proposal=record["proposal"]))
+                    break
+            admission()
             if controller is not None:
                 start = clock()
-            verdict = evaluate_grpo_bcb(spec, run_trial_fn or trial, overlay)
+            verdict = evaluate_grpo_bcb(trial_spec, run_trial_fn or trial, overlay)
             if controller is not None:
                 controller.record_trial(clock() - start)
             record["verdict"] = asdict(verdict)
             row.update(status=verdict.status, speedup=verdict.speedup, reasons=verdict.reasons,
                        overall_speedup=verdict.overall_speedup, steady_speedup=verdict.steady_speedup,
-                       metric_basis=verdict.metric_basis,
+                       metric_basis=verdict.metric_basis, kernel=trial_spec.kernel,
+                       overall_valid=verdict.overall_valid, steady_valid=verdict.steady_valid,
                        loss_rel_diff=verdict.loss_rel_diff,
                        candidate_peak_mem_mib=verdict.candidate.peak_mem_mib,
                        baseline_peak_mem_mib=verdict.baseline.peak_mem_mib)
@@ -380,6 +434,11 @@ def run_grpo_loop(
                 row["candidate_profile"] = verdict.candidate.profile
             if verdict.baseline.profile is not None:
                 row["baseline_profile"] = verdict.baseline.profile
+        except _TimeExpired:
+            termination = "time_budget"
+            root.mkdir(exist_ok=True)
+            _save(root / "not_started.json", dict(reason=termination, proposal=record["proposal"]))
+            break
         except Exception as exc:
             record["error"] = row["error"] = type(exc).__name__
             record["diagnostic"] = row["diagnostic"] = _exception_diagnostic(exc)
@@ -395,9 +454,10 @@ def run_grpo_loop(
                 parent_speedup, child_speedup = best_overall_speedup, row["overall_speedup"]
             if config.chain_best:
                 row.update(parent_best_speedup=parent_speedup, parent_metric_basis=best_metric_basis)
-            if child_speedup is None:
+            if child_speedup is None or not row[best_metric_basis + "_valid"]:
                 improved = False
-                row["promotion_blocked_reason"] = "missing_steady_metric"
+                problem = "missing" if child_speedup is None else "invalid"
+                row["promotion_blocked_reason"] = f"{problem}_{best_metric_basis}_metric"
                 record["promotion_blocked_reason"] = row["promotion_blocked_reason"]
             elif config.chain_best:
                 ratio = child_speedup / parent_speedup
@@ -412,6 +472,8 @@ def run_grpo_loop(
             best_steady_speedup = row["steady_speedup"]
             best_metric_basis = row["metric_basis"]
             best_overlay = overlay
+            if spec.mode == "kernel-bench" and run_trial_fn is None:
+                best_kernel = trial_spec.kernel
             stagnant = 0
         elif row["status"] == "PASS" and "speedup_vs_parent" in row:
             row["reasons"] = [*row["reasons"], "no_gain_over_parent"]
@@ -530,7 +592,17 @@ def astra_proposer(
     retry_feedback: str | None = None
     time_budget: dict | None = None
     round_windows: dict[int, dict[str, list[dict]]] = {}
-    skill_guidance = _load_grpo_fast_path_skill()
+    skill_guidance = ""
+    mode, hardware, controller = "grpo-trainer", [], None
+
+    def configure_run(run_mode, devices, budget):
+        nonlocal mode, hardware, controller, skill_guidance
+        mode, hardware, controller = run_mode, devices, budget
+        skill_guidance = ""
+        if mode == "grpo-trainer" and hardware and all(
+            re.search(r"\bL40\b", d.get("name") or "") for d in hardware
+        ):
+            skill_guidance = _load_grpo_fast_path_skill()
 
     def set_source_root(root: Path):
         nonlocal source_root
@@ -576,21 +648,23 @@ def astra_proposer(
 
             for turn in range(1, max_read_turns + 2):
                 must_propose = inline_mode or turn > max_read_turns
+                if mode == "kernel-bench":
+                    goal = (
+                        "Measure a TRL kernel microbenchmark. Only the edited kernel(s) in available_files "
+                        "will be benchmarked. Focus on the active forward and backward paths. "
+                        "Keep the same target as a promoted parent. Do not infer trainer or rollout speedups. "
+                    )
+                else:
+                    goal = (
+                        "Optimize TRL GRPO end-to-end. Use the supplied phase profile to prioritize "
+                        "both rollout and training, including forward, backward and optimizer cost. "
+                    )
                 header = (
-                    "Optimize TRL GRPO end-to-end throughput on L40 GPUs IN-PLACE on TRL's existing "
-                    "implementation without adding framework complexity.\n"
-                    "MANDATORY CONSTRAINTS:\n"
-                    "1. In-place only: edit existing TRL modules (or add focused helper modules under trl/kernels/<name>.py); "
-                    "do NOT add new public config fields, CLI modes, or wrapper layers.\n"
-                    "2. Full-pipeline bottleneck coverage: use the supplied phase profile (rollout_pct, fwd_bwd_pct, optim_pct, "
-                    "embed_hooks_per_step, dynamo_recompiles, peak_mem_mib) AND fast_path_skill checklist to attack the "
-                    "HIGHEST-IMPACT rollout and training bottlenecks first (e.g., 2x rollout via StaticCache+compile + fixing "
-                    "embed_tokens GC hook leak in trl/models/utils.py; 4x+ optimizer via zero-alloc Triton Adafactor; "
-                    "chunked_logprob backward cache+kernel) rather than tiny <3% micro-tweaks.\n"
-                    "3. Strict drop-in compatibility: preserve all public APIs, inputs, outputs, loss/gradient/token semantics, "
-                    "and safe CPU/non-CUDA fallbacks so user scripts run unchanged.\n"
-                    "4. Coordinated multi-file edits are supported via `file_edits: {path: [{old, new}, ...]}` and optional "
-                    "`new_files: {'trl/kernels/<name>.py': '<code>'}` (or single-file `target_file` + `edits`).\n"
+                    goal + "Use the selected hardware below. If unknown, do not assume a GPU model. "
+                    "Optimize in place. Preserve public APIs, inputs, outputs, token, loss and gradient "
+                    "semantics and safe fallbacks. Do not add wrappers or public configuration. "
+                    "Use file_edits mapping paths to [{old, new}] or target_file and edits. "
+                    "Optional focused helpers may be added via new_files under trl/kernels/.\n"
                 )
                 if must_propose:
                     header += (
@@ -608,14 +682,15 @@ def astra_proposer(
                 body = dict(
                     round=idx,
                     attempt=attempt,
-                    workload=workload_hint,
+                    workload=workload_hint, mode=mode, hardware=hardware,
                     available_files=list(available_files),
                     baseline_profile=baseline_profile,
                     history=history,
                     retry_feedback=retry_feedback,
                 )
-                if time_budget is not None:
-                    body["time_budget"] = time_budget
+                budget = controller.snapshot_dict() if controller else time_budget
+                if budget is not None:
+                    body["time_budget"] = budget
                     header += (
                         "Use time_budget.phase to explore, exploit or wrap up. Allow time for a full "
                         "baseline-candidate-rollback trial. If verified results show no worthwhile "
@@ -631,7 +706,10 @@ def astra_proposer(
                     if opened_windows:
                         body["opened_windows"] = opened_windows
 
-                answer = _call_model(header + json.dumps(_safe_json(body)), idx, attempt, turn)
+                prompt = header + json.dumps(_safe_json(body))
+                if controller is not None and controller.should_stop_before_epoch():
+                    raise _TimeExpired
+                answer = _call_model(prompt, idx, attempt, turn)
                 trace["raw_response_len"] += len(answer)
                 fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", answer, re.I | re.S)
                 parsed = json.loads(fenced.group(1) if fenced else answer)
@@ -672,6 +750,7 @@ def astra_proposer(
                     _save(trace_dir / f"api_round_{idx:02d}_attempt_{attempt:02d}.json", trace,
                           exclusive=True)
 
+    propose.configure_run = configure_run
     propose.set_source_root = set_source_root
     propose.set_baseline_profile = set_baseline_profile
     propose.set_retry_feedback = set_retry_feedback
