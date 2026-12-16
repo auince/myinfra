@@ -19,6 +19,7 @@ from agent_framework.schemas.contracts import (
     ContractError,
     _validate_json_tree,
     canonical_digest,
+    parallel_topology,
     validate_benchmark_result,
     validate_ref,
     validate_site_profile,
@@ -179,6 +180,8 @@ def _validate_bindings(doc: dict, spec: dict | None, site: dict | None) -> None:
                 "train_token_budget", "steps"):
         if spec.get(key) is not None and doc["workload"].get(key) != spec[key]:
             raise ContractError(f"workload.{key} differs from the registered workload")
+    if parallel_topology(doc["workload"]) != parallel_topology(spec):
+        raise ContractError("parallel topology differs from the registered workload")
     section = doc[spec["kind"]] or {}
     metric, _ = _primary(spec)
     value = section.get(metric)

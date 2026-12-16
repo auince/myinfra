@@ -33,7 +33,8 @@ class GrpoTests(unittest.TestCase):
         self.edit = dict(name="tile", target_file=ENTROPY, edits=[dict(old="1", new="2")])
         self.spec = evaluator.GrpoWorkloadSpec("model", "train", str(self.repo), sys.executable,
                                                devices=("0",), mode="grpo-trainer")
-        self.base = evaluator.GrpoMeasurement(100, 10, 500, 1, [1] * 4, 4, grad_norm=3)
+        self.base = evaluator.GrpoMeasurement(100, 10, 500, 1, [1] * 4, 4, grad_norm=3,
+                                              device="cuda:0", dtype="torch.bfloat16")
         self.snapshot = self.enterContext(patch.object(loop, "record_run_snapshot", return_value={}))
 
     def verdict(self, spec, control, candidate, rollback=None):
@@ -220,6 +221,7 @@ class GrpoTests(unittest.TestCase):
         trl = MagicMock()
         trl.__file__ = str(self.repo / "trl/__init__.py")
         trainer = trl.GRPOTrainer.return_value
+        trainer.accelerator.device = "cuda:0"
         trainer.is_world_process_zero.return_value = True
         trainer.state.global_step = 4
         trainer.state.log_history = [
@@ -242,7 +244,7 @@ class GrpoTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assert_invalid(self.verdict(self.spec, base, replace(candidate, **changes)), reason)
         last_zero = replace(candidate, grad_norm=0, grad_norms=[3, 3, 3, 0])
-        self.assertEqual(self.verdict(self.spec, base, last_zero).status, "PASS")
+        self.assertIn("grad_mismatch", self.verdict(self.spec, base, last_zero).reasons)
 
     def test_pascal_fp16_auto_fallback(self):
         args = bench_driver.parse_args(["--out", str(self.root / "out"), "--kernel", "torch",
@@ -253,6 +255,7 @@ class GrpoTests(unittest.TestCase):
                     torch, trl = MagicMock(), MagicMock()
                     trl.__file__ = str(self.repo / "trl/__init__.py")
                     torch.cuda.is_available.return_value = True
+                    torch.randn.return_value.device = "cuda:0"
                     probe = torch.cuda.is_bf16_supported
                     probe.return_value = sm[0] >= 8
                     if legacy:
@@ -294,8 +297,8 @@ class GrpoTests(unittest.TestCase):
                    dict(index="1", name="other", compute_cap="6.1", memory_total_mib=12288)]
         self.snapshot.return_value = {"gpus": {"devices": devices}}
         stop = json.dumps(dict(action="stop", reason="done"))
-        for mode, gpu, guidance in (("grpo-trainer", "0", True), ("grpo-trainer", "1", False),
-                                    ("kernel-bench", "0", False), ("kernel-bench", "1", False)):
+        for mode, gpu in (("grpo-trainer", "0"), ("grpo-trainer", "1"),
+                          ("kernel-bench", "0"), ("kernel-bench", "1")):
             with (
                 self.subTest(mode=mode, gpu=gpu),
                 patch.object(transport, "complete", side_effect=[json.dumps(self.edit), stop]) as api,
@@ -309,7 +312,5 @@ class GrpoTests(unittest.TestCase):
                 body = json.loads(api.call_args.args[1].splitlines()[-1])
                 self.assertEqual(body["mode"], mode)
                 self.assertEqual([d["name"] for d in body["hardware"]], [devices[int(gpu)]["name"]])
-                if guidance:
-                    self.assertNotIn("L40", body["fast_path_skill"])
-                else:
-                    self.assertNotIn("fast_path_skill", body)
+                self.assertNotIn("fast_path_skill", body)
+                self.assertEqual(body["assigned_skills"], {})

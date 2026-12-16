@@ -52,16 +52,16 @@ def _detections(result):
 
 def benchmark(args):
     import torch
+    if not torch.cuda.is_available():
+        raise ValueError("cuda_unavailable")
     import ultralytics
 
-    cuda = torch.cuda.is_available()
-    device = "cuda:0" if cuda else "cpu"
-    # Ultralytics uses half=True for FP16, including pre-Ampere CUDA devices.
-    dtype = ("fp16" if cuda else "fp32") if args.dtype == "auto" else args.dtype
-    if dtype == "fp16" and not cuda:
-        raise ValueError("fp16 requires CUDA")
+    device = "cuda:0"
+    dtype = "fp16" if args.dtype == "auto" else args.dtype
     torch.manual_seed(0)
     images = _images(args)
+    if len(images) != args.num_images:
+        raise ValueError("incomplete_image_set")
     digest = hashlib.sha256()
     for image in images:
         digest.update(str(image.shape).encode())
@@ -79,29 +79,35 @@ def benchmark(args):
     with torch.inference_mode():
         for i in range(args.warmup):
             predict(batches[i % len(batches)])
-        if cuda:
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
         for i in range(args.repeats):
             batch = batches[i % len(batches)]
-            if cuda:
-                torch.cuda.synchronize()
+            torch.cuda.synchronize()
             start = time.perf_counter()
             results = predict(batch)
-            if cuda:
-                torch.cuda.synchronize()
+            torch.cuda.synchronize()
             samples.append((time.perf_counter() - start) * 1000)
+            predictor = getattr(model, "predictor", None)
+            runtime = getattr(predictor, "device", None)
+            if not str(runtime).startswith("cuda"):
+                raise ValueError("cuda_unavailable")
+            fp16 = getattr(getattr(predictor, "model", None), "fp16", None)
+            if isinstance(fp16, bool) and fp16 != (dtype == "fp16"):
+                raise ValueError("unexpected model dtype")
             if len(results) != batch_size:
                 raise ValueError("wrong number of image results")
             detections.append([_detections(result) for result in results])
-            if args.early_stop_steady and steady(samples, args.min_steady_batches):
+            if (len(samples) >= len(batches) and args.early_stop_steady
+                    and steady(samples, args.min_steady_batches)):
                 break
     median = statistics.median(samples)
     return dict(
-        fps=batch_size * 1000 / median, p50_ms=median,
+        fps=batch_size * len(samples) * 1000 / sum(samples), p50_ms=median,
+        unique_images_verified=min(len(images), len(samples) * batch_size),
         p95_ms=sorted(samples)[math.ceil(len(samples) * 0.95) - 1], sample_ms=samples,
-        peak_mem_mib=torch.cuda.max_memory_allocated() / 2**20 if cuda else 0,
-        dtype=dtype, device=device, early_stopped_steady=len(samples) < args.repeats,
+        peak_mem_mib=torch.cuda.max_memory_allocated() / 2**20,
+        dtype=dtype, device=str(runtime), early_stopped_steady=len(samples) < args.repeats,
         steady_batches_observed=len(samples), ultralytics_file=str(Path(ultralytics.__file__).resolve()),
         input_sha256=digest.hexdigest(), num_images=len(images), detections=detections,
     )
@@ -133,4 +139,9 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as exc:
+        if str(exc) == "cuda_unavailable":
+            raise SystemExit(78) from None
+        raise

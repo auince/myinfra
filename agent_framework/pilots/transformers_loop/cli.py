@@ -43,7 +43,7 @@ def main(argv=None):
     parser.add_argument("--duration", help="soft wall-clock budget, e.g. 1h30m")
     parser.add_argument("--grace-s", type=int, help="grace period for an admitted trial")
     parser.add_argument("--chain-best", action="store_true")
-    parser.add_argument("--branches-per-wave", type=int, default=1)
+    parser.add_argument("--branches-per-wave", type=int, default=3)
     args = parser.parse_args(argv)
     if args.grace_s is not None and (args.duration is None or args.grace_s < 0):
         parser.error("--grace-s requires --duration and a nonnegative value")

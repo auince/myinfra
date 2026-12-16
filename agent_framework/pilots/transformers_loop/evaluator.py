@@ -91,6 +91,7 @@ class TransformersMeasurement:
     steady_prompts_observed: int = 0
     prompt_tpot_ms: list[float] | None = None
     prompt_tokens_per_s: list[float] | None = None
+    device: str | None = None
 
 
 @dataclass
@@ -176,6 +177,8 @@ def _complete_prompts(spec, m):
 
 
 def _errors(spec, m, root):
+    if spec.devices and (not isinstance(m.device, str) or not m.device.startswith("cuda")):
+        yield "cuda_unavailable"
     if m.from_driver is not True:
         yield "missing_driver_identity"
     if not m.transformers_file or Path(m.transformers_file).resolve() != root / "transformers/__init__.py":
@@ -219,6 +222,8 @@ def evaluate_transformers_bcb(spec, run_trial_fn, candidate_overlay):
     roots = (spec.source_root, candidate_overlay.resolve(), spec.source_root)
     reasons = list(dict.fromkeys(error for arm, root, settings in zip(arms, roots, (spec, fixed, fixed))
                                  for error in _errors(settings, arm, root)))
+    if not b1.device == candidate.device == b2.device:
+        reasons.append("device_mismatch")
     if not b1.dtype == candidate.dtype == b2.dtype:
         reasons.append("dtype_mismatch")
     if not b1.input_sha256 == candidate.input_sha256 == b2.input_sha256:

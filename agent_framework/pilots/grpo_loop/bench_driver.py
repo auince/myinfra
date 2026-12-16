@@ -2,6 +2,8 @@
 
 import argparse
 import hashlib
+import importlib
+import re
 import json
 import math
 import os
@@ -78,12 +80,8 @@ def _steady_callback(args, torch, device, world):
     return Callback(args.min_steady_steps, sync_stop=sync_stop if world > 1 else None)
 
 
-def load_deterministic_prompts(train_file: Path, count: int, allow_repeat: bool = False) -> list[str]:
-    """Read unique prompts in file order. Never pad a short benchmark implicitly."""
-    if type(count) is not int or count <= 0:
-        raise ValueError("expected a positive prompt count")
-    prompts = []
-    seen = set()
+def _examples(train_file):
+    """Keep the original row, including conversational prompts and reward columns."""
     with Path(train_file).open(encoding="utf-8") as stream:
         for line in stream:
             try:
@@ -94,20 +92,44 @@ def load_deterministic_prompts(train_file: Path, count: int, allow_repeat: bool 
                 continue
             for key in ("prompt", "question", "problem", "messages", "conversations", "instruction", "text"):
                 value = row.get(key)
+                text = value
                 if isinstance(value, list):
-                    value = "\n".join(
+                    text = "\n".join(
                         content for message in value
                         if isinstance(message, dict)
                         and isinstance(content := message.get("content") or message.get("value"), str)
                         and content.strip()
                     )
-                if isinstance(value, str) and value.strip():
-                    if value.strip() not in seen:
-                        seen.add(value.strip())
-                        prompts.append(value)
+                if isinstance(text, str) and text.strip():
+                    if key != "prompt":
+                        row["prompt"] = value if key == "messages" else text
+                    yield text, row
                     break
-            if len(prompts) == count:
-                return prompts
+
+
+def load_training_columns(train_file, count):
+    """Select complete training examples without deduplicating different labels."""
+    rows = []
+    for _, row in _examples(train_file):
+        rows.append(row)
+        if len(rows) == count:
+            keys = dict.fromkeys(key for row in rows for key in row)
+            return {key: [row.get(key) for row in rows] for key in keys}
+    raise ValueError(f"expected {count} training examples, found {len(rows)}")
+
+
+def load_deterministic_prompts(train_file: Path, count: int, allow_repeat: bool = False) -> list[str]:
+    """Read unique inference prompts in file order."""
+    if type(count) is not int or count <= 0:
+        raise ValueError("expected a positive prompt count")
+    prompts = []
+    seen = set()
+    for text, _ in _examples(train_file):
+        if text.strip() not in seen:
+            seen.add(text.strip())
+            prompts.append(text)
+        if len(prompts) == count:
+            return prompts
     if not prompts or not allow_repeat:
         raise ValueError(f"expected {count} unique prompts, found {len(prompts)}")
     return [prompts[i % len(prompts)] for i in range(count)]
@@ -170,27 +192,28 @@ def select_kernels(kernel, cuda):
 
 def kernel_bench(args):
     import torch
+    if not torch.cuda.is_available():
+        raise ValueError("cuda_unavailable")
     import trl
 
-    cuda = torch.cuda.is_available()
-    device = "cuda" if cuda else "cpu"
-    bf16_ok = False
-    if cuda:
-        try:
-            bf16_ok = torch.cuda.is_bf16_supported(including_emulation=False)
-        except TypeError:  # Older PyTorch lacks the including_emulation argument.
-            bf16_ok = torch.cuda.get_device_capability()[0] >= 8
-    dtype = torch.bfloat16 if bf16_ok else (torch.float16 if cuda else torch.float32)
-    hidden, vocab = (2560, 151936) if cuda else (64, 512)
+    device = "cuda"
+    try:
+        bf16_ok = torch.cuda.is_bf16_supported(including_emulation=False)
+    except TypeError:
+        bf16_ok = torch.cuda.get_device_capability()[0] >= 8
+    dtype = _dtype(torch, args.dtype, "bf16" if bf16_ok else "fp16")
+    hidden, vocab = 2560, 151936
     batch = args.batch_size * args.num_generations
     seq = args.max_completion_length
     torch.manual_seed(args.seed)
-    chunked, selective, kernel_used = select_kernels(args.kernel, cuda)
-    chunk_size = 4096 if cuda else 128
+    chunked, selective, kernel_used = select_kernels(args.kernel, True)
+    chunk_size = 4096
     print("Logprob kernel:", kernel_used)
     head = torch.nn.Linear(hidden, vocab, bias=False, device=device, dtype=dtype)
     x = torch.randn(batch, seq, hidden, device=device, dtype=dtype, requires_grad=True)
     labels = torch.randint(vocab, (batch, seq), device=device)
+    if not str(x.device).startswith("cuda"):
+        raise ValueError("cuda_unavailable")
     calls = {}
 
     def step():
@@ -223,15 +246,13 @@ def kernel_bench(args):
 
     step()
     calls.clear()  # Exclude warmup from execution evidence.
-    if cuda:
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
     start = time.perf_counter()
     losses = [step() for _ in range(args.max_steps)]
-    if cuda:
-        torch.cuda.synchronize()
+    torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
-    memory = torch.cuda.max_memory_allocated() / 2**20 if cuda else 0.0
+    memory = torch.cuda.max_memory_allocated() / 2**20
     # Audit the final backward pass outside the timing and peak memory measurements.
     grads = [g for g in (x.grad, head.weight.grad) if g is not None]
     grad_norm = sum(g.detach().float().pow(2).sum().item() for g in grads) ** 0.5
@@ -248,6 +269,51 @@ def kernel_bench(args):
                                   calls=count)
     payload.update(dtype=str(dtype), shape=[batch, seq, hidden, vocab], kernel_calls=evidence)
     return payload
+
+
+def _dtype(torch, requested, default):
+    name = default if requested == "auto" else requested
+    return getattr(torch, {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}[name])
+
+
+_TARGETS = ("answer", "solution", "ground_truth")
+
+
+def _answer(value):
+    if isinstance(value, list):
+        value = value[-1]["content"]
+    text = str(value).strip()
+    # Support exact answers, GSM8K final answers and a final LaTeX box.
+    text = text.rsplit("####", 1)[-1].strip()
+    match = re.search(r"\\boxed\{(.*)\}\s*$", text, re.DOTALL)
+    return match[1].strip() if match else text
+
+
+def ground_truth_reward(completions, **columns):
+    scores = []
+    for i, completion in enumerate(completions):
+        target = next((columns[k][i] for k in _TARGETS
+                       if k in columns and columns[k][i] is not None), None)
+        if target is None or not _answer(target):
+            raise ValueError("missing ground truth")
+        scores.append(float(_answer(completion) == _answer(target)))
+    return scores
+
+
+def resolve_reward(name, columns):
+    if name == "auto":
+        name = "ground_truth" if any(k in columns for k in _TARGETS) else "format"
+    if name in ("ground_truth", "ground_truth_reward"):
+        return ground_truth_reward
+    if name in ("format", "format_reward"):
+        return format_reward
+    module, sep, symbol = name.partition(":")
+    if not sep or not symbol.isidentifier():
+        raise ValueError("expected auto, ground_truth, format or module:function")
+    fn = getattr(importlib.import_module(module), symbol)
+    if not callable(fn):
+        raise ValueError("reward must be callable")
+    return fn
 
 
 def format_reward(completions, **kwargs):
@@ -327,6 +393,10 @@ def _build_grpo_profile(timings, history, optimizer_cls, embed_hooks):
 
 
 def grpo_trainer(args):
+    import torch
+
+    if not torch.cuda.is_available():
+        raise ValueError("cuda_unavailable")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out.parent, prefix="grpo-") as output_dir:
         return _train_grpo(args, output_dir)
@@ -338,15 +408,16 @@ def _train_grpo(args, output_dir):
     from datasets import Dataset
 
     world = int(os.environ.get("WORLD_SIZE", "1"))
-    prompts = load_deterministic_prompts(
-        Path(args.train_file), args.max_steps * args.batch_size * world
+    columns = load_training_columns(
+        Path(args.train_file), args.max_steps * args.batch_size * world * args.gradient_accumulation_steps
     )
+    dtype = "bf16" if args.dtype == "auto" else args.dtype
     config = trl.GRPOConfig(
-        output_dir=output_dir, bf16=True, fp16=False,
-        model_init_kwargs={"dtype": torch.bfloat16},
-        gradient_checkpointing=True, optim="adafactor", beta=0.0,
+        output_dir=output_dir, bf16=dtype == "bf16", fp16=dtype == "fp16",
+        model_init_kwargs={"dtype": _dtype(torch, dtype, "bf16")},
+        gradient_checkpointing=True, optim=args.optim, beta=args.beta, remove_unused_columns=False,
         max_steps=args.max_steps, per_device_train_batch_size=args.batch_size,
-        gradient_accumulation_steps=1, num_generations=args.num_generations,
+        gradient_accumulation_steps=args.gradient_accumulation_steps, num_generations=args.num_generations,
         max_completion_length=args.max_completion_length, seed=args.seed,
         data_seed=args.seed, logging_steps=1, save_strategy="no", report_to="none",
     )
@@ -415,10 +486,12 @@ def _train_grpo(args, output_dir):
 
     try:
         trainer = trl.GRPOTrainer(
-            model=args.model_dir, args=config, reward_funcs=format_reward,
-            train_dataset=Dataset.from_dict({"prompt": prompts}),
+            model=args.model_dir, args=config, reward_funcs=resolve_reward(args.reward_fn, columns),
+            train_dataset=Dataset.from_dict(columns),
         )
         device = trainer.accelerator.device
+        if not torch.cuda.is_available() or not str(device).startswith("cuda"):
+            raise ValueError("cuda_unavailable")
         callback = None
         if args.early_stop_steady:
             callback = _steady_callback(args, torch, device, world)
@@ -459,7 +532,7 @@ def _train_grpo(args, output_dir):
             tokens = trainer.state.num_input_tokens_seen
         if not tokens:
             token_source = "completion_length_estimate"
-            tokens = args.batch_size * world * sum(
+            tokens = args.batch_size * world * args.gradient_accumulation_steps * sum(
                 row.get("completions/mean_length", 0) for row in history if "loss" in row
             )
         if not tokens:
@@ -534,6 +607,11 @@ def parse_args(argv=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--model-dir", default="")
     parser.add_argument("--train-file", default="")
+    parser.add_argument("--reward-fn", default="auto")
+    parser.add_argument("--optim", default="adafactor")
+    parser.add_argument("--beta", type=float, default=0.)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    parser.add_argument("--dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
     parser.add_argument("--max-steps", type=int, default=4)
     parser.add_argument("--early-stop-steady", action="store_true")
     parser.add_argument("--min-steady-steps", type=int, default=4)
@@ -542,8 +620,10 @@ def parse_args(argv=None):
     parser.add_argument("--max-completion-length", type=int, default=128)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
-    if min(args.max_steps, args.min_steady_steps, args.batch_size, args.num_generations,
-           args.max_completion_length) < 1:
+    if not 0 <= args.beta < math.inf:
+        parser.error("beta must be finite and nonnegative")
+    if min(args.max_steps, args.gradient_accumulation_steps, args.min_steady_steps, args.batch_size,
+           args.num_generations, args.max_completion_length) < 1:
         parser.error("step, batch, generation and length arguments must be positive")
     if args.mode == "grpo-trainer" and not (args.model_dir and args.train_file):
         parser.error("grpo-trainer requires --model-dir and --train-file")
@@ -560,4 +640,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as exc:
+        if str(exc) == "cuda_unavailable":
+            raise SystemExit(78) from None
+        raise

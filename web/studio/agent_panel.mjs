@@ -1,4 +1,4 @@
-import { $, esc, icon, badge, labels, request, empty, clock, chips, bindChips } from './api.mjs';
+import { $, esc, icon, badge, labels, request, sessionQuery, empty, clock, chips, bindChips } from './api.mjs';
 
 function diffLines(text, sign) {
   if (typeof text !== 'string' || !text) return '';
@@ -223,7 +223,7 @@ export function mountChat(id, chat, refresh) {
     input.readOnly = button.disabled = true;
     error.textContent = '';
     try {
-      const data = await request('tasks/' + encodeURIComponent(id) + '/chat', {
+      const data = await request('tasks/' + encodeURIComponent(id) + '/chat' + sessionQuery(id.split('::')[0]), {
         text,
         mode: $('#mode').value,
       });

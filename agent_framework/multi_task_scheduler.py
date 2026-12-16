@@ -14,19 +14,18 @@ import inspect
 import json
 import math
 import re
-import shutil
 import subprocess
-import sys
 import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
 from .env_snapshot import record_run_snapshot, write_env_snapshot
-from .time_budget import loop_budget, parse_round_limit
+from .task_registry import get_adapter, list_adapters
+from .time_budget import parse_round_limit
 
 
 @dataclass
@@ -91,6 +90,12 @@ def _gpu_idle(devices):
 class HardwareLeaseQueue:
     """Round-robin among ready tasks, then priority and FIFO within each task."""
 
+    # All sessions in this controller share device ownership. Queue policy and
+    # journals remain session-local. Release wakes dispatchers in every session.
+    _condition = threading.Condition()
+    _busy = set()
+    _running = set()
+
     def __init__(self, session_dir, *, gpu_idle_checker=None, min_free_cooldown_s=0.0,
                  cooldown_timeout_s=60.0):
         if not all(math.isfinite(s) and s >= 0 for s in (min_free_cooldown_s, cooldown_timeout_s)):
@@ -100,11 +105,9 @@ class HardwareLeaseQueue:
         self._checker = gpu_idle_checker or _gpu_idle
         self._minimum = min_free_cooldown_s
         self._timeout = cooldown_timeout_s
-        self._condition = threading.Condition()
         self._pending = OrderedDict()
         self._closed = False
-        self._busy = set()
-        self._running = set()
+        self._workers = set()
         self._previous = {}
         self._sequence = 0
         self._stats = dict(queued=0, completed=0, failed=0, cooldowns=0, tasks={})
@@ -140,7 +143,7 @@ class HardwareLeaseQueue:
             pending = self._pending.setdefault(experiment.task_id, [])
             heapq.heappush(pending, (-experiment.priority, self._sequence, time.monotonic(),
                                      experiment, future))
-            self._condition.notify()
+            self._condition.notify_all()
         return future
 
     def submit(self, experiment: ScheduledExperiment) -> ExperimentResult:
@@ -225,6 +228,7 @@ class HardwareLeaseQueue:
             with self._condition:
                 self._busy.difference_update(exp.devices)
                 self._running.remove(threading.current_thread())
+                self._workers.remove(threading.current_thread())
                 if exp.task_id in self._pending:
                     self._pending.move_to_end(exp.task_id)
                 self._condition.notify_all()
@@ -234,7 +238,7 @@ class HardwareLeaseQueue:
             while True:
                 item = self._pick_next()
                 if item is None:
-                    if self._closed and not self._pending and not self._running:
+                    if self._closed and not self._pending and not self._workers:
                         return
                     self._condition.wait()
                     continue
@@ -244,11 +248,14 @@ class HardwareLeaseQueue:
                 worker = threading.Thread(target=self._run_lease, args=item, name=f"lease-{exp.task_id}")
                 self._busy.update(exp.devices)
                 self._running.add(worker)
+                self._workers.add(worker)
                 try:
                     worker.start()
                 except RuntimeError as exc:
                     self._busy.difference_update(exp.devices)
                     self._running.remove(worker)
+                    self._workers.remove(worker)
+                    self._condition.notify_all()
                     future.set_exception(exc)
 
     def shutdown(self):
@@ -263,28 +270,21 @@ class HardwareLeaseQueue:
 @dataclass
 class TaskSpec:
     task_id: str
-    pilot: str
+    pilot: str | None = None
     kwargs: dict = field(default_factory=dict)
+    workload_ref: str | None = None
+    adapter: str | None = None
 
     def __post_init__(self):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", self.task_id):
             raise ValueError("expected a task ID usable as one directory name")
-        if self.pilot not in ("grpo", "transformers", "yolo"):
-            raise ValueError(f"unknown pilot: {self.pilot}")
-
-
-def _options(cls, kwargs, key, **defaults):
-    raw = kwargs.pop(key, {})
-    # Never mutate a caller's nested options when applying CLI overrides.
-    overrides = {item.name: kwargs.pop(item.name) for item in fields(cls) if item.name in kwargs}
-    if isinstance(raw, cls):
-        return replace(raw, **overrides)
-    options = {**defaults, **raw, **overrides}
-    for name in ("devices", "target_files"):
-        value = options.get(name)
-        if value is not None:
-            options[name] = tuple(str(v).strip() for v in (value.split(",") if isinstance(value, str) else value))
-    return cls(**options)
+        if self.pilot is None:
+            self.pilot = self.adapter
+        if (self.adapter or self.pilot) not in list_adapters():
+            raise ValueError("unknown task adapter")
+        if self.workload_ref is not None:
+            from .schemas.contracts import validate_ref
+            validate_ref(self.workload_ref, field="workload_ref")
 
 
 _LIMITS = ("duration_s", "max_rounds", "unlimited", "grace_s")
@@ -294,9 +294,11 @@ def _task_spec(entry, defaults=None):
     """Flatten loop limits without changing a caller's manifest or nested dictionaries."""
     if isinstance(entry, TaskSpec):
         task_id, pilot, options = entry.task_id, entry.pilot, dict(entry.kwargs)
+        adapter, ref = entry.adapter, entry.workload_ref
     else:
         raw = dict(entry)
-        task_id, pilot = raw.pop("task_id"), raw.pop("pilot")
+        task_id, pilot = raw.pop("task_id"), raw.pop("pilot", None)
+        adapter, ref = raw.pop("adapter", None), raw.pop("workload_ref", None)
         options = {**raw.pop("kwargs", {}), **raw}
     for key in ("config", "spec"):
         if isinstance(options.get(key), dict):
@@ -309,46 +311,7 @@ def _task_spec(entry, defaults=None):
     for name in _LIMITS:
         if defaults and name in defaults:
             options.setdefault(name, defaults[name])
-    return TaskSpec(task_id, pilot, options)
-
-
-def _validate_grpo(spec, config, custom_trial):
-    from .pilots.grpo_loop.loop import GRPO_TARGET_FILES
-
-    if (spec.mode not in ("synthetic", "kernel-bench", "grpo-trainer")
-            or spec.mode == "kernel-bench" and spec.kernel not in ("auto", "both", "chunked_logprob", "logprob_entropy")
-            or not all(type(v) is int and v >= 1 for v in (
-                spec.max_steps, spec.min_steady_steps, spec.per_device_batch_size,
-                spec.num_generations, spec.max_completion_length))
-            or not all(math.isfinite(v) and v > 0 for v in (
-                spec.timeout_s, spec.min_speedup, spec.max_mem_overhead_ratio))
-            or not all(math.isfinite(v) and v >= 0 for v in (
-                spec.min_free_mem_mib, spec.max_loss_rel_diff, spec.max_grad_rel_diff, spec.max_baseline_drift))):
-        raise ValueError("invalid GRPO workload")
-    repo = Path(spec.trl_repo).resolve()
-    targets = config.target_files if config.target_files is not None else GRPO_TARGET_FILES
-    available = {t for t in targets if (repo / t).is_file() and (repo / t).resolve() == repo / t}
-    if not available or config.target_files is not None and available != set(targets):
-        raise ValueError("missing or unsafe GRPO target")
-    if spec.mode == "kernel-bench" and not custom_trial:
-        kernels = set(GRPO_TARGET_FILES[:2])
-        if spec.kernel not in ("auto", "both"):
-            kernels = {f"trl/kernels/{spec.kernel}.py"}
-        if not kernels.intersection(available) or (
-                spec.kernel == "both" and not all((repo / f).is_file() for f in kernels)):
-            raise ValueError("no matching GRPO kernel target")
-    return repo
-
-
-def _validate_prompts(spec, count):
-    from .pilots.grpo_loop.bench_driver import load_deterministic_prompts
-
-    if not spec.model_dir or not Path(spec.train_file).is_file():
-        raise ValueError("expected a model and a local training file")
-    model = Path(spec.model_dir)
-    if (model.is_absolute() or model.exists()) and not model.is_dir():
-        raise ValueError("invalid local model directory")
-    load_deterministic_prompts(Path(spec.train_file), count)
+    return TaskSpec(task_id, pilot, options, ref, adapter)
 
 
 class MultiTaskScheduler:
@@ -368,12 +331,6 @@ class MultiTaskScheduler:
 
     def _prepare(self, task):
         from .director_chat import run_populated
-        from .pilots.grpo_loop import GrpoLoopConfig, GrpoWorkloadSpec, astra_proposer, run_grpo_loop
-        from .pilots.qwen3_loop.transport import validate_provider_config
-        from .pilots.source_overlay import validate_targets
-        from .pilots.transformers_loop.evaluator import TransformersWorkloadSpec
-        from .pilots.transformers_loop.loop import resolve_targets, run_transformers_loop
-        from .pilots.vision_pilot.yolo_loop import DEFAULT_TARGETS, YoloWorkloadSpec, run_yolo_loop
 
         work = self.session_dir / task.task_id
         if work.is_symlink() or run_populated(work):
@@ -387,69 +344,13 @@ class MultiTaskScheduler:
                 raise ValueError(f"invalid {key}")
         if isinstance(kwargs.get("targets"), str):
             kwargs["targets"] = tuple(t.strip() for t in kwargs["targets"].split(","))
-        if task.pilot == "grpo":
-            run = run_grpo_loop
-            if "targets" in kwargs:
-                kwargs["target_files"] = kwargs.pop("targets")
-            defaults = dict(model_dir="", train_file="", python_bin=sys.executable)
-            raw = kwargs.get("spec")
-            if isinstance(raw, dict) and "batch_size" in raw:
-                kwargs["spec"] = raw.copy()
-                kwargs.setdefault("batch_size", kwargs["spec"].pop("batch_size"))
-            if "batch_size" in kwargs:
-                defaults["per_device_batch_size"] = kwargs.pop("batch_size")
-            spec = _options(GrpoWorkloadSpec, kwargs, "spec", **defaults)
-            config = _options(GrpoLoopConfig, kwargs, "config")
-            custom = kwargs.get("run_trial_fn")
-            if custom is not None and not callable(custom):
-                raise ValueError("invalid trial function")
-            repo = _validate_grpo(spec, config, custom is not None)
-            if spec.mode == "grpo-trainer" and custom is None:
-                confirmation = config.confirmation(spec)
-                steps = max(spec.max_steps, confirmation.max_steps if confirmation else 0)
-                _validate_prompts(spec, steps * spec.per_device_batch_size * len(spec.devices))
-            propose = kwargs.pop("propose_fn", None)
-            directory = kwargs.pop("config_dir", None)
-            if propose is None:
-                if not directory:
-                    raise ValueError("missing config_dir")
-                validate_provider_config(directory)
-                propose = astra_proposer(Path(directory), repo, trace_dir=work / "api-traces",
-                                         workload_hint=f"mode={spec.mode}")
-            if not callable(propose):
-                raise ValueError("invalid proposal function")
-            kwargs.update(propose_fn=propose, config=config)
-        else:
-            kwargs["duration_s"], kwargs["max_rounds"], kwargs["unlimited"] = loop_budget(
-                kwargs.get("duration_s"), kwargs.get("max_rounds"), kwargs.get("unlimited", False))
-            if task.pilot == "transformers":
-                run = run_transformers_loop
-                spec = _options(TransformersWorkloadSpec, kwargs, "spec")
-                repo = spec.checkout
-                kwargs["targets"] = resolve_targets(spec, kwargs.get("targets"))
-                validate_targets(spec.source_root, kwargs["targets"])
-                confirmation = spec.confirmation()
-                _validate_prompts(spec, max(spec.num_prompts, confirmation.num_prompts if confirmation else 0))
-            else:
-                run = run_yolo_loop
-                spec = _options(YoloWorkloadSpec, kwargs, "spec")
-                repo = spec.source_root
-                validate_targets(repo, kwargs.get("targets", DEFAULT_TARGETS), "ultralytics")
-                if not Path(spec.weights).is_file() or spec.images_dir and not Path(spec.images_dir).is_dir():
-                    raise ValueError("invalid weights or images directory")
-            if not kwargs.get("config_dir"):
-                raise ValueError("missing config_dir")
-            validate_provider_config(kwargs["config_dir"])
-        if (not spec.devices or any(not d.isascii() or not d.isdecimal() or str(int(d)) != d
-                                    for d in spec.devices) or len(set(spec.devices)) != len(spec.devices)):
-            raise ValueError("invalid GPU indices")
-        if kwargs.get("run_trial_fn") is None and not shutil.which(spec.python_bin):
-            raise ValueError("missing Python executable")
-        if work.is_relative_to(repo) or repo.is_relative_to(work):
-            raise ValueError("keep run and checkout directories separate")
+        adapter = get_adapter(task.adapter or task.pilot)
+        if task.workload_ref is not None:
+            kwargs["workload_ref"] = task.workload_ref
+        spec, kwargs = adapter.prepare(kwargs, work)
         kwargs.update(work_dir=work, task_id=task.task_id)
-        inspect.signature(run).bind(spec, scheduler_queue=None, **kwargs)
-        return run, spec, kwargs
+        inspect.signature(adapter.run_loop).bind(spec, scheduler_queue=None, **kwargs)
+        return adapter.run_loop, spec, kwargs
 
     def _run_task(self, task):
         run, spec, kwargs = self._prepared[task.task_id]

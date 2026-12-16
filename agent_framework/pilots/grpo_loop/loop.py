@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import ast
+import inspect
 import json
 import math
 import re
@@ -23,14 +23,16 @@ from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, loop_budget, parse_round_limit
 
 from ..kernel_loop.materialize import _apply, _guard
-from ..proposal_api import _retryable, parse_json_reply, provider_failure_limit
+from ..unified_loop import WavePlanner, _device_context, _outline_source, _read_window, _safe_json, planning_failure
+from ..stage_gate import failure_reason
+from ..proposal_api import _Expired, _retryable, parse_json_reply, provider_failure_limit
 from ..qwen3_loop import transport
 from ..stage_gate import (
     SCREEN_FIELDS, escalation_reason, require_evaluation, screen_threshold, validate_screen_options,
 )
 from .evaluator import (
     GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
-    fast_path_guidance, run_trl_subprocess, sanitize_diagnostic, bind_kernel_spec, validate_baseline,
+    run_trl_subprocess, sanitize_diagnostic, bind_kernel_spec, validate_baseline,
 )
 from .monitor import inspect_grpo_run
 
@@ -208,17 +210,6 @@ def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> 
     return overlay_dir / primary
 
 
-def _safe_json(value):
-    """Preserve failed measurements without emitting nonstandard JSON numbers."""
-    if isinstance(value, dict):
-        return {k: _safe_json(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_safe_json(v) for v in value]
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    return value
-
-
 def _save(path, data, *, exclusive=False):
     content = json.dumps(_safe_json(data), indent=2, allow_nan=False) + "\n"
     with path.open("x" if exclusive else "w", encoding="utf-8") as stream:
@@ -241,15 +232,6 @@ class _GpuBusy(Exception):
 
 class _TimeExpired(Exception):
     """A proposal or source read finished too late to admit more work."""
-
-
-def _device_context(snapshot, devices):
-    # Pass only relevant, non-identifying properties to the model.
-    rows = (snapshot or {}).get("gpus", {}).get("devices", [])
-    return [
-        {k: row.get(k) for k in ("name", "compute_cap", "memory_total_mib")}
-        for device in devices for row in rows if row.get("index") == str(device)
-    ]
 
 
 def _stage_settings(spec):
@@ -292,12 +274,28 @@ def _beats_parent(result, parent, chain_best, min_speedup):
 
 
 def run_grpo_loop(
-    spec: GrpoWorkloadSpec, work_dir: Path, propose_fn, *, run_trial_fn=None,
+    spec: GrpoWorkloadSpec, work_dir: Path, propose_fn=None, *, run_trial_fn=None,
+    config_dir=None, workload_ref=None, api_retries=2,
     config: GrpoLoopConfig | None = None, clock=time.monotonic,
-    scheduler_queue=None, task_id="grpo", branches_per_wave=1,
+    scheduler_queue=None, task_id="grpo", branches_per_wave=None,
 ) -> GrpoLoopSummary:
+    if branches_per_wave is None:
+        branches_per_wave = 3 if config_dir is not None else 1
     if type(branches_per_wave) is not int or branches_per_wave < 1:
         raise ValueError("expected positive branches_per_wave")
+    work_dir = Path(work_dir)
+    if type(api_retries) is not int or api_retries < 0:
+        raise ValueError("expected nonnegative api_retries")
+    if propose_fn is None:
+        if config_dir is None:
+            raise ValueError("expected config_dir or propose_fn")
+        propose_fn = astra_proposer(Path(config_dir), Path(spec.trl_repo),
+                                    trace_dir=work_dir / "api-traces", workload_hint=f"mode={spec.mode}")
+    elif inspect.isfunction(propose_fn) and hasattr(propose_fn, "for_run"):
+        # Explicit single-proposal users retain the original optimizer-only API.
+        if config_dir is None and branches_per_wave > 1:
+            config_dir = propose_fn.config_dir
+        propose_fn = propose_fn.for_run(work_dir, Path(spec.trl_repo))
     allocator = NodeIdAllocator(task_id)
     if run_populated(work_dir):
         raise FileExistsError(f"run directory already populated: {work_dir}")
@@ -336,23 +334,33 @@ def run_grpo_loop(
         else:
             allowed = (f"trl/kernels/{spec.kernel}.py",)
         available = tuple(f for f in available if f in allowed)
+    workload = dict(
+        max_rounds=config.max_rounds, unlimited=config.unlimited, mode=spec.mode,
+        max_steps=spec.max_steps, per_device_batch_size=spec.per_device_batch_size,
+        num_generations=spec.num_generations, max_completion_length=spec.max_completion_length,
+        optim=spec.optim, beta=spec.beta, gradient_accumulation_steps=spec.gradient_accumulation_steps,
+        dtype=spec.dtype, reward_fn=spec.reward_fn, max_loss_rel_diff=spec.max_loss_rel_diff,
+        max_grad_rel_diff=spec.max_grad_rel_diff, min_speedup=spec.min_speedup, workload_ref=workload_ref,
+        chain_best=config.chain_best, target_files=available, task_id=task_id, branches_per_wave=branches_per_wave,
+        staged_verification=staged,
+        **({"kernel": spec.kernel, "available_targets": available} if spec.mode == "kernel-bench" else {}),
+    )
     snapshot = record_run_snapshot(
         work_dir, track="grpo", python_bin=spec.python_bin, devices=list(spec.devices),
         repo_dirs={"trl": spec.trl_repo},
         sandbox={"isolation_mode": "isolated_overlay_subprocess"},
-        workload=dict(
-            max_rounds=config.max_rounds, unlimited=config.unlimited,
-            mode=spec.mode, model_dir=spec.model_dir, train_file=spec.train_file,
-            max_steps=spec.max_steps, per_device_batch_size=spec.per_device_batch_size,
-            num_generations=spec.num_generations, max_completion_length=spec.max_completion_length,
-            chain_best=config.chain_best, target_files=targets, task_id=task_id,
-            branches_per_wave=branches_per_wave,
-            staged_verification=staged,
-            **({"kernel": spec.kernel, "available_targets": available} if spec.mode == "kernel-bench" else {}),
-            **(controller.scheduling() if controller else {}),
-        ),
+        workload=dict(workload, model_dir=spec.model_dir, train_file=spec.train_file,
+                      **(controller.scheduling() if controller else {})),
         probe_external=spec.mode != "synthetic" and run_trial_fn is None,
     )
+
+    hardware = _device_context(snapshot, spec.devices)
+    planner = None
+    if config_dir is not None:
+        traces = work_dir / "api-traces"
+        traces.mkdir(mode=0o700, exist_ok=True)
+        planner = WavePlanner(Path(config_dir), traces, controller, api_retries,
+                              require_confirmation=bool(confirmation))
 
     def admission():
         if controller is not None and controller.should_stop_before_epoch():
@@ -363,7 +371,7 @@ def run_grpo_loop(
         set_mailbox(work_dir)
     configure = getattr(propose_fn, "configure_run", None)
     if callable(configure):
-        configure(spec.mode, _device_context(snapshot, spec.devices), controller)
+        configure(spec.mode, hardware, controller)
     set_stages = getattr(propose_fn, "set_staged_verification", None)
     if callable(set_stages):
         set_stages(staged)
@@ -394,6 +402,11 @@ def run_grpo_loop(
             reason = "time_budget" if isinstance(exc, _TimeExpired) else str(exc)
             return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, reason, []))
         except Exception as exc:
+            if failure_reason(exc) == "cuda_unavailable":
+                failure = dict(task_id=task_id, node_id="base", status="INVALID", reasons=["cuda_unavailable"])
+                _save(work_dir / "baseline_profile.json", failure)
+                return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, "baseline_failed", [],
+                                              diagnostic="cuda_unavailable"))
             summary = GrpoLoopSummary(
                 0, 0, 0, 0, None, 0.0, "baseline_failed", [],
                 diagnostic=_exception_diagnostic(exc) or type(exc).__name__,
@@ -409,6 +422,7 @@ def run_grpo_loop(
             grad_norm=base_m.grad_norm,
             profile=base_m.profile,
         )
+        workload["baseline_profile"] = base_prof
         _save(work_dir / "baseline_profile.json", base_prof)
         set_profile = getattr(propose_fn, "set_baseline_profile", None)
         if callable(set_profile):
@@ -418,9 +432,10 @@ def run_grpo_loop(
     counts = dict(PASS=0, REJECT=0, INVALID=0)
     best_name = None
     best_screen = best_result = None
-    best_overlay = None
     best_id = "base"
     best_kernel = None
+    parents = {"base": (repo, None, None)}
+    wave_inputs = {}
     stagnant = 0
     termination = "max_rounds"
     while config.max_rounds is None or len(history) < config.max_rounds:
@@ -434,16 +449,46 @@ def run_grpo_loop(
             except _GpuBusy as exc:
                 termination = str(exc)
                 break
-        slot = (idx - 1) % branches_per_wave + 1
-        if slot == 1:
-            parent_id = best_id if config.chain_best else "base"
-            base_repo = best_overlay if parent_id != "base" else repo
-            parent_screen, parent_result = best_screen, best_result
-        node = allocator.branch_context(parent_id, slot, branches_per_wave, lineage_path)
+        plan = {}
+        if planner:
+            try:
+                choice = planner.next_branch(
+                    allocator, lineage_path, history=history, hardware=hardware, workload=workload, parents=parents,
+                    best_id=best_id, width=branches_per_wave, limit=config.max_rounds, chain_best=config.chain_best)
+            except _Expired:
+                termination = "time_budget"
+                break
+            except (transport.TransportError, ValueError, KeyError, TypeError, OSError) as exc:
+                row, fatal = planning_failure(task_id, history, planner.wave, exc)
+                row.update(error=row["reasons"][0], name=None)
+                history.append(row)
+                counts["INVALID"] += 1
+                with (work_dir / "journal.jsonl").open("a", encoding="utf-8") as journal:
+                    journal.write(json.dumps(row) + "\n")
+                _save(work_dir / "monitor.json", inspect_grpo_run(work_dir))
+                if fatal:
+                    termination = fatal
+                    break
+                continue
+            if choice is None:
+                termination = "director"
+                break
+            node, wave_inputs = choice
+            plan = planner.plan_data
+            parent_id = planner.parent
+            base_repo, parent_screen, parent_result = parents[parent_id]
+        else:
+            slot = (idx - 1) % branches_per_wave + 1
+            if slot == 1:
+                parent_id = best_id if config.chain_best else "base"
+                base_repo, parent_screen, parent_result = parents[parent_id]
+                wave_inputs = dict(assigned_skills={}, user_guidance=[])
+                peek_guidance(work_dir, wave_inputs)
+            node = allocator.branch_context(parent_id, slot, branches_per_wave, lineage_path)
         set_node = getattr(propose_fn, "set_node_context", None)
         guidance_ids = []
         if callable(set_node):
-            context = node.copy()
+            context = dict(node, **wave_inputs)
             if not callable(set_mailbox):
                 guidance_ids = peek_guidance(work_dir, context)
             set_node(context)
@@ -496,10 +541,9 @@ def run_grpo_loop(
         confirming = False
         improved = False
         try:
-            if parent_id != "base":
-                set_source_root = getattr(propose_fn, "set_source_root", None)
-                if callable(set_source_root):
-                    set_source_root(base_repo)
+            set_source_root = getattr(propose_fn, "set_source_root", None)
+            if callable(set_source_root):
+                set_source_root(base_repo)
             set_feedback = getattr(propose_fn, "set_retry_feedback", None)
             if callable(set_feedback):
                 set_feedback(None)
@@ -518,6 +562,8 @@ def run_grpo_loop(
                     admission()
                     if isinstance(proposal, dict):
                         if proposal.get("action") == "stop":
+                            if planner:
+                                raise ValueError("only the Director may stop a wave")
                             require_evaluation(history)
                             if (set(proposal) != {"action", "reason"}
                                     or not isinstance(proposal["reason"], str)
@@ -569,9 +615,10 @@ def run_grpo_loop(
                 files=touched_files,
             )
             record["overlay_path"] = str(overlay_path)
-            if proposal.screen_min_speedup is not None:
-                row["screen_threshold_used"] = screen_threshold(
-                    spec.min_speedup, confirmation, proposal.screen_min_speedup)
+            requested = proposal.screen_min_speedup
+            if requested is None:
+                requested = plan.get("screen_min_speedup", threshold)
+            row["screen_threshold_used"] = screen_threshold(spec.min_speedup, confirmation, requested)
             if confirmation:
                 trial_spec = replace(trial_spec, min_speedup=row["screen_threshold_used"])
             admission()
@@ -580,7 +627,7 @@ def run_grpo_loop(
             improved = beats_best(result, parent_screen, best_screen, trial_spec.min_speedup)
             if confirmation:
                 row["escalated_reason"] = escalation_reason(
-                    result, proposal.escalate_to_stage2, improved=improved)
+                    result, plan.get("escalate_to_stage2") or proposal.escalate_to_stage2, improved=improved)
             if row["escalated_reason"]:
                 confirming = True
                 record["stage1_screen"] = asdict(verdict)
@@ -614,11 +661,13 @@ def run_grpo_loop(
                 row["reasons"] = ["provider_failed"]
                 if str(exc) in transport.PERMANENT_ERRORS:
                     termination = "provider_failed"
-            record["error"] = row["error"] = type(exc).__name__
+            if not row["reasons"]:
+                row["reasons"] = [failure_reason(exc)]
+            record["error"] = row["error"] = failure_reason(exc)
             record["diagnostic"] = row["diagnostic"] = _exception_diagnostic(exc)
             row["status"] = "INVALID"
             if confirming:
-                reason = termination if termination != "max_rounds" else type(exc).__name__
+                reason = termination if termination != "max_rounds" else failure_reason(exc)
                 row["stage2_realistic"] = dict(**staged["stage2_realistic"], status="INVALID",
                                                reasons=[reason])
                 row["reasons"] = ["stage2_confirm_failed", reason]
@@ -632,7 +681,7 @@ def run_grpo_loop(
             best_name = row["name"]
             best_id = node["node_id"]
             best_screen, best_result = row["stage1_screen"], result
-            best_overlay = overlay
+            parents[best_id] = (overlay, best_screen, best_result)
             if spec.mode == "kernel-bench" and run_trial_fn is None:
                 best_kernel = trial_spec.kernel
             stagnant = 0
@@ -651,7 +700,8 @@ def run_grpo_loop(
         _save(work_dir / "monitor.json", inspect_grpo_run(work_dir))
         if termination != "max_rounds":
             break
-        if not config.unlimited and stagnant >= config.max_stagnant_rounds:
+        if (not config.unlimited and stagnant >= config.max_stagnant_rounds
+                and not (planner and planner.pending)):
             termination = "max_stagnant_rounds"
             break
 
@@ -659,31 +709,6 @@ def run_grpo_loop(
     summary = GrpoLoopSummary(len(history), counts["PASS"], counts["REJECT"], counts["INVALID"],
                               best_name, best_speedup, termination, history)
     return finish(summary)
-
-
-def _outline_source(text: str) -> list[str]:
-    """Return compact class/function line ranges so large files don't overflow prompt context."""
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return [f"lines 1-{len(text.splitlines())}"]
-    items: list[str] = []
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            items.append(f"def {node.name} (L{node.lineno}-L{node.end_lineno})")
-        elif isinstance(node, ast.ClassDef):
-            items.append(f"class {node.name} (L{node.lineno}-L{node.end_lineno})")
-            for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    items.append(f"  .{child.name} (L{child.lineno}-L{child.end_lineno})")
-    return items
-
-
-def _read_window(source_root: Path, rel_file: str, start_line: int, end_line: int, max_lines: int = 260) -> str:
-    lines = (source_root / rel_file).read_text(encoding="utf-8").splitlines()
-    lo = max(1, int(start_line))
-    hi = min(len(lines), max(lo, int(end_line)), lo + max_lines - 1)
-    return "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1))
 
 
 def _parse_proposal_payload(data: dict, source_root: Path | None = None) -> GrpoProposal:
@@ -750,13 +775,11 @@ def astra_proposer(
     staged_verification = {}
     node_context = {}
     round_windows: dict[int, dict[str, list[dict]]] = {}
-    skill_guidance = ""
     mode, hardware, controller = "grpo-trainer", [], None
 
     def configure_run(run_mode, devices, budget):
-        nonlocal mode, hardware, controller, skill_guidance
+        nonlocal mode, hardware, controller
         mode, hardware, controller = run_mode, devices, budget
-        skill_guidance = fast_path_guidance(hardware) if mode == "grpo-trainer" else ""
 
     mailbox = None
 
@@ -814,59 +837,15 @@ def astra_proposer(
             }
             sources = {f: (source_root / f).read_text(encoding="utf-8") for f in available_files} if inline_mode else None
 
+            from agent_framework.pilots.unified_prompts import UNIFIED_OPTIMIZER_PROMPT
+
             for turn in range(1, max_read_turns + 2):
                 must_propose = inline_mode or turn > max_read_turns
-                if mode == "kernel-bench":
-                    goal = (
-                        "Measure a TRL kernel microbenchmark (screening signal only). Only the edited "
-                        "kernel(s) in available_files will be benchmarked. Focus on bottlenecks that also "
-                        "transfer to real long-sequence forward and backward paths. Keep the same target "
-                        "as a promoted parent. Do not claim full end-to-end saturation from kernel-bench alone. "
-                    )
-                else:
-                    goal = (
-                        "Optimize TRL GRPO end-to-end. Use the supplied phase profile to prioritize "
-                        "both rollout (generation/KV cache/sampling) and training (forward, backward, "
-                        "logprob/loss, optimizer/FSDP). Treat short runs (e.g. <=128 tokens) as Stage-1 "
-                        "screening ONLY: once Stage-1 passes, Stage-2 automatically escalates to realistic "
-                        "simulation on real dataset prompts (>=512 tokens) with early exit once steady-state "
-                        "metrics stabilize (longer cycle times are expected and acceptable). Target real "
-                        "long-sequence bottlenecks rather than 128-token micro-noise. "
-                    )
                 header = (
-                    goal + "Use the selected hardware below. If unknown, do not assume a GPU model. "
-                    "Optimize in place without adding framework complexity or wrappers. Preserve all "
-                    "official APIs, inputs, outputs, token, loss and gradient semantics and safe fallbacks "
-                    "for seamless drop-in replacement. "
-                    "Use file_edits mapping paths to [{old, new}] or target_file and edits. "
-                    "Optional focused helpers may be added via new_files under trl/kernels/.\n"
-                    "Use the provided canonical node_id/parent_id lineage (base -> A1, A2, A3 -> B1, B2...) "
-                    "and branch focus when generating distinct hypotheses. When running under a shared "
-                    "multi-task scheduler, hardware trials run serially without contention.\n"
-                    "Dynamic stage gate: if short Stage-1 headroom looks modest but Stage-2 realistic long-sequence "
-                    "simulation should show clear gains, you may set optional JSON \"screen_min_speedup\" (in "
-                    "[0.99, min_speedup]) or \"escalate_to_stage2\": true while keeping full correctness. "
-                    "GPU power-wall & saturation criterion: inspect measured gpu_telemetry (power_draw_w_mean, "
-                    "power_limit_w, power_wall_ratio, gpu_util_mean_pct) in history. Ideal optimization should drive "
-                    "compute toward the GPU power wall / full SM saturation. If power_wall_ratio < 0.70 or "
-                    "gpu_util_mean_pct < 85%, host/launch/data-pipeline headroom remains — do not stop early. "
-                    "When operating without a fixed time cap, stop only after verified Stage-2 evidence and "
-                    "power/utilization saturation show negligible remaining headroom, citing node IDs and power stats. "
-                    "Never return \"stop\" before at least one real candidate has been benchmarked.\n"
+                    UNIFIED_OPTIMIZER_PROMPT
+                    + f"\nTurn {turn}/{max_read_turns + 1}"
+                    + (" (final turn: return edit proposal or stop JSON).\n" if must_propose else ".\n")
                 )
-                if must_propose:
-                    header += (
-                        "Return ONLY one JSON object with keys: name, diagnosis, rationale, and either "
-                        "(target_file + edits) or (file_edits and optional new_files). Every old string must match "
-                        "the exact file text once. Avoid repeating failed attempts.\n"
-                    )
-                else:
-                    header += (
-                        f"Turn {turn}/{max_read_turns + 1}: you may either request exact source windows by returning "
-                        "ONLY JSON `{\"action\": \"read\", \"requests\": [{\"file\": \"...\", \"start_line\": 1, \"end_line\": 200}]}` "
-                        "(up to 4 windows per turn, 260 lines each), OR submit your final proposal JSON directly with "
-                        "name, diagnosis, rationale, and (file_edits / new_files / target_file+edits).\n"
-                    )
                 ids = peek_guidance(mailbox, node_context) if mailbox else []
                 body = dict(
                     **node_context, round=idx,
@@ -881,16 +860,6 @@ def astra_proposer(
                 budget = controller.snapshot_dict() if controller else time_budget
                 if budget is not None:
                     body["time_budget"] = budget
-                    header += (
-                        "Use time_budget.phase to explore, exploit or wrap up, reserving sufficient window "
-                        "for both Stage-1 screening and Stage-2 realistic confirmation (do not stop solely "
-                        "because a short <=128-token check showed no gain while real long-sequence rollout "
-                        "or training phases remain unexplored). Only return {\"action\":\"stop\",\"reason\":\"...\"} "
-                        "after verified evidence confirms no worthwhile headroom.\n"
-                    )
-                # Keep fast_path_skill in every stateless turn so the propose turn retains full guidance.
-                if skill_guidance:
-                    body["fast_path_skill"] = skill_guidance
                 if inline_mode:
                     body["sources"] = sources
                 else:
@@ -943,6 +912,14 @@ def astra_proposer(
                     _save(trace_dir / f"api_round_{idx:02d}_attempt_{attempt:02d}.json", trace,
                           exclusive=True)
 
+    def for_run(work, repo):
+        # Rebuild every mutable closure cell, even if concurrent runs share the factory.
+        traces = work / trace_dir.name if trace_dir is not None else None
+        return astra_proposer(config_dir, repo, trace_dir=traces, workload_hint=workload_hint,
+                              max_read_turns=max_read_turns, inline_source_limit_bytes=inline_source_limit_bytes)
+
+    propose.for_run = for_run
+    propose.config_dir = config_dir
     propose.set_mailbox = set_mailbox
     propose.configure_run = configure_run
     propose.set_node_context = set_node_context
@@ -958,7 +935,7 @@ def _demo(root, chain_best=False):
     target = root / GRPO_TARGET_FILES[0]
     target.parent.mkdir(parents=True)
     target.write_text("tile = 1\n", encoding="utf-8")
-    spec = GrpoWorkloadSpec("", "", str(root), sys.executable)
+    spec = GrpoWorkloadSpec("", "", str(root), sys.executable, mode="synthetic")
 
     def propose(idx, history, files):
         old = str(idx) if chain_best else "1"
@@ -989,13 +966,20 @@ def main(argv=None):
     parser.add_argument("--kernel", default="auto")
     parser.add_argument("--targets", help="comma-separated TRL source paths")
     parser.add_argument("--max-rounds", type=parse_round_limit)
-    parser.add_argument("--branches-per-wave", type=int, default=1)
+    parser.add_argument("--branches-per-wave", type=int, default=3)
     parser.add_argument("--unlimited", action="store_true")
     parser.add_argument("--duration", help="soft time budget, e.g. 1h30m")
     parser.add_argument("--grace-s", type=int, help="grace period for in-flight work in seconds")
     parser.add_argument("--chain-best", action="store_true",
                         help="Apply proposals on top of the fastest passing overlay")
     parser.add_argument("--max-stagnant-rounds", type=int, default=3)
+    parser.add_argument("--reward-fn", default="auto", help="auto, ground_truth, format or module:function")
+    parser.add_argument("--optim", default="adafactor")
+    parser.add_argument("--beta", type=float, default=0.)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    parser.add_argument("--dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
+    parser.add_argument("--max-loss-rel-diff", type=float, default=0.05)
+    parser.add_argument("--max-grad-rel-diff", type=float, default=0.05)
     parser.add_argument("--max-steps", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--num-generations", type=int, default=4)
@@ -1039,13 +1023,11 @@ def main(argv=None):
             mode=args.mode, max_steps=args.max_steps, per_device_batch_size=args.batch_size,
             num_generations=args.num_generations, max_completion_length=args.max_completion_length,
             min_speedup=args.min_speedup, min_free_mem_mib=args.min_free_mem_mib,
-            timeout_s=args.timeout_s, **options,
+            reward_fn=args.reward_fn, optim=args.optim, beta=args.beta, dtype=args.dtype,
+            max_loss_rel_diff=args.max_loss_rel_diff, max_grad_rel_diff=args.max_grad_rel_diff,
+            gradient_accumulation_steps=args.gradient_accumulation_steps, timeout_s=args.timeout_s, **options,
         )
-        propose = astra_proposer(
-            args.config, args.trl_repo, trace_dir=args.run / "traces",
-            workload_hint=f"mode={args.mode} devices={args.devices} kernel={args.kernel}",
-        )
-        summary = run_grpo_loop(spec, args.run, propose, config=config,
+        summary = run_grpo_loop(spec, args.run, config_dir=args.config, config=config,
                                 branches_per_wave=args.branches_per_wave)
     print(json.dumps(asdict(summary), allow_nan=False))
 

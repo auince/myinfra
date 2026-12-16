@@ -110,7 +110,9 @@ class PilotTests(StudioCase):
     def test_transformers_proposal(self):
         target = self.target("transformers/cache_utils.py")
         spec = evaluator.TransformersWorkloadSpec("", "", str(self.repo), min_free_mem_mib=0)
-        with patch.object(transformers.transport, "complete", return_value="{}") as api:
+        plan = dict(action="branch", parent_id="base", reason="test",
+                    branches=[dict(focus="cache", hypothesis="copy", instructions="try")])
+        with patch.object(transformers.transport, "complete", side_effect=[json.dumps(plan), "{}"]) as api:
             transformers.run_transformers_loop(spec, self.work, self.root, targets=(target,), max_rounds=1)
         self.check(api.call_args.args[1])
         self.assertNotIn("user_guidance", (self.work / "journal.jsonl").read_text())
@@ -165,12 +167,21 @@ class ServerTests(StudioCase):
             task_id="same", node_id="B1", event="dispatched", at=42, devices=["0"])))
         self.start(self.work, other)
         tasks = self.request("/api/v1/tasks")
-        self.assertEqual([t["id"] for t in tasks], ["same", "same-2"])
+        self.assertEqual([t["id"] for t in tasks], ["run::same", "other::same"])
         result = self.request("/api/v1/overview?session=run")
         self.assertEqual(result["kpis"]["tasks"], 1)
         self.assertEqual(result["api_telemetry"][0]["ttft_ms"], 5)
         self.assertEqual(result["api_telemetry"][0]["p95_ms"], 93)
-        detail = self.request("/api/v1/tasks/same")
+        url = "/api/v1/tasks/same"
+        message = {"text": "only for other"}
+        self.request(url, status=409)
+        self.request(url + "/chat", message, 409)
+        self.request("/api/v1/tasks/run%3A%3Asame/chat?session=other", message, 404)
+        self.assertEqual(self.request(url + "?session=other")["task"]["session"], "other")
+        self.request(url + "/chat?session=other", message)
+        self.assertEqual(len(chat.pending_guidance(other)), 1)
+        self.assertFalse(chat.pending_guidance(run))
+        detail = self.request("/api/v1/tasks/run%3A%3Asame?session=run")
         self.assertEqual(detail["route_state"]["active_lease"]["node_id"], "B1")
         self.assertEqual(detail["task"]["active_layer"], "L5")
         self.assertEqual(detail["task"]["best_node"], "B1")

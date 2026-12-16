@@ -161,7 +161,10 @@ class Handler(BaseHTTPRequestHandler):
         if not post and path == API + "stream":
             return self.stream()
         tasks, sessions = data.discover(self.server.roots)
-        session = parse_qs(url.query).get("session", [""])[0]
+        filters = parse_qs(url.query, keep_blank_values=True).get("session", [""])
+        if len(filters) != 1:
+            raise ValueError("ambiguous session")
+        session = filters[0]
         roots = [root for root, name in sessions.items() if not session or name == session]
         timeline = [lease for root in roots for lease in data.leases(root, tasks)]
         if not post and path in (API + "overview", API + "tasks"):
@@ -172,8 +175,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(details)
             return self.respond(data.overview(details, timeline, sessions, self.server.roots, session))
         match = re.fullmatch(API + r"tasks/([^/]+)(/chat)?", path)
-        if match and bool(match[2]) == post and match[1] in tasks:
-            key = match[1]
+        if match and bool(match[2]) == post:
+            matches = [key for key, (_, root, name) in tasks.items()
+                       if root in roots and match[1] in (key, name)]
+            if len(matches) > 1:
+                return self.respond({"error": "ambiguous task, specify session"}, 409)
+            if not matches:
+                return self.respond({"error": "not found"}, 404)
+            key, = matches
             work, root, _ = tasks[key]
             if work.resolve(strict=True) != work or not any(work.is_relative_to(r) for r in self.server.roots):
                 raise ValueError

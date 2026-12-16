@@ -1,5 +1,6 @@
 """Project known run artifacts into the Studio's public, path-free view."""
 
+import hashlib
 import json
 import math
 import os
@@ -19,10 +20,11 @@ STAGE_KEYS = """status speedup reasons correctness_ok iou_match max_abs_err base
     baseline_fps fps rollback_fps baseline_tokens_per_s tokens_per_s rollback_tokens_per_s
     baseline_metric candidate_metric rollback_metric metric_unit p50_ms p95_ms ttft_ms tpot_ms
     loss_rel_diff grad_rel_diff overall_speedup steady_speedup screen_min_speedup min_speedup
-    steady_prompts_observed steady_steps_observed num_images max_steps max_new_tokens""".split()
+    unique_images_verified detections_observed steady_prompts_observed steady_steps_observed
+    num_images max_steps max_new_tokens""".split()
 PLAN_KEYS = """action name reason rationale diagnosis hypothesis focus instructions branches parent_id
     requests windows file target_file start_line end_line edits file_edits screen_min_speedup
-    escalate_to_stage2 layer""".split()
+    escalate_to_stage2 layer director_skills optimizer_skills skills selected_skills""".split()
 
 
 def number(*values):
@@ -98,7 +100,7 @@ def journal(path):
 
 def discover(roots):
     """Stop at a task boundary, so a trace's summary never becomes a task."""
-    found, seen, sessions = {}, set(), {}
+    runs, seen, sessions = [], set(), {}
     stack = [(root, root) for root in reversed(roots)]
     while stack:
         path, session = stack.pop()
@@ -106,29 +108,33 @@ def discover(roots):
             continue
         seen.add(path)
         scheduler = any(regular(path / f) for f in SESSION)
-        if scheduler:
+        task = not scheduler and any(regular(path / f) for f in TASK)
+        if scheduler or (task and session not in sessions):
             session = path
-        if scheduler or any(regular(path / f) for f in TASK):
+        if scheduler or task:
             if session not in sessions:
                 name = safe_id(session.name, "session")
-                sessions[session] = unique(name, sessions.values())
-            if not scheduler:
+                sessions[session] = name
+            if task:
                 identity = read(path / "lineage.json").get("task_id") or read(path / "monitor.json").get("task_id")
                 if not identity:
                     identity = read(path / "summary.json").get("task_id")
                 key = safe_id(identity, safe_id(path.name, "task"))
-                found[unique(key, found)] = (path, session, key)
+                runs.append((path, session, key))
                 continue
         stack.extend((child, session) for child in reversed(directories(path)))
+    # Discovery order must never reassign a link to another session.
+    counts = Counter(sessions.values())
+    for root, name in sessions.items():
+        if counts[name] > 1:
+            sessions[root] = name + "~" + hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
+    found = {}
+    for path, root, name in runs:
+        key = f"{sessions[root]}::{name}"
+        if key in found:
+            raise ValueError("duplicate task within session")
+        found[key] = path, root, name
     return found, sessions
-
-
-def unique(name, used):
-    candidate, suffix = name, 1
-    while candidate in used:
-        suffix += 1
-        candidate = f"{name}-{suffix}"
-    return candidate
 
 
 def trace_files(path):
@@ -422,7 +428,7 @@ def detail(key, path, session, timeline, *, summary_only=False):
     if "fail" in str(info.get("termination")):
         state = "failed"
     chat = list_messages(path) if regular(path / "director_chat.jsonl") else []
-    task = dict(id=key, task_id=key, session=session, status=state, pilot=pilot, hardware=hardware,
+    task = dict(id=key, task_id=key.split("::", 1)[-1], session=session, status=state, pilot=pilot, hardware=hardware,
                 route=route, active_layer=active, best_node=safe_id(info.get("best_node_id"), best["id"]),
                 best_speedup=number(info.get("promoted_speedup"), info.get("best_speedup")) or best["speedup"],
                 passes=number(info.get("passes"), counts["PASS"]), rejects=number(info.get("rejects"), counts["REJECT"]),

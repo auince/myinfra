@@ -239,6 +239,35 @@ def validate_site_profile(doc: dict[str, Any]) -> dict[str, Any]:
     return profile
 
 
+def parallel_topology(workload, *, prefix="workload_spec"):
+    """Resolve explicit dimensions and the deployment shorthand used by task profiles."""
+    world = _require_int(workload, "target_world_size", minimum=1, prefix=prefix)
+    profile = _require_mapping(workload.get("task_profile", {}), field=f"{prefix}.task_profile")
+    sources = [workload, profile]
+    for parent in (workload, profile):
+        for key in ("deployment", "parallelism", "topology"):
+            if key in parent:
+                sources.append(_require_mapping(parent[key], field=f"{prefix}.{key}"))
+
+    def dimension(*keys, default=1):
+        values = {_check_int(source[key], minimum=1, field=f"{prefix}.{key}")
+                  for source in sources for key in keys if key in source}
+        if len(values) > 1:
+            raise ContractError(f"{prefix}: conflicting {keys[0]}")
+        return next(iter(values), default)
+
+    tp = dimension("tp_size", "tp")
+    pp = dimension("pp_size", "pp")
+    dp, remainder = divmod(world, tp * pp)
+    if remainder or dimension("dp_size", "dp", default=dp) != dp:
+        raise ContractError(f"{prefix}: target_world_size must equal dp_size * tp_size * pp_size")
+    accum = dimension("gradient_accumulation_steps", "grad_accum")
+    if workload["per_rank_batch"] * dp * accum != workload["global_batch_size"]:
+        raise ContractError(f"{prefix}: batch invariant violated: expected "
+                            "per_rank_batch * dp_size * gradient_accumulation_steps")
+    return dict(dp_size=dp, tp_size=tp, pp_size=pp, gradient_accumulation_steps=accum)
+
+
 def validate_workload_spec(doc: dict[str, Any]) -> dict[str, Any]:
     """Validate a v2.0 WorkloadSpec document without mutating it."""
     spec = _require_mapping(doc, field="workload_spec")
@@ -278,21 +307,9 @@ def validate_workload_spec(doc: dict[str, Any]) -> dict[str, Any]:
     _require_non_empty_str(spec, "replay_ref", prefix="workload_spec")
     _require_non_empty_str(spec, "precision_policy", prefix="workload_spec")
 
-    world_size = _require_int(
-        spec, "target_world_size", minimum=1, prefix="workload_spec"
-    )
-    global_batch = _require_int(
-        spec, "global_batch_size", minimum=1, prefix="workload_spec"
-    )
-    per_rank_batch = _require_int(
-        spec, "per_rank_batch", minimum=1, prefix="workload_spec"
-    )
-    if per_rank_batch * world_size != global_batch:
-        raise ContractError(
-            "workload_spec: batch invariant violated: "
-            f"per_rank_batch ({per_rank_batch}) * target_world_size ({world_size}) "
-            f"!= global_batch_size ({global_batch})"
-        )
+    for key in ("global_batch_size", "per_rank_batch"):
+        _require_int(spec, key, minimum=1, prefix="workload_spec")
+    parallel_topology(spec)
 
     _require_non_empty_str(spec, "timing_boundary", prefix="workload_spec")
 
@@ -382,17 +399,8 @@ def _validate_workload_section(workload: dict[str, Any]) -> None:
         _check_int(
             per_rank_batch, minimum=1, field="benchmark_result.workload.per_rank_batch"
         )
-    if (
-        world_size is not None
-        and global_batch is not None
-        and per_rank_batch is not None
-        and per_rank_batch * world_size != global_batch
-    ):
-        raise ContractError(
-            "benchmark_result.workload: batch invariant violated: "
-            f"per_rank_batch ({per_rank_batch}) * target_world_size ({world_size}) "
-            f"!= global_batch_size ({global_batch})"
-        )
+    if None not in (world_size, global_batch, per_rank_batch):
+        parallel_topology(workload, prefix="benchmark_result.workload")
 
 
 @cache

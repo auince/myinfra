@@ -100,9 +100,9 @@ class NodeIdAllocator:
     def write_lineage(self, path) -> None:
         write_env_snapshot(Path(path), self.to_dict())
 
-    def branch_context(self, parent_id, slot, width, path):
+    def branch_context(self, parent_id, slot, width, path, *, metadata=None):
         """Allocate on admission, keeping a wave's parent fixed even after a sibling passes."""
-        node_id, = self.allocate([parent_id], metadata={"slot": slot, "branches_per_wave": width})
+        node_id, = self.allocate([parent_id], metadata=dict(metadata or {}, slot=slot, branches_per_wave=width))
         self.write_lineage(path)
         return dict(task_id=self.task_id, node_id=node_id, parent_id=parent_id,
                     parent_ids=[parent_id], branch_index=self._nodes[node_id]["branch_index"],

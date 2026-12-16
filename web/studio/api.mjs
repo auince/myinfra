@@ -9,6 +9,7 @@ export async function request(path, body) {
         }
       : {},
   );
+  if (response.status === 409) throw Error('多个会话有同名任务，请在任务列表选择会话。');
   if (!response.ok)
     throw Error(response.status === 404 ? '任务不存在或已移走。' : '无法读取任务数据，请检查服务后重试。');
   return response.json();
@@ -38,7 +39,8 @@ export const esc = (value) =>
 export const speed = (n) => (Number.isFinite(n) ? n.toFixed(3) + '×' : '—');
 export const pct = (n) => (Number.isFinite(n) ? (100 * n).toFixed(1) + '%' : '—');
 export const clock = (t) => (t ? new Date(t * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—');
-export const taskLink = (id) => '#/tasks/' + encodeURIComponent(id);
+export const sessionQuery = (session) => session ? '?session=' + encodeURIComponent(session) : '';
+export const taskLink = (id) => '#/tasks/' + encodeURIComponent(id) + sessionQuery(id.split('::')[0]);
 export const empty = (message) => `<div class="empty">${esc(message)}</div>`;
 export const options = (values, selected) =>
   values

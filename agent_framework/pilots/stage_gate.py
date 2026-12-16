@@ -1,6 +1,7 @@
 """Shared admission rules for the short screen and independent confirmation."""
 
 import math
+import subprocess
 
 
 SCREEN_FIELDS = frozenset({"screen_min_speedup", "escalate_to_stage2"})
@@ -68,3 +69,39 @@ def request_decision(request, context, history):
             if attempt == 3:
                 raise
             context = dict(context, retry_feedback=str(exc), attempt=attempt + 1)
+
+
+def failure_reason(exc):
+    """The standalone CUDA drivers reserve exit 78 for placement failures."""
+    if ((isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 78)
+            or isinstance(exc, ValueError) and str(exc) == "cuda_unavailable"):
+        return "cuda_unavailable"
+    return type(exc).__name__
+
+
+def validate_director_plan(plan, parents):
+    """Validate selections separately from the immutable optimizer edit schema."""
+    validate_screen_options(plan)
+
+    def selections(obj, keys):
+        for key in keys:
+            names = obj.get(key, [])
+            if not isinstance(names, list) or not all(
+                    isinstance(n, str) and n.strip() and len(n) <= 128 for n in names):
+                raise ValueError("expected a list of skill names")
+
+    selections(plan, ("director_skills", "optimizer_skills", "skill_ids"))
+    branches = plan.get("branches")
+    if (plan.get("parent_id") not in parents or not isinstance(branches, list)
+            or not isinstance(plan.get("reason"), str) or not plan["reason"].strip()):
+        raise ValueError("invalid director plan")
+    if plan.get("action") == "stop" and not branches:
+        return
+    if plan.get("action") != "branch" or not branches:
+        raise ValueError("invalid director action")
+    required = {"focus", "hypothesis", "instructions"}
+    for branch in branches:
+        if (not isinstance(branch, dict) or set(branch) - {"skills", "skill_ids"} != required
+                or not all(isinstance(branch[k], str) and branch[k].strip() for k in required)):
+            raise ValueError("invalid director branch")
+        selections(branch, ("skills", "skill_ids"))

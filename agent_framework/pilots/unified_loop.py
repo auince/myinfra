@@ -1,0 +1,444 @@
+"""Run-local Director planning and the shared source-overlay optimization loop."""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+import re
+import shutil
+import subprocess
+import time
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
+
+from agent_framework import task_skills
+from agent_framework.director_chat import ack_guidance, clean_text, peek_guidance, run_populated
+from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
+from agent_framework.gpu_telemetry import GpuPowerMonitor
+from agent_framework.multi_task_scheduler import run_experiment
+from agent_framework.node_naming import NodeIdAllocator
+from agent_framework.task_registry import get_adapter
+from agent_framework.time_budget import TimeBudgetController, loop_budget
+
+from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit
+from .qwen3_loop import transport
+from .source_overlay import apply_overlay, validate_targets
+from .stage_gate import (
+    escalation_reason, failure_reason, request_decision, retry_suffix, screen_threshold, validate_director_plan,
+)
+from .unified_prompts import UNIFIED_DIRECTOR_PROMPT, UNIFIED_OPTIMIZER_PROMPT
+
+
+class InvalidReceipt(ValueError):
+    """A fixed, non-sensitive diagnosis suitable for the Director."""
+
+
+def planning_failure(task_id, history, wave, exc):
+    provider = isinstance(exc, transport.TransportError)
+    reason = "provider_failed" if provider else "director_failed"
+    row = dict(task_id=task_id, wave=wave, round=len(history) + 1, node_id=None,
+               status="INVALID", promoted=False, reasons=[reason], speedup=0.0,
+               stage1_screen=None, stage2_realistic=None)
+    if not provider:
+        row["diagnostic"] = clean_text(str(exc))[:600]
+    fatal = not provider or str(exc) in transport.PERMANENT_ERRORS or provider_failure_limit([*history, row])
+    return row, reason if fatal else None
+
+
+class WavePlanner:
+    """Keep one immutable parent and one mailbox snapshot for a wave of siblings."""
+
+    def __init__(self, config, traces, controller, retries, *, require_confirmation=True):
+        self.config = config
+        self.traces = traces
+        self.controller = controller
+        self.retries = retries
+        self.require_confirmation = require_confirmation
+        self.loaded = {}
+        self.unknown = []
+        self.pending = []
+        self.wave = 0
+
+    def plan(self, *, task_id, history, hardware, workload, best_id, parents, slots, chain_best=False):
+        self.wave += 1
+        context = dict(task_id=task_id, round=len(history) + 1, wave=self.wave, branches_per_wave=slots,
+                       hardware=hardware, workload=workload, history=history[-12:], best_node_id=best_id,
+                       eligible_parents=[best_id] if chain_best else list(parents),
+                       available_skills=task_skills.list_skill_catalog(), loaded_director_skills=self.loaded,
+                       unknown_skills=self.unknown, user_guidance=[])
+        if self.controller:
+            context["time_budget"] = self.controller.snapshot_dict()
+        ids = peek_guidance(self.traces.parent, context)
+
+        def consult(ctx):
+            path = self.traces / f"director_{self.wave:04d}{retry_suffix(ctx)}"
+            prompt = UNIFIED_DIRECTOR_PROMPT + json.dumps(ctx, ensure_ascii=False, allow_nan=False)
+            reply = complete_with_retry(self.config, prompt, path, self.controller, self.retries)
+            return parse_json_reply(reply)
+
+        plan = request_decision(consult, context, history)
+        validate_director_plan(plan, parents)
+        if (plan["action"] == "stop" and self.require_confirmation
+                and not _cites_confirmation(history, plan["reason"])):
+            raise ValueError("stop requires confirmation evidence")
+        self.loaded, self.unknown = task_skills.load_skills(plan.get("director_skills", list(self.loaded)))
+        ack_guidance(self.traces.parent, ids, context["round"], None)
+        self.guidance = context["user_guidance"]
+        self.parent = best_id if chain_best else plan["parent_id"]
+        self.pending = plan["branches"][:slots]
+        self.plan_data = plan
+        return bool(self.pending)
+
+    def next_branch(self, allocator, lineage, *, history, hardware, workload, parents,
+                    best_id, width, limit, chain_best):
+        if not self.pending:
+            slots = width if limit is None else min(width, limit - len(history))
+            if not self.plan(task_id=allocator.task_id, history=history, hardware=hardware,
+                             workload=workload, best_id=best_id, parents=parents, slots=slots,
+                             chain_best=chain_best):
+                return None
+            self.slot = 0
+        self.slot += 1
+        meta, prompt = self.take()
+        node = allocator.branch_context(self.parent, self.slot, width, lineage, metadata=meta)
+        node.update(meta, branch_focus=meta["branch"]["focus"])
+        return node, prompt
+
+    def take(self):
+        """Return persistable metadata separately from private, transient prompt inputs."""
+        branch = self.pending.pop(0)
+        plan = self.plan_data
+        names = [*branch.get("skills", []), *branch.get("skill_ids", []),
+                 *plan.get("optimizer_skills", []), *plan.get("skill_ids", []), *self.loaded]
+        bodies, unknown = task_skills.load_skills(names)
+        selected = dict(director_skills=list(self.loaded), optimizer_skills=list(bodies),
+                        unknown_skills=list(dict.fromkeys(self.unknown + unknown)))
+        meta = dict(wave=self.wave, branch=branch, director_reason=plan["reason"], selected_skills=selected)
+        prompt = dict(assigned_skills=bodies, unknown_skills=selected["unknown_skills"], user_guidance=self.guidance)
+        # Include messages arriving while the Director was generating this wave.
+        peek_guidance(self.traces.parent, prompt)
+        self.guidance = prompt["user_guidance"]
+        return meta, prompt
+
+
+def apply_proposal(source, proposal, overlay, targets, package):
+    patch = dict(proposal)
+    for key in ("diagnosis", "rationale"):
+        if not isinstance(patch.pop(key, ""), str):
+            raise ValueError("invalid proposal text")
+    apply_overlay(source, patch, overlay, targets, package_name=package)
+
+
+def _safe_json(value):
+    """Preserve failed measurements without emitting nonstandard JSON numbers."""
+    if isinstance(value, dict):
+        return {k: _safe_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_safe_json(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
+def _device_context(snapshot, devices):
+    # Pass only relevant, non-identifying properties to the model.
+    rows = (snapshot or {}).get("gpus", {}).get("devices", [])
+    return [
+        {k: row.get(k) for k in ("name", "compute_cap", "memory_total_mib")}
+        for device in devices for row in rows if row.get("index") == str(device)
+    ]
+
+
+def _outline_source(text: str) -> list[str]:
+    """Return compact class/function line ranges so large files don't overflow prompt context."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return [f"lines 1-{len(text.splitlines())}"]
+    items: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            items.append(f"def {node.name} (L{node.lineno}-L{node.end_lineno})")
+        elif isinstance(node, ast.ClassDef):
+            items.append(f"class {node.name} (L{node.lineno}-L{node.end_lineno})")
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    items.append(f"  .{child.name} (L{child.lineno}-L{child.end_lineno})")
+    return items
+
+
+def _read_window(source_root: Path, rel_file: str, start_line: int, end_line: int, max_lines: int = 260) -> str:
+    lines = (source_root / rel_file).read_text(encoding="utf-8").splitlines()
+    lo = max(1, int(start_line))
+    hi = min(len(lines), max(lo, int(end_line)), lo + max_lines - 1)
+    return "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1))
+
+
+def _complete(config, traces, label, prompt, context, controller, api_retries, *, allow_reads=False):
+    if controller:
+        context["time_budget"] = controller.snapshot_dict()
+    ids = peek_guidance(traces.parent, context)
+    prompt += json.dumps(context, ensure_ascii=False, allow_nan=False)
+    answer = complete_with_retry(
+        config, prompt, traces / label, controller, api_retries,
+        on_success=lambda: ack_guidance(traces.parent, ids, context["round"], context.get("node_id")),
+    )
+    return parse_json_reply(answer, allow_reads=allow_reads)
+
+
+def _optimize(config, traces, source, targets, context, controller, api_retries):
+    files = {name: (source / name).read_text(encoding="utf-8") for name in targets}
+    if sum(map(len, files.values())) <= 45_000:
+        context["sources"] = files
+    else:
+        context["outlines"] = {name: _outline_source(text) for name, text in files.items()}
+    context["windows"] = []
+    for turn in range(1, 5):
+        label = f"optimizer_{context['node_id']}{retry_suffix(context)}_turn_{turn}"
+        data = _complete(config, traces, label, UNIFIED_OPTIMIZER_PROMPT, context, controller,
+                         api_retries, allow_reads=True)
+        if data.get("action") != "read":
+            return data
+        for window in data["requests"]:
+            name = window["file"]
+            if name not in files:
+                raise ValueError("unapproved source window")
+            lines = _read_window(source, name, window["start_line"], window["end_line"])
+            context["windows"].append(dict(file=name, lines=lines))
+    raise ValueError("too many source requests")
+
+
+def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller, clock):
+    def evaluate():
+        _admit(controller)
+        arms = iter(("b1", "c", "b2"))
+
+        power = GpuPowerMonitor(spec.devices)
+
+        def trial(path, settings=spec):
+            arm = root / next(arms)
+            if path is None:
+                receipt = adapter.run_arm(settings, arm, path, bwrap=bwrap)
+            else:
+                with power:
+                    receipt = adapter.run_arm(settings, arm, path, bwrap=bwrap)
+            if spec.devices and not str(receipt.get("device", "")).startswith("cuda"):
+                raise InvalidReceipt("cuda_unavailable")
+            return receipt
+
+        start = clock()
+        result = adapter.judge_bcb(spec, trial, overlay)
+        result["gpu_telemetry"] = power.summary()
+        if controller:
+            controller.record_trial(clock() - start)
+        return result
+
+    _admit(controller)
+    return run_experiment(queue, node["task_id"], node["node_id"], node["parent_ids"],
+                          label, spec.devices, evaluate)
+
+
+def _cites_confirmation(history, reason):
+    return any(
+        isinstance(r.get("stage2_realistic"), dict)
+        and r["stage2_realistic"].get("status") in ("PASS", "REJECT")
+        and r.get("node_id")
+        and re.search(rf"(?<![A-Za-z0-9_]){re.escape(r['node_id'])}(?![A-Za-z0-9_])", reason)
+        for r in history
+    )
+
+
+def _checked(result, spec, confirmation):
+    """Enforce execution and coverage evidence before admitting any promotion."""
+    if spec.devices and not str(result.get("device", "")).startswith("cuda"):
+        raise InvalidReceipt("cuda_unavailable")
+    if confirmation and getattr(spec, "num_images", None) is not None:
+        count = result.get("unique_images_verified")
+        if type(count) is not int or count < spec.num_images:
+            raise InvalidReceipt("incomplete_image_coverage")
+    if result["status"] == "PASS" and (
+            result["correctness_ok"] is not True or not math.isfinite(result["speedup"])
+            or result["speedup"] < spec.min_speedup):
+        raise InvalidReceipt("inconsistent_verdict")
+    return result
+
+
+def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=None,
+                     branches_per_wave=3, max_rounds=None, duration_s=None, grace_s=None, unlimited=False,
+                     chain_best=False, api_retries=2, scheduler_queue=None, task_id=None,
+                     clock=time.monotonic, workload_ref=None, snapshot_fn=None, measure_fn=None):
+    """Plan waves from qualified parents. Each round consumes one branch slot."""
+    if isinstance(adapter, str):
+        adapter = get_adapter(adapter)
+    task_id = task_id or adapter.name
+    targets = adapter.targets(spec, targets)
+    package = adapter.package(spec)
+    snapshot_fn = snapshot_fn or record_run_snapshot
+    measure_fn = measure_fn or _measure
+    work, config = Path(work_dir).resolve(), Path(config_dir)
+    if work.is_relative_to(spec.source_root) or spec.source_root.is_relative_to(work):
+        raise ValueError("keep run and checkout directories separate")
+    if run_populated(work):
+        raise FileExistsError("run directory already populated")
+    if type(branches_per_wave) is not int or branches_per_wave < 1:
+        raise ValueError("expected positive branches_per_wave")
+    if type(api_retries) is not int or api_retries < 0:
+        raise ValueError("expected nonnegative api_retries")
+    duration_s, max_rounds, unlimited = loop_budget(duration_s, max_rounds, unlimited)
+    validate_targets(spec.source_root, targets, package)
+    controller = (TimeBudgetController(duration_s, grace_s=grace_s, clock=clock)
+                  if duration_s is not None else None)
+    allocator = NodeIdAllocator(task_id)
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    traces = work / "api-traces"
+    traces.mkdir(mode=0o700)
+    journal = work / "journal.jsonl"
+    journal.touch(mode=0o600, exist_ok=False)
+    allocator.write_lineage(work / "lineage.json")
+    confirmation = adapter.stage2_spec(spec)
+    threshold = screen_threshold(spec.min_speedup, confirmation, spec.screen_min_speedup)
+    staged = dict(stage1_screen=dict(adapter.summary_fields(spec), screen_min_speedup=threshold),
+                  stage2_realistic=adapter.summary_fields(confirmation) if confirmation else None)
+    workload = dict(adapter.summary_fields(spec), max_rounds=max_rounds, unlimited=unlimited,
+                    task_id=task_id, branches_per_wave=branches_per_wave, workload_ref=workload_ref,
+                    target_files=targets, chain_best=chain_best, staged_verification=staged)
+    inputs = adapter.snapshot_inputs(spec)
+    snapshot = snapshot_fn(
+        work, track=adapter.name, python_bin=spec.python_bin, devices=spec.devices,
+        repo_dirs={package: spec.source_root}, source_root=spec.source_root,
+        sandbox={"isolation_mode": "isolated_overlay_subprocess"},
+        workload=dict(workload, **inputs, **(controller.scheduling() if controller else {})),
+    ) or {}
+    bwrap = snapshot.get("sandbox", {}).get("bwrap_usable") is True
+    hardware = _device_context(snapshot, spec.devices)
+    history, counts = [], Counter()
+    parents = {"base": spec.source_root}
+    best_id, best_speedup = "base", 0.0
+    planner = WavePlanner(config, traces, controller, api_retries)
+
+    def monitor(termination=None):
+        summary = dict(task_id=task_id, rounds_run=len(history), passes=counts["PASS"],
+                       rejects=counts["REJECT"], invalids=counts["INVALID"],
+                       screen_only=counts["SCREEN_ONLY"], termination=termination,
+                       best_node_id=best_id, best_speedup=best_speedup,
+                       best_overlay=str(parents[best_id].relative_to(work)) if best_id != "base" else None)
+        if controller:
+            summary["time_budget"] = controller.snapshot_dict()
+        write_env_snapshot(work / "monitor.json", summary)
+        return summary
+
+    def record(row):
+        nonlocal termination
+        history.append(_safe_json(row))
+        counts[row["status"]] += 1
+        if row["node_id"] is not None:
+            write_env_snapshot(work / row["node_id"] / "verdict.json", history[-1])
+        with journal.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(history[-1], allow_nan=False) + "\n")
+        if provider_failure_limit(history):
+            termination = "provider_failed"
+        monitor()
+
+    monitor()
+    termination = "max_rounds"
+    while termination == "max_rounds" and (max_rounds is None or len(history) < max_rounds):
+        wave = planner.wave + 1
+        slots = branches_per_wave if max_rounds is None else min(branches_per_wave, max_rounds - len(history))
+        try:
+            if not planner.plan(task_id=task_id, history=history, hardware=hardware, workload=workload,
+                                best_id=best_id, parents=parents, slots=slots, chain_best=chain_best):
+                termination = "director"
+                break
+        except _Expired:
+            termination = "time_budget"
+            break
+        except (transport.TransportError, ValueError, TypeError, KeyError, OSError) as exc:
+            row, fatal = planning_failure(task_id, history, wave, exc)
+            record(row)
+            if fatal:
+                termination = fatal
+            continue
+
+        plan, parent_id = planner.plan_data, planner.parent
+        source = parents[parent_id]
+        while planner.pending:
+            if controller and controller.should_stop_before_epoch():
+                termination = "time_budget"
+                break
+            meta, prompt = planner.take()
+            node_id, = allocator.allocate([parent_id], metadata=meta)
+            allocator.write_lineage(work / "lineage.json")
+            node = allocator.lineage(node_id)
+            root = work / node_id
+            overlay = root / "overlay"
+            row = dict(task_id=task_id, node_id=node_id, parent_id=parent_id, parent_ids=[parent_id],
+                       round=len(history) + 1, **meta,
+                       status="INVALID", promoted=False, reasons=[], speedup=0.0,
+                       screen_threshold_used=threshold, escalated_reason=None,
+                       stage1_screen=None, stage2_realistic=None)
+            label = "stage1_screen"
+            try:
+                body = dict(task_id=task_id, round=row["round"], node_id=node_id,
+                            parent_id=parent_id, parent_ids=[parent_id], hardware=hardware, workload=workload,
+                            history=history[-8:], **meta, **prompt)
+                proposal = request_decision(
+                    lambda ctx: _optimize(config, traces, source, targets, ctx, controller, api_retries),
+                    body, history,
+                )
+                apply_proposal(source, proposal, overlay, targets, package)
+                row.update(name=proposal["name"], files=list(proposal["file_edits"]))
+                write_env_snapshot(root / "proposal.json", proposal)
+                requested = proposal.get("screen_min_speedup", plan.get("screen_min_speedup", threshold))
+                row["screen_threshold_used"] = screen_threshold(spec.min_speedup, confirmation, requested)
+                screen = replace(spec, min_speedup=row["screen_threshold_used"]) if confirmation else spec
+                result = measure_fn(adapter, screen, root, overlay, node, label, scheduler_queue,
+                                    bwrap, controller, clock)
+                row[label] = _checked(result, screen, False)
+                if confirmation:
+                    force = plan.get("escalate_to_stage2") or proposal.get("escalate_to_stage2")
+                    row["escalated_reason"] = escalation_reason(result, force)
+                if row["escalated_reason"]:
+                    label = "stage2_realistic"
+                    result = measure_fn(adapter, confirmation, root / label, overlay, node, label,
+                                        scheduler_queue, bwrap, controller, clock)
+                    row[label] = _checked(result, spec, True)
+                    if result["status"] == "PASS":
+                        parents[node_id] = overlay
+                        if result["speedup"] > best_speedup:
+                            best_id, best_speedup = node_id, result["speedup"]
+                            row["promoted"] = True
+                row.update(result)
+                if label == "stage2_realistic" and row["status"] != "PASS":
+                    row["reasons"] = ["stage2_confirm_failed", *row["reasons"]]
+                elif not confirmation and row["status"] == "PASS":
+                    row.update(status="SCREEN_ONLY", reasons=["confirmation_disabled"])
+            except transport.TransportError as exc:
+                if str(exc) in transport.PERMANENT_ERRORS:
+                    termination = "provider_failed"
+                row["reasons"] = ["provider_failed"]
+            except (_Expired, KeyError, TypeError, ValueError, SyntaxError,
+                    OSError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, (ValueError, SyntaxError)) and row["stage1_screen"] is None:
+                    row["diagnostic"] = clean_text(str(exc))[:600]
+                if isinstance(exc, _Expired):
+                    termination = "time_budget"
+                reason = str(exc) if isinstance(exc, InvalidReceipt) else failure_reason(exc)
+                row["reasons"] = [reason]
+                if label == "stage2_realistic":
+                    row[label] = dict(**staged[label], status="INVALID", reasons=[reason])
+                    row["reasons"] = ["stage2_confirm_failed", reason]
+            finally:
+                if node_id not in parents and overlay.exists():
+                    shutil.rmtree(overlay)
+            record(row)
+            if termination != "max_rounds":
+                break
+
+    summary = monitor(termination)
+    if controller:
+        update_run_workload(work, **controller.scheduling())
+    summary["history"] = history
+    write_env_snapshot(work / "summary.json", summary)
+    return summary

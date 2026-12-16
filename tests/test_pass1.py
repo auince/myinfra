@@ -279,7 +279,10 @@ class PilotTests(unittest.TestCase):
 
         def send(config, prompt, trace):
             self.assertIn("first", prompt)
-            self.assertTrue(chat.pending_guidance(work))
+            if trace.name.startswith("director_"):
+                self.assertTrue(chat.pending_guidance(work))
+                if "0002" in trace.name:
+                    return json.dumps(self.plan)
             if "0001" in trace.name:
                 raise transport.TransportError("http_503")
             chat.append_message(work, "user", "next")
@@ -289,7 +292,7 @@ class PilotTests(unittest.TestCase):
             transformers.run_transformers_loop(self.spec, work, self.root, targets=(self.target,),
                                                 max_rounds=2, api_retries=0)
         first, second = chat.list_messages(work)
-        self.assertEqual((first["applied_round"], first["applied_node"]), (2, "A2"))
+        self.assertEqual((first["applied_round"], first["applied_node"]), (2, None))
         self.assertEqual(second["status"], "queued")
 
     def test_nondefault_yolo_model_and_fatal_optimizer_error(self):
@@ -306,7 +309,7 @@ class PilotTests(unittest.TestCase):
             work = self.root / pilot
             bad = json.dumps(dict(name="bad", file_edits={target: [dict(old="absent", new="x")]}))
             if pilot == "transformers":
-                with patch.object(transport, "complete", return_value=bad) as api:
+                with patch.object(transport, "complete", side_effect=[json.dumps(self.plan), bad] * 2) as api:
                     result = transformers.run_transformers_loop(self.spec, work, self.root,
                                                                 targets=(target,), max_rounds=2)
                 next_prompt = api.call_args.args[1]
@@ -318,7 +321,7 @@ class PilotTests(unittest.TestCase):
             self.assertIn("anchor must occur exactly once", journal["diagnostic"])
             self.assertEqual(journal, result["history"][0])
             self.assertIn("anchor must occur exactly once", next_prompt)
-        with (patch.object(transport, "complete", return_value="{}"),
+        with (patch.object(transport, "complete", side_effect=[json.dumps(self.plan), "{}"]),
               patch.object(transformers, "apply_overlay", side_effect=ValueError("password=fixture /private/file"))):
             row, = transformers.run_transformers_loop(self.spec, self.root / "sanitize", self.root,
                                                        targets=(self.target,), max_rounds=1)["history"]
@@ -354,13 +357,13 @@ class PilotTests(unittest.TestCase):
             return inference.TransformersMeasurement(
                 next(rates) if path else 100, [[1] * spec.max_new_tokens] * spec.num_prompts,
                 5, 2, 800, "torch.float16", "a" * 64, str((path or self.repo) / "transformers/__init__.py"),
-                from_driver=True,
+                from_driver=True, device="cuda:0",
             )
 
         def sample(monitor):
             monitor._rows.append((150, 200, 90, 65, 550, 60))
 
-        with (patch.object(transport, "complete", return_value=json.dumps(proposal)) as api,
+        with (patch.object(transport, "complete", side_effect=[json.dumps(self.plan), json.dumps(proposal)] * 2) as api,
               patch.object(transformers, "run_transformers_subprocess", measure),
               patch.object(gpu_telemetry.GpuPowerMonitor, "_sample", sample)):
             result = transformers.run_transformers_loop(self.spec, work, self.root, targets=(self.target,),

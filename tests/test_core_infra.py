@@ -23,6 +23,11 @@ from agent_framework.pilots.transformers_loop import evaluator as inference
 TESTS = Path(__file__).resolve().parent
 
 
+def director_plan():
+    return json.dumps(dict(action="branch", parent_id="base", reason="measure",
+                           branches=[dict(focus="cache", hypothesis="fuse", instructions="test")]))
+
+
 class InfrastructureTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
@@ -149,6 +154,8 @@ class InfrastructureTests(unittest.TestCase):
         launches = []
 
         def propose(config, prompt, trace):
+            if trace.name.startswith("director_"):
+                return director_plan()
             idx = len(launches) // 3 + 1
             old = 1 if idx == 1 else 2
             return json.dumps(dict(name=f"p{idx}", file_edits={
@@ -172,7 +179,7 @@ class InfrastructureTests(unittest.TestCase):
             elif idx == 3 and cwd.name == "b2":
                 rate = 116
             receipt = dict(tokens_per_s=rate, ttft_ms=5, tpot_ms=2, peak_mem_mib=8000,
-                           dtype="torch.float16", input_sha256="a" * 64, from_driver=False,
+                           dtype="torch.float16", device="cuda:0", input_sha256="a" * 64, from_driver=False,
                            token_ids=[[1, 3 if candidate and idx == 2 else 2]],
                            transformers_file=str(origin / "transformers/__init__.py"))
             (cwd / "metrics.json").write_text(json.dumps(receipt))
@@ -248,12 +255,13 @@ class InfrastructureTests(unittest.TestCase):
                              (steady, 4))
             source = Path(env["PYTHONPATH"].split(os.pathsep)[0])
             receipt = dict(tokens_per_s=rate, ttft_ms=10, tpot_ms=metrics["prompt_tpot_ms"][0],
-                           token_ids=[r[1] for r in rows], peak_mem_mib=500, dtype="torch.float16",
+                           token_ids=[r[1] for r in rows], peak_mem_mib=500, dtype="torch.float16", device="cuda:0",
                            input_sha256="a" * 64, transformers_file=str(source / "transformers/__init__.py"),
                            **metrics)
             (cwd / "metrics.json").write_text(json.dumps(receipt))
 
         with (patch.object(loop, "record_run_snapshot", return_value={}),
+              patch.object(transport, "complete", return_value=director_plan()),
               patch.object(loop, "_propose", return_value=proposal) as propose,
               patch.object(subprocess, "run", driver)):
             result = loop.run_transformers_loop(spec, work, self.root, targets=(target,), max_rounds=1)

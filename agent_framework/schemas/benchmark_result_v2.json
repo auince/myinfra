@@ -146,6 +146,10 @@
           "type": ["integer", "null"],
           "minimum": 1
         },
+        "tp_size": {"type": "integer", "minimum": 1},
+        "pp_size": {"type": "integer", "minimum": 1},
+        "dp_size": {"type": "integer", "minimum": 1},
+        "gradient_accumulation_steps": {"type": "integer", "minimum": 1},
         "global_batch_size": {
           "type": ["integer", "null"],
           "minimum": 1

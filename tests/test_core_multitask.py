@@ -48,10 +48,11 @@ def proposal(name, old, new):
 def yolo_receipt(spec, path, latency):
     return dict(fps=spec.batch_size * 1000 / latency, p50_ms=latency, p95_ms=latency,
                 sample_ms=[latency] * spec.repeats, device="cuda:0", dtype="fp16",
-                peak_mem_mib=100, num_images=1, input_sha256="0" * 64,
+                peak_mem_mib=100, num_images=spec.num_images, unique_images_verified=spec.num_images,
+                input_sha256="0" * 64,
                 ultralytics_file=str((path or spec.source_root) / "ultralytics/__init__.py"),
                 steady_batches_observed=spec.repeats, early_stopped_steady=False,
-                detections=[[[]] * spec.batch_size] * spec.repeats)
+                detections=[[[[0, 0, 1, 1, 0.9, 0]]] * spec.batch_size] * spec.repeats)
 
 
 class MultiTaskTests(unittest.TestCase):
@@ -134,7 +135,7 @@ class MultiTaskTests(unittest.TestCase):
         edit = dict(name="tile", target_file=target, edits=[dict(old="1", new="2")], **options)
         work = self.root / "grpo"
         spec = GrpoWorkloadSpec("", "", str(repo), sys.executable, mode="grpo-trainer", min_speedup=1.02)
-        trials = [GrpoMeasurement(rate, 10, 0, 1, [1] * n, n)
+        trials = [GrpoMeasurement(rate, 10, 0, 1, [1] * n, n, device="cuda", dtype="torch.bfloat16")
                   for n, candidate in ((4, 101.2), (8, 105)) for rate in (100, candidate, 100)]
         with patch.object(transport, "complete", side_effect=map(json.dumps, (stop, edit, stop))) as api:
             summary = grpo.run_grpo_loop(spec, work, grpo.astra_proposer(self.root, repo),
@@ -148,7 +149,7 @@ class MultiTaskTests(unittest.TestCase):
             return evaluator.TransformersMeasurement(
                 rate if path else 100, [[1] * spec.max_new_tokens] * spec.num_prompts,
                 5, 2, 800, "torch.float16", "a" * 64, str((path or repo) / "transformers/__init__.py"),
-                from_driver=True,
+                from_driver=True, device="cuda:0",
             )
 
         work = self.root / "transformers"
@@ -158,7 +159,9 @@ class MultiTaskTests(unittest.TestCase):
         (repo / target).write_text(SOURCE)
         spec = evaluator.TransformersWorkloadSpec("", "", str(repo), min_free_mem_mib=0)
         edit = dict(name="cache", file_edits={target: [dict(old="x * 1", new="x")]})
-        with (patch.object(transport, "complete", side_effect=map(json.dumps, (stop, edit, stop))) as api,
+        halt = dict(stop, parent_id="base", branches=[])
+        replies = (halt, json.loads(plan("base", "cache")), edit, halt)
+        with (patch.object(transport, "complete", side_effect=map(json.dumps, replies)) as api,
               patch.object(transformers, "run_transformers_subprocess", decode)):
             result = transformers.run_transformers_loop(spec, work, self.root, targets=(target,), max_rounds=2)
         self.assertEqual(result["termination"], "director")
@@ -189,7 +192,7 @@ class MultiTaskTests(unittest.TestCase):
             candidate = dict(edit, screen_min_speedup=bar, escalate_to_stage2=True)
             workload = replace(spec, confirm_max_new_tokens=0) if case == "disabled" else spec
             with (self.subTest(case=case), patch.object(transformers, "run_transformers_subprocess", trial),
-                  patch.object(transport, "complete", return_value=json.dumps(candidate))):
+                  patch.object(transport, "complete", side_effect=[plan("base", "cache"), json.dumps(candidate)])):
                 result = transformers.run_transformers_loop(
                     workload, self.root / case, self.root, targets=(target,), max_rounds=1)
                 row, = result["history"]
@@ -256,13 +259,15 @@ class MultiTaskTests(unittest.TestCase):
         def api(config, prompt, trace):
             body = json.loads(prompt.splitlines()[-1])
             if prompt.startswith(YOLO_DIRECTOR_PROMPT):
-                planning.wait()
-                return plan("base", "vision")
-            if prompt.startswith(YOLO_OPTIMIZER_PROMPT):
+                if body["wave"] == 1:
+                    planning.wait()
+                if body["task_id"] == "yolo":
+                    return plan("base", "vision")
+                return plan(body["best_node_id"], "train", "train2")
+            self.assertTrue(prompt.startswith(YOLO_OPTIMIZER_PROMPT))
+            if body["task_id"] == "yolo":
                 return json.dumps(proposal("vision", 1, 2))
             self.assertEqual(body["task_id"], "grpo")
-            if body["node_id"] == "A1":
-                planning.wait()
             self.assertTrue(all(row["task_id"] == "grpo" for row in body["history"]))
             old = 2 if body["parent_id"] == "A1" else 1
             return json.dumps(dict(name="train", target_file=target,
@@ -476,16 +481,16 @@ class MultiTaskTests(unittest.TestCase):
             return evaluator.TransformersMeasurement(
                 120 if path else 100, [[1] * spec.max_new_tokens] * spec.num_prompts,
                 5, 2, 800, "torch.float16", "a" * 64, str((path or repo) / "transformers/__init__.py"),
-                from_driver=True,
+                from_driver=True, device="cuda:0",
             )
 
         # A successful proposal resets the failure streak even if it needed a retry.
-        replies = [fault] * 3 + [edit.replace(TARGET, target)] + [fault] * 6
+        replies = [fault] * 3 + [plan("base", "cache"), edit.replace(TARGET, target)] + [fault] * 6
         with (patch.object(transport, "complete", side_effect=replies) as api,
               patch.object(transformers, "run_transformers_subprocess", decode)):
             result = transformers.run_transformers_loop(
                 spec, self.root / "decode", self.root, targets=(target,), api_retries=1, max_rounds=6)
-        self.assertEqual((result["termination"], api.call_count), ("provider_failed", 10))
+        self.assertEqual((result["termination"], api.call_count), ("provider_failed", 11))
         self.assertEqual([r["status"] for r in result["history"]], ["INVALID", "PASS"] + ["INVALID"] * 3)
         self.assertEqual(load(self.root / "decode/round_0005/verdict.json")["reasons"], ["provider_failed"])
 
@@ -547,6 +552,7 @@ class MultiTaskTests(unittest.TestCase):
             ticks = iter(t for i in range(args.repeats) for t in (i, i + ms / 1000))
             torch, ultralytics, result = MagicMock(), MagicMock(), MagicMock()
             torch.cuda.is_available.return_value = True
+            ultralytics.YOLO.return_value.predictor.device = "cuda:0"
             torch.cuda.max_memory_allocated.return_value = 2**20
             ultralytics.__file__ = str(source / "ultralytics/__init__.py")
             result.orig_shape = (100, 100)
@@ -555,7 +561,8 @@ class MultiTaskTests(unittest.TestCase):
             result.boxes.data.detach().cpu().tolist.return_value = [[x, 0, 20, 20, 0.9, 1]]
             predict = ultralytics.YOLO.return_value.predict
             predict.return_value = [result] * args.batch_size
-            images = [SimpleNamespace(shape=(100, 100, 3), tobytes=lambda: b"image")]
+            images = [SimpleNamespace(shape=(100, 100, 3), tobytes=lambda i=i: bytes([i]))
+                      for i in range(args.num_images)]
             with (patch.dict(sys.modules, torch=torch, ultralytics=ultralytics),
                   patch.object(yolo_driver, "_images", return_value=images),
                   patch.object(yolo_driver, "time", SimpleNamespace(perf_counter=ticks.__next__))):

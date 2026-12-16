@@ -36,6 +36,8 @@ def measure_prompts(prompts, generate, *, early_stop_steady=False, min_steady_pr
 
 def benchmark(args):
     import torch
+    if not torch.cuda.is_available():
+        raise ValueError("cuda_unavailable")
     import transformers
     from transformers import AutoModelForCausalLM, AutoTokenizer, StoppingCriteriaList
 
@@ -46,7 +48,11 @@ def benchmark(args):
     model = AutoModelForCausalLM.from_pretrained(
         args.model_dir, torch_dtype=dtype, device_map=args.device_map, local_files_only=True,
     ).eval()
-    if model.device.type != "cuda" or model.dtype != dtype:
+    placements = (getattr(model, "hf_device_map", None) or {}).values()
+    if not str(model.device).startswith("cuda") or any(
+            not (isinstance(d, int) or str(d).startswith("cuda")) for d in placements):
+        raise ValueError("cuda_unavailable")
+    if model.dtype != dtype:
         raise ValueError("unexpected model placement or dtype")
     # A maximum alone permits EOS to turn a long-decode trial into a short one.
     limits = {"min_new_tokens": args.min_new_tokens} if args.min_new_tokens else {}
@@ -96,7 +102,7 @@ def benchmark(args):
     decode_steps = tokens - len(rows)
     decode_s = sum(total - ttft for _, ids, ttft, total in rows if len(ids) > 1)
     return dict(
-        tokens_per_s=tokens / sum(elapsed), token_ids=outputs,
+        tokens_per_s=tokens / sum(elapsed), token_ids=outputs, device=str(model.device),
         input_sha256=hashlib.sha256(json.dumps(inputs).encode()).hexdigest(),
         ttft_ms=1000 * sum(first) / len(rows),
         tpot_ms=1000 * decode_s / decode_steps if decode_steps else 0,
@@ -129,4 +135,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as exc:
+        if str(exc) == "cuda_unavailable":
+            raise SystemExit(78) from None
+        raise

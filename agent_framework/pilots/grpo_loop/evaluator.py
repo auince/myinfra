@@ -70,6 +70,18 @@ class GrpoWorkloadSpec:
     min_free_mem_mib: float = 0.0
     early_stop_steady: bool = field(default=False, kw_only=True)
     min_steady_steps: int = field(default=4, kw_only=True)
+    reward_fn: str = "auto"
+    optim: str = "adafactor"
+    beta: float = 0.0
+    gradient_accumulation_steps: int = 1
+    dtype: str = "auto"
+
+    def __post_init__(self):
+        if (type(self.gradient_accumulation_steps) is not int or self.gradient_accumulation_steps < 1
+                or self.dtype not in ("auto", "bf16", "fp16", "fp32")
+                or not all(isinstance(v, str) and v.strip() for v in (self.reward_fn, self.optim))
+                or not all(0 <= v < math.inf for v in (self.beta, self.max_loss_rel_diff, self.max_grad_rel_diff))):
+            raise ValueError("invalid GRPO training options")
 
 
 _KERNEL_IDS = {
@@ -91,24 +103,6 @@ def bind_kernel_spec(spec: GrpoWorkloadSpec, touched_files) -> GrpoWorkloadSpec:
     if spec.kernel not in ("auto", kernel, "both"):
         raise ValueError(f"kernel {spec.kernel} cannot exercise {kernel} edits")
     return replace(spec, kernel=kernel) if spec.kernel == "auto" else spec
-
-
-def fast_path_guidance(hardware):
-    """Offer BF16 training guidance only when all selected GPUs have the requisite headroom."""
-    try:
-        capable = hardware and all(
-            8.0 <= float(d["compute_cap"]) < math.inf and int(d["memory_total_mib"]) >= 16 * 1024
-            for d in hardware
-        )
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return ""
-    if not capable:
-        return ""
-    return (
-        "Profile rollout, log-probability, backward and optimizer time separately. Check KV-cache "
-        "reuse, graph recompiles, chunked log-probability kernels and peak activation memory. "
-        "Keep per-rank batch sizes, generation semantics, gradients and fallback paths unchanged."
-    )
 
 
 def check_gpus_free(devices: tuple[str, ...], min_free_mem_mib: float) -> str | None:
@@ -212,6 +206,12 @@ class GrpoVerdict:
 GrpoTrialResult = GrpoVerdict
 
 
+def _relative_diff(actual, reference):
+    if actual == reference:
+        return 0.0
+    return abs(actual - reference) / abs(reference) if reference else math.inf
+
+
 def _finite_loss(measurement: GrpoMeasurement) -> bool:
     return math.isfinite(measurement.final_loss) and all(
         math.isfinite(loss) for loss in measurement.loss_curve
@@ -287,7 +287,7 @@ def _receipt_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement, source_root: Pat
     cuda = (m.device or "").split(":")[0] == "cuda"
     dims = [2560, 151936] if cuda else [64, 512]
     expected = [spec.per_device_batch_size * spec.num_generations, spec.max_completion_length, *dims]
-    if m.shape != expected or m.dtype not in (("torch.bfloat16", "torch.float16") if cuda else ("torch.float32",)):
+    if m.shape != expected or m.dtype not in ("torch.bfloat16", "torch.float16", "torch.float32"):
         errors.append("invalid_kernel_geometry")
     names = {name for name, symbol in _KERNEL_IDS.items() if m.kernel_used in (symbol, "both")}
     calls = m.kernel_calls or {}
@@ -311,9 +311,19 @@ def _receipt_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement, source_root: Pat
 
 def _measurement_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement) -> list[str]:
     errors = list(m.receipt_errors)
+    if spec.mode != "synthetic" and spec.devices:
+        if not isinstance(m.device, str) or not m.device.startswith("cuda"):
+            errors.append("cuda_unavailable")
+        expected = {"bf16": "torch.bfloat16", "fp16": "torch.float16", "fp32": "torch.float32"}
+        if spec.dtype != "auto" and m.dtype != expected[spec.dtype]:
+            errors.append("dtype_mismatch")
+        if spec.dtype == "auto" and m.dtype not in ("torch.float16", "torch.bfloat16"):
+            errors.append("dtype_mismatch")
     if spec.mode != "synthetic" and m.from_driver and not _matches_driver_identity(m, spec):
         errors.append("missing_driver_identity")
     if spec.mode == "grpo-trainer":
+        if m.from_driver and (m.grad_norm is None or m.grad_norms and m.grad_norm != m.grad_norms[-1]):
+            errors.append("incomplete_gradient_evidence")
         if m.nonfinite_grad_steps or any(not math.isfinite(g) for g in m.grad_norms or ()):
             errors.append("nonfinite_gradient")
         if m.missing_grad_steps:
@@ -354,8 +364,10 @@ def evaluate_grpo_bcb(
 ) -> GrpoTrialResult:
     """Call the trial with an overlay root, or None for unmodified TRL."""
     b1 = run_trial_fn(None)
-    candidate = run_trial_fn(candidate_overlay)
-    b2 = run_trial_fn(None)
+    try:
+        candidate = run_trial_fn(candidate_overlay)
+    finally:
+        b2 = run_trial_fn(None)
     arms = (b1, candidate, b2)
     same_steps = b1.steps_completed == candidate.steps_completed == b2.steps_completed
 
@@ -385,9 +397,7 @@ def evaluate_grpo_bcb(
     else:
         speedup = total_speedup
 
-    loss_rel_diff = abs(candidate.final_loss - b1.final_loss) / max(
-        abs(b1.final_loss), 1e-6
-    )
+    loss_rel_diff = _relative_diff(candidate.final_loss, b1.final_loss)
 
     reasons = list(dict.fromkeys(reason for m in arms for reason in _measurement_errors(spec, m)))
     if spec.mode != "synthetic":
@@ -440,11 +450,7 @@ def evaluate_grpo_bcb(
         reasons.append("invalid_throughput")
     invalid = bool(reasons)
 
-    # In grpo-trainer mode with do_sample=True and beta=0.0, loss is near 0 and sampled completions
-    # vary slightly under BF16 rounding; check finiteness instead of rigid 5% scalar diff.
-    loss_ok = all(_finite_loss(m) for m in arms) and (
-        spec.mode == "grpo-trainer" or loss_rel_diff <= spec.max_loss_rel_diff
-    )
+    loss_ok = all(_finite_loss(m) for m in arms) and loss_rel_diff <= spec.max_loss_rel_diff
     steps_ok = _complete_steps(spec, candidate)
     if not loss_ok:
         reasons.append("loss_mismatch")
@@ -460,14 +466,8 @@ def evaluate_grpo_bcb(
             grad_rel_diff = math.inf
             grad_ok = False
         else:
-            grad_rel_diff = abs(candidate_grad - base_grad) / max(abs(base_grad), 1e-6)
-            if spec.mode == "grpo-trainer":
-                # Individual sampled steps can have zero gradient.
-                grad_ok = (candidate_grad >= 0.0) and (
-                    base_grad <= 1e-6 or candidate_grad <= max(base_grad * 4.0, 50.0)
-                )
-            else:
-                grad_ok = grad_rel_diff <= spec.max_grad_rel_diff
+            grad_rel_diff = _relative_diff(candidate_grad, base_grad)
+            grad_ok = candidate_grad >= 0 and grad_rel_diff <= spec.max_grad_rel_diff
         if not grad_ok:
             reasons.append("grad_mismatch")
 
@@ -516,6 +516,8 @@ def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
         "--model-dir", spec.model_dir,
         "--train-file", spec.train_file,
         "--max-steps", str(spec.max_steps),
+        "--reward-fn", spec.reward_fn, "--optim", spec.optim, "--beta", str(spec.beta),
+        "--gradient-accumulation-steps", str(spec.gradient_accumulation_steps), "--dtype", spec.dtype,
         "--per-device-batch-size", str(spec.per_device_batch_size),
         "--num-generations", str(spec.num_generations),
         "--max-completion-length", str(spec.max_completion_length),
@@ -600,15 +602,15 @@ def run_trl_subprocess(
     env = dict(
         os.environ,
         CUDA_VISIBLE_DEVICES=",".join(spec.devices),
-        USE_LIBUV="0",
-        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
-        NCCL_CUMEM_HOST_ENABLE="0",
-        NCCL_CUMEM_ENABLE="0",
-        NCCL_IB_DISABLE="1",
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONUNBUFFERED="1",
         PYTHONPATH=os.pathsep.join(roots),
     )
+    env.setdefault("USE_LIBUV", "0")
+    env.setdefault("NCCL_CUMEM_HOST_ENABLE", "0")
+    env.setdefault("NCCL_CUMEM_ENABLE", "0")
+    env.setdefault("NCCL_IB_DISABLE", "1")
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if spec.mode == "grpo-trainer":
         env.setdefault("TORCH_LOGS", "recompiles")
     command = _driver_command(spec, out)

@@ -18,10 +18,14 @@ from agent_framework.multi_task_scheduler import run_experiment
 from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, loop_budget
 
-from ..grpo_loop.loop import _device_context, _outline_source, _read_window, _safe_json
+from ..unified_loop import (
+    WavePlanner, _device_context, _outline_source, _read_window, _safe_json, planning_failure,
+)
+from ..stage_gate import failure_reason
 from ..proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit
 from ..qwen3_loop import transport
 from ..source_overlay import apply_overlay, validate_targets
+from ..unified_prompts import UNIFIED_OPTIMIZER_PROMPT
 from ..stage_gate import PrematureStop, escalation_reason, request_decision, retry_suffix, screen_threshold
 from .evaluator import GpuBusy, evaluate_transformers_bcb, require_free, run_transformers_subprocess
 
@@ -31,31 +35,7 @@ DEFAULT_TARGETS = (
     "transformers/generation/utils.py",
 )
 
-_INSTRUCTIONS = """Optimize greedy Transformers CausalLM inference in place using the supplied target hardware and baseline telemetry.
-Enforce all standing rules:
-1. In-place edits only inside existing function bodies — zero wrappers, zero added complexity or dependencies.
-2. Preserve 100% official APIs, inputs, outputs, and exact greedy token-ID equivalence for drop-in replacement.
-3. Two-stage realistic verification: short runs are Stage-1 screening ONLY; passing candidates automatically
-   escalate to Stage-2 realistic long-decode simulation (>=512 generated tokens on real dataset prompts,
-   exiting early once steady-state TPOT/TPS stabilizes; longer cycles are acceptable).
-   Target real long-decode bottlenecks (KV-cache allocation/update, fused RMSNorm/RoPE/SwiGLU, attention/MLP
-   dispatch, generation loop overhead) and do NOT stop early solely from short-decode results.
-4. GPU Power-Wall & Utilization Early-Stop Criterion: inspect measured gpu_telemetry (power_draw_w_mean,
-   power_limit_w, power_wall_ratio, gpu_util_mean_pct) in history. High-quality optimizations should push
-   compute toward the GPU power wall / saturation. If power_wall_ratio < 0.70 or gpu_util_mean_pct < 85%,
-   substantial Host/kernel/memory-launch overhead remains — keep exploring rather than stopping prematurely.
-   Keep waves productive so available GPUs stay busy and close to full utilization.
-Return only JSON {"name":"...", "file_edits":{"path":[{"old":"...", "new":"..."}]}}.
-Each old string must occur exactly once. Use disjoint anchors without line numbers.
-Learn from measured history (including exact pre-evaluation failure feedback if any). Only exact generated IDs can pass.
-If verified Stage-2 evidence AND GPU power/utilization telemetry confirm no worthwhile headroom remains,
-you may return {"action":"stop","reason":"..."} citing at least one completed Stage-2 node ID and power/util evidence.
-Do NOT return "stop" before at least one real candidate has been benchmarked. You may also supply
-optional JSON "screen_min_speedup" (in [0.99, min_speedup]) or "escalate_to_stage2": true to dynamically
-lower the Stage-1 entry bar into Stage-2 realistic >=512-token confirmation while preserving exact token IDs.
-When running with canonical lineage IDs (base -> A1, A2, ... -> B1, B2...) or under the shared
-multi-task scheduler, focus each branch cleanly on its assigned parent without cross-task assumptions.
-"""
+_INSTRUCTIONS = UNIFIED_OPTIMIZER_PROMPT + "\n"
 
 
 def resolve_targets(spec, targets=None):
@@ -123,15 +103,16 @@ def _stage_result(spec, verdict):
     return dict(**_stage_settings(spec), gpu_telemetry=verdict.gpu_telemetry, status=verdict.status,
                 reasons=verdict.reasons, speedup=verdict.speedup, correctness_ok=verdict.correctness_ok,
                 baseline_drift=verdict.baseline_drift, baseline_tokens_per_s=verdict.baseline.tokens_per_s,
-                tokens_per_s=m.tokens_per_s, ttft_ms=m.ttft_ms, tpot_ms=m.tpot_ms,
+                device=m.device, dtype=m.dtype, tokens_per_s=m.tokens_per_s,
+                ttft_ms=m.ttft_ms, tpot_ms=m.tpot_ms,
                 early_stopped_steady=verdict.baseline.early_stopped_steady,
                 steady_prompts_observed=m.steady_prompts_observed)
 
 
 def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_rounds=None,
                           duration_s=None, grace_s=None, unlimited=False, chain_best=False, clock=time.monotonic,
-                          scheduler_queue=None, task_id="transformers", branches_per_wave=1,
-                          api_retries: int = 2):
+                          scheduler_queue=None, task_id="transformers", branches_per_wave=3,
+                          api_retries: int = 2, workload_ref=None, propose_fn=None):
     if type(api_retries) is not int or api_retries < 0:
         raise ValueError("expected nonnegative api_retries")
     if type(branches_per_wave) is not int or branches_per_wave < 1:
@@ -160,13 +141,13 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
     threshold = screen_threshold(spec.min_speedup, confirmation, spec.screen_min_speedup)
     staged = dict(stage1_screen=dict(**_stage_settings(spec), screen_min_speedup=threshold),
                   stage2_realistic=_stage_settings(confirmation) if confirmation else None)
+    workload.update(workload_ref=workload_ref, target_files=targets, staged_verification=staged)
     snapshot = record_run_snapshot(
         work, track="transformers", python_bin=spec.python_bin, devices=spec.devices,
         repo_dirs={"transformers": repo}, source_root=spec.source_root,
         sandbox={"isolation_mode": "isolated_overlay_subprocess"},
         workload=dict(workload, model_dir=spec.model_dir, train_file=spec.train_file,
-                      staged_verification=staged,
-                      target_files=targets, **(controller.scheduling() if controller else {})),
+                      **(controller.scheduling() if controller else {})),
     ) or {}
     bwrap = snapshot.get("sandbox", {}).get("bwrap_usable") is True
     hardware = _device_context(snapshot, spec.devices)
@@ -174,8 +155,10 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
     counts = Counter()
     best = None
     best_id = "base"
-    source = spec.source_root
+    parents = {"base": (spec.source_root, 1.0)}
     best_speedup = 0.0
+    planner = WavePlanner(config_dir, traces, controller, api_retries, require_confirmation=bool(confirmation))
+    propose = propose_fn or _propose
 
     def monitor(termination=None):
         summary = dict(rounds_run=len(history), passes=counts["PASS"], rejects=counts["REJECT"],
@@ -192,14 +175,34 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
         idx = len(history) + 1
         root = work / f"round_{idx:04d}"
         overlay = root / "overlay"
-        slot = (idx - 1) % branches_per_wave + 1
-        if slot == 1:
-            if source not in (spec.source_root, best):
-                shutil.rmtree(source)
-            source = best if chain_best and best else spec.source_root
-            parent_id = best_id if source == best else "base"
-            parent_speedup = best_speedup if source == best else 1.0
-        node = allocator.branch_context(parent_id, slot, branches_per_wave, lineage_path)
+        try:
+            _admit(controller)
+            if scheduler_queue is None:
+                require_free(spec)
+            choice = planner.next_branch(
+                allocator, lineage_path, history=history, hardware=hardware, workload=workload, parents=parents,
+                best_id=best_id, width=branches_per_wave, limit=max_rounds, chain_best=chain_best)
+        except (_Expired, GpuBusy) as exc:
+            termination = "time_budget" if isinstance(exc, _Expired) else f"gpu_busy: {exc}"
+            break
+        except (transport.TransportError, ValueError, KeyError, TypeError, OSError) as exc:
+            row, fatal = planning_failure(task_id, history, planner.wave, exc)
+            history.append(row)
+            counts["INVALID"] += 1
+            write_env_snapshot(root / "verdict.json", row)
+            with (work / "journal.jsonl").open("a", encoding="utf-8") as journal:
+                journal.write(json.dumps(row) + "\n")
+            monitor()
+            if fatal:
+                termination = fatal
+                break
+            continue
+        if choice is None:
+            termination = "director"
+            break
+        node, inputs = choice
+        plan = planner.plan_data
+        source, parent_speedup = parents[node["parent_id"]]
         row = dict(**node, round=idx, status="INVALID", promoted=False, reasons=[], speedup=0.0,
                    screen_threshold_used=threshold, escalated_reason=None,
                    stage1_screen=None, stage2_realistic=None)
@@ -233,31 +236,30 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
 
         try:
             _admit(controller)
-            if scheduler_queue is None:
-                require_free(spec)
-            context = dict(**node, round=idx, history=history[-8:], hardware=hardware, workload=workload,
+            context = dict(**node, **inputs, round=idx, history=history[-8:], hardware=hardware, workload=workload,
                            staged_verification=staged, parent_speedup=parent_speedup)
             proposal = request_decision(
-                lambda ctx: _propose(config_dir, traces, source, targets, ctx, controller, api_retries),
+                lambda ctx: propose(config_dir, traces, source, targets, ctx, controller, api_retries),
                 context, history,
             )
             if proposal.get("action") == "stop":
-                reason = proposal.get("reason")
-                if set(proposal) != {"action", "reason"} or not isinstance(reason, str) or not reason.strip():
-                    raise ValueError("invalid stop proposal")
-                termination = "director"
-                break
+                raise ValueError("only the Director may stop a wave")
+            proposal = proposal.copy()
+            for field in ("rationale", "diagnosis"):
+                if not isinstance(proposal.pop(field, ""), str):
+                    raise ValueError("invalid proposal text")
             apply_overlay(source, proposal, overlay, targets)
             row.update(name=proposal["name"], files=list(proposal["file_edits"]))
             row["screen_threshold_used"] = screen_threshold(
-                spec.min_speedup, confirmation, proposal.get("screen_min_speedup", threshold))
+                spec.min_speedup, confirmation,
+                proposal.get("screen_min_speedup", plan.get("screen_min_speedup", threshold)))
             screen = replace(spec, min_speedup=row["screen_threshold_used"]) if confirmation else spec
             verdict = measure(screen, root)
             result = row["stage1_screen"] = _stage_result(screen, verdict)
             improved = verdict.status == "PASS" and verdict.speedup > best_speedup
             if confirmation:
                 row["escalated_reason"] = escalation_reason(
-                    result, proposal.get("escalate_to_stage2", False))
+                    result, plan.get("escalate_to_stage2") or proposal.get("escalate_to_stage2", False))
             if row["escalated_reason"]:
                 confirming = True
                 write_env_snapshot(root / "stage1_screen.json", _safe_json(asdict(verdict)))
@@ -271,9 +273,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
             elif confirmation and verdict.status == "PASS" and (not confirming or not improved):
                 row.update(status="REJECT", reasons=["no_gain_over_parent"])
             if improved and (confirmation is None or confirming):
-                # A chained parent is needed until the last sibling is built.
-                if best and best != source:
-                    shutil.rmtree(best)
+                parents[node["node_id"]] = (overlay, verdict.speedup)
                 best_id = node["node_id"]
                 best, best_speedup = overlay, verdict.speedup
                 row["promoted"] = True
@@ -292,7 +292,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
                 termination = "time_budget" if isinstance(exc, _Expired) else f"gpu_busy: {exc}"
                 if not confirming:
                     break
-            reason = termination if termination != "max_rounds" else type(exc).__name__
+            reason = termination if termination != "max_rounds" else failure_reason(exc)
             row.update(status="INVALID", reasons=[reason])
             if confirming:
                 row["stage2_realistic"] = dict(**staged["stage2_realistic"], status="INVALID",
@@ -313,8 +313,9 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
         if termination != "max_rounds":
             break
 
-    if source not in (spec.source_root, best):
-        shutil.rmtree(source)
+    for source, _ in parents.values():
+        if source not in (spec.source_root, best):
+            shutil.rmtree(source)
     summary = monitor(termination)
     if controller:
         update_run_workload(work, **controller.scheduling())

@@ -1,4 +1,4 @@
-import { $, request, stream, options, icon, clock, empty } from './api.mjs';
+import { $, request, sessionQuery, stream, options, icon, clock, empty } from './api.mjs';
 import { dashboard } from './dashboard.mjs';
 import { taskList, workspace } from './tasks.mjs';
 import { bindTooltips } from './charts.mjs';
@@ -98,7 +98,13 @@ async function refresh() {
   const [route] = location.hash.split('?');
   const taskPage = route.startsWith('#/tasks');
   const key = taskPage && route.split('/')[2];
-  const switching = current !== route;
+  const params = new URLSearchParams(location.hash.split('?')[1]);
+  if (key) {
+    const task = new URLSearchParams('id=' + key).get('id');
+    session = params.get('session') || (task.includes('::') ? task.split('::')[0] : '');
+  }
+  const view = route + sessionQuery(session);
+  const switching = current !== view;
   if (switching) {
     cleanup?.();
     cleanup = undefined;
@@ -109,19 +115,26 @@ async function refresh() {
     notice.hidden = true;
     page.innerHTML = '<div class="loading" role="status">正在读取任务…</div>';
     window.scrollTo(0, 0);
-    current = route;
+    current = view;
   }
   for (const name of ['overview', 'tasks'])
     $('#' + name).setAttribute('aria-current', (taskPage ? 'tasks' : 'overview') === name ? 'page' : 'false');
   try {
-    const q = session ? '?session=' + encodeURIComponent(session) : '';
+    const q = sessionQuery(session);
     const path = key ? 'tasks/' + key : taskPage ? 'tasks' : 'overview';
     const [data, all] = await Promise.all([
       request(path + q),
       !sessions.length && taskPage ? request('overview') : null,
     ]);
     if (revision !== id) return;
-    const params = new URLSearchParams(location.hash.split('?')[1]);
+    // Pin a legacy bare link as soon as it resolves, including across live refreshes.
+    if (key && key !== encodeURIComponent(data.task.id)) {
+      session = data.task.session;
+      params.set('session', session);
+      const canonical = '#/tasks/' + encodeURIComponent(data.task.id);
+      current = canonical + sessionQuery(session);
+      history.replaceState(null, '', canonical + '?' + params);
+    }
     const expanded = [...document.querySelectorAll('[data-turn][open]')].map((el) => el.dataset.turn);
     const scroll = ['.turns', '.canvas'].map((k) => [k, $(k)?.scrollTop, $(k)?.scrollLeft]);
     const focus = page.contains(document.activeElement) ? document.activeElement : null;
