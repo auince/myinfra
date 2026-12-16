@@ -185,13 +185,14 @@ def _feedback(records, end, *, parents=False):
     failed = {
         (r["epoch"], r.get("consultation", 0))
         for _, r in records
-        if r["event"] in ("director.failed", "supplement.skipped")
+        if r["event"] in ("director.failed", "supplement.skipped", "director.unassigned")
     }
     queries = fresh = total = largest = 0
     pending, waits = [], []
     for t, row in records:
         kind = row["event"]
-        if kind == "node.finished" and row["status"] in ("PASS", "REJECT"):
+        if (kind == "node.finished" and row["status"] in ("PASS", "REJECT")
+                and row.get("fast_rejected") is not True):
             pending.append((t, row.get("node")))
             total += 1
             largest = max(largest, len(pending))

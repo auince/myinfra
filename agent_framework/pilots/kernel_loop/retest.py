@@ -12,6 +12,7 @@ from . import dimension_queue as queue
 from . import dimensions
 from . import verifier as v
 from .observe import TrialFailed, event, launch, save
+from .resilience import SEALED_TERMINATIONS
 
 
 def _check(ok):
@@ -168,22 +169,21 @@ def backfill(runs, sites, output, *, limit=0):
             and not p.is_relative_to(output)
             and not output.is_relative_to(p)
         )
+    from .recall import _sealed
+
+    plans = {}
+    for tree in runs:
+        _check(re.fullmatch("[A-Z][0-9]{1,4}", tree.name))
+        state, _ = _sealed(tree, audit=True)
+        _check(state["termination"] in (*SEALED_TERMINATIONS, "director_failed"))
+        plans[tree] = list(iter_trials(tree, list(sites)))
     output.mkdir(mode=0o700)
     counts = Counter()
     pending = defaultdict(list)
-    for tree in runs:
-        _check(re.fullmatch("[A-Z][0-9]{1,4}", tree.name))
-        _check(
-            v._load(tree / "summary.json")["termination"]
-            in ("budget", "director", "director_failed")
-        )
-        _check(
-            json.loads(v._read(tree / "journal.jsonl").splitlines()[-1])["event"]
-            == "director.finished"
-        )
+    for tree, trials in plans.items():
         parent = output / tree.name
         parent.mkdir(mode=0o700)
-        for root, work, label, tasks, device in iter_trials(tree, list(sites)):
+        for root, work, label, tasks, device in trials:
             folder = parent / work.name
             folder.mkdir(mode=0o700)
             try:

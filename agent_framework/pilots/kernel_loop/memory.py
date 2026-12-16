@@ -320,8 +320,8 @@ def deliveries(state, patches, sources, stage, index):
                         run=run,
                         layer=d.get("layer", "flat"),
                         action=d["action"],
-                        basis="scope"
-                        if d.get("evidence") == ["scope"]
+                        basis=d["evidence"][0]
+                        if d.get("evidence") in (["scope"], ["time_budget"])
                         else "review"
                         if d.get("evidence")
                         else "flat",

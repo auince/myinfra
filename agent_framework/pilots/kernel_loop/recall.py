@@ -1,6 +1,7 @@
 """Read a sealed council run as advisory history. Never execute a candidate or trust a cache."""
 
 import json
+import math
 import re
 import sqlite3
 import subprocess
@@ -84,7 +85,9 @@ def _host_stop(folder, summary, data, journal, epochs, start_epoch):
             epochs and stop.get("reason") == "stagnation"
             and type(limit) is int and type(count) is int and limit == count > 0
         )
-        tracker = StagnationTracker(limit)
+        initial = summary.get("initial_stagnant_epochs", 0)
+        _require(type(initial) is int and 0 <= initial < limit)
+        tracker = StagnationTracker(limit, initial=initial)
     if (folder / "checkpoint.json").exists():
         checkpoint = _load(folder / "checkpoint.json")
         _require(
@@ -114,7 +117,13 @@ def _host_stop(folder, summary, data, journal, epochs, start_epoch):
         prefix = f"d{epoch}-"
         wave = [d for d in data["decisions"] if d["decision_id"].startswith(prefix)]
         results = [n for n in own if n["decision_id"].startswith(prefix)]
-        _require(wave and all(counts[d["decision_id"]] == d["count"] for d in wave))
+        if not wave:
+            _require(
+                epoch == last and reason == "time_budget" and not results
+                and any(r["event"] == "director.unassigned" and r["epoch"] == last
+                        and r["consultation"] == 0 for r in journal)
+            )
+        _require(all(counts[d["decision_id"]] == d["count"] for d in wave))
         _require(all(completed.get(n["node_id"]) == (epoch, n["status"]) for n in results))
         decisions.extend(wave)
         nodes.extend(results)
@@ -132,6 +141,9 @@ def _opening(folder, summary, journal, start_epoch):
     if "start_epoch" in opening:
         _require(type(opening["start_epoch"]) is int and opening["start_epoch"] == start_epoch)
     resumed = next((r for r in journal if r["event"] == "director.resumed"), {})
+    _require(summary.get("initial_stagnant_epochs", 0) == resumed.get("initial_stagnant_epochs", 0))
+    if opening:
+        _require(opening.get("initial_stagnant_epochs", 0) == resumed.get("initial_stagnant_epochs", 0))
     if not opening and summary["termination"] == "time_budget":
         _require(not any(r["event"] == "director.request" for r in journal))
         _require(summary.get("resumed_from") == resumed.get("resumed_from"))
@@ -173,7 +185,13 @@ def _sealed(folder, *, audit=False):
     for name, value in data.items():
         if name == "nodes" and all("outcome_seq" not in n for n in summary[name]):
             value = [{k: v for k, v in n.items() if k != "outcome_seq"} for n in value]
-        _require(summary[name] == value)
+        # Old summaries used the ledger's state, which only reflects explicit
+        # director stops. New ones also account for host-side termination.
+        if name == "state" and value == "running":
+            terminal = "stopped" if summary["termination"] in SEALED_TERMINATIONS else "interrupted"
+            _require(summary[name] in (value, terminal))
+        else:
+            _require(summary[name] == value)
     own = [n for n in data["nodes"] if not n["history"] and n["node_id"] != "root"]
     used = len(own)
     limit = summary.get("scheduling", {}).get("max_files", 1)
@@ -231,7 +249,7 @@ def _sealed(folder, *, audit=False):
         _require(isinstance(parents, dict) and parents.keys() <= history)
         _require(all(re.fullmatch("[0-9a-f]{64}", h) for h in parents.values()))
         data["resume_parents"] = parents
-    data.update(termination=reason, used=used, start_epoch=start_epoch)
+    data.update(termination=reason, used=used, start_epoch=start_epoch, state=summary["state"])
     return data, own
 
 
@@ -269,6 +287,35 @@ def _controls(folder, sites):
     return controls
 
 
+def _unassigned(folder, journal, scheduling):
+    """Verify the saved decision at admission time, including a paid but unused reply."""
+    result = {}
+    current = None
+    for row in journal:
+        kind = row["event"]
+        if kind == "director.request":
+            current = row["epoch"]
+        elif kind == "director.supplement":
+            _require(current not in result)
+        elif kind == "director.unassigned":
+            epoch, number = row["epoch"], row["consultation"]
+            _require(type(epoch) is int and epoch == current and epoch not in result)
+            _require(type(number) is int and 0 <= number <= 200 and row["reason"] == "time_budget")
+            suffix = extra_suffix(number) if number else ""
+            director = folder / f"director{epoch}{suffix}"
+            snap = _time_budget(_load(director / "snapshot.json")["time_budget"])
+            _require(row["snapshot_sha256"] == sha(_file(director / "snapshot.json")))
+            proposal = director / "proposal.json"
+            _require(row["proposal_sha256"] == (sha(_file(proposal)) if proposal.exists() else None))
+            elapsed, avg = row["elapsed_s"], row["avg_trial_s"]
+            _require(all(type(n) in (float, int) and math.isfinite(n) for n in (elapsed, avg)))
+            _require(avg > 0 and snap["elapsed_s"] <= round(elapsed) <= scheduling["elapsed_s"])
+            _require(snap["target_s"] == scheduling["duration_s"])
+            _require(snap["target_s"] - elapsed <= (avg * 0.5 if number else 0))
+            result[epoch] = number
+    return result
+
+
 def _orders(folder, data, own, index):
     """Verify actions and assignments against their historical stage, not the current one."""
     journal = list(map(json.loads, _file(folder / "journal.jsonl").read_bytes().splitlines()))
@@ -280,6 +327,7 @@ def _orders(folder, data, own, index):
     groups = Counter(n["decision_id"] for n in own)
     scheduling = _load(folder / "summary.json").get("scheduling", {})
     elapsed = 0
+    refused = _unassigned(folder, journal, scheduling)
 
     def verify_time(snapshot):
         nonlocal elapsed
@@ -293,7 +341,7 @@ def _orders(folder, data, own, index):
             )
             elapsed = timing["elapsed_s"]
 
-    while len(orders) < len(data["decisions"]):
+    while len(orders) < len(data["decisions"]) or epoch in refused:
         director = folder / f"director{epoch}"
         snapshot = _load(director / "snapshot.json")
         stage = (
@@ -303,6 +351,12 @@ def _orders(folder, data, own, index):
             _require(snapshot.get("start_layer", start_layer) == start_layer)
         _require(snapshot["round"] == epoch and snapshot.get("stage") == stage)
         verify_time(snapshot)
+        late = refused.pop(epoch, None)
+        if late == 0:
+            _require(data["termination"] == "time_budget" and len(orders) == len(data["decisions"]))
+            _require("progress" not in snapshot)
+            epoch += 1
+            break
         batch = parse_batch(_load(director / "proposal.json")["text"], snapshot)
         _require("progress" not in snapshot and batch)
         wave = {}
@@ -329,7 +383,10 @@ def _orders(folder, data, own, index):
         failed = None
         # A recovery ending in [] or another failure has no new decision ID.
         # Its evidence must still be checked before this tree is reusable.
-        while number <= recovery or len(orders) < len(data["decisions"]):
+        # An unassigned supplement has no decision ID, even when sent after
+        # a successful recovery. Replay every consultation up to that prefix.
+        tail = max(recovery, late or 0)
+        while number <= tail or len(orders) < len(data["decisions"]):
             following = data["decisions"][len(orders) : len(orders) + 1]
             prefix = extra_prefix(number)
             marker = (
@@ -337,10 +394,10 @@ def _orders(folder, data, own, index):
                 if following
                 else None
             )
-            if not marker and number > recovery:
+            if not marker and number > tail:
                 break
             target = int(marker[1] or 1) if marker else None
-            _require(number <= (target or recovery) <= 200)
+            _require(number <= (target or tail) <= 200)
             if "defer_interval" in snapshot:
                 _require(number < sum(d["count"] for d in wave.values()))
             second = folder / f"director{epoch}{extra_suffix(number)}"
@@ -420,6 +477,9 @@ def _orders(folder, data, own, index):
                     break
                 _require(not (second / "transport.json").exists())
                 approvals = parse_batch(_load(second / "proposal.json")["text"], extra)
+                if number == late:
+                    _require(approvals and not marker and number >= recovery)
+                    break
                 _require(bool(approvals) == (number == target))
                 if "defer_interval" in snapshot:
                     next_device_count = device_count + (
@@ -432,7 +492,7 @@ def _orders(folder, data, own, index):
             number += 1
         prior["nodes"] = [n for n in own if n["decision_id"] in orders]
         epoch += 1
-    _require(not reopened)
+    _require(not reopened and not refused)
     requests = sum(r["event"] == "director.request" for r in journal)
     if requests or data["start_epoch"] != 1:
         _require(
@@ -538,6 +598,43 @@ def _recover_control(sites, controls, row, key, work=None):
     _require(row["recovery"] == expected)
     controls[root] = task
     return root
+
+
+def checkpoint_parents(folder, selected, sites, index):
+    """Rebuild rollback order for a checkpoint, even when no summary was written."""
+    controls = _controls(folder, sites)
+    with _Archive(folder) as source:
+        nodes = source.snapshot()["nodes"]
+    own = [n for n in nodes if n["decision_id"] and n["outcome_seq"] is not None]
+    records = {}
+    for node in sorted(own, key=lambda n: n["outcome_seq"]):
+        key = node["node_id"]
+        _require(re.fullmatch(rf"{folder.name.lower()}[0-9]{{5}}r1", key))
+        work = folder / key[:-2].upper()
+        row = _load(work / "outcome.json")
+        _require(row["status"] == node["status"])
+        recovered = _recover_control(sites, controls, row, key, work)
+        rollback = "UR" + key.upper()
+        if key in selected:
+            _require(node["status"] in ("PASS", "REJECT") and not is_fast_rejected(node))
+            _require(all(node[k] == selected[key][k] for k in (
+                "optimizer", "parents", "files", "principle", "summary",
+                "status", "metrics", "review", "reasons",
+            )))
+            (site,) = [s for s in sites if (s.root / ("proof-" + key)).is_dir()]
+            _require(recovered is None or recovered == site.root)
+            stage = _load(work / "lineage.json")["brief"].get("stage")
+            node["layer"] = stage["key"] if stage else "flat"
+            records[key] = _measured(site, controls[site.root], work, row, node, index)
+            if len(records) == len(selected):
+                break
+        if node["status"] != "BUILD_REJECT" and not is_fast_rejected(node):
+            for site in sites:
+                if (site.root / "scratch" / rollback / "run-context.json").is_file():
+                    _require(recovered is None or recovered == site.root)
+                    controls[site.root] = rollback
+    _require(records.keys() == selected.keys())
+    return records
 
 
 def _admission_prefixes(journal):

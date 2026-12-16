@@ -121,7 +121,8 @@ occupied() {
     fi
     for ((index=0; index<${#bindings[@]}; index+=2)); do
         directory=${bindings[index]}
-        matches=("$directory/build-c$number"* "$directory/checkout-c$number"*)
+        matches=("$directory/build-c$number"* "$directory/checkout-c$number"*
+                 "$directory/c$number"[0-9][0-9][0-9][0-9][0-9]r*.json)
         (( ${#matches[@]} == 0 )) || return 0
         for artifact in "${artifacts[@]}"; do
             [[ -e $directory/$artifact || -L $directory/$artifact ]] && return 0

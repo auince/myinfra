@@ -35,7 +35,7 @@ class TimeBudgetController:
 
     def __init__(
         self, target_s: int, *, grace_s: int | None = None, devices: int = 1,
-        initial_trial_s: float = 120.0, clock=time.monotonic,
+        initial_trial_s: float = 120.0, clock=time.monotonic, elapsed_s: float = 0.0,
     ):
         if type(target_s) is not int or target_s <= 0:
             raise ValueError("invalid target duration")
@@ -53,7 +53,9 @@ class TimeBudgetController:
         self._initial = float(initial_trial_s)
         self._trials = deque(maxlen=16)
         self._clock = clock
-        self._start = clock()
+        if not math.isfinite(elapsed_s) or elapsed_s < 0:
+            raise ValueError("invalid elapsed duration")
+        self._start = clock() - elapsed_s
 
     def record_trial(self, duration_s: float):
         if type(duration_s) in (int, float) and duration_s > 0 and math.isfinite(duration_s):

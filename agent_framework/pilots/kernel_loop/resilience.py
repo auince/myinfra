@@ -1,6 +1,7 @@
 """Bounded retries and atomic progress snapshots for the director."""
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -71,9 +72,9 @@ def consult_with_retry(
 class StagnationTracker:
     """Count consecutive epochs without a new PASS."""
 
-    def __init__(self, max_stagnant_epochs: int = 0):
+    def __init__(self, max_stagnant_epochs: int = 0, *, initial=0):
         self._limit = max_stagnant_epochs
-        self._stagnant_epochs = 0
+        self._stagnant_epochs = initial
 
     @property
     def stagnant_epochs(self) -> int:
@@ -98,12 +99,28 @@ def _validate(data):
         "version", "updated_at_ns", "epoch", "stage", "used", "budget",
         "parent_ids", "termination",
     }
+    if isinstance(data, dict) and data.get("version") == 2:
+        fields.update(("time_budget", "stagnant_epochs"))
+        streak = data.get("stagnant_epochs")
+        if type(streak) is not int or streak < 0:
+            raise ValueError("invalid checkpoint stagnation")
+        timer = data.get("time_budget")
+        if timer is not None and not (
+            type(timer) is dict
+            and timer.keys() == {"target_s", "grace_s", "elapsed_s", "avg_trial_s"}
+            and type(timer["target_s"]) is int and timer["target_s"] > 0
+            and type(timer["grace_s"]) is int and timer["grace_s"] >= 0
+            and all(type(timer[k]) in (int, float) and math.isfinite(timer[k])
+                    for k in ("elapsed_s", "avg_trial_s"))
+            and timer["elapsed_s"] >= 0 and timer["avg_trial_s"] > 0
+        ):
+            raise ValueError("invalid checkpoint time budget")
     if not isinstance(data, dict) or data.keys() != fields:
         raise ValueError("invalid checkpoint fields")
     for key in ("version", "updated_at_ns", "epoch", "used", "budget"):
         if type(data[key]) is not int or data[key] < 0:
             raise ValueError(f"invalid checkpoint {key}")
-    if data["version"] != 1:
+    if data["version"] not in (1, 2):
         raise ValueError("unsupported checkpoint version")
     if data["used"] > data["budget"]:
         raise ValueError("checkpoint exceeds budget")
@@ -121,11 +138,16 @@ def _validate(data):
     return data
 
 
-def save_checkpoint(dest, *, epoch, stage, used, budget, parents, termination=None):
+def save_checkpoint(dest, *, epoch, stage, used, budget, parents, termination=None,
+                    time_budget=None, stagnant_epochs=0):
     """Publish a complete snapshot, leaving the previous one intact on failure."""
+    progress = {}
+    if time_budget is not None or stagnant_epochs:
+        progress = dict(time_budget=time_budget, stagnant_epochs=stagnant_epochs)
     data = _validate(
         dict(
-            version=1,
+            version=2 if progress else 1,
+            **progress,
             updated_at_ns=time.time_ns(),
             epoch=epoch,
             stage=stage,
@@ -148,7 +170,7 @@ def save_checkpoint(dest, *, epoch, stage, used, budget, parents, termination=No
 
 
 def load_checkpoint(dest):
-    """Return a validated version-one checkpoint, or None before the first save."""
+    """Return a validated checkpoint, or None before the first save."""
     try:
         with (Path(dest) / "checkpoint.json").open(encoding="utf-8") as stream:
             data = json.load(stream)
@@ -172,4 +194,5 @@ def resume_plan(dest) -> dict | None:
         "stage": ckpt["stage"],
         "parent_ids": ckpt["parent_ids"],
         "previous_used": ckpt["used"],
+        **{k: ckpt[k] for k in ("time_budget", "stagnant_epochs") if k in ckpt},
     }

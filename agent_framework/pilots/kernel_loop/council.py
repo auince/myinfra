@@ -68,13 +68,19 @@ class OperatorStop(RuntimeError):
     """Do not send more requests after a human stop."""
 
 
-def send(config, role, prompt, dest, delivery=None, *, attempt=0):
+class DeadlineExpired(RuntimeError):
+    """No new API or device work should be admitted."""
+
+
+def send(config, role, prompt, dest, delivery=None, *, attempt=0, controller=None):
     _check_disclosure(prompt)
     tree = dest.parent if role == "director" else dest.parent.parent
 
     def check():
         if (tree / "STOP").exists():
             raise OperatorStop("dispatch stopped")
+        if controller is not None and controller.should_stop_before_epoch():
+            raise DeadlineExpired
 
     check()
     with capacity(config / "kernel-api-slots", check=check):
@@ -210,49 +216,44 @@ def restore_history(ledger, root, run, parents):
 
 def _restore_parents(ledger, folder, keys, parents, sites, index):
     """Re-judge checkpoint parents without treating an interrupted tree as experience."""
-    from .recall import _Archive, _load
+    from .recall import _Archive, checkpoint_parents
 
     missing = set(keys) - parents.keys()  # Explicit histories have already been audited.
     if not missing:
         return
-    if any(not re.fullmatch(r"[a-z][0-9]+r[0-9]+", key) for key in missing):
+    if any(not re.fullmatch(r"[a-z][0-9]{6,9}r1", key) for key in missing):
         raise ValueError("invalid checkpoint parent reference")
     folder = Path(folder).resolve()
     key = min(missing)
     try:
         with _Archive(folder) as source:
             nodes = source.snapshot()["nodes"]
+        # A resumed ledger can itself contain parents from earlier runs. Rebind
+        # each to its original sibling's workload, source and raw measurements.
+        references = {}
+        for node in nodes:
+            if node["node_id"] not in missing:
+                continue
+            key = node["node_id"]
+            origin = folder.parent / key[:-7].upper()
+            if node["history"] == (origin == folder):
+                raise ValueError
+            references.setdefault(origin, {})[key] = node
+        records = {}
+        for origin, selected in references.items():
+            key = min(selected)
+            records.update(checkpoint_parents(origin, selected, sites, index))
         # Ledger insertion order keeps ancestors ahead of their descendants.
         for node in nodes:
             if node["node_id"] not in missing:
                 continue
             key = node["node_id"]
-            (site,) = [s for s in sites if (s.root / ("proof-" + key)).is_dir()]
-            plan = _load(site.root / ("proof-" + key) / "plan.json")
-            if plan["gpu_uuid"] != site.device or node["status"] not in ("PASS", "REJECT"):
-                raise ValueError
-            row = dict(node, label=key)
-            if not node["history"]:
-                row = _load(folder / key[:-2].upper() / "outcome.json")
-                if row["label"] != key or row["status"] != node["status"]:
-                    raise ValueError
-            result = checked_trial(site.root, row)
-            record = patch_record(site.root, key)
-            files = record["files"] if "files" in record else [record["file"]]
-            if (
-                any(node[k] != v for k, v in result.items())
-                or node["files"] != files
-                or not set(files) <= index.keys()
-                or (not node["history"] and row["source_sha256"] != record["source_sha256"])
-                or not result["review"]["replayed"]
-            ):
-                raise ValueError
             ledger.import_trial(
                 key,
-                **{k: node[k] for k in ("optimizer", "parents", "principle", "files", "summary")},
-                **result,
+                **{k: node[k] for k in ("optimizer", "parents", "principle", "files", "summary",
+                                        "metrics", "status", "reasons", "review")},
             )
-            parents[key] = record
+            parents[key] = records[key]
             missing.remove(key)
         if missing:
             key = min(missing)
@@ -307,7 +308,7 @@ class _DirectiveValidationError(ValueError):
     pass
 
 
-def consult(root, config, snapshot, delivery=None, *, attempt=0, feedback_note: str | None = None):
+def consult(root, config, snapshot, delivery=None, *, attempt=0, feedback_note=None, controller=None):
     suffix = extra_suffix(snapshot.get("consultation", 1)) if "progress" in snapshot else ""
     folder = root / ("director%d%s" % (snapshot["round"], suffix))
     folder.mkdir(mode=0o700)
@@ -328,7 +329,7 @@ def consult(root, config, snapshot, delivery=None, *, attempt=0, feedback_note: 
             "带有 fast_rejected: true 的节点仅可作为 advance/stop 的 evidence，"
             "不可作为 continue/merge 的 parents。\n"
         )
-    reply = send(config, "director", prompt, folder, delivery, attempt=attempt)
+    reply = send(config, "director", prompt, folder, delivery, attempt=attempt, controller=controller)
     try:
         return parse_batch(reply, snapshot)
     except ValueError as exc:
@@ -349,6 +350,7 @@ def plan_job(
     delivery=None,
     nsight=None,
     max_files=1,
+    controller=None,
 ):
     num, key, work = job
     work.mkdir(mode=0o700)
@@ -380,7 +382,7 @@ def plan_job(
     save(work / "lineage.json", dict(brief=brief, inputs=[p["sha256"] for p in inputs]))
 
     def ask(prompt, out):
-        return send(cfg, "optimizer", prefix + "\n" + prompt, out, delivery)
+        return send(cfg, "optimizer", prefix + "\n" + prompt, out, delivery, controller=controller)
 
     try:
         decision, req = propose(
@@ -607,22 +609,42 @@ def run(
             raise ValueError("invalid capture name")
         adaptive = True
     resume = None
+    elapsed = 0.0
+    estimate = 120.0
+    initial_streak = 0
     if resume_from is not None:
         resume = resume_plan(resume_from)
         if resume is None:
             raise ValueError(f"missing checkpoint in {resume_from}")
         budget = min(budget, resume["remaining_budget"])
+        # An explicit duration grants a new time allowance. Otherwise inherit
+        # elapsed execution time, without charging downtime between runs.
+        if duration_s is None and resume.get("time_budget") is not None:
+            prior = resume["time_budget"]
+            duration_s = prior["target_s"]
+            elapsed = prior["elapsed_s"]
+            estimate = prior["avg_trial_s"]
+            if grace_s is None:
+                grace_s = prior["grace_s"]
+        if max_stagnant_epochs > 0:
+            initial_streak = resume.get("stagnant_epochs", 0)
+            if initial_streak >= max_stagnant_epochs:
+                raise ValueError("checkpoint already meets stagnation limit")
         if layered and start_layer is None:
             start_layer = resume["stage"]
             if start_layer is not None and start_layer not in LAYER_KEYS:
                 raise ValueError("invalid checkpoint stage")
     controller = (
-        TimeBudgetController(duration_s, grace_s=grace_s, devices=len(sites), clock=_clock)
+        TimeBudgetController(
+            duration_s, grace_s=grace_s, devices=len(sites), clock=_clock,
+            elapsed_s=elapsed, initial_trial_s=estimate,
+        )
         if duration_s is not None else None
     )
     start_epoch = resume["start_epoch"] if resume else 1
     opening = dict(
         start_epoch=start_epoch,
+        **({"initial_stagnant_epochs": initial_streak} if initial_streak else {}),
         start_layer=(start_layer or LAYER_KEYS[0]) if layered else None,
         resumed_from=resume["stage"] if resume else None,
     )
@@ -792,7 +814,10 @@ def run(
         dimension_status = {}
         if monitor is not None and not (dest / "STOP").exists():
             monitor.prime()
-        tracker = StagnationTracker(max_stagnant_epochs) if max_stagnant_epochs > 0 else None
+        tracker = (
+            StagnationTracker(max_stagnant_epochs, initial=initial_streak)
+            if max_stagnant_epochs > 0 else None
+        )
         epoch = start_epoch - 1
         active_layer = opening["start_layer"]
 
@@ -821,7 +846,35 @@ def run(
                 save_checkpoint(
                     dest, epoch=epoch, stage=active_layer,
                     used=used, budget=budget, parents=parents, termination=termination,
+                    stagnant_epochs=tracker.stagnant_epochs if tracker else 0,
+                    time_budget=dict(
+                        target_s=controller.target_s, grace_s=controller.grace_s,
+                        elapsed_s=controller.elapsed_s(), avg_trial_s=controller.avg_trial_s(),
+                    ) if controller else None,
                 )
+
+        def expired():
+            return controller is not None and controller.should_stop_before_epoch()
+
+        def timeout():
+            event(
+                dest, "director.time_budget", epoch=epoch, target_s=duration_s,
+                elapsed_s=round(controller.elapsed_s()), grace_s=controller.grace_s,
+            )
+            return "time_budget"
+
+        def unassigned(number=0):
+            # Preserve the exact reply even though no assignment is added to
+            # the ledger. A capacity wait can expire before any reply exists.
+            folder = dest / (f"director{epoch}" + (extra_suffix(number) if number else ""))
+            proposal = folder / "proposal.json"
+            event(
+                dest, "director.unassigned", epoch=epoch, consultation=number,
+                reason="time_budget", elapsed_s=controller.elapsed_s(),
+                avg_trial_s=controller.avg_trial_s(),
+                snapshot_sha256=sha(folder / "snapshot.json"),
+                proposal_sha256=sha(proposal) if proposal.is_file() else None,
+            )
 
         def stagnant(results):
             if tracker is None:
@@ -841,12 +894,8 @@ def run(
             target = min(width + reserve, budget - used)
             if controller is not None:
                 target = controller.recommended_wave_slots(width + reserve, budget - used)
-                if controller.should_stop_before_epoch():
-                    event(
-                        dest, "director.time_budget", epoch=epoch, target_s=duration_s,
-                        elapsed_s=round(controller.elapsed_s()), grace_s=controller.grace_s,
-                    )
-                    reason = "time_budget"
+                if expired():
+                    reason = timeout()
                     break
             if used >= budget:
                 break
@@ -918,12 +967,13 @@ def run(
                         directives = consult_with_retry(
                             lambda: consult(
                                 dest, cfg, state, director, attempt=attempt_number,
-                                feedback_note=feedback_note,
+                                feedback_note=feedback_note, controller=controller,
                             ),
                             retries=director_retries,
                             backoff_s=director_backoff_s,
                             transient_errors=(CapacityTimeout, TransportError),
-                            sleep=_sleep,
+                            sleep=(lambda delay: _sleep(min(delay, controller.remaining_s())))
+                            if controller else _sleep,
                             on_retry=on_retry,
                         )
                         break
@@ -940,7 +990,12 @@ def run(
                         )
                         val_attempt += 1
                         attempt_number += 1
-            except (CapacityTimeout, TransportError, ValueError) as exc:
+            except (CapacityTimeout, TransportError, ValueError, DeadlineExpired) as exc:
+                if expired():
+                    unassigned()
+                    save_epoch()
+                    reason = timeout()
+                    break
                 finish_prefetch()
                 reason = "director_failed"
                 event(dest, "director.failed", epoch=epoch, reason=type(exc).__name__)
@@ -950,6 +1005,11 @@ def run(
                 break
             if (dest / "STOP").exists():
                 reason = "operator"
+                break
+            if expired():
+                unassigned()
+                save_epoch()
+                reason = timeout()
                 break
             assignments = {}
             contexts = {}
@@ -1029,6 +1089,7 @@ def run(
                     delivery=optimizer,
                     nsight=evidence,
                     max_files=max_files,
+                    controller=controller,
                 )
 
             def plan(job):
@@ -1037,6 +1098,8 @@ def run(
                 try:
                     try:
                         item = propose_job(job)
+                    except DeadlineExpired:
+                        return key, work, {}, None, dict(status="INVALID", reasons=["time_budget"])
                     except OperatorStop:
                         return (
                             key,
@@ -1077,6 +1140,8 @@ def run(
                             None,
                             dict(status="INVALID", reasons=["operator_stop"]),
                         )
+                    if expired():
+                        return key, work, item[2], None, dict(status="INVALID", reasons=["time_budget"])
                     return prebuild_job(
                         item,
                         source,
@@ -1113,6 +1178,10 @@ def run(
             device_results = 0
 
             def timed_evaluation(site, job):
+                # A queued proposal can outlive its admission window. Once a
+                # device trial starts, let its candidate and rollback finish.
+                if expired():
+                    return (*job[:3], None, dict(status="INVALID", reasons=["time_budget"]))
                 start = _clock()
                 answer = evaluate_job(site, job)
                 return (*answer, _clock() - start)
@@ -1146,7 +1215,10 @@ def run(
                 if root is not None:
                     device_results += 1
                 completed.append(result)
-                event(dest, "node.finished", node=key, status=row["status"])
+                event(
+                    dest, "node.finished", node=key, status=row["status"],
+                    **({"fast_rejected": True} if row.get("fast_rejected") is True else {}),
+                )
 
             dispatched = list(previous)
             standby = iter(jobs[wave_width:])
@@ -1245,8 +1317,9 @@ def run(
 
                 def ask():
                     try:
-                        return consult(dest, cfg, extra, director)
+                        return consult(dest, cfg, extra, director, controller=controller)
                     except (
+                        DeadlineExpired,
                         CapacityTimeout,
                         TransportError,
                         OperatorStop,
@@ -1265,11 +1338,12 @@ def run(
 
                 def accept(orders):
                     nonlocal supplement_failed, next_result, waiting
-                    if (
-                        orders is None
-                        or (dest / "STOP").exists()
-                        or (controller is not None and controller.should_stop_refill())
-                    ):
+                    if orders is None or (dest / "STOP").exists():
+                        supplement_failed = True
+                        return []
+                    if controller is not None and controller.should_stop_refill():
+                        if isinstance(orders, list) and orders:
+                            unassigned(number)
                         supplement_failed = True
                         return []
                     if isinstance(orders, dict):
@@ -1329,6 +1403,9 @@ def run(
                 event(dest, "queue.cancelled", nodes=[key for _, key, _ in unstarted])
                 reason = "operator"
                 break
+            if expired():
+                reason = timeout()
+                break
             if stagnant(completed):
                 reason = "stagnation"
                 break
@@ -1344,6 +1421,8 @@ def run(
             dict(
                 snapshot(),
                 **opening,
+                # The ledger itself records only explicit director stops.
+                state="stopped" if reason in SEALED_TERMINATIONS else "interrupted",
                 termination=reason,
                 scheduling=dict(
                     width=width,
@@ -1419,7 +1498,10 @@ def main():
         type=int,
         help="total proposals, default 48 in layered mode or 4 in flat mode",
     )
-    parser.add_argument("--duration", type=parse_duration_s, help="soft time budget, e.g. 1h30m")
+    parser.add_argument(
+        "--duration", type=parse_duration_s,
+        help="soft time budget (e.g. 1h30m); on resume, override the remaining allowance",
+    )
     parser.add_argument("--grace-s", type=int, help="grace period for in-flight work in seconds")
     parser.add_argument("--start-layer", choices=LAYER_KEYS, default=None)
     parser.add_argument("--fast-reject-margin", type=float, default=None)
@@ -1483,7 +1565,9 @@ def main():
     if args.cold_memory and (args.no_memory or args.history or args.recall):
         parser.error("--cold-memory cannot be combined with --no-memory, --history or --recall")
     if args.budget is None:
-        if args.duration is not None:
+        if args.resume_from is not None and (resume := resume_plan(args.resume_from)):
+            args.budget = resume["remaining_budget"]
+        elif args.duration is not None:
             args.budget = max(48, min(1000, int((args.duration / 30.0) * len(args.site))))
         else:
             args.budget = 4 if args.flat else 8 * len(LAYERS)

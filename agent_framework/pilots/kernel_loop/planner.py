@@ -177,7 +177,7 @@ server_unavailable site_trial_failed greedy_token_mismatch holdout_token_mismatc
 baseline_not_repeatable baseline_holdout_not_repeatable unstable_windows baseline_drift
 insufficient_speedup ttft_budget_exceeded tpot_budget_exceeded source_mismatch process_reuse
 invalid_process_order incomplete_holdout evidence_rejected unbound_source patch_mismatch
-invalid_response invalid_holdout workload_mismatch run_or_cleanup_failure
+invalid_response invalid_holdout workload_mismatch run_or_cleanup_failure time_budget
 """.split()
 ) | {
     "CUDA error",

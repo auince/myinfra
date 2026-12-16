@@ -119,8 +119,8 @@ def _diagnose(root, invalid, sites, issues):
     )
 
 
-def _budget(root, summary, reserved, valid, jobs, start, issues):
-    director = root / "director1"
+def _budget(root, summary, reserved, valid, jobs, start, issues, first):
+    director = root / f"director{first}"
     snap = _read(director / "snapshot.json") if _directory(director) else None
     plan = summary.get("scheduling") if isinstance(summary, dict) else None
     limits = {
@@ -180,6 +180,7 @@ def _collect(directory, *, sites, now_ns):
     marked = _fast_in_summary(summary)
     outcomes, fast = {}, set()
     start = end = None
+    first = None
     director_failures = director_timeouts = 0
     for t, row in _events(root, issues):
         if t > now:
@@ -189,7 +190,11 @@ def _collect(directory, *, sites, now_ns):
             continue
         start = min(t, start) if start is not None else t
         event = row["event"]
-        if event == "director.finished":
+        if event == "director.request" and first is None:
+            epoch = row.get("epoch")
+            if type(epoch) is int and epoch > 0:
+                first = epoch
+        elif event == "director.finished":
             end = t
         elif event in ("supplement.skipped", "director.failed"):
             director_failures += row.get("reason") == "TransportError"
@@ -272,7 +277,7 @@ def _collect(directory, *, sites, now_ns):
             "capacity_timeout": timeout + director_timeouts,
         },
         "request_conservation": diagnosis,
-        "budget": _budget(root, summary, rows["reserved"], valid, jobs, start, issues),
+        "budget": _budget(root, summary, rows["reserved"], valid, jobs, start, issues, first or 1),
         "issues": dict(issues),
     }
     return data, fast

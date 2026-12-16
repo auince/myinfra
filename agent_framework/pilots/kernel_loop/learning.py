@@ -25,7 +25,7 @@ from .trace_archive import director_request
 _RUN = re.compile(r"[A-Z][0-9]{1,4}")
 _HASH = re.compile("[0-9a-f]{64}")
 _ROLES = ("director", "optimizer")
-_GROUPS = ("disabled", "enabled", "cold", "replayed")
+_GROUPS = ("disabled", "enabled", "cold", "replayed", "resumed")
 _INVALID = (
     ValueError,
     KeyError,
@@ -120,6 +120,7 @@ def _requests(tree):
     nodes = {n["node_id"]: n for n in tree.state["nodes"]}
     periods, calls, closed, results = {}, {}, set(), {}
     selection = {}
+    unpaid_deadline = None
     folders = {}
     first = opening_epoch(tree.summary, tree.events)
     current = first - 1
@@ -144,6 +145,10 @@ def _requests(tree):
             _require(key in closed)
             suffix = f"val{row['attempt'] + 1}" if kind == "director.validation_retry" else attempt
             folders[key] = f"failed-{base}-{suffix}"
+        elif (kind == "director.unassigned" and row["consultation"] == 0
+              and row["proposal_sha256"] is None):
+            _require(tree.summary["termination"] == "time_budget" and row["epoch"] == current)
+            unpaid_deadline = current
         elif kind == "memory.selected":
             _require(row["epoch"] not in selection)
             selection[row["epoch"]] = row
@@ -152,12 +157,13 @@ def _requests(tree):
             _require(periods and key not in calls)
             if row["role"] == "director":
                 epoch = current
-                _require(not legacy_retry)
                 if key == director_request(base, attempt):
+                    _require(not legacy_retry)
                     folders[key] = base
                 elif key == base and attempt:
                     # Before attempt IDs, a wait-only retry kept the original name.
-                    # A second director receipt would make that attribution ambiguous.
+                    # A second primary receipt would make that attribution ambiguous.
+                    # Supplements have independent IDs, clocks and receipts.
                     _require(not director_started and not _has_retry_receipt(tree.path, base))
                     legacy_retry = True
                 else:
@@ -200,7 +206,10 @@ def _requests(tree):
             for key, (epoch, role, _) in calls.items()
             if epoch == number
         ]
-        _require(any(folder == f"director{number}" for _, _, folder in wave))
+        if number == unpaid_deadline and not wave:
+            # The shared-slot wait expired before any API exposure.
+            continue
+        _require(number == unpaid_deadline or any(folder == f"director{number}" for _, _, folder in wave))
         yield number, end - start, wave, selection.get(number)
 
 
@@ -307,7 +316,10 @@ def _waves(tree, archive):
         _require(other.scope == tree.scope and other.policy["enabled"])
         _require(other.events[-1]["ts_ns"] < tree.events[0]["ts_ns"])
         sources.append((other.state, other.patches))
+    inherited = bool(tree.summary.get("resume_parents"))
     mode = "disabled" if not tree.policy["enabled"] else "replayed" if sources else "cold"
+    if inherited and mode == "cold":
+        mode = "resumed"
     evidence = {
         name: sha(_file(tree.path / name)) for name in ("summary.json", "journal.jsonl", "tree.db")
     }
@@ -328,6 +340,7 @@ def _waves(tree, archive):
             "sources": tree.policy["recalled"],
             "layer": layer,
             "mode": mode,
+            "inherited_parents": inherited,
             "elapsed_ns": elapsed,
             "api": dict(stats),
             "methods": methods,

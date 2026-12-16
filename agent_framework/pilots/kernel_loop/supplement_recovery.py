@@ -134,7 +134,7 @@ def devices(rows):
     return sum(
         n["status"] != "BUILD_REJECT"
         and n.get("reasons")
-        not in (["api_capacity_timeout"], ["provider_request_failed"], ["operator_stop"])
+        not in (["api_capacity_timeout"], ["provider_request_failed"], ["operator_stop"], ["time_budget"])
         for n in rows
     )
 
