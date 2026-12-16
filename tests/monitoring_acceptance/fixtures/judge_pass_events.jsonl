@@ -1,2 +1,0 @@
-{"run_id": "R_JUDGE_PASS_SIM", "attempt_id": "550e8400-e29b-41d4-a716-446655440000", "seq": 1, "timestamp_utc": "2026-12-10T04:05:00Z", "source": "sim_judge", "kind": "metric", "metric": "output_tok_s", "value": 310.2, "unit": "token/s", "phase": "final_judge", "timing_scope": "online_request", "sample_count": 50}
-{"run_id": "R_JUDGE_PASS_SIM", "attempt_id": "550e8400-e29b-41d4-a716-446655440000", "seq": 2, "timestamp_utc": "2026-12-10T04:10:00Z", "source": "sim_judge", "kind": "status", "status": "succeeded", "phase": "judged"}

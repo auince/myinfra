@@ -1,2 +1,0 @@
-{"run_id": "standalone:R_PATTERN_SIM", "attempt_id": "A1", "seq": 1, "timestamp_utc": "2026-12-10T09:06:30Z", "source": "sim_vision", "kind": "metric", "metric": "batch_latency_ms", "value": 4.9, "unit": "ms", "phase": "bcb_candidate", "timing_scope": "gpu_forward", "stat": "median", "sample_count": 7}
-{"run_id": "standalone:R_PATTERN_SIM", "attempt_id": "A1", "seq": 2, "timestamp_utc": "2026-12-10T09:07:00Z", "source": "sim_vision", "kind": "status", "status": "succeeded", "phase": "holdout_verified"}

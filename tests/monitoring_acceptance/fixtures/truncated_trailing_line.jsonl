@@ -1,4 +1,0 @@
-{"run_id": "R_CRASH_SIM", "attempt_id": "A1", "seq": 1, "timestamp_utc": "2026-12-10T09:00:00Z", "source": "sim_trainer", "kind": "status", "status": "running", "phase": "train"}
-{"run_id": "R_CRASH_SIM", "attempt_id": "A1", "seq": 2, "timestamp_utc": "2026-12-10T09:00:10Z", "source": "sim_trainer", "kind": "metric", "global_step": 1, "phase": "train", "metric": "loss", "value": 1.25, "unit": "1"}
-{"run_id": "R_CRASH_SIM", "attempt_id": "A1", "seq": 3, "timestamp_utc": "2026-12-10T09:00:20Z", "source": "sim_trainer", "kind": "metric", "global_step": 2, "phase": "train", "metric": "loss", "value": 1.18, "unit": "1"}
-{"run_id": "R_CRASH_SIM", "attempt_id": "A1", "seq": 4, "timestamp_utc": "2026-12-10T09:00:30Z", "source": "sim_trainer", "kind": "metr

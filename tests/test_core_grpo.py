@@ -1,0 +1,251 @@
+"""GRPO admission, measurement and promotion using local TRL and driver fixtures."""
+
+import json
+import math
+import os
+import sys
+import unittest
+from contextlib import redirect_stdout
+from dataclasses import replace
+from hashlib import sha256
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import MagicMock, Mock, patch
+
+from agent_framework.pilots.grpo_loop import bench_driver, evaluator, loop
+from agent_framework.pilots.qwen3_loop import transport
+
+CHUNKED = "trl/kernels/chunked_logprob.py"
+ENTROPY = "trl/kernels/logprob_entropy.py"
+
+
+class GrpoTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
+        self.repo, self.work = self.root / "repo", self.root / "run"
+        (self.repo / "trl/kernels").mkdir(parents=True)
+        (self.repo / "trl/__init__.py").touch()
+        for file in (CHUNKED, ENTROPY):
+            (self.repo / file).write_text("tile = 1\n")
+        self.edit = dict(name="tile", target_file=ENTROPY, edits=[dict(old="1", new="2")])
+        self.spec = evaluator.GrpoWorkloadSpec("model", "train", str(self.repo), sys.executable,
+                                               devices=("0",), mode="grpo-trainer")
+        self.base = evaluator.GrpoMeasurement(100, 10, 500, 1, [1] * 4, 4, grad_norm=3)
+        self.snapshot = self.enterContext(patch.object(loop, "record_run_snapshot", return_value={}))
+
+    def verdict(self, spec, control, candidate, rollback=None):
+        arms = (control, candidate, control if rollback is None else rollback)
+        return evaluator.evaluate_grpo_bcb(spec, Mock(side_effect=arms))
+
+    def assert_invalid(self, verdict, reason):
+        self.assertEqual(verdict.status, "INVALID", verdict.reasons)
+        self.assertIn(reason, verdict.reasons)
+
+    def test_trl_provenance_and_driver_identity(self):
+        control = replace(self.base, from_driver=True, mode=self.spec.mode, world_size=1,
+                          trl_file=str(self.repo / "trl/__init__.py"), kernel_used="grpo-trainer",
+                          device="cuda", dtype="torch.bfloat16", grad_norms=[3] * 4,
+                          token_accounting=dict(source="num_tokens", tokens=1600))
+        candidate = replace(control, tokens_per_s=120)
+        self.assertEqual(self.verdict(self.spec, control, candidate).status, "PASS")
+        wrong = replace(control, trl_file=str(self.root / "other/trl/__init__.py"))
+        for first, last in ((wrong, control), (control, wrong)):
+            self.assert_invalid(self.verdict(self.spec, first, candidate, last),
+                                "control_trl_source_mismatch")
+
+        # A driver cannot opt out of identity checks via its own metrics file.
+        def driver(cmd, **kwargs):
+            receipt = dict(vars(candidate), from_driver=False, world_size=None)
+            Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(receipt))
+
+        with patch.object(evaluator.subprocess, "run", side_effect=driver):
+            sample = evaluator.run_trl_subprocess(self.spec, self.root / "driver")
+        self.assertTrue(sample.from_driver)
+        self.assertEqual(sample.receipt_errors, [])
+        self.assert_invalid(self.verdict(self.spec, control, sample), "missing_driver_identity")
+        for field in ("trl_file", "mode", "world_size"):
+            with self.subTest(field=field):
+                missing = replace(control, **{field: None})
+                self.assert_invalid(self.verdict(self.spec, control, candidate, missing),
+                                    "missing_driver_identity")
+        propose = Mock()
+        with patch.object(loop, "run_trl_subprocess", return_value=wrong) as trial:
+            result = loop.run_grpo_loop(self.spec, self.work, propose)
+        trial.assert_called_once_with(self.spec, self.work / "baseline_profile", None)
+        propose.assert_not_called()
+        self.assertEqual((result.termination, result.rounds_run), ("baseline_failed", 0))
+        self.assertIn("control_trl_source_mismatch", result.diagnostic)
+
+    def test_kernel_auto_binding_and_fallback_guard(self):
+        spec = replace(self.spec, mode="kernel-bench", kernel="auto")
+        for files, kernel in (([CHUNKED], "chunked_logprob"), ([ENTROPY], "logprob_entropy"),
+                              ([CHUNKED, ENTROPY], "both")):
+            self.assertEqual(evaluator.bind_kernel_spec(spec, files).kernel, kernel)
+        with self.assertRaises(ValueError):
+            evaluator.bind_kernel_spec(replace(spec, kernel="chunked_logprob"), [ENTROPY])
+
+        base = replace(self.base, kernel_used="selective_log_softmax_and_entropy",
+                       device="cuda", dtype="torch.float16", shape=[8, 128, 2560, 151936])
+        launched = []
+
+        def driver(command, *, cwd, env, **kwargs):
+            launched.append(command[command.index("--kernel") + 1])
+            root = Path(env["PYTHONPATH"].split(os.pathsep)[0])
+            path = root / ENTROPY
+            proof = dict(calls=16, path=str(path), sha256=sha256(path.read_bytes()).hexdigest())
+            row = replace(base, tokens_per_s=100 if root == self.repo else 120, world_size=1,
+                          mode=spec.mode, trl_file=str(root / "trl/__init__.py"),
+                          kernel_calls={"logprob_entropy": proof})
+            (cwd / "metrics.json").write_text(json.dumps(vars(row)))
+
+        with patch.object(evaluator.subprocess, "run", side_effect=driver):
+            result = loop.run_grpo_loop(spec, self.work, lambda *_: self.edit,
+                                        config=loop.GrpoLoopConfig(max_rounds=1))
+        self.assertEqual(launched, ["logprob_entropy"] * 3)
+        self.assertEqual(result.passes, 1, result.history)
+        fallback = replace(base, kernel_used="torch_fallback")
+        faster = replace(fallback, tokens_per_s=120)
+        self.assert_invalid(self.verdict(spec, fallback, faster), "kernel_fallback")
+        cpu = replace(base, tokens_per_s=120, device="cpu")
+        self.assert_invalid(self.verdict(spec, base, cpu), "device_mismatch")
+        explicit = replace(spec, kernel="torch")
+        command = evaluator._driver_command(explicit, self.root / "out")
+        args = bench_driver.parse_args(command[command.index("--mode"):])
+        self.assertEqual(bench_driver.select_kernels(args.kernel, True)[2], "torch_fallback")
+        self.assertEqual(self.verdict(explicit, fallback, faster).status, "PASS")
+
+    def test_same_metric_promotion_and_drift_guard(self):
+        def propose(idx, history, files):
+            return loop.GrpoProposal(f"p{idx}", ENTROPY, [dict(old="tile = ", new=f"tile = {idx} + ")])
+
+        def rate(overall, steady):
+            return replace(self.base, tokens_per_s=overall, steady_tokens_per_s=steady)
+
+        # The second child wins on steady throughput but has a drifting overall control.
+        base = rate(100, 100)
+        arms = [
+            base, rate(120, None), base,
+            base, rate(114, 180), base,
+            base, rate(180, 150), rate(50, 100),
+            base, rate(132, 110), base,
+            base, rate(170, None), base,
+            base, rate(180, 160), rate(100, 60),
+        ]
+        result = loop.run_grpo_loop(
+            self.spec, self.work, propose, run_trial_fn=Mock(side_effect=arms),
+            config=loop.GrpoLoopConfig(max_rounds=6, chain_best=True),
+        )
+        parent, slower, drift, winner, missing, unstable = result.history
+        self.assertEqual(parent["metric_basis"], "overall")
+        self.assertEqual(slower["speedup_vs_parent"], 0.95)
+        self.assertEqual((drift["status"], drift["metric_basis"]), ("PASS", "steady"))
+        self.assertTrue(drift["steady_valid"])
+        self.assertFalse(drift["overall_valid"])
+        self.assertEqual(drift["promotion_blocked_reason"], "invalid_overall_metric")
+        self.assertEqual(winner["speedup_vs_parent"], 1.1)
+        self.assertEqual(missing["promotion_blocked_reason"], "missing_steady_metric")
+        self.assertEqual(unstable["status"], "INVALID")
+        self.assertIn("baseline_drift", unstable["reasons"])
+        self.assertEqual([r["promoted"] for r in result.history], [True, False, False, True, False, False])
+        self.assertEqual(result.best_name, "p4")
+
+    def test_token_accounting_and_gradient_guards(self):
+        train = self.root / "train.jsonl"
+        train.write_text('{"prompt":"Hello"}\n')
+        args = bench_driver.parse_args(["--mode", self.spec.mode, "--model-dir", "model",
+                                        "--train-file", str(train), "--out", str(self.root / "out")])
+        trl = MagicMock()
+        trl.__file__ = str(self.repo / "trl/__init__.py")
+        trainer = trl.GRPOTrainer.return_value
+        trainer.is_world_process_zero.return_value = True
+        trainer.state.global_step = 4
+        trainer.state.log_history = [
+            dict(loss=1, num_tokens=400 * step, grad_norm=g)
+            for step, g in enumerate((3, math.nan, math.inf, 3), 1)
+        ]
+        with patch.dict(sys.modules, torch=MagicMock(), trl=trl, datasets=MagicMock()):
+            metrics = bench_driver.grpo_trainer(args)
+        self.assertEqual(metrics["nonfinite_grad_steps"], [2, 3])
+        self.assertEqual(metrics["grad_norms"], [3, 3])
+        accounting = metrics["token_accounting"]
+        self.assertEqual((accounting["source"], accounting["tokens"]), ("num_tokens", 1600))
+        base = replace(self.base, token_accounting=accounting, grad_norms=[3] * 4)
+        candidate = replace(base, tokens_per_s=120)
+        for reason, changes in (
+            ("token_accounting_mismatch", dict(token_accounting=dict(accounting, source="estimate"))),
+            ("nonfinite_gradient", dict(nonfinite_grad_steps=metrics["nonfinite_grad_steps"])),
+            ("zero_grad_collapse", dict(grad_norm=0, grad_norms=[0] * 4, nonzero_grad_steps=0)),
+        ):
+            with self.subTest(reason=reason):
+                self.assert_invalid(self.verdict(self.spec, base, replace(candidate, **changes)), reason)
+        last_zero = replace(candidate, grad_norm=0, grad_norms=[3, 3, 3, 0])
+        self.assertEqual(self.verdict(self.spec, base, last_zero).status, "PASS")
+
+    def test_pascal_fp16_auto_fallback(self):
+        args = bench_driver.parse_args(["--out", str(self.root / "out"), "--kernel", "torch",
+                                        "--max-steps", "1", "--max-completion-length", "1"])
+        for sm, dtype in (((6, 1), "float16"), ((7, 5), "float16"), ((8, 0), "bfloat16")):
+            for legacy in (False, True):
+                with self.subTest(sm=sm, legacy=legacy):
+                    torch, trl = MagicMock(), MagicMock()
+                    trl.__file__ = str(self.repo / "trl/__init__.py")
+                    torch.cuda.is_available.return_value = True
+                    probe = torch.cuda.is_bf16_supported
+                    probe.return_value = sm[0] >= 8
+                    if legacy:
+                        probe.side_effect = TypeError
+                        torch.cuda.get_device_capability.return_value = sm
+                    with patch.dict(sys.modules, torch=torch, trl=trl), redirect_stdout(StringIO()):
+                        bench_driver.kernel_bench(args)
+                    probe.assert_called_once_with(including_emulation=False)
+                    for allocate in (torch.nn.Linear, torch.randn):
+                        self.assertIs(allocate.call_args.kwargs["dtype"], getattr(torch, dtype))
+
+    def test_exclusive_run_dir_post_proposal_vram_and_prompt(self):
+        trace = self.work / "traces/api_round_01_attempt_01.json"
+        trace.parent.mkdir(parents=True)
+        trace.write_text("previous")
+        propose = Mock(return_value=self.edit)
+        driver = self.enterContext(patch.object(loop, "run_trl_subprocess"))
+        with self.assertRaises(FileExistsError):
+            loop.run_grpo_loop(self.spec, self.work, propose)
+        self.snapshot.assert_not_called()
+        propose.assert_not_called()
+        self.assertEqual(trace.read_text(), "previous")
+        self.assertEqual(list(self.work.iterdir()), [trace.parent])
+
+        spec = replace(self.spec, mode="kernel-bench", min_free_mem_mib=1000)
+        def free_memory(*args, **kwargs):
+            return "0, 500, 1500" if propose.called else "0, 2000, 0"
+
+        with patch.object(evaluator.subprocess, "check_output", side_effect=free_memory) as probe:
+            result = loop.run_grpo_loop(spec, self.root / "busy", propose)
+        self.assertEqual(probe.call_count, 2)
+        propose.assert_called_once()
+        driver.assert_not_called()
+        self.assertIn("gpu_busy_external", result.termination)
+        receipt = json.loads((self.root / "busy/round_01/not_started.json").read_text())
+        self.assertEqual(receipt["proposal"]["target_file"], ENTROPY)
+
+        devices = [dict(index="0", name="NVIDIA L40"), dict(index="1", name="TITAN Xp")]
+        self.snapshot.return_value = {"gpus": {"devices": devices}}
+        stop = json.dumps(dict(action="stop", reason="done"))
+        for mode, gpu, guidance in (("grpo-trainer", "0", True), ("grpo-trainer", "1", False),
+                                    ("kernel-bench", "0", False), ("kernel-bench", "1", False)):
+            with (
+                self.subTest(mode=mode, gpu=gpu),
+                patch.object(transport, "complete", return_value=stop) as api,
+            ):
+                work = self.root / f"{mode}-{gpu}"
+                proposer = loop.astra_proposer(self.root, self.repo, trace_dir=work / "traces")
+                result = loop.run_grpo_loop(replace(self.spec, mode=mode, devices=(gpu,)), work,
+                                            proposer, run_trial_fn=Mock())
+                self.assertEqual(result.termination, "director")
+                body = json.loads(api.call_args.args[1].splitlines()[-1])
+                self.assertEqual(body["mode"], mode)
+                self.assertEqual([d["name"] for d in body["hardware"]], [devices[int(gpu)]["name"]])
+                if guidance:
+                    self.assertIn("L40", body["fast_path_skill"])
+                else:
+                    self.assertNotIn("fast_path_skill", body)
