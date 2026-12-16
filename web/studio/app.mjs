@@ -4,14 +4,82 @@ import { taskList, workspace } from './tasks.mjs';
 import { bindTooltips } from './charts.mjs';
 
 let source,
+  cleanup,
   revision = 0,
   paused = false,
   session = '',
   sessions = [],
-  current = '';
+  current,
+  focusSearch = false;
 const page = $('#page'),
   notice = $('#notice'),
   drawer = $('#drawer');
+const themeKey = 'myinfra_studio_theme';
+function setTheme(dark) {
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const button = $('#theme');
+  button.setAttribute('aria-pressed', dark);
+  button.title = (dark ? '切换到亮色' : '切换到深色') + ' (T)';
+  button.innerHTML = icon(dark ? 'sun' : 'moon') + '<kbd>T</kbd>';
+}
+let savedTheme;
+try {
+  savedTheme = localStorage.getItem(themeKey);
+} catch {
+  /* Storage can be disabled. */
+}
+setTheme(savedTheme === 'dark');
+$('#theme').onclick = () => {
+  setTheme(document.documentElement.dataset.theme !== 'dark');
+  try {
+    localStorage.setItem(themeKey, document.documentElement.dataset.theme);
+  } catch {
+    /* Session only. */
+  }
+};
+$('#find').innerHTML = icon('search') + '<kbd>/</kbd>';
+$('#find').onclick = () => {
+  if ($('#search')) $('#search').select();
+  else {
+    focusSearch = true;
+    location.hash = '#/tasks';
+  }
+};
+window.addEventListener('keydown', (event) => {
+  if (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.repeat ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.target.isContentEditable ||
+    event.target.closest?.('input,textarea,select')
+  )
+    return;
+  if (event.key === 'Escape' && drawer.open) {
+    $('#close').click();
+    return;
+  }
+  switch (event.key.toLowerCase()) {
+    case 't':
+      $('#theme').click();
+      break;
+    case '1':
+      location.hash = '#/';
+      break;
+    case '2':
+      location.hash = '#/tasks';
+      break;
+    case '/':
+      $('#find').click();
+      break;
+    default:
+      return;
+  }
+  event.preventDefault();
+});
+
 function status(label) {
   $('#live').innerHTML = icon('activity') + label;
   $('#live').className = label === '实时' ? 'good' : '';
@@ -29,10 +97,15 @@ async function refresh() {
   const id = ++revision;
   const [route] = location.hash.split('?');
   const taskPage = route.startsWith('#/tasks');
-  const key = route.split('/')[2];
+  const key = taskPage && route.split('/')[2];
   const switching = current !== route;
   if (switching) {
+    cleanup?.();
+    cleanup = undefined;
     drawer.close();
+    document.body.classList.remove('chat-open');
+    $('#tooltip').hidden = true;
+    if (route !== '#/tasks') focusSearch = false;
     notice.hidden = true;
     page.innerHTML = '<div class="loading" role="status">正在读取任务…</div>';
     window.scrollTo(0, 0);
@@ -50,8 +123,10 @@ async function refresh() {
     if (revision !== id) return;
     const params = new URLSearchParams(location.hash.split('?')[1]);
     const expanded = [...document.querySelectorAll('[data-turn][open]')].map((el) => el.dataset.turn);
-    const scroll = ['.turns', '.canvas', '.events'].map((k) => [k, $(k)?.scrollTop, $(k)?.scrollLeft]);
-    const focus = page.contains(document.activeElement) ? document.activeElement.id : null;
+    const scroll = ['.turns', '.canvas'].map((k) => [k, $(k)?.scrollTop, $(k)?.scrollLeft]);
+    const focus = page.contains(document.activeElement) ? document.activeElement : null;
+    const caret = focus?.selectionStart;
+    const end = focus?.selectionEnd;
     sessions = all?.sessions ?? data.sessions ?? sessions;
     $('#sessions').innerHTML = options(
       [['', '全部会话'], ...sessions.map((n) => [n, n === 'Demo' ? 'Demo 演示' : n])],
@@ -59,16 +134,24 @@ async function refresh() {
     );
     if (sessions.length === 1 && !session) $('#sessions').selectedIndex = 1;
     notice.hidden = true;
-    window.onresize = null;
-    if (key) workspace(data, params, refresh);
+    $('#tooltip').hidden = true;
+    cleanup?.();
+    if (key) cleanup = workspace(data, params, refresh);
     else if (!(taskPage ? data : data.tasks).length)
       page.innerHTML = empty('暂无任务。请在运行目录启动任务，或使用 --demo 预览。');
     else if (taskPage) taskList(data, params);
-    else page.innerHTML = dashboard(data);
+    else dashboard(data, session);
     for (const el of document.querySelectorAll('[data-turn]'))
       if (expanded.includes(el.dataset.turn)) el.open = true;
     for (const [name, y, x] of scroll) if (y || x) $(name)?.scrollTo(x, y);
-    if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
+    if (focusSearch && $('#search')) {
+      $('#search').select();
+      focusSearch = false;
+    } else if (focus?.id) {
+      const target = document.getElementById(focus.id);
+      target?.focus({ preventScroll: true });
+      if (caret != null) target?.setSelectionRange(caret, end);
+    }
     $('#updated').textContent = clock(Date.now() / 1000);
   } catch (error) {
     if (revision !== id) return;

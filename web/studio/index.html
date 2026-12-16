@@ -27,17 +27,25 @@
           >MyInfra Studio
         </a>
         <nav aria-label="主导航">
-          <a href="#/" id="overview">仪表盘</a>
-          <a href="#/tasks" id="tasks">任务</a>
+          <a href="#/" id="overview" aria-keyshortcuts="1">仪表盘<kbd>1</kbd></a>
+          <a href="#/tasks" id="tasks" aria-keyshortcuts="2">任务<kbd>2</kbd></a>
         </nav>
         <div class="tools">
+          <button
+            type="button"
+            id="find"
+            aria-keyshortcuts="/"
+            aria-label="搜索任务"
+            title="搜索任务 (/)"
+          ></button>
           <span id="live" role="status">连接中</span>
           <time id="updated">--:--:--</time>
-          <button id="pause" aria-label="暂停更新"></button>
-          <button id="refresh" aria-label="立即刷新" title="立即刷新"></button>
+          <button type="button" id="pause" aria-label="暂停更新"></button>
+          <button type="button" id="refresh" aria-label="立即刷新" title="立即刷新"></button>
           <select aria-label="会话" id="sessions">
             <option value="">全部会话</option>
           </select>
+          <button type="button" id="theme" aria-keyshortcuts="t" aria-label="深色模式"></button>
         </div>
       </div>
     </header>
@@ -49,6 +57,7 @@
       </div>
     </main>
     <dialog id="drawer" aria-labelledby="chat-title"></dialog>
-    <div id="tooltip" hidden></div>
+    <div id="tooltip" role="tooltip" hidden></div>
+    <div id="toast" role="status" hidden></div>
   </body>
 </html>

@@ -1,8 +1,22 @@
-import { $, esc, badge, options, speed, pct, icon, empty, layers, setFilter } from './api.mjs';
+import {
+  $,
+  esc,
+  badge,
+  speed,
+  pct,
+  icon,
+  empty,
+  layers,
+  setFilter,
+  chips,
+  bindChips,
+  gain,
+  generation,
+} from './api.mjs';
 
-function ancestors(id, byId) {
+function ancestors(ids, byId) {
   const found = new Set(),
-    queue = [id];
+    queue = [...ids];
   while (queue.length) {
     const key = queue.pop();
     if (found.has(key) || !byId.has(key)) continue;
@@ -12,98 +26,155 @@ function ancestors(id, byId) {
   return found;
 }
 
+function metrics(s, label) {
+  if (!s) return `<div><b>${label}</b><p>未执行或未记录</p></div>`;
+  const values = [s.baseline_metric, s.candidate_metric, s.rollback_metric];
+  const max = Math.max(0, ...values.filter(Number.isFinite));
+  const exact = s.correctness_ok;
+  return `<div><div class="result"><b>${label}</b>${badge(s.status || '—')} <strong>${speed(s.speedup)}</strong><small>${esc(s.metric_unit)}</small></div>
+    <div class="compare">${['基线', '候选', '回滚']
+      .map((name, i) => {
+        const n = values[i];
+        return `<div><small>${name}</small><code>${esc(n)}</code><div class="rail"><i style="width:${max && Number.isFinite(n) ? Math.max(0, (100 * n) / max) : 0}%"></i></div></div>`;
+      })
+      .join('')}</div>
+    <div class="result">${badge('drift', '漂移 ' + pct(s.drift))}${badge(exact == null ? '' : exact ? 'PASS' : 'failed', '正确性 ' + (exact == null ? '—' : exact ? '通过' : '失败'))}
+    ${s.iou_match != null ? badge('layer', 'IoU ' + s.iou_match) : ''}${s.max_abs_err != null ? badge('layer', '最大误差 ' + s.max_abs_err) : ''}</div></div>`;
+}
+
 function inspection(node, byId) {
-  if (!node) return empty('选择一个节点查看评测详情');
-  const family = ancestors(node.id, byId);
-  const chain = [...family]
+  const chain = [...ancestors([node.id], byId)]
     .map((id) => byId.get(id))
     .sort((a, b) => a.generation - b.generation || a.id.localeCompare(b.id));
-  const groups = new Map();
-  for (const n of chain) groups.set(n.generation, [...(groups.get(n.generation) || []), n.id]);
-  function metrics(s, label) {
-    if (!s) return `<div><b>${label}</b><p>未执行或未记录</p></div>`;
-    return `<div><b>${label}</b> ${badge(s.status)} <strong>${speed(s.speedup)}</strong>
-      <p>基线 / 候选 / 回滚（${esc(s.metric_unit)}）</p>
-      <code>${[s.baseline_metric, s.candidate_metric, s.rollback_metric].map(esc).join(' / ')}</code>
-      <p>漂移 ${pct(s.drift)}　正确性 ${s.correctness_ok == null ? '—' : s.correctness_ok ? '通过' : '失败'} ${s.iou_match != null ? '　IoU ' + esc(s.iou_match) : ''}</p></div>`;
-  }
-  return `<div class="lineage"><b>${esc(node.id)}</b> ${badge(node.status)}<span>${esc(node.layer)} / ${esc(node.action)}</span>
-    <span>血缘　${[...groups.values()].map((ids) => ids.map(esc).join(' + ')).join(' → ')}</span><span>门槛 ${speed(node.threshold)}</span></div>
+  const crumbs = chain
+    .map((n, i) => {
+      const sep = !i ? '' : chain[i - 1].generation === n.generation ? ' + ' : icon('next');
+      return (
+        sep +
+        `<button type="button" data-jump="${esc(n.id)}" aria-pressed="${n.id === node.id}">${esc(n.id)}</button>`
+      );
+    })
+    .join('');
+  return `<div class="lineage"><b>${esc(node.id)}</b>${badge(node.status)}<span>${esc(node.layer || '基线')} / ${esc(node.action)}</span>
+    <span>门槛 ${speed(node.threshold)}</span><div class="crumbs">血缘 ${crumbs}</div></div>
     <div class="inspector">${metrics(node.stage1, 'Stage-1')}${metrics(node.stage2, 'Stage-2')}
-      <div><b>诊断与依据</b><p>${esc(node.diagnosis || '暂无诊断')} ${esc(node.rationale || '')}</p><p>编辑文件　<code>${node.files.map(esc).join(', ') || '—'}</code></p></div>
-    </div>`;
+    <div class="notes"><div><b>诊断</b><p>${esc(node.diagnosis || '暂无诊断')}</p></div>
+    <div><b>优化依据</b><p>${esc(node.rationale || '暂无记录')}</p></div>
+    <div class="files">${node.files.map((f) => `<code>${icon('file')}${esc(f)}</code>`).join('') || '未记录编辑文件'}</div></div></div>`;
+}
+
+const w = 188,
+  h = 72,
+  dy = 88;
+function layout(nodes, width) {
+  const cols = new Map();
+  for (const n of nodes) {
+    if (!cols.has(n.generation)) cols.set(n.generation, []);
+    cols.get(n.generation).push(n);
+  }
+  const positions = new Map();
+  const dx = Math.min(306, Math.max(235, (width - w - 48) / Math.max(1, cols.size - 1)));
+  const height = Math.max(244, Math.max(...[...cols.values()].map((col) => col.length)) * dy + 48);
+  let headings = '',
+    x = 24;
+  for (const [depth, col] of [...cols].sort(([a], [b]) => a - b)) {
+    col.sort((a, b) => (positions.get(a.parents[0])?.y || 0) - (positions.get(b.parents[0])?.y || 0));
+    headings += `<div class="generation" style="left:${x}px">${generation(depth)}${depth ? ' 代' : ''}</div>`;
+    col.forEach((node, i) => {
+      positions.set(node.id, { x, y: 40 + (height - 48 - dy * col.length) / 2 + i * dy });
+    });
+    x += dx;
+  }
+  return { width: x - dx + w + 24, height, headings, positions };
 }
 
 export function mountTree(tree, best, params) {
   const { nodes, edges } = tree;
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const parents = new Set(nodes.flatMap((n) => n.parents));
+  const statuses = [...new Set(nodes.map((n) => n.status).filter((s) => s !== 'BASELINE'))];
+  const root = $('#tree');
+  root.innerHTML = `<div class="heading"><h2>优化搜索树 <small id="fold"></small></h2>
+    <div class="treeKey"><span>分支</span><span>Merge</span><label><input id="leaves" type="checkbox" ${params.get('all') ? 'checked' : ''}>展开全部快拒叶节点</label></div></div>
+    <div class="filters">
+    ${chips('layer', '层级筛选', [['', '全部层级'], ...layers.map((_, i) => ['L' + (i + 1), 'L' + (i + 1)])], params.get('layer') || '')}
+    ${chips('verdict', '节点状态', [['', '全部状态'], ...statuses.map((s) => [s, s])], params.get('verdict') || '')}</div>
+    <div class="viewport"><div class="canvas" tabindex="0" aria-label="横向优化搜索树，拖动画布平移"></div>
+    <div class="segment" role="group" aria-label="画布控制">
+    <button type="button" id="minus" aria-label="缩小">−</button><output id="scale"></output><button type="button" id="plus" aria-label="放大">+</button>
+    <button type="button" id="fit">${icon('fit')}适配</button><button type="button" id="best">${icon('star')}聚焦最优</button>
+    </div></div><div id="inspector"></div>`;
+  const canvas = $('.canvas');
   let picked = params.get('node'),
     zoom = Number(params.get('zoom')) || 0;
-  if (!byId.has(picked)) picked = null;
-  const stats = [...new Set(nodes.map((n) => n.status).filter((s) => s !== 'BASELINE'))];
-  $('#tree').innerHTML = `<div class="heading"><h2>优化搜索树</h2><div class="controls">
-    <select id="layer" aria-label="层级筛选">${options([['', '全部层级'], ...layers.map((l, i) => ['L' + (i + 1), 'L' + (i + 1) + ' ' + l])], params.get('layer'))}</select>
-    <select id="verdict" aria-label="节点状态">${options([['', '全部状态'], ...stats.map((s) => [s, s])], params.get('verdict'))}</select>
-    <div class="segment"><button id="minus" aria-label="缩小">−</button><button id="fit">${icon('fit')}适配</button><button id="plus" aria-label="放大">+</button></div>
-    </div></div><div class="treeKey"><span>分支</span><span>Merge</span><label><input id="leaves" type="checkbox" ${params.get('all') ? 'checked' : ''}> 展开全部快拒/无效叶节点</label><small id="fold"></small></div>
-    <div class="canvas" tabindex="0" aria-label="横向优化搜索树"></div><div id="inspector"></div>`;
-  const canvas = $('.canvas');
-  function draw() {
-    const layer = $('#layer').value,
-      status = $('#verdict').value,
-      all = $('#leaves').checked;
-    const matches = nodes.filter((n) => (!layer || n.layer === layer) && (!status || n.status === status));
-    const keep = new Set();
-    for (const n of matches) {
-      if (
-        !all &&
-        !status &&
-        !layer &&
-        !parents.has(n.id) &&
-        (n.fast_rejected || ['INVALID', 'BUILD_REJECT'].includes(n.status))
-      )
-        continue;
-      for (const id of ancestors(n.id, byId)) keep.add(id);
-    }
+  let scale = 1,
+    graph,
+    drag;
+  const fitRequested = () => params.get('fit') === '1';
+
+  function center(id) {
+    const point = graph?.positions.get(id);
+    if (!point) return;
+    canvas.scrollTo(
+      (point.x + w / 2) * scale,
+      scale * graph.height <= canvas.clientHeight + 1
+        ? (scale * graph.height) / 2
+        : (point.y + h / 2) * scale,
+    );
+  }
+  function draw(anchor) {
+    const layer = params.get('layer'),
+      status = params.get('verdict');
+    const matches = nodes.filter((n) => {
+      if (layer || status) return (!layer || layer === n.layer) && (!status || status === n.status);
+      return (
+        $('#leaves').checked ||
+        n.id === best ||
+        parents.has(n.id) ||
+        !(n.fast_rejected || ['INVALID', 'BUILD_REJECT'].includes(n.status))
+      );
+    });
+    const keep = ancestors(
+      matches.map((n) => n.id),
+      byId,
+    );
     const visible = nodes.filter((n) => keep.has(n.id));
-    $('#fold').textContent = `显示 ${visible.length} / ${nodes.length}`;
+    $('#fold').textContent = `${visible.length} / ${nodes.length} 节点`;
+    $('#best').disabled = !byId.has(best);
+    $('#fit').disabled = !visible.length;
+    if (picked && !keep.has(picked)) {
+      picked = null;
+      setFilter('node', null);
+    }
     if (!visible.length) {
+      graph = null;
       canvas.innerHTML = empty('没有匹配的节点，请调整筛选条件');
       $('#inspector').replaceChildren();
+      $('#minus').disabled = $('#plus').disabled = true;
+      $('#scale').textContent = '—';
       return;
     }
-    if (!keep.has(picked)) picked = null;
-    const active = ancestors(picked, byId);
+    const active = ancestors([picked], byId);
     for (const n of visible) if (n.parents.includes(picked)) active.add(n.id);
-    const cols = new Map();
-    for (const node of visible) {
-      if (!cols.has(node.generation)) cols.set(node.generation, []);
-      cols.get(node.generation).push(node);
-    }
-    const w = 164,
-      h = 52,
-      dx = Math.min(258, Math.max(222, (canvas.clientWidth - w - 46) / Math.max(1, cols.size - 1))),
-      dy = 76,
-      positions = new Map();
-    const width = (cols.size - 1) * dx + w + 44,
-      height = Math.max(238, Math.max(...[...cols.values()].map((c) => c.length)) * dy + 52);
-    const fit = Math.max(0.8, Math.min(1, (canvas.clientWidth - 2) / width));
-    const scale = zoom ? Math.min(2, Math.max(0.2, zoom)) : fit;
-    let html = '';
-    for (const [depth, col] of [...cols].sort(([a], [b]) => a - b)) {
-      col.sort((a, b) => (positions.get(a.parents[0])?.y || 0) - (positions.get(b.parents[0])?.y || 0));
-      const x = 22 + dx * depth;
-      html += `<div class="generation" style="left:${x}px">${depth ? '第 ' + depth + ' 代' : '基线'}</div>`;
-      col.forEach((node, i) => {
-        const y = 40 + (height - 52 - dy * col.length) / 2 + i * dy;
-        positions.set(node.id, { x, y });
+    graph = layout(visible, canvas.clientWidth);
+    const { positions, width, height, headings } = graph;
+    const fit = Math.min(1, (canvas.clientWidth - 2) / width, 440 / height);
+    scale = zoom ? Math.max(0.12, Math.min(2, zoom)) : fitRequested() ? fit : Math.max(0.8, fit);
+    $('#minus').disabled = scale <= 0.12;
+    $('#plus').disabled = scale >= 2;
+    $('#scale').textContent = Math.round(scale * 100) + '%';
+    const cards = visible
+      .map((node) => {
+        const { x, y } = positions.get(node.id);
         const selected = picked === node.id;
-        const style = picked && !active.has(node.id) ? 'dim' : selected ? 'selected' : '';
-        html += `<button class="node ${esc(node.status)} ${style}" style="left:${x}px;top:${y}px" data-node="${esc(node.id)}" aria-pressed="${selected}">
-        <b>${esc(node.id)}</b><strong>${speed(node.speedup)}</strong><small>${esc(node.layer || (node.generation ? '—' : 'Base'))} / ${esc(node.action)}</small><small>${esc(node.status)}</small></button>`;
-      });
-    }
+        const tone = !picked ? '' : selected ? 'selected' : active.has(node.id) ? 'related' : 'dim';
+        const winner = node.id === best;
+        const tag = node.layer || (node.generation ? '—' : 'Base');
+        return `<button type="button" class="node ${esc(node.status)} ${tone} ${winner ? 'winner' : ''}" style="left:${x}px;top:${y}px" data-node="${esc(node.id)}" aria-pressed="${selected}" title="${esc(node.id)} / ${esc(node.action)}">
+      <b>${winner ? icon('star') : ''}${esc(node.id)}</b><small>${esc(tag)} / ${esc(node.status)}</small>
+      <span class="result"><strong>${speed(node.speedup)}</strong>${node.generation ? gain(node.speedup) : ''}</span></button>`;
+      })
+      .join('');
     const paths = edges
       .map((e) => {
         const a = positions.get(e.source),
@@ -113,48 +184,95 @@ export function mountTree(tree, best, params) {
           y1 = a.y + h / 2,
           y2 = b.y + h / 2;
         const tone = picked ? (active.has(e.source) && active.has(e.target) ? 'hot' : 'dim') : '';
-        return `<path class="${e.kind} ${tone}" d="M${a.x + w} ${y1}C${mid} ${y1} ${mid} ${y2} ${b.x} ${y2}"/>`;
+        return `<path class="${esc(e.kind)} ${tone}" d="M${a.x + w} ${y1}C${mid} ${y1} ${mid} ${y2} ${b.x} ${y2}"/>`;
       })
       .join('');
-    canvas.innerHTML = `<div class="sizer" style="width:${width * scale}px;height:${height * scale}px"><div class="diagram" style="transform:scale(${scale})"><svg width="${width}" height="${height}" aria-hidden="true">${paths}</svg>${html}</div></div>`;
-    const fallback = matches.find((n) => keep.has(n.id) && (layer || status)) || byId.get(best) || visible[0];
+    canvas.style.height = Math.max(256, Math.min(440, height * scale)) + 'px';
+    canvas.classList.toggle('fits-y', height * scale <= canvas.clientHeight + 1);
+    // Overscan lets a boundary node reach the center without clipping a branch.
+    const offset = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 };
+    canvas.innerHTML = `<div class="sizer" style="width:${width * scale + offset.x * 2}px;height:${height * scale + offset.y * 2}px">
+      <div class="diagram" style="left:${offset.x}px;top:${offset.y}px;transform:scale(${scale});--node-w:${w}px;--node-h:${h}px"><svg width="${width}" height="${height}" aria-hidden="true">${paths}</svg>${headings}${cards}</div></div>`;
+    const fallback = layer || status ? matches[0] : (byId.get(best) ?? visible[0]);
     $('#inspector').innerHTML = inspection(byId.get(picked) ?? fallback, byId);
-    for (const sign of [-1, 1]) {
-      const button = $(sign === 1 ? '#plus' : '#minus');
-      button.disabled = sign === 1 ? scale >= 2 : scale <= 0.2;
-      button.onclick = () => {
-        zoom = Math.max(0.2, Math.min(2, scale + sign * 0.15));
-        setFilter('zoom', zoom.toFixed(2));
-        draw();
-      };
-    }
+    if (anchor) canvas.scrollTo(anchor.x * scale, anchor.y * scale);
+    else if (picked) center(picked);
+    else canvas.scrollTo(Math.min((width * scale) / 2, offset.x), Math.min((height * scale) / 2, offset.y));
   }
-  canvas.onclick = (e) => {
-    const button = e.target.closest('[data-node]');
-    if (!button) return;
-    const id = button.dataset.node;
-    picked = id === picked ? null : id;
+  const view = () => ({ x: canvas.scrollLeft / scale, y: canvas.scrollTop / scale });
+  function pick(id, jump) {
+    picked = id;
     setFilter('node', picked);
-    draw();
-    [...canvas.querySelectorAll('button')].find((b) => b.dataset.node === id)?.focus({ preventScroll: true });
-  };
-  for (const name of ['layer', 'verdict', 'leaves']) {
-    $('#' + name).onchange = (e) => {
-      setFilter(
-        name === 'leaves' ? 'all' : name,
-        name === 'leaves' ? (e.target.checked ? '1' : '') : e.target.value,
-      );
-      draw();
-    };
+    draw(view());
+    if (jump) {
+      center(id);
+      canvas.parentElement.scrollIntoView({ block: 'nearest' });
+    }
+    [...canvas.querySelectorAll('[data-node]')]
+      .find((b) => b.dataset.node === id)
+      ?.focus({ preventScroll: true });
   }
+  root.onclick = (e) => {
+    const jump = e.target.closest('[data-jump]'),
+      button = e.target.closest('[data-node]');
+    if (jump) pick(jump.dataset.jump, true);
+    if (button) pick(button.dataset.node === picked ? null : button.dataset.node, false);
+  };
+  canvas.onpointerdown = (e) => {
+    if (e.button !== 0 || e.pointerType === 'touch' || e.target.closest('button')) return;
+    canvas.setPointerCapture(e.pointerId);
+    drag = { x: canvas.scrollLeft + e.clientX, y: canvas.scrollTop + e.clientY };
+    canvas.classList.add('dragging');
+  };
+  canvas.onpointermove = (e) => {
+    if (drag) canvas.scrollTo(drag.x - e.clientX, drag.y - e.clientY);
+  };
+  canvas.onlostpointercapture = () => {
+    drag = null;
+    canvas.classList.remove('dragging');
+  };
+  for (const [key, step] of [
+    ['minus', -0.15],
+    ['plus', 0.15],
+  ])
+    $('#' + key).onclick = () => {
+      zoom = Math.max(0.12, Math.min(2, scale + step));
+      setFilter('zoom', zoom.toFixed(3));
+      draw(view());
+    };
   $('#fit').onclick = () => {
-    const width = canvas.querySelector('.diagram svg')?.width.baseVal.value;
-    zoom = width ? Math.min(1, (canvas.clientWidth - 2) / width) : 0;
+    zoom = 0;
+    params.set('fit', '1');
     setFilter('zoom', null);
+    setFilter('fit', '1');
+    draw();
+    if (graph) canvas.scrollTo((graph.width * scale) / 2, (graph.height * scale) / 2);
+    canvas.parentElement.scrollIntoView({ block: 'nearest' });
+  };
+  $('#best').onclick = () => {
+    for (const key of ['layer', 'verdict']) {
+      params.delete(key);
+      setFilter(key, null);
+      for (const b of root.querySelectorAll(`[data-group="${key}"] button`))
+        b.setAttribute('aria-pressed', !b.dataset.value);
+    }
+    zoom = Math.max(scale, 1);
+    setFilter('zoom', zoom);
+    pick(best, true);
+  };
+  $('#leaves').onchange = (e) => {
+    setFilter('all', e.target.checked ? '1' : '');
     draw();
   };
+  bindChips(root, params, () => draw());
   draw();
-  window.onresize = () => {
-    if (!zoom) draw();
-  };
+  let lastWidth = canvas.clientWidth;
+  const resize = new ResizeObserver(() => {
+    if (lastWidth !== canvas.clientWidth) {
+      lastWidth = canvas.clientWidth;
+      draw();
+    }
+  });
+  resize.observe(canvas);
+  return () => resize.disconnect();
 }

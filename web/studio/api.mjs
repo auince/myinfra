@@ -67,6 +67,15 @@ export const layers = ['运行时逻辑', '计算语义', '全图规划', '子�
 export const colors = ['blue', 'teal', 'amber', 'violet', 'rose', 'indigo', 'slate'];
 export const color = (i) => `var(--${colors[i % colors.length]})`;
 const paths = {
+  moon: 'M21 13.5A9.3 9.3 0 0 1 10.5 3 9.3 9.3 0 1 0 21 13.5Z',
+  sun: 'M17 12a5 5 0 1 0-10 0 5 5 0 1 0 10 0M12 1v2M12 21v2M1 12h2M21 12h2M4 4l1.5 1.5M18.5 18.5L20 20M4 20l1.5-1.5M18.5 5.5L20 4',
+  search: 'M17 10a7 7 0 1 0-14 0 7 7 0 1 0 14 0M15 15l6 6',
+  star: 'M12 2l3 6.6 7 1-5 5 .99 7L12 18.3l-6.2 3.3 1.1-7L2 9.6l7-1z',
+  copy: 'M8 8h13v13H8zM16 5V3H3v13h2',
+  file: 'M5 2h9l5 5v15H5zM14 2v6h5M9 13h6M9 17h4',
+  up: 'M5 17 17 5M6 5h11v11',
+  down: 'M5 5l12 12M6 17h11V6',
+  disk: 'M5 4h14l3 10v6H2v-6zM2 14h20M6 17h1M10 17h1',
   dashboard: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   tasks: 'M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1',
   activity: 'M2 12h5l4-9 4 18 3-9h4',
@@ -93,4 +102,41 @@ export function setFilter(name, value) {
   if (value) q.set(name, value);
   else q.delete(name);
   history.replaceState(null, '', path + (q.size ? '?' + q : ''));
+}
+
+export function delta(change, suffix = '%', digits = 2, title = '相对基线') {
+  if (!Number.isFinite(change)) return '';
+  const value = Number(change.toFixed(digits));
+  const direction = value > 0 ? 'up' : value < 0 ? 'down' : '';
+  return `<span class="delta ${direction}" title="${esc(title)}">${direction ? icon(direction) : ''}${value > 0 ? '+' : ''}${value.toFixed(digits)}${esc(suffix)}</span>`;
+}
+export const gain = (speedup) => (Number.isFinite(speedup) ? delta((speedup - 1) * 100) : '');
+
+export function chips(name, title, values, selected) {
+  return `<div class="chips" role="group" aria-label="${esc(title)}" data-group="${esc(name)}">
+    ${values.map(([id, label]) => `<button type="button" data-value="${esc(id)}" aria-pressed="${selected === id}">${esc(label)}</button>`).join('')}
+  </div>`;
+}
+
+export function bindChips(root, params, draw) {
+  for (const group of root.querySelectorAll('[data-group]')) {
+    group.onclick = (event) => {
+      const button = event.target.closest('[data-value]');
+      if (!button) return;
+      const key = group.dataset.group;
+      params.set(key, button.dataset.value);
+      setFilter(key, button.dataset.value);
+      for (const item of group.children) item.setAttribute('aria-pressed', item === button);
+      draw();
+    };
+  }
+}
+
+export function generation(depth) {
+  let name = '';
+  while (depth > 0) {
+    name = String.fromCharCode(65 + ((depth - 1) % 26)) + name;
+    depth = Math.floor((depth - 1) / 26);
+  }
+  return name || 'base';
 }

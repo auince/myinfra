@@ -176,6 +176,10 @@ def leases(session, tasks):
             timeline.append(dict(task_id=task, node_id=key[1], label=key[2],
                                  devices=items(row.get("devices")), start=start,
                                  end=None if live else end, active=live))
+            # Optional samples for the queue wait sparkline. An idle gap is not queue time.
+            wait = number(row.get("queue_wait_s"))
+            if wait is not None and wait >= 0:
+                timeline[-1]["queue_wait_s"] = wait
     return timeline
 
 
