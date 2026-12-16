@@ -43,8 +43,9 @@ def _apply(original, edits):
     for edit in edits:
         _require(type(edit) is dict and set(edit) == {"old", "new"}, "invalid edit keys")
         old, new = edit["old"], edit["new"]
+        _require(type(old) is str and old.strip(), "invalid text")
         for value in (old, new):
-            _require(type(value) is str and value.strip() and "\x00" not in value, "invalid text")
+            _require(type(value) is str and "\x00" not in value, "invalid text")
             size += len(value.encode("utf-8"))
         _require(size <= 512 * 1024 and old != new, "oversize or unchanged edit")
         start = original.find(old)
@@ -85,22 +86,28 @@ _IMPORTS = {
     "vllm.triton_utils",
     "torch.utils.cpp_extension",
 }
-_FORBIDDEN = set(
+_BUILTIN_CALLS = set(
+    "eval exec compile open input globals locals vars dir getattr setattr delattr breakpoint "
+    "__import__ exit quit".split()
+)
+_FORBIDDEN_MODULES = set(
+    "os sys builtins subprocess socket ssl urllib requests pathlib shutil tempfile pickle ctypes "
+    "importlib multiprocessing inspect types marshal runpy asyncio io signal threading resource "
+    "time sysconfig pydoc agent_framework site_adapter materialize profile".split()
+)
+_FORBIDDEN = _FORBIDDEN_MODULES | set(
     """
-os sys builtins subprocess socket ssl urllib requests pathlib shutil tempfile pickle ctypes
-importlib multiprocessing inspect types marshal runpy asyncio io signal threading resource
-eval exec compile open input globals locals vars dir getattr setattr delattr hasattr breakpoint
-exit quit help memoryview module_from_spec environ getenv putenv system popen spawn fork
+hasattr help memoryview module_from_spec environ getenv putenv system popen spawn fork
 read_text read_bytes write_text write_bytes unlink chmod chown mkdir rmdir remove rename
 walk chdir connect urlopen request send sendall recv exec_module get_data get_source
 save load load_library load_state_dict load_module dumps dump loads download hub distributed
-attrgetter methodcaller setattr vars open_file write_file raw_alloc malloc free sysconfig cache_dir manual_seed set_rng_state set_default_dtype
+attrgetter methodcaller open_file write_file raw_alloc malloc free cache_dir manual_seed set_rng_state set_default_dtype
 set_default_device set_device set_num_threads set_float32_matmul_precision monkeypatch
-time perf_counter monotonic sleep synchronize benchmark judge harness verifier verdict
+perf_counter monotonic sleep synchronize benchmark judge harness verifier verdict
 invoke run_command run_process start_process Popen forkpty execv execve chroot mkfifo
 ctypeslib fspath pathlike fopen write read sendto import_module getmembers get_attr
-setattr_static run_path run_module current_process pydoc dispatcher dump_file dlopen exit_group
-agent_framework site_adapter materialize profile timer builtins
+setattr_static run_path run_module current_process dispatcher dump_file dlopen exit_group
+timer
 """.split()
 )
 _DENY_TEXT = re.compile(
@@ -196,55 +203,177 @@ def _inline(call, bindings):
             )
 
 
-def _triton_paths(tree):
-    """Recognize only unambiguous import bindings, not variables called tl."""
-    names, shadowed = {}, set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for item in node.names:
-                if isinstance(node, ast.Import):
-                    name = item.asname or item.name.split(".")[0]
-                    origin = item.name if item.asname else name
-                else:
-                    name = item.asname or item.name
-                    origin = "." * node.level + (node.module or "") + "." + item.name
-                names.setdefault(name, set()).add(origin)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            shadowed.add(node.id)
-        if isinstance(node, ast.arg):
-            shadowed.add(node.arg)
-        if isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)
-        ):
-            shadowed.add(node.name)
-        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+class _Scope(ast.NodeVisitor):
+    """Collect bindings before resolving uses, including references before a local assignment."""
+
+    def __init__(self, parent=None, *, is_class=False, comprehension=False):
+        self.parent = parent
+        self.is_class = is_class
+        self.comprehension = comprehension
+        self.bindings = {}
+        self.children = []
+        self.references = []
+
+    def bind(self, name, origin=None):
+        self.bindings.setdefault(name, set()).add(origin)
+
+    def child(self, **kwargs):
+        # Methods and comprehension bodies do not close over the class namespace.
+        scope = _Scope(self.parent if self.is_class else self, **kwargs)
+        self.children.append(scope)
+        return scope
+
+    def visit_Import(self, node):
+        for item in node.names:
+            name = item.asname or item.name.split(".")[0]
+            self.bind(name, item.name if item.asname else name)
+
+    def visit_ImportFrom(self, node):
+        for item in node.names:
+            self.bind(item.asname or item.name, "." * node.level + (node.module or "") + "." + item.name)
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load):
+            self.references.append(node)
+        else:
+            self.bind(node.id)
+
+    def visit_Attribute(self, node):
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
             base = node.value
             while isinstance(base, ast.Attribute):
                 base = base.value
             if isinstance(base, ast.Name):
-                shadowed.add(base.id)
-        if type(node).__name__ in {"MatchAs", "MatchStar", "MatchMapping"}:
-            shadowed.add(getattr(node, "name", None))
-            shadowed.add(getattr(node, "rest", None))
-    paths = set()
-    for name, origins in names.items():
-        if name in shadowed or len(origins) != 1:
-            continue
-        (origin,) = origins
+                self.bind(base.id)
+        self.generic_visit(node)
+
+    def visit_NamedExpr(self, node):
+        # A walrus in a comprehension binds in the enclosing non-comprehension scope.
+        owner = self
+        while owner.comprehension:
+            owner = owner.parent
+        owner.visit(node.target)
+        self.visit(node.value)
+
+    def visit_FunctionDef(self, node):
+        if not isinstance(node, ast.Lambda):
+            self.bind(node.name)
+            for decorator in node.decorator_list:
+                self.visit(decorator)
+            if node.returns:
+                self.visit(node.returns)
+        self.visit(node.args)  # Defaults and annotations run in the outer scope.
+        child = self.child()
+        for arg in ast.iter_child_nodes(node.args):
+            if isinstance(arg, ast.arg):
+                child.bind(arg.arg)
+        for stmt in [node.body] if isinstance(node, ast.Lambda) else node.body:
+            child.visit(stmt)
+
+    visit_AsyncFunctionDef = visit_Lambda = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        self.bind(node.name)
+        for expr in (*node.bases, *node.keywords, *node.decorator_list):
+            self.visit(expr)
+        child = self.child(is_class=True)
+        for stmt in node.body:
+            child.visit(stmt)
+
+    def visit_ListComp(self, node):
+        child = self.child(comprehension=True)
+        for i, gen in enumerate(node.generators):
+            (child if i else self).visit(gen.iter)
+            child.visit(gen.target)
+            for test in gen.ifs:
+                child.visit(test)
+        for expr in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
+            child.visit(expr)
+
+    visit_SetComp = visit_GeneratorExp = visit_DictComp = visit_ListComp
+
+    def generic_visit(self, node):
+        if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+            self.bind(getattr(node, "name", None) or getattr(node, "rest", None))
+        if isinstance(node, (ast.Nonlocal, ast.Global)):
+            for name in node.names:
+                self.bind(name)
+        super().generic_visit(node)
+
+    def resolve(self, name):
+        if name in self.bindings:
+            return self.bindings[name]
+        return self.parent.resolve(name) if self.parent else set()
+
+    def uses(self):
+        for ref in self.references:
+            yield ref, self.resolve(ref.id)
+        for child in self.children:
+            yield from child.uses()
+
+
+def _language_path(name, origins):
+    if len(origins) == 1:
+        origin, = origins
         if origin in ("triton.language", "vllm.triton_utils.tl"):
-            paths.add(name)
-        elif origin in ("triton", "vllm.triton_utils.triton"):
-            paths.add(name + ".language")
+            return name
+        if origin in ("triton", "vllm.triton_utils.triton"):
+            return name + ".language"
+    return None
+
+
+def _triton_paths(tree, *, references=None, local_names=None):
+    """Resolve uses by AST identity so unrelated scopes can reuse the same spelling."""
+    scope = _Scope()
+    scope.visit(tree)
+    paths = {path for name, origins in scope.bindings.items()
+             if (path := _language_path(name, origins))}
+    for ref, origins in scope.uses():
+        if origins and local_names is not None and ref.id in _BUILTIN_CALLS:
+            local_names.add(ref)
+        if origins and (path := _language_path(ref.id, origins)):
+            paths.add(path)
+            if references is not None:
+                references[ref] = path
     return paths
 
 
-_baseline = BaselineIndex(_triton_paths)
+def _is_language(ref, references):
+    if isinstance(ref, ast.Name):
+        return references.get(ref) == ref.id
+    return (isinstance(ref, ast.Attribute) and ref.attr == "language"
+            and isinstance(ref.value, ast.Name)
+            and references.get(ref.value) == ref.value.id + ".language")
+
+
+def _load_key(node, parents):
+    """Distinguish trusted, pre-existing non-Triton loads in unrelated scopes."""
+    parts = [ast.dump(node)]
+    while (node := parents.get(node)) is not None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            parts.append(node.name)
+        elif isinstance(node, (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.DictComp, ast.SetComp)):
+            parts.append(type(node).__name__)
+    return "/".join(parts)
+
+
+def _baseline_loads(tree):
+    # An unchanged tl.load subtree may lose its import binding after a signature edit.
+    # Only exempt non-Triton accesses already present in that same lexical scope.
+    references = {}
+    _triton_paths(tree, references=references)
+    parents = {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
+    return {_load_key(n, parents) for n in parents if isinstance(n, ast.Attribute)
+            and n.attr == "load" and not _is_language(n.value, references)}
+
+
+_baseline = BaselineIndex(_baseline_loads)
 
 
 def _guard(before, edited):
     # Validate all new/changed nodes, including calls altered via partial-token edits.
     # Preserve existing unrelated imports and idioms from the trusted baseline.
-    seen, function_names, old_tl_paths = _baseline(before)
+    seen, function_names, baseline_loads = _baseline(before)
     tree = ast.parse(edited)
     bindings, assigned = {}, Counter()
     inline_names = {"load_inline"}
@@ -261,14 +390,15 @@ def _guard(before, edited):
         if isinstance(node, (ast.ImportFrom, ast.Import)):
             for alias in node.names:
                 module = node.module if isinstance(node, ast.ImportFrom) else alias.name
-                if module and module.split(".")[0] in _FORBIDDEN:
+                if module and module.split(".")[0] in _FORBIDDEN_MODULES:
                     blocked_aliases.add(alias.asname or alias.name.split(".")[0])
                 if alias.name == "load_inline":
                     inline_names.add(alias.asname or alias.name)
     bindings = {k: v for k, v in bindings.items() if assigned[k] == 1}
     # A dynamic alias must never route around literal source and compiler-option checks.
     parents = {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
-    tl_paths = _triton_paths(tree)
+    references, local_names = {}, set()
+    _triton_paths(tree, references=references, local_names=local_names)
 
     def is_tl_load(ref):
         parent = parents.get(ref)
@@ -277,16 +407,12 @@ def _guard(before, edited):
             and ref.attr == "load"
             and isinstance(parent, ast.Call)
             and parent.func is ref
-            and ast.unparse(ref.value) in tl_paths
+            and _is_language(ref.value, references)
         )
 
     for n in ast.walk(tree):
-        if (
-            isinstance(n, ast.Attribute)
-            and n.attr == "load"
-            and ast.unparse(n.value) in old_tl_paths
-        ):
-            _require(is_tl_load(n), "changed Triton import binding")
+        if isinstance(n, ast.Attribute) and n.attr == "load" and not is_tl_load(n):
+            _require(_load_key(n, parents) in baseline_loads, "changed Triton import binding")
         if isinstance(n, ast.Call):
             fn = n.func
             if (isinstance(fn, ast.Attribute) and fn.attr == "load_inline") or (
@@ -320,7 +446,7 @@ def _guard(before, edited):
                 if module == "torch.utils.cpp_extension" and isinstance(n, ast.ImportFrom):
                     _require(a.name == "load_inline", "unsupported native loader")
                 if isinstance(n, ast.ImportFrom):
-                    _require(a.name not in _FORBIDDEN, "unsafe imported name")
+                    _require(a.name not in _FORBIDDEN | _BUILTIN_CALLS, "unsafe imported name")
         if isinstance(n, (ast.Name, ast.Attribute)):
             name = n.id if isinstance(n, ast.Name) else n.attr
             if name in inline_names:
@@ -331,6 +457,8 @@ def _guard(before, edited):
             _require(
                 not name.startswith("__")
                 and (name not in _FORBIDDEN or is_tl_load(n))
+                and (name not in _BUILTIN_CALLS or n in local_names
+                     or isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
                 and name not in blocked_aliases,
                 "unsupported symbol",
                 token=name,
@@ -345,6 +473,7 @@ def _guard(before, edited):
                     _require(
                         not ident.startswith("__")
                         and ident not in blocked_aliases
+                        and (ident not in _BUILTIN_CALLS or ref is not n.func and ref in local_names)
                         and (ident not in _FORBIDDEN or is_tl_load(ref)),
                         "unsafe call target",
                         token=ident,

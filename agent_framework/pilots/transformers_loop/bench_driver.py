@@ -51,8 +51,11 @@ def benchmark(args):
     # A maximum alone permits EOS to turn a long-decode trial into a short one.
     limits = {"min_new_tokens": args.min_new_tokens} if args.min_new_tokens else {}
 
+    input_options = (dict(truncation=True, max_length=args.max_input_tokens)
+                     if args.max_input_tokens is not None else {})
+
     def generate(prompt):
-        batch = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=1024)
+        batch = tokenizer(prompt, return_tensors="pt", **input_options)
         inputs = batch.input_ids[0].tolist()
         batch = batch.to(model.device)
         first = None
@@ -109,6 +112,7 @@ def main():
     parser.add_argument("--train-file", type=Path, required=True)
     parser.add_argument("--num-prompts", type=int, required=True)
     parser.add_argument("--max-new-tokens", type=int, required=True)
+    parser.add_argument("--max-input-tokens", type=int)
     parser.add_argument("--min-new-tokens", type=int, default=0)
     parser.add_argument("--early-stop-steady", action="store_true")
     parser.add_argument("--min-steady-prompts", type=int, default=4)
@@ -117,6 +121,8 @@ def main():
     args = parser.parse_args()
     if min(args.min_steady_prompts, args.num_prompts, args.max_new_tokens) < 1:
         parser.error("prompt and token counts must be positive")
+    if args.max_input_tokens is not None and args.max_input_tokens < 1:
+        parser.error("--max-input-tokens must be positive")
     if not 0 <= args.min_new_tokens <= args.max_new_tokens:
         parser.error("--min-new-tokens must be between zero and --max-new-tokens")
     args.out.write_text(json.dumps(benchmark(args), allow_nan=False), encoding="utf-8")

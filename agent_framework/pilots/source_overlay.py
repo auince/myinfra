@@ -3,7 +3,7 @@
 import ast
 import shutil
 
-from .kernel_loop.materialize import _apply, _guard
+from .kernel_loop.materialize import _apply, _guard, explain_preflight
 from .stage_gate import SCREEN_FIELDS, validate_screen_options
 
 
@@ -43,8 +43,14 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
     edits = {}
     for name, replacements in changes.items():
         before = (source / name).read_text(encoding="utf-8")
-        after = _apply(before, replacements)
-        _guard(before, after)
+        try:
+            after = _apply(before, replacements)
+            _guard(before, after)
+        except (ValueError, SyntaxError) as exc:
+            feedback = explain_preflight(before, replacements)
+            if feedback:
+                raise ValueError(feedback[1]) from exc
+            raise
         compile(after, name, "exec")
         if _interface(before) != _interface(after):
             raise ValueError("changed public interface or module structure")

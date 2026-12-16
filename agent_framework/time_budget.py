@@ -1,4 +1,4 @@
-"""Wall-clock pacing shared by the council and GRPO proposal loops."""
+"""Wall-clock pacing and round limits for the council and optimization pilots."""
 
 import math
 import re
@@ -10,10 +10,12 @@ _NUMBER = r"[0-9]+(?:\.[0-9]+)?"
 _DURATION = re.compile(rf"(?:({_NUMBER})h)?(?:({_NUMBER})m)?(?:({_NUMBER})s)?")
 
 
-def parse_duration_s(spec: str | int | float) -> int:
+def parse_duration_s(spec: str | int | float) -> int | None:
     """Parse seconds or ordered h/m/s components, rounding once to whole seconds."""
     if isinstance(spec, str):
         value = spec.strip()
+        if value.lower() == "unlimited":
+            return None
         if re.fullmatch(_NUMBER, value):
             seconds = float(value)
         elif match := _DURATION.fullmatch(value):
@@ -28,6 +30,32 @@ def parse_duration_s(spec: str | int | float) -> int:
     if seconds <= 0 or not math.isfinite(seconds):
         raise ValueError("duration must be positive and finite")
     return max(1, round(seconds))
+
+
+def parse_round_limit(value):
+    """Keep an explicit unlimited CLI choice distinct from an omitted argument."""
+    if value.strip().lower() == "unlimited":
+        return "unlimited"
+    rounds = int(value)
+    if rounds < 1:
+        raise ValueError("expected positive max_rounds")
+    return rounds
+
+
+def loop_budget(duration_s=None, max_rounds=None, unlimited=False):
+    """Resolve raw manifest or CLI limits before applying the untimed six-round default."""
+    if type(unlimited) is not bool:
+        raise ValueError("expected a boolean unlimited option")
+    if unlimited or any(isinstance(x, str) and x.strip().lower() == "unlimited"
+                        for x in (duration_s, max_rounds)):
+        return None, None, True
+    if duration_s is not None:
+        duration_s = parse_duration_s(duration_s)
+    if max_rounds is not None and (type(max_rounds) is not int or max_rounds < 1):
+        raise ValueError("expected positive max_rounds")
+    if max_rounds is None and duration_s is None:
+        max_rounds = 6
+    return duration_s, max_rounds, False
 
 
 class TimeBudgetController:

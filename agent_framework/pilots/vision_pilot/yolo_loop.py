@@ -6,21 +6,22 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import statistics
 import subprocess
 import sys
 import time
-import tomllib
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from agent_framework.director_chat import inject_guidance, run_populated
+from agent_framework.director_chat import ack_guidance, clean_text, peek_guidance, run_populated
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
+from agent_framework.gpu_telemetry import GpuPowerMonitor
 from agent_framework.multi_task_scheduler import HardwareLeaseQueue, run_experiment
 from agent_framework.node_naming import NodeIdAllocator
-from agent_framework.time_budget import TimeBudgetController, parse_duration_s
+from agent_framework.time_budget import TimeBudgetController, loop_budget, parse_round_limit
 
 from ..grpo_loop.loop import _device_context, _outline_source, _read_window, _safe_json
 from ..proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit
@@ -175,15 +176,8 @@ def _compare(spec, reference, candidate):
     reasons = []
     worst, match = 0.0, 1.0
     left, right = reference["detections"], candidate["detections"]
-    # Steady arms can finish at different times. Align each extra batch by input,
-    # never compare unrelated images or silently drop unmatched candidate output.
-    period = math.ceil(reference["num_images"] / spec.batch_size)
-    if len(left) != len(right) and min(len(left), len(right)) < period:
-        return ["incomplete_input_coverage"], 0.0, math.inf
     numeric_ok = True
-    for i in range(max(len(left), len(right))):
-        a = left[i] if i < len(left) else left[i % period]
-        b = right[i] if i < len(right) else right[i % period]
+    for a, b in zip(left, right, strict=True):
         for ref, cand in zip(a, b, strict=True):
             ok, error = _numeric_check(ref, cand, numeric)
             numeric_ok &= ok
@@ -198,12 +192,19 @@ def _compare(spec, reference, candidate):
 
 def evaluate_yolo_bcb(spec, trial, overlay):
     b1 = trial(None)
+    _validate_arm(spec, b1, spec.source_root)
+    fixed = (replace(spec, repeats=len(b1["sample_ms"]), early_stop_steady=False)
+             if spec.early_stop_steady else spec)
+
+    def replay(path):
+        return trial(path, fixed) if fixed is not spec else trial(path)
+
     try:
-        candidate = trial(overlay)
+        candidate = replay(overlay)
     finally:
-        b2 = trial(None)
-    for receipt, source in ((b1, spec.source_root), (candidate, overlay), (b2, spec.source_root)):
-        _validate_arm(spec, receipt, source)
+        b2 = replay(None)
+    _validate_arm(fixed, candidate, overlay)
+    _validate_arm(fixed, b2, spec.source_root)
     for field in ("dtype", "device", "input_sha256", "num_images"):
         if not b1[field] == candidate[field] == b2[field]:
             raise _InvalidReceipt(f"{field}_mismatch")
@@ -220,7 +221,8 @@ def evaluate_yolo_bcb(spec, trial, overlay):
         reasons.append("insufficient_speedup")
     status = "INVALID" if unstable or drift > 0.15 else "REJECT" if reasons else "PASS"
     metrics = {k: candidate[k] for k in ("fps", "p50_ms", "p95_ms", "peak_mem_mib", "device", "dtype",
-                                         "early_stopped_steady", "steady_batches_observed")}
+                                         "steady_batches_observed")}
+    metrics["early_stopped_steady"] = b1["early_stopped_steady"]
     metrics["detections_observed"] = sum(len(rows) for batch in candidate["detections"] for rows in batch)
     return _safe_json(dict(**_settings(spec), **metrics, status=status, reasons=reasons, speedup=speedup,
                            baseline_drift=drift, baseline_fps=b1["fps"], rollback_fps=b2["fps"],
@@ -233,8 +235,12 @@ _parse_reply = parse_json_reply
 def _complete(config, traces, label, prompt, context, controller, api_retries, *, allow_reads=False):
     if controller:
         context["time_budget"] = controller.snapshot_dict()
+    ids = peek_guidance(traces.parent, context)
     prompt += json.dumps(context, ensure_ascii=False, allow_nan=False)
-    answer = complete_with_retry(config, prompt, traces / label, controller, api_retries)
+    answer = complete_with_retry(
+        config, prompt, traces / label, controller, api_retries,
+        on_success=lambda: ack_guidance(traces.parent, ids, context["round"], context.get("node_id")),
+    )
     return parse_json_reply(answer, allow_reads=allow_reads)
 
 
@@ -246,7 +252,6 @@ def _optimize(config, traces, source, targets, context, controller, api_retries)
         context["outlines"] = {name: _outline_source(text) for name, text in files.items()}
     context["windows"] = []
     for turn in range(1, 5):
-        inject_guidance(traces.parent, context, context["round"])
         label = f"optimizer_{context['node_id']}{retry_suffix(context)}_turn_{turn}"
         data = _complete(config, traces, label, YOLO_OPTIMIZER_PROMPT, context, controller,
                          api_retries, allow_reads=True)
@@ -266,11 +271,18 @@ def _measure(spec, root, overlay, node, label, queue, bwrap, controller, clock):
         _admit(controller)
         arms = iter(("b1", "c", "b2"))
 
-        def trial(path):
-            return run_yolo_subprocess(spec, root / next(arms), path, bwrap=bwrap)
+        power = GpuPowerMonitor(spec.devices)
+
+        def trial(path, settings=spec):
+            arm = root / next(arms)
+            if path is None:
+                return run_yolo_subprocess(settings, arm, path, bwrap=bwrap)
+            with power:
+                return run_yolo_subprocess(settings, arm, path, bwrap=bwrap)
 
         start = clock()
         result = evaluate_yolo_bcb(spec, trial, overlay)
+        result["gpu_telemetry"] = power.summary()
         if controller:
             controller.record_trial(clock() - start)
         return result
@@ -280,8 +292,18 @@ def _measure(spec, root, overlay, node, label, queue, bwrap, controller, clock):
                           label, spec.devices, evaluate)
 
 
+def _cites_confirmation(history, reason):
+    return any(
+        isinstance(r.get("stage2_realistic"), dict)
+        and r["stage2_realistic"].get("status") in ("PASS", "REJECT")
+        and r.get("node_id")
+        and re.search(rf"(?<![A-Za-z0-9_]){re.escape(r['node_id'])}(?![A-Za-z0-9_])", reason)
+        for r in history
+    )
+
+
 def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAULT_TARGETS,
-                  branches_per_wave=3, max_rounds=None, duration_s=None, grace_s=None,
+                  branches_per_wave=3, max_rounds=None, duration_s=None, grace_s=None, unlimited=False,
                   chain_best: bool = False, api_retries: int = 2,
                   scheduler_queue: HardwareLeaseQueue | None = None, task_id="yolo", clock=time.monotonic):
     """Plan waves from qualified parents. Each round consumes one branch slot."""
@@ -294,15 +316,8 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
         raise ValueError("expected positive branches_per_wave")
     if type(api_retries) is not int or api_retries < 0:
         raise ValueError("expected nonnegative api_retries")
-    if max_rounds is None and duration_s is None:
-        max_rounds = 6
-    if max_rounds is not None and max_rounds < 1:
-        raise ValueError("expected positive max_rounds")
+    duration_s, max_rounds, unlimited = loop_budget(duration_s, max_rounds, unlimited)
     validate_targets(spec.source_root, targets, "ultralytics")
-    # Transport validates the private files, endpoint and returned model on each call.
-    settings = config / "config.toml"
-    if settings.is_file() and tomllib.loads(settings.read_text()).get("model") != "gpt-6.3-astra":
-        raise ValueError("YOLO requires gpt-6.3-astra")
     controller = (TimeBudgetController(duration_s, grace_s=grace_s, clock=clock)
                   if duration_s is not None else None)
     allocator = NodeIdAllocator(task_id)
@@ -316,8 +331,8 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
     threshold = screen_threshold(spec.min_speedup, confirmation, spec.screen_min_speedup)
     staged = dict(stage1_screen=dict(**_settings(spec), screen_min_speedup=threshold),
                   stage2_realistic=_settings(confirmation) if confirmation else None)
-    workload = dict(task_id=task_id, branches_per_wave=branches_per_wave, num_images=spec.num_images,
-                    imgsz=spec.imgsz, dtype=spec.dtype, warmup=spec.warmup, target_files=targets,
+    workload = dict(max_rounds=max_rounds, unlimited=unlimited, task_id=task_id, branches_per_wave=branches_per_wave,
+                    num_images=spec.num_images, imgsz=spec.imgsz, dtype=spec.dtype, warmup=spec.warmup, target_files=targets,
                     min_iou_match=spec.min_iou_match, min_speedup=spec.min_speedup,
                     chain_best=chain_best, staged_verification=staged)
     snapshot = record_run_snapshot(
@@ -362,11 +377,10 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
     while termination == "max_rounds" and (max_rounds is None or len(history) < max_rounds):
         wave += 1
         slots = branches_per_wave if max_rounds is None else min(branches_per_wave, max_rounds - len(history))
-        context = dict(task_id=task_id, wave=wave, branches_per_wave=slots, hardware=hardware,
+        context = dict(task_id=task_id, round=len(history) + 1, wave=wave, branches_per_wave=slots, hardware=hardware,
                        workload=workload, history=history[-12:], best_node_id=best_id,
                        eligible_parents=[best_id] if chain_best else list(parents))
         try:
-            inject_guidance(work, context, len(history) + 1)
             def consult(ctx):
                 return _complete(config, traces, f"director_{wave:04d}{retry_suffix(ctx)}",
                                  YOLO_DIRECTOR_PROMPT, ctx, controller, api_retries)
@@ -378,8 +392,7 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
                     or not isinstance(plan.get("reason"), str) or not plan["reason"].strip()):
                 raise ValueError("invalid director plan")
             if plan["action"] == "stop" and not branches:
-                if confirmation and not any(r["stage2_realistic"] and r["node_id"] in plan["reason"]
-                                            for r in history):
+                if not _cites_confirmation(history, plan["reason"]):
                     raise ValueError("stop requires confirmation evidence")
                 termination = "director"
                 break
@@ -392,13 +405,19 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
         except _Expired:
             termination = "time_budget"
             break
-        except transport.TransportError:
+        except transport.TransportError as exc:
+            if str(exc) in transport.PERMANENT_ERRORS:
+                termination = "provider_failed"
             # Planning failed before a branch could be allocated.
             record(dict(task_id=task_id, wave=wave, round=len(history) + 1, node_id=None,
                         status="INVALID", promoted=False, reasons=["provider_failed"], speedup=0.0,
                         stage1_screen=None, stage2_realistic=None))
             continue
-        except (ValueError, TypeError, KeyError, OSError):
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            if isinstance(exc, ValueError):
+                record(dict(task_id=task_id, wave=wave, round=len(history) + 1, node_id=None,
+                            status="INVALID", promoted=False, reasons=[type(exc).__name__], speedup=0.0,
+                            diagnostic=clean_text(str(exc))[:600], stage1_screen=None, stage2_realistic=None))
             termination = "director_failed"
             break
 
@@ -452,10 +471,14 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
                     row["reasons"] = ["stage2_confirm_failed", *row["reasons"]]
                 elif not confirmation and row["status"] == "PASS":
                     row.update(status="SCREEN_ONLY", reasons=["confirmation_disabled"])
-            except transport.TransportError:
+            except transport.TransportError as exc:
+                if str(exc) in transport.PERMANENT_ERRORS:
+                    termination = "provider_failed"
                 row["reasons"] = ["provider_failed"]
             except (_Expired, KeyError, TypeError, ValueError, SyntaxError,
                     OSError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, (ValueError, SyntaxError)) and row["stage1_screen"] is None:
+                    row["diagnostic"] = clean_text(str(exc))[:600]
                 if isinstance(exc, _Expired):
                     termination = "time_budget"
                 reason = str(exc) if isinstance(exc, _InvalidReceipt) else type(exc).__name__
@@ -497,15 +520,16 @@ def main(argv=None):
     parser.add_argument("--targets", default=",".join(DEFAULT_TARGETS))
     parser.add_argument("--branches-per-wave", type=int, default=3)
     parser.add_argument("--chain-best", action="store_true")
-    parser.add_argument("--max-rounds", type=int)
-    parser.add_argument("--duration", type=parse_duration_s)
+    parser.add_argument("--max-rounds", type=parse_round_limit)
+    parser.add_argument("--duration")
+    parser.add_argument("--unlimited", action="store_true")
     parser.add_argument("--grace-s", type=int)
     args = vars(parser.parse_args(argv))
     work, config = args.pop("run"), args.pop("config")
     targets = tuple(t.strip() for t in args.pop("targets").split(","))
     args["devices"] = tuple(d.strip() for d in args["devices"].split(","))
     duration = args.pop("duration")
-    options = {name: args.pop(name) for name in ("branches_per_wave", "max_rounds", "grace_s", "chain_best")}
+    options = {name: args.pop(name) for name in ("branches_per_wave", "max_rounds", "grace_s", "chain_best", "unlimited")}
     try:
         summary = run_yolo_loop(YoloWorkloadSpec(**args), work, config, targets=targets,
                                 duration_s=duration, **options)

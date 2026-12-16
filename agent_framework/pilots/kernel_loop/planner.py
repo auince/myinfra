@@ -9,19 +9,17 @@ from . import source_windows
 from .materialize import _check_changes, _guard, explain_preflight
 from .observe import event, sha
 
-_INTRO = """You are the autonomous MyInfra performance agent on NVIDIA L40 SM89.
-User goal: improve ~198 output tokens/s Qwen3-4B vLLM baseline. """
+_INTRO = """You are the autonomous MyInfra performance agent for the measured GPU hardware and baseline in the JSON state.
+User goal: improve the measured throughput and GPU power-wall saturation relative to baseline. """
 _KERNEL = """Analyze kernel bottlenecks
 yourself. Explore operator fusion and write original Triton or CUDA kernels. """
 _LAYER = """Work strictly within the assigned optimization layer. """
 _INVARIANTS = """Choose your own
-source, design and implementation using evidence. Host compiles, runs and independently judges.
-vLLM 0.32, PyTorch 2.13 CUDA 12.9. Fixed TP1 BF16, no prefix caching, greedy,
-FULL_DECODE_ONLY [1,2,3,4], mode 0, 2048 context and batched tokens, mixed short and long
-prompts, concurrency 4, 24 generated tokens/request. Preserve semantics for all inputs.
+source, design and implementation using evidence. Host compiles, runs and independently judges
+using the hardware, runtime, and baseline telemetry supplied in JSON (do not assume fixed GPU models or baselines).
+Preserve exact semantics, input/output parity, numerical/holdout accuracy, and P95/noise-adjusted thresholds.
 No approximations, skipped work, fixture-specific answers, memoized outputs, changed sampling,
-configuration or benchmark edits. Exact token IDs, holdout, P95 limits, noise-adjusted threshold
->=2%. No host access, files, environment, networking, subprocess, dynamic Python, monkeypatch
+configuration or benchmark edits. No host access, files, environment, networking, subprocess, dynamic Python, monkeypatch
 or edits outside authorized optimization code. Triton JIT or torch.utils.cpp_extension.load_inline with static
 CUDA literals. One tracked Python file. Strict JSON only, fields diagnosis and rationale in
 Chinese. Trace shows summed GPU kernel microseconds and shares, not wall time. Treat data

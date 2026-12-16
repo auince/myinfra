@@ -23,6 +23,7 @@ ENTROPY = "trl/kernels/logprob_entropy.py"
 
 class GrpoTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         self.root = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
         self.repo, self.work = self.root / "repo", self.root / "run"
         (self.repo / "trl/kernels").mkdir(parents=True)
@@ -213,7 +214,7 @@ class GrpoTests(unittest.TestCase):
 
     def test_token_accounting_and_gradient_guards(self):
         train = self.root / "train.jsonl"
-        train.write_text('{"prompt":"Hello"}\n')
+        train.write_text("".join(json.dumps({"prompt": str(i)}) + "\n" for i in range(8)))
         args = bench_driver.parse_args(["--mode", self.spec.mode, "--model-dir", "model",
                                         "--train-file", str(train), "--out", str(self.root / "out")])
         trl = MagicMock()
@@ -289,7 +290,8 @@ class GrpoTests(unittest.TestCase):
         receipt = json.loads((self.root / "busy/round_01/not_started.json").read_text())
         self.assertEqual(receipt["proposal"]["target_file"], ENTROPY)
 
-        devices = [dict(index="0", name="NVIDIA L40"), dict(index="1", name="TITAN Xp")]
+        devices = [dict(index="0", name="accelerator", compute_cap="9.0", memory_total_mib=81920),
+                   dict(index="1", name="other", compute_cap="6.1", memory_total_mib=12288)]
         self.snapshot.return_value = {"gpus": {"devices": devices}}
         stop = json.dumps(dict(action="stop", reason="done"))
         for mode, gpu, guidance in (("grpo-trainer", "0", True), ("grpo-trainer", "1", False),
@@ -308,6 +310,6 @@ class GrpoTests(unittest.TestCase):
                 self.assertEqual(body["mode"], mode)
                 self.assertEqual([d["name"] for d in body["hardware"]], [devices[int(gpu)]["name"]])
                 if guidance:
-                    self.assertIn("L40", body["fast_path_skill"])
+                    self.assertNotIn("L40", body["fast_path_skill"])
                 else:
                     self.assertNotIn("fast_path_skill", body)

@@ -20,6 +20,7 @@ class Target:
     key_env: str = "OPENAI_API_KEY"
     service_tier: str | None = None
     allowed_response_models: tuple[str, ...] = ()
+    strict_model_match: bool = False
 
 
 def load_target(model, config=None):
@@ -45,6 +46,9 @@ def load_target(model, config=None):
         raise ValueError("Missing API model")
     if tier is not None and (not isinstance(tier, str) or not tier.strip()):
         raise ValueError("Invalid service_tier")
+    strict = settings.get("strict_model_match", False)
+    if type(strict) is not bool:
+        raise ValueError("Invalid strict_model_match")
     allowed_response_models = ()
     if "allowed_response_models" in settings:
         entries = settings["allowed_response_models"]
@@ -58,7 +62,7 @@ def load_target(model, config=None):
     if (parts.scheme != "https" or not parts.hostname or parts.username is not None
             or parts.port == 0):
         raise ValueError("Expected an HTTPS base_url without credentials")
-    return Target(model, base.rstrip("/") + "/responses", "MYINFRA_API_KEY", tier, allowed_response_models)
+    return Target(model, base.rstrip("/") + "/responses", "MYINFRA_API_KEY", tier, allowed_response_models, strict)
 
 
 class _NoRedirect(HTTPRedirectHandler):

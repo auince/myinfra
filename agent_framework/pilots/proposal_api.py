@@ -1,6 +1,7 @@
 """Budget-aware provider calls and reply parsing for the inference pilots."""
 
 import json
+import re
 
 from .qwen3_loop import transport
 
@@ -17,17 +18,18 @@ def _admit(controller):
 def _retryable(error):
     # An identical request cannot fix a refusal, invalid credentials or a bad model pin.
     reason = str(error)
+    if reason in transport.PERMANENT_ERRORS:
+        return False
     if reason.startswith("http_"):
         return reason.startswith("http_5") or reason in {"http_408", "http_429", "http_400_upstream_error"}
     return reason not in {
-        "model_mismatch", "unsafe_output", "over_size", "provider_failed_invalid_api_key",
-        "provider_failed_invalid_request_error", "provider_failed_context_length_exceeded",
-        "provider_failed_insufficient_quota", "provider_failed_quota", "provider_failed_usage_limit_reached",
-        "provider_failed_content_filter", "provider_failed_model_not_found", "provider_failed_max_output_tokens",
+        "model_mismatch", "unsafe_output", "over_size", "provider_failed_context_length_exceeded",
+        "provider_failed_usage_limit_reached",
+        "provider_failed_content_filter", "provider_failed_max_output_tokens",
     }
 
 
-def complete_with_retry(config, prompt, trace, controller, api_retries):
+def complete_with_retry(config, prompt, trace, controller, api_retries, *, on_success=None):
     """Retry the same turn without reusing a failed request's private receipts."""
     for attempt in range(api_retries + 1):
         _admit(controller)
@@ -39,6 +41,8 @@ def complete_with_retry(config, prompt, trace, controller, api_retries):
             if attempt == api_retries or not _retryable(exc):
                 raise
         else:
+            if on_success is not None:
+                on_success()
             _admit(controller)
             return answer
 
@@ -47,7 +51,7 @@ def parse_json_reply(answer, *, allow_reads=False):
     """Keep plans and edits singular. Only read windows can span multiple objects."""
     remaining = answer.strip()
     if remaining.startswith("```") and remaining.endswith("```"):
-        remaining = remaining[3:-3].removeprefix("json").strip()
+        remaining = re.sub(r"^\s*json\b", "", remaining[3:-3], flags=re.I).strip()
     decoder = json.JSONDecoder()
     requests = []
     while True:

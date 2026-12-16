@@ -25,6 +25,7 @@ TESTS = Path(__file__).resolve().parent
 
 class InfrastructureTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         self.root = Path(self.enterContext(TemporaryDirectory(dir=TESTS)))
 
     def test_env_snapshot_atomic_permissions_and_scrub(self):
@@ -161,6 +162,7 @@ class InfrastructureTests(unittest.TestCase):
             expected = cwd.parent / "overlay" if candidate else src
             self.assertEqual(Path(roots[0]), expected)
             self.assertEqual(Path(roots[int(candidate)]), src)
+            self.assertNotIn("--max-input-tokens", command)
             self.assertEqual(command[command.index("--device-map") + 1], "auto")
             self.assertIn(f"x * {idx + 1 if candidate else 1}", (expected / target).read_text())
             origin = src if idx == 4 else expected
@@ -213,16 +215,20 @@ class InfrastructureTests(unittest.TestCase):
         train = self.root / "train.jsonl"
         train.write_text("".join(json.dumps({"prompt": str(i)}) + "\n" for i in range(8)))
         spec = inference.TransformersWorkloadSpec("model", str(train), str(repo), max_new_tokens=128,
+                                                  max_input_tokens=4096,
                                                   min_free_mem_mib=0)
         proposal = dict(name="fast", file_edits={target: [dict(old="x * 1", new="x")]})
         launches = []
 
         def driver(command, *, cwd, env, timeout, **kwargs):
             length = int(command[command.index("--max-new-tokens") + 1])
+            self.assertEqual(command[command.index("--max-input-tokens") + 1], "4096")
             count = int(command[command.index("--num-prompts") + 1])
             steady = "--early-stop-steady" in command
             launches.append((length, cwd.name))
-            self.assertEqual((count, steady, timeout), (8, True, 1200) if length == 512 else (4, False, 420))
+            first_long = length == 512 and cwd.name == "b1"
+            self.assertEqual((count, steady, timeout),
+                             (8 if first_long else 4, first_long, 1200 if length == 512 else 420))
             prompts = bench_driver.load_deterministic_prompts(
                 Path(command[command.index("--train-file") + 1]), count)
             candidate = cwd.name == "c"

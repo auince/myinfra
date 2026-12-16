@@ -78,30 +78,38 @@ def _steady_callback(args, torch, device, world):
     return Callback(args.min_steady_steps, sync_stop=sync_stop if world > 1 else None)
 
 
-def load_deterministic_prompts(train_file: Path, count: int) -> list[str]:
-    """Read the first usable prompts in file order, cycling short datasets."""
+def load_deterministic_prompts(train_file: Path, count: int, allow_repeat: bool = False) -> list[str]:
+    """Read unique prompts in file order. Never pad a short benchmark implicitly."""
+    if type(count) is not int or count <= 0:
+        raise ValueError("expected a positive prompt count")
     prompts = []
-    with train_file.open(encoding="utf-8") as stream:
+    seen = set()
+    with Path(train_file).open(encoding="utf-8") as stream:
         for line in stream:
-            if not line.strip():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
                 continue
-            row = json.loads(line)
-            for key in ("prompt", "question", "problem"):
+            if not isinstance(row, dict):
+                continue
+            for key in ("prompt", "question", "problem", "messages", "conversations", "instruction", "text"):
                 value = row.get(key)
                 if isinstance(value, list):
                     value = "\n".join(
                         content for message in value
                         if isinstance(message, dict)
-                        and isinstance(content := message.get("content"), str)
+                        and isinstance(content := message.get("content") or message.get("value"), str)
                         and content.strip()
                     )
                 if isinstance(value, str) and value.strip():
-                    prompts.append(value)
+                    if value.strip() not in seen:
+                        seen.add(value.strip())
+                        prompts.append(value)
                     break
-            if len(prompts) >= count:
-                break
-    if not prompts:
-        raise ValueError(f"No usable prompts in {train_file}")
+            if len(prompts) == count:
+                return prompts
+    if not prompts or not allow_repeat:
+        raise ValueError(f"expected {count} unique prompts, found {len(prompts)}")
     return [prompts[i % len(prompts)] for i in range(count)]
 
 

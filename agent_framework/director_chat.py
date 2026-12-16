@@ -13,20 +13,12 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from .redaction import PRIVATE_KEY as _PRIVATE, PRIVATE_VALUE
+
 _FILE = "director_chat.jsonl"
 _LOCK = threading.RLock()
-_PRIVATE = re.compile(
-    r"(?i)api[._ -]?key|config\.toml|authorization|password|passwd|secret|"
-    r"credential|private[ _-]?key|cookie|(?:access|auth|refresh|bearer)[ _-]?token|^(?:token|key|auth)$"
-)
 _SECRET = re.compile(
-    r"(?i)-----BEGIN [^-]*PRIVATE KEY-----.*|"
-    r"(?:\b(?:[\w.-]{0,64}(?:api[._ -]?key|secret|passwd|password|credential|authorization|"
-    r"cookie|token|private[_ -]?key))\b[\"']?\s*(?:[:=]\s*|\s+)|\bbearer\s+)"
-    r"(?:(?:is|bearer|basic)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)|"
-    r"(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|eyJ)[\w.+/=-]{4,}|"
-    r"\b[\w+.-]+://[^\s]+|(?:api\.key|config\.toml)\b|"
-    r"\b(?=[a-z0-9_-]{40,})(?=[a-z0-9_-]*[0-9])(?=[a-z0-9_-]*[a-z])[a-z0-9_-]{40,}", re.S
+    PRIVATE_VALUE.pattern + r"|\b[\w+.-]+://[^\s]+|(?:api\.key|config\.toml)\b", re.I | re.S,
 )
 _PATH = re.compile(r"(?<![\w.])(?:[A-Za-z]:[\\/]|~?/|\.\.[\\/])[^\s\"'<>]+")
 _ROLES = {"user", "director"}
@@ -48,8 +40,8 @@ def public_data(value, depth=0):
     if isinstance(value, str):
         return clean_text(value)
     if isinstance(value, dict):
-        return {clean_text(k): public_data(v, depth + 1) for k, v in value.items()
-                if isinstance(k, str) and not _PRIVATE.search(k)}
+        return {k: public_data(v, depth + 1) for k, v in value.items()
+                if isinstance(k, str) and not _PRIVATE.search(k) and clean_text(k) == k}
     if isinstance(value, (list, tuple)):
         return [public_data(v, depth + 1) for v in value]
     if isinstance(value, (int, bool)) or isinstance(value, float) and math.isfinite(value):
@@ -156,11 +148,16 @@ def mark_guidance_applied(task_dir, message_ids, *, round_idx=None, node_id=None
     return count
 
 
-def inject_guidance(work, context, round_idx):
-    """Keep wave guidance in child contexts and add arrivals between optimizer turns."""
+def peek_guidance(work, context):
+    """Attach queued messages once, retaining wave guidance across turns."""
     messages = pending_guidance(work)
     if messages:
-        context["user_guidance"] = [*context.get("user_guidance", []), *messages]
-        mark_guidance_applied(work, [m["id"] for m in messages], round_idx=round_idx,
-                              node_id=context.get("node_id"))
-    return context
+        existing = context.get("user_guidance", [])
+        seen = {m["id"] for m in existing}
+        context["user_guidance"] = [*existing, *(m for m in messages if m["id"] not in seen)]
+    return [m["id"] for m in messages]
+
+
+def ack_guidance(work, ids, round_idx, node_id):
+    """Acknowledge exactly the messages delivered by a successful request."""
+    return mark_guidance_applied(work, ids, round_idx=round_idx, node_id=node_id) if ids else 0

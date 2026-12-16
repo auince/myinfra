@@ -9,6 +9,7 @@ import stat
 from collections import Counter, defaultdict
 
 from .director_chat import clean_text, list_messages
+from .pilots.proposal_api import parse_json_reply
 
 TASK = ("lineage.json", "journal.jsonl", "summary.json", "monitor.json")
 SESSION = ("scheduler_summary.json", "scheduler_journal.jsonl")
@@ -280,27 +281,7 @@ def ms(record, field, ns):
 
 def parse_trace(text):
     """Decode recorded proposals, including fenced JSON and batched read windows."""
-    source = text.strip()
-    if source.startswith("```") and source.endswith("```"):
-        source = source[3:-3].removeprefix("json").strip()
-    decoder = json.JSONDecoder()
-    windows = []
-    while source:
-        payload, end = decoder.raw_decode(source)
-        source = source[end:].lstrip()
-        if not isinstance(payload, dict):
-            raise ValueError
-        if payload.get("action") != "read":
-            if windows or source:
-                raise ValueError
-            return payload
-        requests = payload.get("requests", [payload])
-        if not isinstance(requests, list) or not requests or not all(isinstance(r, dict) for r in requests):
-            raise ValueError
-        windows.extend(requests)
-    if not windows:
-        raise ValueError
-    return dict(action="read", requests=windows)
+    return parse_json_reply(text, allow_reads=True)
 
 
 def traces(path, history):

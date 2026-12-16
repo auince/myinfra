@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import socket
 import subprocess
 import time
@@ -14,14 +13,9 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Literal
 
+from agent_framework.redaction import PRIVATE_VALUE as _SECRET_RE
+
 from .steady_state import steady_training
-
-
-_SECRET_RE = re.compile(
-    r"(?:Authorization\s*:\s*(?:(?:Bearer|Basic)\s+)?\S+|Bearer\s+\S+|sk-[A-Za-z0-9_-]{12,}|"
-    r"(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+)",
-    re.IGNORECASE,
-)
 
 
 def sanitize_diagnostic(text: str, *, max_chars: int = 1200) -> str:
@@ -99,23 +93,43 @@ def bind_kernel_spec(spec: GrpoWorkloadSpec, touched_files) -> GrpoWorkloadSpec:
     return replace(spec, kernel=kernel) if spec.kernel == "auto" else spec
 
 
+def fast_path_guidance(hardware):
+    """Offer BF16 training guidance only when all selected GPUs have the requisite headroom."""
+    try:
+        capable = hardware and all(
+            8.0 <= float(d["compute_cap"]) < math.inf and int(d["memory_total_mib"]) >= 16 * 1024
+            for d in hardware
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return ""
+    if not capable:
+        return ""
+    return (
+        "Profile rollout, log-probability, backward and optimizer time separately. Check KV-cache "
+        "reuse, graph recompiles, chunked log-probability kernels and peak activation memory. "
+        "Keep per-rank batch sizes, generation semantics, gradients and fallback paths unchanged."
+    )
+
+
 def check_gpus_free(devices: tuple[str, ...], min_free_mem_mib: float) -> str | None:
     """Require a valid free-memory reading for every target when the guard is enabled."""
     if min_free_mem_mib <= 0 or not devices:
         return None
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=index,memory.free,memory.used", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=index,memory.free,memory.used",
+             "--format=csv,noheader,nounits", "-i", ",".join(map(str, devices))],
             text=True, timeout=5, stderr=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
         return "nvidia-smi timed out while checking free memory"
     except Exception as exc:
         return f"nvidia-smi failed while checking free memory ({type(exc).__name__})"
+    selected = set(map(str, devices))
     readings: dict[str, tuple[float, str | None]] = {}
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 2 or not parts[0].isdigit():
+        if len(parts) < 2 or parts[0] not in selected:
             continue
         try:
             free = float(parts[1])
@@ -192,6 +206,7 @@ class GrpoVerdict:
     steady_drift: float | None = None
     overall_valid: bool = False
     steady_valid: bool = False
+    gpu_telemetry: dict = field(default_factory=dict)
 
 
 GrpoTrialResult = GrpoVerdict

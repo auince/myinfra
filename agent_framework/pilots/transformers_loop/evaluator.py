@@ -30,6 +30,7 @@ class TransformersWorkloadSpec:
     timeout_s: float = 420
     _: KW_ONLY
     min_new_tokens: int = 0
+    max_input_tokens: int | None = None
     early_stop_steady: bool = False
     min_steady_prompts: int = 4
     confirm_max_new_tokens: int | None = None
@@ -49,13 +50,15 @@ class TransformersWorkloadSpec:
                            for x in (self.min_speedup, self.timeout_s, self.confirm_timeout_s))
                 or not math.isfinite(self.min_free_mem_mib) or self.min_free_mem_mib < 0):
             raise ValueError("invalid Transformers workload")
+        if self.max_input_tokens is not None and (type(self.max_input_tokens) is not int or self.max_input_tokens < 1):
+            raise ValueError("max_input_tokens must be positive")
         if self.confirm_max_new_tokens and self.confirm_max_new_tokens < 512:
             raise ValueError("confirm_max_new_tokens must be zero or at least 512")
 
     def confirmation(self):
         length = self.confirm_max_new_tokens
         if length is None:
-            length = 512 if self.max_new_tokens < 512 else 0
+            length = 512 if self.min_new_tokens < 512 else 0
         if not length:
             return None
         return replace(self, max_new_tokens=length, min_new_tokens=512, num_prompts=self.confirm_num_prompts,
@@ -100,6 +103,7 @@ class TransformersVerdict:
     baseline: TransformersMeasurement
     candidate: TransformersMeasurement
     rollback: TransformersMeasurement
+    gpu_telemetry: dict = field(default_factory=dict)
 
 
 class GpuBusy(RuntimeError):
@@ -135,6 +139,8 @@ def run_transformers_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False
         "--num-prompts", str(spec.num_prompts), "--max-new-tokens", str(spec.max_new_tokens),
         "--device-map", spec.device_map, "--out", str(out),
     ]
+    if spec.max_input_tokens is not None:
+        command.extend(["--max-input-tokens", str(spec.max_input_tokens)])
     if spec.min_new_tokens:
         command.extend(["--min-new-tokens", str(spec.min_new_tokens)])
     if spec.early_stop_steady:
@@ -194,14 +200,25 @@ def evaluate_transformers_bcb(spec, run_trial_fn, candidate_overlay):
     if candidate_overlay.resolve() == spec.source_root:
         raise ValueError("expected a separate candidate overlay")
     b1 = run_trial_fn(None)
+    # Only the first control chooses the sample count. Even if it ran to completion,
+    # a faster arm must not independently shorten the workload.
+    fixed = spec
+    if spec.early_stop_steady:
+        stopped = b1.early_stopped_steady and isinstance(b1.token_ids, list) and _complete_prompts(spec, b1)
+        n = len(b1.token_ids) if stopped else spec.num_prompts
+        fixed = replace(spec, num_prompts=n, early_stop_steady=False)
+
+    def replay(path):
+        return run_trial_fn(path, fixed) if fixed is not spec else run_trial_fn(path)
+
     try:
-        candidate = run_trial_fn(candidate_overlay)
+        candidate = replay(candidate_overlay)
     finally:
-        b2 = run_trial_fn(None)
+        b2 = replay(None)
     arms = (b1, candidate, b2)
     roots = (spec.source_root, candidate_overlay.resolve(), spec.source_root)
-    reasons = list(dict.fromkeys(error for arm, root in zip(arms, roots)
-                                 for error in _errors(spec, arm, root)))
+    reasons = list(dict.fromkeys(error for arm, root, settings in zip(arms, roots, (spec, fixed, fixed))
+                                 for error in _errors(settings, arm, root)))
     if not b1.dtype == candidate.dtype == b2.dtype:
         reasons.append("dtype_mismatch")
     if not b1.input_sha256 == candidate.input_sha256 == b2.input_sha256:

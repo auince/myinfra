@@ -17,16 +17,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from .redaction import PRIVATE_KEY as _PRIVATE_KEY, PRIVATE_VALUE as _PRIVATE_VALUE
 
 _ROOT = Path(__file__).resolve().parents[1]
-_PRIVATE_KEY = re.compile(
-    r"api[_-]?key|secret|token|passw(?:or)?d|credential|authorization|cookie|private[_-]?key|"
-    r"(?:^|[_-])(?:env(?:iron(?:ment)?)?|config|key|auth)(?:$|[_-])", re.I,
-)
-_PRIVATE_VALUE = re.compile(
-    r"\b(?:bearer|basic)\s+\S|\bsk-[\w-]{12,}|://[^/\s]+@|"
-    r"(?:api[_-]?key|token|secret|password|authorization)\s*[:=]", re.I,
-)
 
 
 def _safe(value):
@@ -35,6 +28,8 @@ def _safe(value):
         return {
             k: _safe(v) for k, v in value.items()
             if isinstance(k, str) and not _PRIVATE_KEY.search(k) and not _PRIVATE_VALUE.search(k)
+            # Whole environment/config mappings have never been snapshot inputs.
+            and not (isinstance(v, dict) and k.lower() in ("env", "environment", "config"))
         }
     if isinstance(value, (list, tuple)):
         return [_safe(item) for item in value]
@@ -92,22 +87,26 @@ def _gpus(devices, probe_external: bool) -> dict:
     result = dict(devices=[], selected_devices=[str(d) for d in devices or ()])
     if not probe_external:
         return result
+    selected = set(result["selected_devices"])
     output = _probe(
         "nvidia-smi", "--query-gpu=index,name,uuid,memory.total,driver_version,compute_cap",
-        "--format=csv,noheader,nounits",
+        "--format=csv,noheader,nounits", *(["-i", ",".join(result["selected_devices"])] if selected else []),
     )
-    try:
-        for row in csv.reader((output or "").splitlines(), skipinitialspace=True):
+    for line in (output or "").splitlines():
+        try:
+            row = next(csv.reader([line], skipinitialspace=True))
             if len(row) != 6 or not row[0].strip().isdigit():
                 continue
             index, name, uuid, memory, driver, capability = map(str.strip, row)
+            if selected and index not in selected:
+                continue
             result["devices"].append(dict(
                 index=index, name=name, uuid=uuid,
                 memory_total_mib=int(memory) if memory.isdecimal() else None,
                 driver_version=driver, compute_cap=capability,
             ))
-    except (ValueError, csv.Error):
-        pass
+        except (ValueError, csv.Error):
+            continue
     if not result["devices"]:
         result["nvidia_smi_error"] = "nvidia-smi unavailable, failed or returned no GPU records"
     return result

@@ -56,6 +56,7 @@ def yolo_receipt(spec, path, latency):
 
 class MultiTaskTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(patch.object(env_snapshot, "_probe", return_value=None))
 
@@ -143,7 +144,7 @@ class MultiTaskTests(unittest.TestCase):
         check(api, summary.history, work / "round_01/verdict.json")
 
         def decode(spec, directory, path, **kwargs):
-            rate = 105 if spec.early_stop_steady else 101.2
+            rate = 105 if spec.min_new_tokens == 512 else 101.2
             return evaluator.TransformersMeasurement(
                 rate if path else 100, [[1] * spec.max_new_tokens] * spec.num_prompts,
                 5, 2, 800, "torch.float16", "a" * 64, str((path or repo) / "transformers/__init__.py"),
@@ -174,7 +175,7 @@ class MultiTaskTests(unittest.TestCase):
         ):
             def trial(stage, directory, path, **kwargs):
                 receipt = decode(stage, directory, path)
-                if stage.early_stop_steady:
+                if stage.min_new_tokens == 512:
                     if path and case == "weak_confirmation":
                         receipt.tokens_per_s = 101.2
                 elif path:
@@ -197,7 +198,7 @@ class MultiTaskTests(unittest.TestCase):
                 self.assertEqual((row["status"], row["promoted"]), (expected, expected == "PASS"))
 
         def detect(spec, directory, path, **kwargs):
-            speedup = 1.05 if spec.early_stop_steady else 1.012
+            speedup = 1.05 if spec.batch_size == 4 else 1.012
             return yolo_receipt(spec, path, 10 / speedup if path else 10)
 
         work = self.root / "yolo"
@@ -279,11 +280,14 @@ class MultiTaskTests(unittest.TestCase):
             cooldowns.append(devices)
             return True
 
+        weights = self.root / "fixture.pt"
+        weights.touch()
+        self.enterContext(patch.object(transport, "validate_provider_config"))
         tasks = [
             TaskSpec("grpo", "grpo", dict(trl_repo=str(trl), config_dir=self.root, devices=["0"],
                      run_trial_fn=grpo_trial, mode="synthetic", max_rounds=3, branches_per_wave=2,
                      chain_best=True)),
-            TaskSpec("yolo", "yolo", dict(ultralytics_repo=str(repo), weights="fake.pt",
+            TaskSpec("yolo", "yolo", dict(ultralytics_repo=str(repo), weights=str(weights),
                      config_dir=self.root, targets=[TARGET], max_rounds=1)),
         ]
         with (patch.object(transport, "complete", api),
@@ -384,8 +388,10 @@ class MultiTaskTests(unittest.TestCase):
         config.write_text(settings)
         self.assertEqual(load_target(None, config).allowed_response_models, ())
         self.assertEqual(complete("exact", model)["response_model"], model)
+        self.assertEqual(complete("unpinned", alias)["response_model"], alias)
+        config.write_text("strict_model_match=true\n" + settings)
         with self.assertRaisesRegex(transport.TransportError, "^model_mismatch$"):
-            complete("unpinned", alias)
+            complete("strict", alias)
         for invalid in ('"alias"', '[]', '[""]', '["alias", "  "]', '["alias", 1]'):
             config.write_text(f"allowed_response_models={invalid}\n" + settings)
             with self.assertRaisesRegex(ValueError, "^Invalid allowed_response_models$"):
@@ -487,6 +493,8 @@ class MultiTaskTests(unittest.TestCase):
             self.assertNotIn("batch_size", kwargs)
             return spec.per_device_batch_size
 
+        (repo / "trl/kernels").mkdir(parents=True)
+        (repo / "trl/kernels/logprob_entropy.py").touch()
         tasks = [TaskSpec(name, "grpo", dict(trl_repo=str(repo), propose_fn=self.fail, **options))
                  for name, options in (
                      ("flat", dict(batch_size=8)), ("nested", dict(spec=dict(batch_size=4))),
@@ -530,10 +538,11 @@ class MultiTaskTests(unittest.TestCase):
             self.assertEqual((repo / TARGET).read_text(), SOURCE)
             argv = cmd[cmd.index("--weights"):]
             args = yolo_driver.parse_args(argv)
-            confirm = args.early_stop_steady
+            confirm = cwd.parent.name == "stage2_realistic"
+            self.assertEqual(args.early_stop_steady, confirm and cwd.name == "b1")
             launches.append((node, confirm, cwd.name))
             self.assertEqual((args.batch_size, args.repeats, args.min_steady_batches, timeout),
-                             (4, 60, 6, 900) if confirm else (1, 15, 6, 420))
+                             (4, 60 if cwd.name == "b1" else 6, 6, 900) if confirm else (1, 15, 6, 420))
             ms = 10 if not candidate or node == "B1" and confirm else 7
             ticks = iter(t for i in range(args.repeats) for t in (i, i + ms / 1000))
             torch, ultralytics, result = MagicMock(), MagicMock(), MagicMock()
@@ -565,6 +574,8 @@ class MultiTaskTests(unittest.TestCase):
         winner, mismatch, slow = summary["history"]
         self.assertTrue(winner["promoted"])
         self.assertTrue(winner["stage2_realistic"]["early_stopped_steady"])
+        self.assertEqual(winner["gpu_telemetry"], winner["stage2_realistic"]["gpu_telemetry"])
+        self.assertIn("samples", winner["gpu_telemetry"])
         self.assertEqual(mismatch["reasons"], ["detection_iou_mismatch"])
         self.assertIsNone(mismatch["stage2_realistic"])
         self.assertEqual(slow["stage1_screen"]["status"], "PASS")

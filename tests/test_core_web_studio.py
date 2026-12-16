@@ -50,7 +50,7 @@ class MailboxTests(StudioCase):
     def test_scrub_nested_metadata_and_reject_invalid_values(self):
         sentinel = "private-" + os.urandom(6).hex()
         chat.append_message(self.work, "user", f"Authorization: Bearer {sentinel}\npassword={sentinel}",
-                            meta={"nested": [{"api_key": sentinel, "secret": sentinel, "id": 1}]})
+                            meta={"nested": [{"api_key": sentinel, "secret_key": sentinel, "id": 1}]})
         self.assertNotIn(sentinel, (self.work / "director_chat.jsonl").read_text())
         self.assertEqual(chat.list_messages(self.work)[0]["meta"], {"nested": [{"id": 1}]})
         for args in [("system", "x"), ("user", " \0 "), ("director", None)]:
@@ -92,7 +92,8 @@ class PilotTests(StudioCase):
         spec = yolo.YoloWorkloadSpec(str(self.repo), "fake.pt")
 
         def respond(config, prompt, work):
-            self.check(prompt)
+            self.assertIn("Check shapes", prompt)
+            self.assertTrue(chat.pending_guidance(self.work))
             if "director_" in work.name:
                 chat.append_message(self.work, "user", "Second suggestion")
                 return json.dumps(dict(action="branch", parent_id="base", reason="test",
@@ -102,6 +103,7 @@ class PilotTests(StudioCase):
 
         with patch.object(yolo.transport, "complete", side_effect=respond) as mocked:
             yolo.run_yolo_loop(spec, self.work, self.root, targets=(target,), max_rounds=1)
+        self.check(mocked.call_args.args[1])
         self.assertEqual(mocked.call_count, 2)
         self.assertEqual(chat.list_messages(self.work)[1]["applied_node"], "A1")
 
