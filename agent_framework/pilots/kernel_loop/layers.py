@@ -133,7 +133,7 @@ def stage_view(data, index, *, start_layer: str | None = None):
 
 
 def gate(stage, action, *, allow_early_stop: bool = False):
-    """Only reviewed current-layer trials count. Scope closure is explicitly distinguished."""
+    """Require reviewed local evidence unless an explicit transition exception applies."""
     kind = action["action"]
     if kind not in ("advance", "stop"):
         if not stage["eligible_files"]:
@@ -146,6 +146,8 @@ def gate(stage, action, *, allow_early_stop: bool = False):
     if not stage["eligible_files"]:
         if evidence != ["scope"]:
             raise ValueError("scope required")
+    elif kind == "advance" and evidence == ["low_headroom"]:
+        return
     elif early_stop and not stage["measured"]:
         if evidence != ["time_budget"]:
             raise ValueError("time budget evidence required")

@@ -296,12 +296,13 @@ class GrpoTests(unittest.TestCase):
                                     ("kernel-bench", "0", False), ("kernel-bench", "1", False)):
             with (
                 self.subTest(mode=mode, gpu=gpu),
-                patch.object(transport, "complete", return_value=stop) as api,
+                patch.object(transport, "complete", side_effect=[json.dumps(self.edit), stop]) as api,
             ):
                 work = self.root / f"{mode}-{gpu}"
                 proposer = loop.astra_proposer(self.root, self.repo, trace_dir=work / "traces")
                 result = loop.run_grpo_loop(replace(self.spec, mode=mode, devices=(gpu,)), work,
-                                            proposer, run_trial_fn=Mock())
+                                            proposer, run_trial_fn=Mock(return_value=self.base))
+                self.assertEqual((result.rounds_run, result.rejects), (1, 1))
                 self.assertEqual(result.termination, "director")
                 body = json.loads(api.call_args.args[1].splitlines()[-1])
                 self.assertEqual(body["mode"], mode)

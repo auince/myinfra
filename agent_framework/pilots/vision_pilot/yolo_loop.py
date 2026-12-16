@@ -24,6 +24,7 @@ from agent_framework.time_budget import TimeBudgetController, parse_duration_s
 from ..grpo_loop.loop import _device_context, _outline_source, _read_window, _safe_json
 from ..qwen3_loop import transport
 from ..source_overlay import apply_overlay as _apply_overlay, validate_targets
+from ..stage_gate import escalation_reason, request_decision, retry_suffix, screen_threshold, validate_screen_options
 from .pilot import VisionWorkloadSpec, _numeric_check, compare_detections
 from .prompts import YOLO_DIRECTOR_PROMPT, YOLO_OPTIMIZER_PROMPT
 from .yolo_driver import steady
@@ -57,8 +58,10 @@ class YoloWorkloadSpec:
     confirm_timeout_s: float = 900
     min_iou_match: float = 0.98
     min_speedup: float = 1.02
+    screen_min_speedup: float | None = None
 
     def __post_init__(self):
+        validate_screen_options(vars(self), allow_default=True)
         if (self.dtype not in ("auto", "fp16", "fp32") or self.warmup < 0
                 or not self.devices or not all(d.isdecimal() for d in self.devices)
                 or min(self.num_images, self.imgsz, self.repeats, self.batch_size,
@@ -253,7 +256,7 @@ def _optimize(config, traces, source, targets, context, controller):
         context["outlines"] = {name: _outline_source(text) for name, text in files.items()}
     context["windows"] = []
     for turn in range(1, 5):
-        label = f"optimizer_{context['node_id']}_turn_{turn}"
+        label = f"optimizer_{context['node_id']}{retry_suffix(context)}_turn_{turn}"
         data = _complete(config, traces, label, YOLO_OPTIMIZER_PROMPT, context, controller)
         if data.get("action") != "read":
             return data
@@ -314,7 +317,8 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
     journal.touch(mode=0o600, exist_ok=False)
     allocator.write_lineage(work / "lineage.json")
     confirmation = spec.confirmation()
-    staged = dict(stage1_screen=_settings(spec),
+    threshold = screen_threshold(spec.min_speedup, confirmation, spec.screen_min_speedup)
+    staged = dict(stage1_screen=dict(**_settings(spec), screen_min_speedup=threshold),
                   stage2_realistic=_settings(confirmation) if confirmation else None)
     workload = dict(task_id=task_id, branches_per_wave=branches_per_wave, num_images=spec.num_images,
                     imgsz=spec.imgsz, dtype=spec.dtype, warmup=spec.warmup, target_files=targets,
@@ -353,7 +357,12 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
                        workload=workload, history=history[-12:], eligible_parents=list(parents),
                        best_node_id=best_id)
         try:
-            plan = _complete(config, traces, f"director_{wave:04d}", YOLO_DIRECTOR_PROMPT, context, controller)
+            def consult(ctx):
+                return _complete(config, traces, f"director_{wave:04d}{retry_suffix(ctx)}",
+                                 YOLO_DIRECTOR_PROMPT, ctx, controller)
+
+            plan = request_decision(consult, context, history)
+            validate_screen_options(plan)
             parent_id, branches = plan["parent_id"], plan["branches"]
             if (parent_id not in parents or not isinstance(branches, list)
                     or not isinstance(plan.get("reason"), str) or not plan["reason"].strip()):
@@ -390,18 +399,28 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
             row = dict(task_id=task_id, node_id=node_id, parent_id=parent_id, parent_ids=[parent_id],
                        round=len(history) + 1, wave=wave, branch=branch, director_reason=plan["reason"],
                        status="INVALID", promoted=False, reasons=[], speedup=0.0,
+                       screen_threshold_used=threshold, escalated_reason=None,
                        stage1_screen=None, stage2_realistic=None)
             label = "stage1_screen"
             try:
                 body = dict(context, node_id=node_id, parent_id=parent_id, parent_ids=[parent_id],
                             branch=branch, history=history[-8:])
-                proposal = _optimize(config, traces, source, targets, body, controller)
+                proposal = request_decision(
+                    lambda ctx: _optimize(config, traces, source, targets, ctx, controller),
+                    body, history,
+                )
                 apply_overlay(source, proposal, overlay, targets)
                 row.update(name=proposal["name"], files=list(proposal["file_edits"]))
                 write_env_snapshot(root / "proposal.json", proposal)
-                result = row[label] = _measure(spec, root, overlay, node, label, scheduler_queue,
+                requested = proposal.get("screen_min_speedup", plan.get("screen_min_speedup", threshold))
+                row["screen_threshold_used"] = screen_threshold(spec.min_speedup, confirmation, requested)
+                screen = replace(spec, min_speedup=row["screen_threshold_used"]) if confirmation else spec
+                result = row[label] = _measure(screen, root, overlay, node, label, scheduler_queue,
                                                bwrap, controller, clock)
-                if result["status"] == "PASS" and confirmation:
+                if confirmation:
+                    force = plan.get("escalate_to_stage2") or proposal.get("escalate_to_stage2")
+                    row["escalated_reason"] = escalation_reason(result, force)
+                if row["escalated_reason"]:
                     label = "stage2_realistic"
                     result = row[label] = _measure(confirmation, root / label, overlay, node, label,
                                                    scheduler_queue, bwrap, controller, clock)
@@ -462,7 +481,7 @@ def main(argv=None):
     for name in ("num_images", "imgsz", "warmup", "repeats", "batch_size", "min_steady_batches",
                  "confirm_repeats", "confirm_batch_size", "confirm_min_steady_batches"):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(YoloWorkloadSpec, name))
-    for name in ("timeout_s", "confirm_timeout_s", "min_speedup", "min_iou_match"):
+    for name in ("timeout_s", "confirm_timeout_s", "min_speedup", "screen_min_speedup", "min_iou_match"):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(YoloWorkloadSpec, name))
     parser.add_argument("--targets", default=",".join(DEFAULT_TARGETS))
     parser.add_argument("--branches-per-wave", type=int, default=3)

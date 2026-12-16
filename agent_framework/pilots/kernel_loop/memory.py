@@ -302,6 +302,21 @@ def is_fast_rejected(node):
     )
 
 
+def transition_records(snapshot):
+    """Project sealed directives without turning a layer skip into measured evidence."""
+    records = []
+    for decision in snapshot["decisions"]:
+        if decision["action"] not in ("advance", "stop"):
+            continue
+        evidence = decision.get("evidence")
+        basis = "review" if evidence else "flat"
+        if evidence in (["scope"], ["time_budget"], ["low_headroom"]):
+            basis = evidence[0]
+        records.append(dict(run=snapshot["run_id"], layer=decision.get("layer", "flat"),
+                            action=decision["action"], basis=basis))
+    return records
+
+
 def deliveries(state, patches, sources, stage, index):
     """One immutable pair per decision barrier. No sibling can observe in-flight work."""
     layer = stage["key"] if stage else "flat"
@@ -313,20 +328,7 @@ def deliveries(state, patches, sources, stage, index):
     for snapshot, records in [(state, patches), *sources]:
         run = snapshot["run_id"]
         decisions = {d["decision_id"]: d for d in snapshot["decisions"]}
-        for d in reversed(snapshot["decisions"]):
-            if d["action"] in ("advance", "stop"):
-                transitions.append(
-                    dict(
-                        run=run,
-                        layer=d.get("layer", "flat"),
-                        action=d["action"],
-                        basis=d["evidence"][0]
-                        if d.get("evidence") in (["scope"], ["time_budget"])
-                        else "review"
-                        if d.get("evidence")
-                        else "flat",
-                    )
-                )
+        transitions.extend(reversed(transition_records(snapshot)))
         for node in sorted(
             snapshot["nodes"], key=lambda n: n.get("outcome_seq") or 0, reverse=True
         ):

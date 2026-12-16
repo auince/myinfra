@@ -33,6 +33,7 @@ def main(argv=None):
     parser.add_argument("--confirm-min-steady-prompts", type=int, default=4)
     parser.add_argument("--confirm-timeout-s", type=float, default=1200)
     parser.add_argument("--min-speedup", type=float, default=1.02)
+    parser.add_argument("--screen-min-speedup", type=float)
     parser.add_argument("--min-free-mem-mib", type=float, default=8192)
     parser.add_argument("--timeout-s", type=float, default=420)
     parser.add_argument("--max-rounds", type=int, help="default 6, or unlimited with --duration")
@@ -56,6 +57,7 @@ def main(argv=None):
             confirm_num_prompts=args.confirm_num_prompts,
             confirm_min_steady_prompts=args.confirm_min_steady_prompts,
             confirm_timeout_s=args.confirm_timeout_s,
+            screen_min_speedup=args.screen_min_speedup,
             min_speedup=args.min_speedup, min_free_mem_mib=args.min_free_mem_mib,
             timeout_s=args.timeout_s,
         )

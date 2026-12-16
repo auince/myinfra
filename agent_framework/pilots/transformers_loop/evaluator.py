@@ -12,6 +12,7 @@ from pathlib import Path
 
 from ..grpo_loop.evaluator import check_gpus_free
 from ..grpo_loop.steady_state import steady_decode
+from ..stage_gate import validate_screen_options
 
 
 @dataclass(frozen=True)
@@ -35,8 +36,10 @@ class TransformersWorkloadSpec:
     confirm_num_prompts: int = 8
     confirm_min_steady_prompts: int = 4
     confirm_timeout_s: float = 1200
+    screen_min_speedup: float | None = None
 
     def __post_init__(self):
+        validate_screen_options(vars(self), allow_default=True)
         if (not self.devices or not all(d.isdecimal() for d in self.devices)
                 or self.device_map not in ("cuda:0", "auto")
                 or not 0 <= self.min_new_tokens <= self.max_new_tokens

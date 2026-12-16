@@ -64,6 +64,14 @@ The task threads plan independently. One worker runs each baseline, candidate an
 
 Each task starts at `base`. Branches from that checkout receive `A1`, `A2`, etc. Children of any A-generation parent share the B counter. GRPO and Transformers use the best verified parent for the next wave when `chain_best` is enabled. With chaining off they continue editing the original checkout in private copies. `max_rounds` counts individual proposals.
 
+## Screening and confirmation
+
+GRPO, Transformers and YOLO retry a Director stop request until at least one candidate has been evaluated or retries run out. Baseline profiles and invalid proposals do not count.
+
+When confirmation is enabled, the Stage-1 speed threshold defaults to the smaller of `1.005` and `min_speedup`. Set `screen_min_speedup` in task options or use `--screen-min-speedup` on the CLI. A proposal can override this value within `[0.99, min_speedup]`. Setting `escalate_to_stage2` to `true` requests confirmation even below the screen threshold if speedup is at least `0.99` and all other checks pass. YOLO also accepts both fields on the Director plan.
+
+Only Stage-2 results that meet the original `min_speedup` and pass the correctness and drift checks qualify for promotion. With confirmation disabled, the screen uses `min_speedup` and each pilot retains its single-stage behavior. Check `screen_threshold_used` and `escalated_reason` in the journal or the round's `verdict.json`.
+
 ## Standalone YOLO
 
 ```sh

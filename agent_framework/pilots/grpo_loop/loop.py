@@ -11,7 +11,7 @@ import shutil
 import sys
 import time
 from contextlib import suppress
-from dataclasses import KW_ONLY, asdict, dataclass, fields, replace
+from dataclasses import KW_ONLY, asdict, dataclass, field, fields, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -21,6 +21,9 @@ from agent_framework.multi_task_scheduler import run_experiment
 from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, parse_duration_s
 
+from ..stage_gate import (
+    SCREEN_FIELDS, escalation_reason, require_evaluation, screen_threshold, validate_screen_options,
+)
 from .evaluator import (
     GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
     run_trl_subprocess, sanitize_diagnostic, bind_kernel_spec, validate_baseline,
@@ -43,12 +46,17 @@ _NEW_KERNEL_FILE_RE = re.compile(r"^trl/kernels/[a-z][a-z0-9_]*\.py$")
 @dataclass
 class GrpoProposal:
     name: str
-    target_file: str
-    edits: list[dict]
+    target_file: str = ""
+    edits: list[dict] = field(default_factory=list)
     rationale: str = ""
     diagnosis: str = ""
     file_edits: dict[str, list[dict]] | None = None
     new_files: dict[str, str] | None = None
+    screen_min_speedup: float | None = None
+    escalate_to_stage2: bool = False
+
+    def __post_init__(self):
+        validate_screen_options(vars(self), allow_default=True)
 
     def normalized_file_edits(self) -> dict[str, list[dict]]:
         merged: dict[str, list[dict]] = {}
@@ -74,8 +82,10 @@ class GrpoLoopConfig:
     confirm_steps: int = 8
     confirm_min_steady_steps: int = 4
     confirm_timeout_s: float = 1200
+    screen_min_speedup: float | None = None
 
     def __post_init__(self):
+        validate_screen_options(vars(self), allow_default=True)
         if ((self.confirm_completion_length is not None and self.confirm_completion_length < 0)
                 or min(self.confirm_steps, self.confirm_min_steady_steps) < 1
                 or not math.isfinite(self.confirm_timeout_s) or self.confirm_timeout_s <= 0):
@@ -297,7 +307,8 @@ def run_grpo_loop(
     allocator.write_lineage(lineage_path)
     config = config or GrpoLoopConfig()
     confirmation = config.confirmation(spec)
-    staged = dict(stage1_screen=_stage_settings(spec),
+    threshold = screen_threshold(spec.min_speedup, confirmation, config.screen_min_speedup)
+    staged = dict(stage1_screen=dict(**_stage_settings(spec), screen_min_speedup=threshold),
                   stage2_realistic=_stage_settings(confirmation) if confirmation else None)
     # A distributed B-C-B uses all configured GPUs for one serial trial.
     controller = (
@@ -444,16 +455,17 @@ def run_grpo_loop(
                                   "stage2_realistic" if confirming else "stage1_screen",
                                   spec.devices, evaluate)
 
-        def beats_best(result, parent, incumbent):
+        def beats_best(result, parent, incumbent, min_speedup):
             # Compare siblings against the same parent, then rank qualifying siblings.
-            if not _beats_parent(result, parent, config.chain_best, spec.min_speedup):
+            if not _beats_parent(result, parent, config.chain_best, min_speedup):
                 return False
-            return incumbent is parent or _beats_parent(result, incumbent, False, spec.min_speedup)
+            return incumbent is parent or _beats_parent(result, incumbent, False, min_speedup)
 
         record = dict(**node, round=idx, proposal=None, verdict=None, overlay_path=None,
                       error=None, diagnostic=None)
         row = dict(**node, round=idx, name=None, status="INVALID", speedup=0.0, reasons=[], error=None,
                    stage1_screen=None, stage2_realistic=None, promoted=False,
+                   screen_threshold_used=threshold, escalated_reason=None,
                    overall_speedup=None, steady_speedup=None, metric_basis=None,
                    diagnostic=None, candidate_peak_mem_mib=None, baseline_peak_mem_mib=None)
         trial_spec = spec
@@ -479,12 +491,14 @@ def run_grpo_loop(
                     admission()
                     if isinstance(proposal, dict):
                         if proposal.get("action") == "stop":
+                            require_evaluation(history)
                             if (set(proposal) != {"action", "reason"}
                                     or not isinstance(proposal["reason"], str)
                                     or not proposal["reason"].strip()):
                                 raise ValueError("invalid stop proposal")
                             termination = "director"
                             break
+                        validate_screen_options(proposal)
                         proposal = GrpoProposal(**proposal)
                     if not isinstance(proposal, GrpoProposal) or not isinstance(proposal.name, str):
                         raise ValueError("invalid proposal")
@@ -526,24 +540,32 @@ def run_grpo_loop(
                 files=touched_files,
             )
             record["overlay_path"] = str(overlay_path)
+            if proposal.screen_min_speedup is not None:
+                row["screen_threshold_used"] = screen_threshold(
+                    spec.min_speedup, confirmation, proposal.screen_min_speedup)
+            if confirmation:
+                trial_spec = replace(trial_spec, min_speedup=row["screen_threshold_used"])
             admission()
             verdict = measure(trial_spec, root)
             result = row["stage1_screen"] = _stage_result(trial_spec, verdict)
-            improved = beats_best(result, parent_screen, best_screen)
-            if confirmation and verdict.status == "PASS" and improved:
+            improved = beats_best(result, parent_screen, best_screen, trial_spec.min_speedup)
+            if confirmation:
+                row["escalated_reason"] = escalation_reason(
+                    result, proposal.escalate_to_stage2, improved=improved)
+            if row["escalated_reason"]:
                 confirming = True
                 record["stage1_screen"] = asdict(verdict)
                 admission()
                 verdict = measure(confirmation, root / "stage2_realistic")
                 result = row["stage2_realistic"] = _stage_result(confirmation, verdict)
-                improved = beats_best(result, parent_result, best_result)
+                improved = beats_best(result, parent_result, best_result, spec.min_speedup)
             record["verdict"] = asdict(verdict)
             row.update(result, kernel=trial_spec.kernel)
             if "promotion_blocked_reason" in result:
                 record["promotion_blocked_reason"] = result["promotion_blocked_reason"]
             if confirming and verdict.status != "PASS":
                 row["reasons"] = ["stage2_confirm_failed", *verdict.reasons]
-            elif confirmation and verdict.status == "PASS" and not improved:
+            elif confirmation and verdict.status == "PASS" and (not confirming or not improved):
                 reason = result.get("promotion_blocked_reason", "no_gain_over_parent")
                 row.update(status="REJECT", reasons=[reason])
             if getattr(verdict, "grad_rel_diff", None) is not None:
@@ -570,7 +592,9 @@ def run_grpo_loop(
 
         counts[row["status"]] += 1
         stagnant += 1
-        record["promoted"] = row["promoted"] = row["status"] == "PASS" and improved
+        record["promoted"] = row["promoted"] = (
+            row["status"] == "PASS" and improved and (confirmation is None or confirming)
+        )
         if row["promoted"]:
             best_name = row["name"]
             best_id = node["node_id"]
@@ -582,6 +606,10 @@ def run_grpo_loop(
         elif row["status"] == "PASS" and "speedup_vs_parent" in row:
             row["reasons"] = [*row["reasons"], "no_gain_over_parent"]
         history.append(_safe_json(row))
+        record.update(screen_threshold_used=row["screen_threshold_used"],
+                      escalated_reason=row["escalated_reason"])
+        if row["stage1_screen"] is not None:
+            _save(root / "verdict.json", {**(record["verdict"] or {}), **row})
         _save(trajectories / f"round_{idx:02d}.json", {**record, "status": row["status"]})
         with (work_dir / "journal.jsonl").open("a", encoding="utf-8") as journal:
             journal.write(json.dumps(history[-1], allow_nan=False) + "\n")
@@ -625,9 +653,10 @@ def _read_window(source_root: Path, rel_file: str, start_line: int, end_line: in
 
 def _parse_proposal_payload(data: dict, source_root: Path | None = None) -> GrpoProposal:
     if isinstance(data.get("proposal"), dict):
-        data = data["proposal"]
+        data = {**{k: data[k] for k in SCREEN_FIELDS if k in data}, **data["proposal"]}
     allowed_keys = {"name", "target_file", "edits", "rationale", "diagnosis", "file_edits", "new_files"}
-    filtered = {k: v for k, v in data.items() if k in allowed_keys}
+    validate_screen_options(data)
+    filtered = {k: v for k, v in data.items() if k in allowed_keys or k in SCREEN_FIELDS}
     # LLMs frequently emit JSON null for unused single-file fields when returning multi-file `file_edits`.
     if filtered.get("target_file") is None:
         filtered["target_file"] = ""
@@ -791,6 +820,10 @@ def astra_proposer(
                     "Use the provided canonical node_id/parent_id lineage (base -> A1, A2, A3 -> B1, B2...) "
                     "and branch focus when generating distinct hypotheses. When running under a shared "
                     "multi-task scheduler, hardware trials run serially without contention.\n"
+                    "Dynamic stage gate: if short Stage-1 headroom looks modest but Stage-2 realistic long-sequence "
+                    "simulation should show clear gains, you may set optional JSON \"screen_min_speedup\" (in "
+                    "[0.99, min_speedup]) or \"escalate_to_stage2\": true while keeping full correctness. "
+                    "Never return \"stop\" before at least one real candidate has been benchmarked.\n"
                 )
                 if must_propose:
                     header += (
@@ -940,6 +973,7 @@ def main(argv=None):
     parser.add_argument("--confirm-min-steady-steps", type=int, default=4)
     parser.add_argument("--confirm-timeout-s", type=float, default=1200)
     parser.add_argument("--min-speedup", type=float, default=1.03)
+    parser.add_argument("--screen-min-speedup", type=float)
     parser.add_argument("--min-free-mem-mib", type=float, default=0.0,
                         help="Abort cleanly before API spend if any target GPU has less free VRAM (MiB)")
     parser.add_argument("--timeout-s", type=float, default=420.0)
@@ -955,6 +989,7 @@ def main(argv=None):
             if args.max_rounds is None:
                 args.max_rounds = 200 if args.duration is not None else 6
             config = GrpoLoopConfig(max_rounds=args.max_rounds,
+                                    screen_min_speedup=args.screen_min_speedup,
                                     duration_s=args.duration, grace_s=args.grace_s,
                                     confirm_completion_length=args.confirm_completion_length,
                                     confirm_steps=args.confirm_steps,

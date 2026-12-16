@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import time
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
@@ -16,8 +16,9 @@ from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController
 
 from ..grpo_loop.loop import _device_context, _outline_source, _read_window, _safe_json
-from ..source_overlay import apply_overlay, validate_targets
 from ..qwen3_loop import transport
+from ..source_overlay import apply_overlay, validate_targets
+from ..stage_gate import PrematureStop, escalation_reason, request_decision, retry_suffix, screen_threshold
 from .evaluator import GpuBusy, evaluate_transformers_bcb, require_free, run_transformers_subprocess
 
 DEFAULT_TARGETS = (
@@ -39,6 +40,9 @@ Return only JSON {"name":"...", "file_edits":{"path":[{"old":"...", "new":"..."}
 Each old string must occur exactly once. Use disjoint anchors without line numbers.
 Learn from the measured history. Only exact generated IDs can pass.
 If verified evidence shows no worthwhile optimization headroom remains, return {"action":"stop","reason":"..."}.
+Do NOT return "stop" before at least one real candidate has been benchmarked. You may also supply
+optional JSON "screen_min_speedup" (in [0.99, min_speedup]) or "escalate_to_stage2": true to dynamically
+lower the Stage-1 entry bar into Stage-2 realistic >=512-token confirmation while preserving exact token IDs.
 When running with canonical lineage IDs (base -> A1, A2, ... -> B1, B2...) or under the shared
 multi-task scheduler, focus each branch cleanly on its assigned parent without cross-task assumptions.
 """
@@ -69,7 +73,7 @@ def _propose(config_dir, traces, source, targets, context, controller):
                        '{"action":"read","file":"path","start_line":1,"end_line":260}.\n')
         if controller:
             context["time_budget"] = controller.snapshot_dict()
-        work = traces / f"round_{context['round']:04d}_turn_{turn}"
+        work = traces / f"round_{context['round']:04d}{retry_suffix(context)}_turn_{turn}"
         _admit(controller)
         work.mkdir(mode=0o700)
         answer = transport.complete(config_dir, prompt + json.dumps(context), work)
@@ -132,7 +136,8 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
                     num_prompts=spec.num_prompts, generation_length=spec.max_new_tokens,
                     device_map=spec.device_map, min_speedup=spec.min_speedup, chain_best=chain_best)
     confirmation = spec.confirmation()
-    staged = dict(stage1_screen=_stage_settings(spec),
+    threshold = screen_threshold(spec.min_speedup, confirmation, spec.screen_min_speedup)
+    staged = dict(stage1_screen=dict(**_stage_settings(spec), screen_min_speedup=threshold),
                   stage2_realistic=_stage_settings(confirmation) if confirmation else None)
     snapshot = record_run_snapshot(
         work, track="transformers", python_bin=spec.python_bin, devices=spec.devices,
@@ -176,8 +181,10 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
             parent_speedup = best_speedup if source == best else 1.0
         node = allocator.branch_context(parent_id, slot, branches_per_wave, lineage_path)
         row = dict(**node, round=idx, status="INVALID", promoted=False, reasons=[], speedup=0.0,
+                   screen_threshold_used=threshold, escalated_reason=None,
                    stage1_screen=None, stage2_realistic=None)
         confirming = False
+        raw_verdict = {}
 
         def measure(workload_spec, directory):
             arms = iter(("b1", "c", "b2"))
@@ -203,7 +210,10 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
                 require_free(spec)
             context = dict(**node, round=idx, history=history[-8:], hardware=hardware, workload=workload,
                            staged_verification=staged, parent_speedup=parent_speedup)
-            proposal = _propose(config_dir, traces, source, targets, context, controller)
+            proposal = request_decision(
+                lambda ctx: _propose(config_dir, traces, source, targets, ctx, controller),
+                context, history,
+            )
             if proposal.get("action") == "stop":
                 reason = proposal.get("reason")
                 if set(proposal) != {"action", "reason"} or not isinstance(reason, str) or not reason.strip():
@@ -212,22 +222,28 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
                 break
             apply_overlay(source, proposal, overlay, targets)
             row.update(name=proposal["name"], files=list(proposal["file_edits"]))
-            verdict = measure(spec, root)
-            result = row["stage1_screen"] = _stage_result(spec, verdict)
+            row["screen_threshold_used"] = screen_threshold(
+                spec.min_speedup, confirmation, proposal.get("screen_min_speedup", threshold))
+            screen = replace(spec, min_speedup=row["screen_threshold_used"]) if confirmation else spec
+            verdict = measure(screen, root)
+            result = row["stage1_screen"] = _stage_result(screen, verdict)
             improved = verdict.status == "PASS" and verdict.speedup > best_screen_speedup
-            if confirmation and improved:
+            if confirmation:
+                row["escalated_reason"] = escalation_reason(
+                    result, proposal.get("escalate_to_stage2", False), improved=improved)
+            if row["escalated_reason"]:
                 confirming = True
                 write_env_snapshot(root / "stage1_screen.json", _safe_json(asdict(verdict)))
                 verdict = measure(confirmation, root / "stage2_realistic")
                 result = row["stage2_realistic"] = _stage_result(confirmation, verdict)
                 improved = verdict.status == "PASS" and verdict.speedup > best_speedup
-            write_env_snapshot(root / "verdict.json", _safe_json(asdict(verdict)))
+            raw_verdict = asdict(verdict)
             row.update(result)
             if confirming and verdict.status != "PASS":
                 row["reasons"] = ["stage2_confirm_failed", *verdict.reasons]
-            elif confirmation and verdict.status == "PASS" and not improved:
+            elif confirmation and verdict.status == "PASS" and (not confirming or not improved):
                 row.update(status="REJECT", reasons=["no_gain_over_parent"])
-            if improved:
+            if improved and (confirmation is None or confirming):
                 # A chained parent is needed until the last sibling is built.
                 if best and best != source:
                     shutil.rmtree(best)
@@ -235,7 +251,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
                 best, best_speedup = overlay, verdict.speedup
                 best_screen_speedup = row["stage1_screen"]["speedup"]
                 row["promoted"] = True
-        except transport.TransportError:
+        except (transport.TransportError, PrematureStop):
             termination = "director_failed"
             break
         except (_Expired, GpuBusy, KeyError, TypeError, ValueError, SyntaxError,
@@ -254,6 +270,8 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
             if overlay != best and overlay.exists():
                 shutil.rmtree(overlay)
         history.append(_safe_json(row))
+        if row["stage1_screen"] is not None:
+            write_env_snapshot(root / "verdict.json", _safe_json({**raw_verdict, **row}))
         counts[row["status"]] += 1
         with (work / "journal.jsonl").open("a", encoding="utf-8") as journal:
             journal.write(json.dumps(history[-1], allow_nan=False) + "\n")

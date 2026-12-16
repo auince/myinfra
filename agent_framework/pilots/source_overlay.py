@@ -4,6 +4,7 @@ import ast
 import shutil
 
 from .kernel_loop.materialize import _apply, _guard
+from .stage_gate import SCREEN_FIELDS, validate_screen_options
 
 
 def _interface(source):
@@ -32,8 +33,9 @@ def validate_targets(source, targets, package_name="transformers"):
 def apply_overlay(source, proposal, overlay, targets, *, package_name="transformers"):
     """Validate before copying. Never edit a checkout, symlink or shared inode."""
     validate_targets(source, targets, package_name)
+    validate_screen_options(proposal)
     changes = proposal.get("file_edits")
-    if (set(proposal) != {"name", "file_edits"} or not isinstance(proposal["name"], str)
+    if (set(proposal) - SCREEN_FIELDS != {"name", "file_edits"} or not isinstance(proposal["name"], str)
             or not proposal["name"].strip() or not isinstance(changes, dict)
             or not changes or not changes.keys() <= set(targets)
             or overlay.resolve().is_relative_to(source.resolve())):

@@ -13,7 +13,7 @@ from .coordinator import Ledger
 from .dispatch import Site
 from .layers import LAYERS, LAYER_KEYS, annotate, stage_view
 from .materialize import _apply
-from .memory import is_fast_rejected, replay_bundle
+from .memory import is_fast_rejected, replay_bundle, transition_records
 from .observe import sha
 from .planner import _feedback, decode, fetch
 from .recovery import receipt, reuse_marker, reused_receipt
@@ -821,7 +821,7 @@ def read_council(folder: Path, sites: list[Site], index: dict[str, str]) -> tupl
                     files=[],
                     reasons=codes or [node["status"]],
                 )
-        return dict(data, nodes=own), patches
+        return dict(data, nodes=own, transitions=transition_records(data)), patches
     except (
         OSError,
         AttributeError,

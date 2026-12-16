@@ -1,0 +1,70 @@
+"""Shared admission rules for the short screen and independent confirmation."""
+
+import math
+
+
+SCREEN_FIELDS = frozenset({"screen_min_speedup", "escalate_to_stage2"})
+
+
+def validate_screen_options(options, *, allow_default=False):
+    if type(options.get("escalate_to_stage2", False)) is not bool:
+        raise ValueError("escalate_to_stage2 must be a boolean")
+    if "screen_min_speedup" in options:
+        value = options["screen_min_speedup"]
+        if allow_default and value is None:
+            return
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError("screen_min_speedup must be a finite number")
+
+
+def screen_threshold(min_speedup, confirmation, requested):
+    """A single-stage measurement always uses the final acceptance threshold."""
+    if not math.isfinite(min_speedup) or min_speedup <= 0:
+        raise ValueError("min_speedup must be finite and positive")
+    if confirmation is None:
+        return min_speedup
+    if requested is None:
+        return min(1.005, min_speedup)
+    return min(min_speedup, max(0.99, requested))
+
+
+def escalation_reason(screen, force, *, improved=True):
+    """Only a speed shortfall can be waived. Keep all evaluator guards intact."""
+    if not screen["correctness_ok"]:
+        return None
+    passed = screen["status"] == "PASS"
+    speed_only = screen["status"] == "REJECT" and screen["reasons"] == ["insufficient_speedup"]
+    if force and (passed or speed_only) and screen["speedup"] >= 0.99:
+        return "escalate_to_stage2"
+    if passed and improved:
+        return "screen_pass"
+    return None
+
+
+class PrematureStop(ValueError):
+    """The Director must propose a candidate before it can end a run."""
+
+
+def require_evaluation(history):
+    # Invalid proposals and baseline profiles do not count as evaluated candidates.
+    if not any(row["stage1_screen"] is not None for row in history):
+        raise PrematureStop("cannot stop before evaluating at least one real candidate")
+
+
+def retry_suffix(context):
+    return f"_attempt_{context['attempt']}" if "attempt" in context else ""
+
+
+def request_decision(request, context, history):
+    """Retry a premature stop in the same round, keeping each API trace separate."""
+    for attempt in range(1, 4):
+        proposal = request(context)
+        if proposal.get("action") != "stop":
+            return proposal
+        try:
+            require_evaluation(history)
+            return proposal
+        except PrematureStop as exc:
+            if attempt == 3:
+                raise
+            context = dict(context, retry_feedback=str(exc), attempt=attempt + 1)

@@ -5,6 +5,9 @@ import os
 import sys
 import threading
 import unittest
+from contextlib import redirect_stdout
+from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -15,8 +18,13 @@ from agent_framework.multi_task_scheduler import (
     HardwareLeaseQueue, MultiTaskScheduler, ScheduledExperiment, TaskSpec,
 )
 from agent_framework.node_naming import NodeIdAllocator, generation_label, is_canonical_node_id, parse_node_id
-from agent_framework.pilots.grpo_loop import GrpoMeasurement
+from agent_framework.pilots.grpo_loop import GrpoMeasurement, GrpoWorkloadSpec, loop as grpo
+from agent_framework.pilots.kernel_loop import council, layers, recall
+from agent_framework.pilots.kernel_loop.dispatch import Site
+from agent_framework.pilots.kernel_loop.observe import save, sha
+from agent_framework.pilots.kernel_loop.planner import load
 from agent_framework.pilots.qwen3_loop import transport
+from agent_framework.pilots.transformers_loop import evaluator, loop as transformers
 from agent_framework.pilots.vision_pilot import yolo_driver, yolo_loop
 from agent_framework.pilots.vision_pilot.prompts import YOLO_DIRECTOR_PROMPT, YOLO_OPTIMIZER_PROMPT
 
@@ -34,6 +42,15 @@ def proposal(name, old, new):
     return dict(name=name, file_edits={TARGET: [dict(old=f"x * {old}", new=f"x * {new}")]})
 
 
+def yolo_receipt(spec, path, latency):
+    return dict(fps=spec.batch_size * 1000 / latency, p50_ms=latency, p95_ms=latency,
+                sample_ms=[latency] * spec.repeats, device="cuda:0", dtype="fp16",
+                peak_mem_mib=100, num_images=1, input_sha256="0" * 64,
+                ultralytics_file=str((path or spec.source_root) / "ultralytics/__init__.py"),
+                steady_batches_observed=spec.repeats, early_stopped_steady=False,
+                detections=[[[]] * spec.batch_size] * spec.repeats)
+
+
 class MultiTaskTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -45,6 +62,151 @@ class MultiTaskTests(unittest.TestCase):
         (repo / "ultralytics/__init__.py").touch()
         (repo / TARGET).write_text(SOURCE)
         return repo
+
+    def test_dynamic_layer_advance_low_headroom(self):
+        site = Site(self.root / "sites/one", "GPU-one", "F1", "UBF1")
+        observation, context = site.root / "F1", site.root / "scratch/UBF1"
+        observation.mkdir(parents=True)
+        context.mkdir(parents=True)
+        save(context / "run-context.json", dict(attempt_id=site.first, target="fixture",
+             framework_commit="base", workload_sha256="a" * 64))
+        save(observation / "profile.json", dict(kernels=[], pct={}))
+        digest = sha(observation / "profile.json")
+        save(observation / "observation.json", dict(baseline=site.first, profile_sha256=digest,
+             inputs={"F1/profile.json": digest}))
+        index = {"vllm/v1/worker/demo.py": "a" * 64, "vllm/v1/sample/demo.py": "b" * 64}
+        work = self.root / "C1"
+        advance = dict(action="advance", evidence=["low_headroom"], reason="little scheduling cost",
+                       count=0, parents=[], instructions="")
+        stop = dict(advance, action="stop", evidence=["time_budget"], reason="too little time")
+
+        def reply(config, prompt, trace):
+            answer = json.dumps(advance if trace.name == "director1" else stop)
+            save(trace / "proposal.json", dict(text=answer))
+            return answer
+
+        baseline = dict(status="READY", tps=100)
+        with (redirect_stdout(StringIO()), patch.object(council, "inspect_baseline", return_value=baseline),
+              patch.object(recall, "inspect_baseline", return_value=baseline),
+              patch.object(council, "catalog", return_value=index),
+              patch.object(council, "complete", reply)):
+            self.assertEqual(council.run(work, [site], self.root / "config", [], 1, 1,
+                                         duration_s=30, _clock=lambda: 0), "director")
+            state, patches = recall.read_council(work, [site], index)
+        opening = load(work / "director1/snapshot.json")["stage"]
+        self.assertEqual((opening["key"], opening["measured"]), ("logic", []))
+        self.assertEqual((state["current_layer"], state["used"], patches), ("semantics", 0, {}))
+        transition = dict(run="C1", layer="logic", action="advance", basis="low_headroom")
+        self.assertEqual(state["transitions"][0], transition)
+        self.assertEqual(load(work / "director2/memory.json")["transitions"], [transition])
+        for stage, action in ((dict(opening, eligible_files=[]), advance), (dict(opening, next=""), advance),
+                              (opening, dict(advance, action="stop")),
+                              (opening, dict(advance, evidence=["low_headroom", "unknown"]))):
+            with self.assertRaises(ValueError):
+                layers.gate(stage, action, allow_early_stop=True)
+
+    def test_dynamic_stage1_threshold_and_no_round1_stop(self):
+        stop = dict(action="stop", reason="A1 measured")
+        options = dict(screen_min_speedup=1.005, escalate_to_stage2=True)
+        repo = self.yolo_checkout()
+
+        def check(api, history, verdict):
+            retry = json.loads(api.call_args_list[1].args[1].splitlines()[-1])
+            self.assertIn("cannot stop before evaluating at least one real candidate", retry["retry_feedback"])
+            self.assertEqual(retry["history"], [])
+            row, = history
+            self.assertEqual((row["round"], row["node_id"], row["status"], row["promoted"]),
+                             (1, "A1", "PASS", True))
+            self.assertEqual(row["stage1_screen"]["status"], "PASS")
+            self.assertAlmostEqual(row["stage1_screen"]["speedup"], 1.012)
+            self.assertAlmostEqual(row["stage2_realistic"]["speedup"], 1.05)
+            for record in (row, load(verdict)):
+                self.assertEqual(record["screen_threshold_used"], 1.005)
+                self.assertTrue(record["escalated_reason"])
+
+        target = "trl/kernels/logprob_entropy.py"
+        (repo / target).parent.mkdir(parents=True)
+        (repo / target).write_text("tile = 1\n")
+        edit = dict(name="tile", target_file=target, edits=[dict(old="1", new="2")], **options)
+        work = self.root / "grpo"
+        spec = GrpoWorkloadSpec("", "", str(repo), sys.executable, mode="grpo-trainer", min_speedup=1.02)
+        trials = [GrpoMeasurement(rate, 10, 0, 1, [1] * n, n)
+                  for n, candidate in ((4, 101.2), (8, 105)) for rate in (100, candidate, 100)]
+        with patch.object(transport, "complete", side_effect=map(json.dumps, (stop, edit, stop))) as api:
+            summary = grpo.run_grpo_loop(spec, work, grpo.astra_proposer(self.root, repo),
+                                         run_trial_fn=MagicMock(side_effect=trials),
+                                         config=grpo.GrpoLoopConfig(max_rounds=2, screen_min_speedup=1.02))
+        self.assertEqual(summary.termination, "director")
+        check(api, summary.history, work / "round_01/verdict.json")
+
+        def decode(spec, directory, path, **kwargs):
+            rate = 105 if spec.early_stop_steady else 101.2
+            return evaluator.TransformersMeasurement(
+                rate if path else 100, [[1] * spec.max_new_tokens] * spec.num_prompts,
+                5, 2, 800, "torch.float16", "a" * 64, str((path or repo) / "transformers/__init__.py"),
+                from_driver=True,
+            )
+
+        work = self.root / "transformers"
+        target = "transformers/cache_utils.py"
+        (repo / "transformers").mkdir()
+        (repo / "transformers/__init__.py").touch()
+        (repo / target).write_text(SOURCE)
+        spec = evaluator.TransformersWorkloadSpec("", "", str(repo), min_free_mem_mib=0)
+        edit = dict(name="cache", file_edits={target: [dict(old="x * 1", new="x")]})
+        with (patch.object(transport, "complete", side_effect=map(json.dumps, (stop, edit, stop))) as api,
+              patch.object(transformers, "run_transformers_subprocess", decode)):
+            result = transformers.run_transformers_loop(spec, work, self.root, targets=(target,), max_rounds=2)
+        self.assertEqual(result["termination"], "director")
+        check(api, result["history"], work / "round_0001/verdict.json")
+
+        # A forced screen may waive only the speed shortfall. Confirmation keeps the full threshold.
+        for case, rate, bar, expected, confirmed in (
+            ("floor", 99, 2.0, "PASS", True),
+            ("slow", 98, 0.5, "REJECT", False),
+            ("drift", 120, 1.02, "INVALID", False),
+            ("wrong_ids", 120, 1.02, "REJECT", False),
+            ("weak_confirmation", 101.2, 1.02, "REJECT", True),
+            ("disabled", 101.2, 0.99, "REJECT", False),
+        ):
+            def trial(stage, directory, path, **kwargs):
+                receipt = decode(stage, directory, path)
+                if stage.early_stop_steady:
+                    if path and case == "weak_confirmation":
+                        receipt.tokens_per_s = 101.2
+                elif path:
+                    receipt.tokens_per_s = rate
+                    if case == "wrong_ids":
+                        receipt.token_ids[0][0] = 2
+                elif directory.name == "b2" and case == "drift":
+                    receipt.tokens_per_s = 116
+                return receipt
+
+            candidate = dict(edit, screen_min_speedup=bar, escalate_to_stage2=True)
+            workload = replace(spec, confirm_max_new_tokens=0) if case == "disabled" else spec
+            with (self.subTest(case=case), patch.object(transformers, "run_transformers_subprocess", trial),
+                  patch.object(transport, "complete", return_value=json.dumps(candidate))):
+                result = transformers.run_transformers_loop(
+                    workload, self.root / case, self.root, targets=(target,), max_rounds=1)
+                row, = result["history"]
+                self.assertEqual(row["screen_threshold_used"], 0.99 if case == "slow" else 1.02)
+                self.assertEqual(row["stage2_realistic"] is not None, confirmed)
+                self.assertEqual((row["status"], row["promoted"]), (expected, expected == "PASS"))
+
+        def detect(spec, directory, path, **kwargs):
+            speedup = 1.05 if spec.early_stop_steady else 1.012
+            return yolo_receipt(spec, path, 10 / speedup if path else 10)
+
+        work = self.root / "yolo"
+        spec = yolo_loop.YoloWorkloadSpec(str(repo), "fake.pt", screen_min_speedup=1.02)
+        halt = dict(stop, parent_id="base", branches=[])
+        branch = dict(json.loads(plan("base", "layout")), **options)
+        replies = (halt, branch, proposal("layout", 1, 2), halt)
+        with (patch.object(transport, "complete", side_effect=map(json.dumps, replies)) as api,
+              patch.object(yolo_loop, "run_yolo_subprocess", detect)):
+            result = yolo_loop.run_yolo_loop(spec, work, self.root, targets=(TARGET,), max_rounds=2)
+        self.assertEqual(result["termination"], "director")
+        check(api, result["history"], work / "A1/verdict.json")
 
     def test_canonical_node_naming_lineage(self):
         nodes = NodeIdAllocator("detect")
@@ -108,13 +270,7 @@ class MultiTaskTests(unittest.TestCase):
 
         def yolo_trial(spec, work, path, **kwargs):
             hardware.append("yolo")
-            latency = 5 if path else 10
-            return dict(fps=spec.batch_size * 1000 / latency, p50_ms=latency, p95_ms=latency,
-                        sample_ms=[latency] * spec.repeats, device="cuda:0", dtype="fp16",
-                        peak_mem_mib=100, num_images=1, input_sha256="0" * 64,
-                        ultralytics_file=str((path or repo) / "ultralytics/__init__.py"),
-                        steady_batches_observed=spec.repeats, early_stopped_steady=False,
-                        detections=[[[]] * spec.batch_size] * spec.repeats)
+            return yolo_receipt(spec, path, 5 if path else 10)
 
         def idle(devices):
             cooldowns.append(devices)
