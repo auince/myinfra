@@ -16,6 +16,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from agent_framework.director_chat import inject_guidance, run_populated
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
 from agent_framework.multi_task_scheduler import HardwareLeaseQueue, run_experiment
 from agent_framework.node_naming import NodeIdAllocator
@@ -245,6 +246,7 @@ def _optimize(config, traces, source, targets, context, controller, api_retries)
         context["outlines"] = {name: _outline_source(text) for name, text in files.items()}
     context["windows"] = []
     for turn in range(1, 5):
+        inject_guidance(traces.parent, context, context["round"])
         label = f"optimizer_{context['node_id']}{retry_suffix(context)}_turn_{turn}"
         data = _complete(config, traces, label, YOLO_OPTIMIZER_PROMPT, context, controller,
                          api_retries, allow_reads=True)
@@ -286,7 +288,7 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
     work, config = Path(work_dir).resolve(), Path(config_dir)
     if work.is_relative_to(spec.source_root) or spec.source_root.is_relative_to(work):
         raise ValueError("keep run and checkout directories separate")
-    if work.exists() and any(work.iterdir()):
+    if run_populated(work):
         raise FileExistsError("run directory already populated")
     if type(branches_per_wave) is not int or branches_per_wave < 1:
         raise ValueError("expected positive branches_per_wave")
@@ -364,6 +366,7 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
                        workload=workload, history=history[-12:], best_node_id=best_id,
                        eligible_parents=[best_id] if chain_best else list(parents))
         try:
+            inject_guidance(work, context, len(history) + 1)
             def consult(ctx):
                 return _complete(config, traces, f"director_{wave:04d}{retry_suffix(ctx)}",
                                  YOLO_DIRECTOR_PROMPT, ctx, controller, api_retries)
@@ -418,7 +421,7 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
                        stage1_screen=None, stage2_realistic=None)
             label = "stage1_screen"
             try:
-                body = dict(context, node_id=node_id, parent_id=parent_id, parent_ids=[parent_id],
+                body = dict(context, round=row["round"], node_id=node_id, parent_id=parent_id, parent_ids=[parent_id],
                             branch=branch, history=history[-8:])
                 proposal = request_decision(
                     lambda ctx: _optimize(config, traces, source, targets, ctx, controller, api_retries),

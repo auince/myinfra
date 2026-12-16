@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="description" content="跟踪优化任务的提速、GPU 租约和分支评测，向总控发送建议。" />
+    <title>MyInfra Studio</title>
+    <link rel="stylesheet" href="/web/studio/styles.css" />
+    <script type="module" src="/web/studio/app.mjs"></script>
+  </head>
+  <body>
+    <a class="skip" href="#content">跳到工作区</a>
+    <header>
+      <div class="wrap bar">
+        <a class="brand" href="#/">
+          <svg viewBox="0 0 34 34" width="32" height="32" aria-hidden="true">
+            <rect width="34" height="34" rx="9" fill="currentColor" />
+            <path
+              d="M9 24V10l8 9 8-9v14"
+              stroke="var(--surface)"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="3"
+              fill="none"
+            />
+            <circle cx="17" cy="25" r="1.8" fill="var(--surface)" /></svg
+          >MyInfra Studio
+        </a>
+        <nav aria-label="主导航">
+          <a href="#/" id="overview">仪表盘</a>
+          <a href="#/tasks" id="tasks">任务</a>
+        </nav>
+        <div class="tools">
+          <span id="live" role="status">连接中</span>
+          <time id="updated">--:--:--</time>
+          <button id="pause" aria-label="暂停更新"></button>
+          <button id="refresh" aria-label="立即刷新" title="立即刷新"></button>
+          <select aria-label="会话" id="sessions">
+            <option value="">全部会话</option>
+          </select>
+        </div>
+      </div>
+    </header>
+    <main class="wrap" id="content" tabindex="-1">
+      <div id="notice" role="alert" hidden></div>
+      <div id="page">
+        <noscript>请启用 JavaScript 查看运行数据与任务树。</noscript>
+        <div class="loading" role="status">正在读取任务…</div>
+      </div>
+    </main>
+    <dialog id="drawer" aria-labelledby="chat-title"></dialog>
+    <div id="tooltip" hidden></div>
+  </body>
+</html>

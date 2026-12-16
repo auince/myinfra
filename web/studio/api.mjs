@@ -1,0 +1,96 @@
+export async function request(path, body) {
+  const response = await fetch(
+    '/api/v1/' + path,
+    body
+      ? {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }
+      : {},
+  );
+  if (!response.ok)
+    throw Error(response.status === 404 ? '任务不存在或已移走。' : '无法读取任务数据，请检查服务后重试。');
+  return response.json();
+}
+
+export function stream(update, status) {
+  const source = new EventSource('/api/v1/stream');
+  source.onopen = () => status('实时');
+  source.onerror = () => status('重连中');
+  source.addEventListener('update', update);
+  return source;
+}
+
+export const $ = (selector) => document.querySelector(selector);
+export const esc = (value) =>
+  String(value ?? '—').replace(
+    /[&<>"']/g,
+    (char) =>
+      ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+      })[char],
+  );
+export const speed = (n) => (Number.isFinite(n) ? n.toFixed(3) + '×' : '—');
+export const pct = (n) => (Number.isFinite(n) ? (100 * n).toFixed(1) + '%' : '—');
+export const clock = (t) => (t ? new Date(t * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—');
+export const taskLink = (id) => '#/tasks/' + encodeURIComponent(id);
+export const empty = (message) => `<div class="empty">${esc(message)}</div>`;
+export const options = (values, selected) =>
+  values
+    .map(
+      ([key, name]) =>
+        `<option value="${esc(key)}" ${key === selected ? 'selected' : ''}>${esc(name)}</option>`,
+    )
+    .join('');
+export const labels = {
+  running: '运行中',
+  completed: '已完成',
+  queued: '已入队',
+  failed: '失败',
+  paused: '暂停',
+  stopped: '已停止',
+  applied: '已生效',
+  answered: '总控已回复',
+  director: '总控',
+  optimizer: '优化者',
+  verdict: '评测',
+  user: '人工建议',
+};
+export const badge = (name, label) =>
+  `<span class="pill ${esc(name)}">${esc(label ?? labels[name] ?? name)}</span>`;
+export const layers = ['运行时逻辑', '计算语义', '全图规划', '子图优化', '算子算法', '硬件映射'];
+export const colors = ['blue', 'teal', 'amber', 'violet', 'rose', 'indigo', 'slate'];
+export const color = (i) => `var(--${colors[i % colors.length]})`;
+const paths = {
+  dashboard: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  tasks: 'M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1',
+  activity: 'M2 12h5l4-9 4 18 3-9h4',
+  pause: 'M8 5v14M16 5v14',
+  play: 'M6 4l13 8-13 8z',
+  refresh: 'M20 5v6h-6M4 19v-6h6M20 11a8 8 0 0 0-15-3M4 13a8 8 0 0 0 15 3',
+  check: 'M21 12a9 9 0 1 1-5-8M8 11l4 4 9-10',
+  chart: 'M3 3v18h18M7 15l4-5 4 2 6-8',
+  chip: 'M5 5h14v14H5zM9 9h6v6H9zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3',
+  branch:
+    'M6 8v8M6 13c0-5 12 0 12-5M6 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6M18 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6M6 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6',
+  chat: 'M4 3h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H9l-6 4v-5L2 5a2 2 0 0 1 2-2M7 9h10M7 13h6',
+  close: 'M5 5l14 14M19 5L5 19',
+  next: 'M9 6l6 6-6 6',
+  api: 'M8 6l-6 6 6 6M16 6l6 6-6 6M14 3l-4 18',
+  send: 'M3 3l19 9-19 9 3-9zM6 12h15',
+  fit: 'M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6',
+};
+export const icon = (name) =>
+  `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${paths[name]}"/></svg>`;
+export function setFilter(name, value) {
+  const [path, query] = location.hash.split('?');
+  const q = new URLSearchParams(query);
+  if (value) q.set(name, value);
+  else q.delete(name);
+  history.replaceState(null, '', path + (q.size ? '?' + q : ''));
+}

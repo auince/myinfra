@@ -10,6 +10,7 @@ from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
 
+from agent_framework.director_chat import inject_guidance, run_populated
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
 from agent_framework.multi_task_scheduler import run_experiment
 from agent_framework.node_naming import NodeIdAllocator
@@ -111,7 +112,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
     repo = spec.checkout
     if work.is_relative_to(repo) or repo.is_relative_to(work):
         raise ValueError("keep run and checkout directories separate")
-    if work.exists() and any(work.iterdir()):
+    if run_populated(work):
         raise FileExistsError("run directory already populated")
     validate_targets(spec.source_root, targets)
     if max_rounds is None and duration_s is None:
@@ -201,6 +202,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
                 require_free(spec)
             context = dict(**node, round=idx, history=history[-8:], hardware=hardware, workload=workload,
                            staged_verification=staged, parent_speedup=parent_speedup)
+            inject_guidance(work, context, idx)
             proposal = request_decision(
                 lambda ctx: _propose(config_dir, traces, source, targets, ctx, controller, api_retries),
                 context, history,

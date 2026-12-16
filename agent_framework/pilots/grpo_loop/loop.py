@@ -16,6 +16,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from agent_framework import skills_loader
+from agent_framework.director_chat import inject_guidance, run_populated
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload
 from agent_framework.multi_task_scheduler import run_experiment
 from agent_framework.node_naming import NodeIdAllocator
@@ -298,7 +299,7 @@ def run_grpo_loop(
     if type(branches_per_wave) is not int or branches_per_wave < 1:
         raise ValueError("expected positive branches_per_wave")
     allocator = NodeIdAllocator(task_id)
-    if work_dir.exists() and any(work_dir.iterdir()):
+    if run_populated(work_dir):
         raise FileExistsError(f"run directory already populated: {work_dir}")
     # Claim even a pre-created empty run directory before taking a snapshot.
     trajectories = work_dir / "trajectories"
@@ -432,7 +433,7 @@ def run_grpo_loop(
         node = allocator.branch_context(parent_id, slot, branches_per_wave, lineage_path)
         set_node = getattr(propose_fn, "set_node_context", None)
         if callable(set_node):
-            set_node(node)
+            set_node(inject_guidance(work_dir, node.copy(), idx))
         root = work_dir / f"round_{idx:02d}"
         overlay = root / "overlay"
 
