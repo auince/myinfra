@@ -1,4 +1,5 @@
 """Only local HTTP servers, temporary runs and simulated remote transports."""
+import ast
 import json
 import os
 import subprocess
@@ -18,6 +19,22 @@ HTTP = dict(id="peer", kind="http", url="https://studio.invalid/base", token_env
 
 
 class TestFleet(unittest.TestCase):
+    def test_ssh_script_python38(self):
+        script = fleet.ssh_script(fleet.FleetNode.parse(SSH))
+        tree = ast.parse(script, feature_version=(3, 8))
+        turn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "turn")
+        self.assertFalse(any(isinstance(n, ast.BitOr) for n in ast.walk(turn)))
+        for n in ast.walk(tree):
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr):
+                # Regex and file-open flags use integer OR.
+                for operand in (n.left, n.right):
+                    self.assertNotIsInstance(operand, (ast.Dict, ast.DictComp))
+                    self.assertFalse(isinstance(operand, ast.Call) and ast.unparse(operand.func) == "dict")
+            if isinstance(n, ast.Attribute):
+                self.assertNotIn(n.attr, ("removeprefix", "removesuffix", "is_relative_to"))
+            if isinstance(n, ast.Call) and ast.unparse(n.func) == "zip":
+                self.assertNotIn("strict", [kw.arg for kw in n.keywords])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

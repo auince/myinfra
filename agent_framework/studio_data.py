@@ -277,9 +277,11 @@ def tree_for(lineage, history):
 
 
 def turn(role, ident, ts, summary, details, *, node_id=None, round=None, index=1, status=None, **stats):
-    return dict(id=ident, role=role, ts=ts, summary=summary, details=details, node_id=node_id,
+    row = dict(id=ident, role=role, ts=ts, summary=summary, details=details, node_id=node_id,
                 round=round, turn=index, status=status, latency_ms=None, tokens=None,
-                reasoning_tokens=None, model=None, response_model=None) | stats
+                reasoning_tokens=None, model=None, response_model=None)
+    row.update(stats)
+    return row
 
 
 def ms(record, field, ns):
