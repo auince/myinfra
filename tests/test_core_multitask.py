@@ -347,6 +347,92 @@ class MultiTaskTests(unittest.TestCase):
             retried = blocked.submit(ScheduledExperiment("b", "A2", (), "trial", lambda: 2, ("0",)))
             self.assertEqual(retried.result, 2)
 
+    def test_yolo_multiread_transport_retry_and_manifest_compat(self):
+        self.enterContext(patch("time.sleep", side_effect=AssertionError("unexpected sleep")))
+        repo, work = self.yolo_checkout(), self.root / "detect"
+        fault = transport.TransportError("provider_failed_upstream_timeout")
+        windows = [dict(file=TARGET, start_line=i, end_line=i) for i in (1, 2)]
+        first, second = [json.dumps(dict(action="read", **w)) for w in windows]
+        batch = json.dumps(dict(action="read", requests=windows))
+        joined = f" \n{first}\t{second}\n {batch}  "
+        edit = json.dumps(proposal("layout", 1, 2))
+        for invalid in (f"{joined} {first}", f"{first} {edit}", f"{edit} {edit}",
+                        '{"action":"read","requests":[]}'):
+            with self.assertRaises(ValueError):
+                yolo_loop._parse_reply(invalid, allow_reads=True)
+
+        def detect(spec, directory, path, **kwargs):
+            return yolo_receipt(spec, path, 5 if path else 10)
+
+        # Exhaust one plan and one branch, then recover mid-read without losing windows.
+        replies = [fault, fault, fault,                         # first plan
+                   fault, plan("base", "offline", "layout"),    # second plan
+                   fault, fault, fault,                         # A1
+                   first, batch, fault, joined, edit,           # A2
+                   plan("base", "chain"), json.dumps(proposal("chain", 2, 3))]
+        with (patch.object(transport, "complete", side_effect=replies) as api,
+              patch.object(yolo_loop, "run_yolo_subprocess", detect), redirect_stdout(StringIO()) as output):
+            yolo_loop.main(["--run", str(work), "--config", str(self.root), "--ultralytics-repo", str(repo),
+                            "--weights", "fake.pt", "--targets", TARGET, "--max-rounds", "4", "--chain-best"])
+        result = json.loads(output.getvalue())
+        self.assertEqual((result["termination"], result["invalids"], result["passes"]), ("max_rounds", 2, 2))
+        self.assertEqual([row["reasons"] for row in result["history"][:2]], [["provider_failed"]] * 2)
+        self.assertEqual(result["history"][-1]["parent_id"], "A2")
+        self.assertTrue(load(work / "env_snapshot.json")["workload"]["chain_best"])
+        self.assertEqual(len({call.args[2] for call in api.call_args_list}), len(replies))
+        context = json.loads(api.call_args_list[-3].args[1].splitlines()[-1])
+        self.assertEqual([w["lines"] for w in context["windows"]],
+                         ["1: def step(x):"] + ["1: def step(x):", "2:     return x * 1"] * 3)
+
+        spec = yolo_loop.YoloWorkloadSpec(str(repo), "fake.pt")
+        with patch.object(transport, "complete", side_effect=fault) as api:
+            result = yolo_loop.run_yolo_loop(spec, self.root / "offline", self.root, targets=(TARGET,),
+                                              api_retries=0, max_rounds=6)
+        self.assertEqual((result["termination"], result["invalids"], api.call_count),
+                         ("provider_failed", 3, 3))
+        with patch.object(transport, "complete", side_effect=transport.TransportError("model_mismatch")) as api:
+            yolo_loop.run_yolo_loop(spec, self.root / "mismatch", self.root, targets=(TARGET,), max_rounds=1)
+        api.assert_called_once()
+
+        target = "transformers/cache_utils.py"
+        (repo / "transformers").mkdir()
+        (repo / "transformers/__init__.py").touch()
+        (repo / target).write_text(SOURCE)
+        spec = evaluator.TransformersWorkloadSpec("", "", str(repo), min_free_mem_mib=0,
+                                                  confirm_max_new_tokens=0)
+
+        def decode(spec, directory, path, **kwargs):
+            return evaluator.TransformersMeasurement(
+                120 if path else 100, [[1] * spec.max_new_tokens] * spec.num_prompts,
+                5, 2, 800, "torch.float16", "a" * 64, str((path or repo) / "transformers/__init__.py"),
+                from_driver=True,
+            )
+
+        # A successful proposal resets the failure streak even if it needed a retry.
+        replies = [fault] * 3 + [edit.replace(TARGET, target)] + [fault] * 6
+        with (patch.object(transport, "complete", side_effect=replies) as api,
+              patch.object(transformers, "run_transformers_subprocess", decode)):
+            result = transformers.run_transformers_loop(
+                spec, self.root / "decode", self.root, targets=(target,), api_retries=1, max_rounds=6)
+        self.assertEqual((result["termination"], api.call_count), ("provider_failed", 10))
+        self.assertEqual([r["status"] for r in result["history"]], ["INVALID", "PASS"] + ["INVALID"] * 3)
+        self.assertEqual(load(self.root / "decode/round_0005/verdict.json")["reasons"], ["provider_failed"])
+
+        def train(spec, **kwargs):
+            self.assertNotIn("batch_size", kwargs)
+            return spec.per_device_batch_size
+
+        tasks = [TaskSpec(name, "grpo", dict(trl_repo=str(repo), propose_fn=self.fail, **options))
+                 for name, options in (
+                     ("flat", dict(batch_size=8)), ("nested", dict(spec=dict(batch_size=4))),
+                     ("explicit", dict(batch_size=8, spec=dict(per_device_batch_size=16))),
+                     ("override", dict(spec=dict(batch_size=8), per_device_batch_size=32)),
+                 )]
+        with patch("agent_framework.pilots.grpo_loop.run_grpo_loop", train):
+            results = MultiTaskScheduler(self.root / "session", tasks).run()
+        self.assertEqual(results, dict(flat=8, nested=4, explicit=16, override=32))
+        self.assertEqual(tasks[1].kwargs["spec"], dict(batch_size=4))
+
     def test_yolo_pilot_overlay_and_two_stage_verdict(self):
         repo, work = self.yolo_checkout(), self.root / "run"
         bad = dict(name="bad", file_edits={TARGET: [dict(old="step(x)", new="step(x, y)")]})

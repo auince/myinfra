@@ -22,6 +22,7 @@ from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, parse_duration_s
 
 from ..grpo_loop.loop import _device_context, _outline_source, _read_window, _safe_json
+from ..proposal_api import _Expired, _admit, complete_with_retry, provider_failure_limit
 from ..qwen3_loop import transport
 from ..source_overlay import apply_overlay as _apply_overlay, validate_targets
 from ..stage_gate import escalation_reason, request_decision, retry_suffix, screen_threshold, validate_screen_options
@@ -225,30 +226,38 @@ def evaluate_yolo_bcb(spec, trial, overlay):
                            correctness_ok=correct and not unstable, iou_match=match, max_abs_err=worst))
 
 
-class _Expired(Exception):
-    pass
+def _parse_reply(answer, *, allow_reads=False):
+    """Keep plans and edits singular. Only read windows can span multiple objects."""
+    decoder = json.JSONDecoder()
+    remaining = answer.lstrip()
+    requests = []
+    while True:
+        data, end = decoder.raw_decode(remaining)
+        remaining = remaining[end:].lstrip()
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        if not allow_reads or data.get("action") != "read":
+            if remaining or requests:
+                raise ValueError("expected a single plan or proposal")
+            return data
+        windows = data.get("requests", [data])
+        if (not isinstance(windows, list) or not windows or len(requests) + len(windows) > 4
+                or not all(isinstance(window, dict) for window in windows)):
+            raise ValueError("expected one to four read windows")
+        requests.extend(windows)
+        if not remaining:
+            return dict(action="read", requests=requests)
 
 
-def _admit(controller):
-    if controller and controller.should_stop_before_epoch():
-        raise _Expired
-
-
-def _complete(config, traces, label, prompt, context, controller):
-    _admit(controller)
+def _complete(config, traces, label, prompt, context, controller, api_retries, *, allow_reads=False):
     if controller:
         context["time_budget"] = controller.snapshot_dict()
-    trace = traces / label
-    trace.mkdir(mode=0o700)
-    answer = transport.complete(config, prompt + json.dumps(context, ensure_ascii=False, allow_nan=False), trace)
-    _admit(controller)
-    data = json.loads(answer)
-    if not isinstance(data, dict):
-        raise ValueError("expected a JSON object")
-    return data
+    prompt += json.dumps(context, ensure_ascii=False, allow_nan=False)
+    answer = complete_with_retry(config, prompt, traces / label, controller, api_retries)
+    return _parse_reply(answer, allow_reads=allow_reads)
 
 
-def _optimize(config, traces, source, targets, context, controller):
+def _optimize(config, traces, source, targets, context, controller, api_retries):
     files = {name: (source / name).read_text(encoding="utf-8") for name in targets}
     if sum(map(len, files.values())) <= 45_000:
         context["sources"] = files
@@ -257,14 +266,16 @@ def _optimize(config, traces, source, targets, context, controller):
     context["windows"] = []
     for turn in range(1, 5):
         label = f"optimizer_{context['node_id']}{retry_suffix(context)}_turn_{turn}"
-        data = _complete(config, traces, label, YOLO_OPTIMIZER_PROMPT, context, controller)
+        data = _complete(config, traces, label, YOLO_OPTIMIZER_PROMPT, context, controller,
+                         api_retries, allow_reads=True)
         if data.get("action") != "read":
             return data
-        name = data["file"]
-        if name not in files:
-            raise ValueError("unapproved source window")
-        lines = _read_window(source, name, data["start_line"], data["end_line"])
-        context["windows"].append(dict(file=name, lines=lines))
+        for window in data["requests"]:
+            name = window["file"]
+            if name not in files:
+                raise ValueError("unapproved source window")
+            lines = _read_window(source, name, window["start_line"], window["end_line"])
+            context["windows"].append(dict(file=name, lines=lines))
     raise ValueError("too many source requests")
 
 
@@ -289,6 +300,7 @@ def _measure(spec, root, overlay, node, label, queue, bwrap, controller, clock):
 
 def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAULT_TARGETS,
                   branches_per_wave=3, max_rounds=None, duration_s=None, grace_s=None,
+                  chain_best: bool = False, api_retries: int = 2,
                   scheduler_queue: HardwareLeaseQueue | None = None, task_id="yolo", clock=time.monotonic):
     """Plan waves from qualified parents. Each round consumes one branch slot."""
     work, config = Path(work_dir).resolve(), Path(config_dir)
@@ -298,6 +310,8 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
         raise FileExistsError("run directory already populated")
     if type(branches_per_wave) is not int or branches_per_wave < 1:
         raise ValueError("expected positive branches_per_wave")
+    if type(api_retries) is not int or api_retries < 0:
+        raise ValueError("expected nonnegative api_retries")
     if max_rounds is None and duration_s is None:
         max_rounds = 6
     if max_rounds is not None and max_rounds < 1:
@@ -322,7 +336,8 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
                   stage2_realistic=_settings(confirmation) if confirmation else None)
     workload = dict(task_id=task_id, branches_per_wave=branches_per_wave, num_images=spec.num_images,
                     imgsz=spec.imgsz, dtype=spec.dtype, warmup=spec.warmup, target_files=targets,
-                    min_iou_match=spec.min_iou_match, min_speedup=spec.min_speedup, staged_verification=staged)
+                    min_iou_match=spec.min_iou_match, min_speedup=spec.min_speedup,
+                    chain_best=chain_best, staged_verification=staged)
     snapshot = record_run_snapshot(
         work, track="yolo", python_bin=spec.python_bin, devices=spec.devices,
         repo_dirs={"ultralytics": spec.source_root}, source_root=spec.source_root,
@@ -348,18 +363,30 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
         write_env_snapshot(work / "monitor.json", summary)
         return summary
 
+    def record(row):
+        nonlocal termination
+        history.append(_safe_json(row))
+        counts[row["status"]] += 1
+        if row["node_id"] is not None:
+            write_env_snapshot(work / row["node_id"] / "verdict.json", history[-1])
+        with journal.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(history[-1], allow_nan=False) + "\n")
+        if provider_failure_limit(history):
+            termination = "provider_failed"
+        monitor()
+
     monitor()
     termination = "max_rounds"
-    while max_rounds is None or len(history) < max_rounds:
+    while termination == "max_rounds" and (max_rounds is None or len(history) < max_rounds):
         wave += 1
         slots = branches_per_wave if max_rounds is None else min(branches_per_wave, max_rounds - len(history))
         context = dict(task_id=task_id, wave=wave, branches_per_wave=slots, hardware=hardware,
-                       workload=workload, history=history[-12:], eligible_parents=list(parents),
-                       best_node_id=best_id)
+                       workload=workload, history=history[-12:], best_node_id=best_id,
+                       eligible_parents=[best_id] if chain_best else list(parents))
         try:
             def consult(ctx):
                 return _complete(config, traces, f"director_{wave:04d}{retry_suffix(ctx)}",
-                                 YOLO_DIRECTOR_PROMPT, ctx, controller)
+                                 YOLO_DIRECTOR_PROMPT, ctx, controller, api_retries)
 
             plan = request_decision(consult, context, history)
             validate_screen_options(plan)
@@ -382,10 +409,18 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
         except _Expired:
             termination = "time_budget"
             break
-        except (transport.TransportError, ValueError, TypeError, KeyError, OSError):
+        except transport.TransportError:
+            # Planning failed before a branch could be allocated.
+            record(dict(task_id=task_id, wave=wave, round=len(history) + 1, node_id=None,
+                        status="INVALID", promoted=False, reasons=["provider_failed"], speedup=0.0,
+                        stage1_screen=None, stage2_realistic=None))
+            continue
+        except (ValueError, TypeError, KeyError, OSError):
             termination = "director_failed"
             break
 
+        if chain_best:
+            parent_id = best_id
         source = parents[parent_id]
         for branch in branches[:slots]:
             if controller and controller.should_stop_before_epoch():
@@ -406,7 +441,7 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
                 body = dict(context, node_id=node_id, parent_id=parent_id, parent_ids=[parent_id],
                             branch=branch, history=history[-8:])
                 proposal = request_decision(
-                    lambda ctx: _optimize(config, traces, source, targets, ctx, controller),
+                    lambda ctx: _optimize(config, traces, source, targets, ctx, controller, api_retries),
                     body, history,
                 )
                 apply_overlay(source, proposal, overlay, targets)
@@ -434,12 +469,12 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
                     row["reasons"] = ["stage2_confirm_failed", *row["reasons"]]
                 elif not confirmation and row["status"] == "PASS":
                     row.update(status="SCREEN_ONLY", reasons=["confirmation_disabled"])
-            except (transport.TransportError, _Expired, KeyError, TypeError, ValueError, SyntaxError,
+            except transport.TransportError:
+                row["reasons"] = ["provider_failed"]
+            except (_Expired, KeyError, TypeError, ValueError, SyntaxError,
                     OSError, subprocess.SubprocessError) as exc:
                 if isinstance(exc, _Expired):
                     termination = "time_budget"
-                elif isinstance(exc, transport.TransportError):
-                    termination = "optimizer_failed"
                 reason = str(exc) if isinstance(exc, _InvalidReceipt) else type(exc).__name__
                 row["reasons"] = [reason]
                 if label == "stage2_realistic":
@@ -448,16 +483,9 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
             finally:
                 if node_id not in parents and overlay.exists():
                     shutil.rmtree(overlay)
-            history.append(_safe_json(row))
-            counts[row["status"]] += 1
-            write_env_snapshot(root / "verdict.json", history[-1])
-            with journal.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(history[-1], allow_nan=False) + "\n")
-            monitor()
+            record(row)
             if termination != "max_rounds":
                 break
-        if termination != "max_rounds":
-            break
 
     summary = monitor(termination)
     if controller:
@@ -485,6 +513,7 @@ def main(argv=None):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(YoloWorkloadSpec, name))
     parser.add_argument("--targets", default=",".join(DEFAULT_TARGETS))
     parser.add_argument("--branches-per-wave", type=int, default=3)
+    parser.add_argument("--chain-best", action="store_true")
     parser.add_argument("--max-rounds", type=int)
     parser.add_argument("--duration", type=parse_duration_s)
     parser.add_argument("--grace-s", type=int)
@@ -493,7 +522,7 @@ def main(argv=None):
     targets = tuple(t.strip() for t in args.pop("targets").split(","))
     args["devices"] = tuple(d.strip() for d in args["devices"].split(","))
     duration = args.pop("duration")
-    options = {name: args.pop(name) for name in ("branches_per_wave", "max_rounds", "grace_s")}
+    options = {name: args.pop(name) for name in ("branches_per_wave", "max_rounds", "grace_s", "chain_best")}
     try:
         summary = run_yolo_loop(YoloWorkloadSpec(**args), work, config, targets=targets,
                                 duration_s=duration, **options)

@@ -282,8 +282,15 @@ class MultiTaskScheduler:
         if task.pilot == "grpo":
             if "targets" in kwargs:
                 kwargs["target_files"] = kwargs.pop("targets")
-            spec = _options(GrpoWorkloadSpec, kwargs, "spec", model_dir="", train_file="",
-                            python_bin=sys.executable)
+            defaults = dict(model_dir="", train_file="", python_bin=sys.executable)
+            raw = kwargs.get("spec")
+            if isinstance(raw, dict) and "batch_size" in raw:
+                kwargs["spec"] = raw.copy()
+                kwargs.setdefault("batch_size", kwargs["spec"].pop("batch_size"))
+            if "batch_size" in kwargs:
+                # A canonical value at either manifest level takes precedence.
+                defaults["per_device_batch_size"] = kwargs.pop("batch_size")
+            spec = _options(GrpoWorkloadSpec, kwargs, "spec", **defaults)
             config = _options(GrpoLoopConfig, kwargs, "config",
                               max_rounds=200 if "duration_s" in kwargs else 6)
             propose = kwargs.pop("propose_fn", None)

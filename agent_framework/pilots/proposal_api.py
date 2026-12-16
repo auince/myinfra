@@ -1,0 +1,46 @@
+"""Budget-aware provider calls for the inference pilots."""
+
+from .qwen3_loop import transport
+
+
+class _Expired(Exception):
+    pass
+
+
+def _admit(controller):
+    if controller and controller.should_stop_before_epoch():
+        raise _Expired
+
+
+def _retryable(error):
+    # An identical request cannot fix a refusal, invalid credentials or a bad model pin.
+    reason = str(error)
+    if reason.startswith("http_"):
+        return reason.startswith("http_5") or reason in {"http_408", "http_429", "http_400_upstream_error"}
+    return reason not in {
+        "model_mismatch", "unsafe_output", "over_size", "provider_failed_invalid_api_key",
+        "provider_failed_invalid_request_error", "provider_failed_context_length_exceeded",
+        "provider_failed_insufficient_quota", "provider_failed_quota", "provider_failed_usage_limit_reached",
+        "provider_failed_content_filter", "provider_failed_model_not_found", "provider_failed_max_output_tokens",
+    }
+
+
+def complete_with_retry(config, prompt, trace, controller, api_retries):
+    """Retry the same turn without reusing a failed request's private receipts."""
+    for attempt in range(api_retries + 1):
+        _admit(controller)
+        work = trace.with_name(f"{trace.name}_retry_{attempt}") if attempt else trace
+        work.mkdir(mode=0o700)
+        try:
+            answer = transport.complete(config, prompt, work)
+        except transport.TransportError as exc:
+            if attempt == api_retries or not _retryable(exc):
+                raise
+        else:
+            _admit(controller)
+            return answer
+
+
+def provider_failure_limit(history):
+    """Count exhausted rounds, not individual calls within a proposal."""
+    return len(history) >= 3 and all(row["reasons"] == ["provider_failed"] for row in history[-3:])

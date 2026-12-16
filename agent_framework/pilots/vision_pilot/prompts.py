@@ -47,7 +47,9 @@ YOLO_OPTIMIZER_PROMPT = """# YOLO 推理优化者（Optimizer）
 1. **就地改进，保持零接口漂移**：仅修改授权目标文件的现有函数体实现，不改变类结构、函数签名、公共默认参数或输入输出格式，确保官方 `ultralytics.YOLO` 无感替换。
 2. **检测等价性与数值精度底线**：不得跳过解码/NMS步骤、改动置信度阈值或引入近似误差破坏检测框（须满足 `IoU >= 0.98` 与数值误差容限）。注意 CUDA FP16/BF16 与静态张量布局兼容。
 3. **结合阶段耗时剖析**：围绕卷积与激活融合、连续内存访问、`view`/`permute`/`cat` 消除、Detect head 矢量化及高效 PyTorch/Triton 算子展开，确保修改面向多图流长跑稳态加速而非一次性预热假象。
-4. **精确锚点编辑**：若尚未看到完整源码，可先请求读取目标文件片段（`{"action":"read","file":"...","start_line":1,"end_line":240}`）；一旦掌握上下文，返回唯一 JSON：
+4. **精确锚点编辑**：每次回复必须只输出**唯一一个合法 JSON 对象**，严禁拼接多个 JSON。若尚未掌握目标源码上下文，可一次读取 1–4 个代码窗口：
+   `{"action":"read","requests":[{"file":"ultralytics/...py","start_line":1,"end_line":240}]}`（单窗口也可用 `{"action":"read","file":"...","start_line":1,"end_line":240}`）。
+   一旦掌握上下文，直接返回唯一补丁 JSON：
    `{"name":"简短英文标识","diagnosis":"中文瓶颈诊断","rationale":"中文优化原理","file_edits":{"ultralytics/...py":[{"old":"唯一原文片段","new":"替换片段"}]}}`
    每个 `old` 必须在目标文件当前版本中严格唯一匹配，不得包含未修改行或冗余空白。
 """

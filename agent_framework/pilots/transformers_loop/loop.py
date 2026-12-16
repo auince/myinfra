@@ -16,6 +16,7 @@ from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController
 
 from ..grpo_loop.loop import _device_context, _outline_source, _read_window, _safe_json
+from ..proposal_api import _Expired, _admit, complete_with_retry, provider_failure_limit
 from ..qwen3_loop import transport
 from ..source_overlay import apply_overlay, validate_targets
 from ..stage_gate import PrematureStop, escalation_reason, request_decision, retry_suffix, screen_threshold
@@ -48,16 +49,7 @@ multi-task scheduler, focus each branch cleanly on its assigned parent without c
 """
 
 
-class _Expired(Exception):
-    pass
-
-
-def _admit(controller):
-    if controller and controller.should_stop_before_epoch():
-        raise _Expired
-
-
-def _propose(config_dir, traces, source, targets, context, controller):
+def _propose(config_dir, traces, source, targets, context, controller, api_retries):
     files = {name: (source / name).read_text(encoding="utf-8") for name in targets}
     inline = sum(map(len, files.values())) <= 45_000
     if inline:
@@ -74,10 +66,7 @@ def _propose(config_dir, traces, source, targets, context, controller):
         if controller:
             context["time_budget"] = controller.snapshot_dict()
         work = traces / f"round_{context['round']:04d}{retry_suffix(context)}_turn_{turn}"
-        _admit(controller)
-        work.mkdir(mode=0o700)
-        answer = transport.complete(config_dir, prompt + json.dumps(context), work)
-        _admit(controller)
+        answer = complete_with_retry(config_dir, prompt + json.dumps(context), work, controller, api_retries)
         data = json.loads(answer)
         if not isinstance(data, dict):
             raise ValueError("expected JSON object")
@@ -112,7 +101,10 @@ def _stage_result(spec, verdict):
 
 def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS, max_rounds=None,
                           duration_s=None, grace_s=None, chain_best=False, clock=time.monotonic,
-                          scheduler_queue=None, task_id="transformers", branches_per_wave=1):
+                          scheduler_queue=None, task_id="transformers", branches_per_wave=1,
+                          api_retries: int = 2):
+    if type(api_retries) is not int or api_retries < 0:
+        raise ValueError("expected nonnegative api_retries")
     if type(branches_per_wave) is not int or branches_per_wave < 1:
         raise ValueError("expected positive branches_per_wave")
     allocator = NodeIdAllocator(task_id)
@@ -211,7 +203,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
             context = dict(**node, round=idx, history=history[-8:], hardware=hardware, workload=workload,
                            staged_verification=staged, parent_speedup=parent_speedup)
             proposal = request_decision(
-                lambda ctx: _propose(config_dir, traces, source, targets, ctx, controller),
+                lambda ctx: _propose(config_dir, traces, source, targets, ctx, controller, api_retries),
                 context, history,
             )
             if proposal.get("action") == "stop":
@@ -251,7 +243,9 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
                 best, best_speedup = overlay, verdict.speedup
                 best_screen_speedup = row["stage1_screen"]["speedup"]
                 row["promoted"] = True
-        except (transport.TransportError, PrematureStop):
+        except transport.TransportError:
+            row["reasons"] = ["provider_failed"]
+        except PrematureStop:
             termination = "director_failed"
             break
         except (_Expired, GpuBusy, KeyError, TypeError, ValueError, SyntaxError,
@@ -270,7 +264,9 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
             if overlay != best and overlay.exists():
                 shutil.rmtree(overlay)
         history.append(_safe_json(row))
-        if row["stage1_screen"] is not None:
+        if provider_failure_limit(history):
+            termination = "provider_failed"
+        if row["stage1_screen"] is not None or row["reasons"] == ["provider_failed"]:
             write_env_snapshot(root / "verdict.json", _safe_json({**raw_verdict, **row}))
         counts[row["status"]] += 1
         with (work / "journal.jsonl").open("a", encoding="utf-8") as journal:
