@@ -11,6 +11,72 @@ import tempfile
 import time
 from pathlib import Path
 
+if __package__:
+    from .steady_state import steady_training
+else:  # Standalone script and torchrun
+    from steady_state import steady_training
+
+
+class SteadyStateEarlyStopCallback:
+    """Time complete optimizer steps, waiting for the per-step gradient log."""
+
+    def __init__(self, min_steady_steps=4, *, clock=time.perf_counter, sync_stop=None):
+        if min_steady_steps < 1:
+            raise ValueError("min_steady_steps must be positive")
+        self.min_steady_steps = min_steady_steps
+        self.clock = clock
+        self.sync_stop = sync_stop
+        self.step_wall_times_s = []
+        self.gradients = []
+        self.early_stopped_steady = False
+        self._start = None
+
+    @property
+    def steady_steps_observed(self):
+        return max(0, len(self.step_wall_times_s) - 1)
+
+    def on_step_begin(self, args, state, control, **kwargs):
+        self._start = self.clock()
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        # Ignore duplicate and end-of-training logs. global_step is one-based here.
+        if self._start is None or state.global_step != len(self.step_wall_times_s) + 1:
+            return control
+        self.step_wall_times_s.append(self.clock() - self._start)
+        self._start = None
+        self.gradients.append((logs or {}).get("grad_norm"))
+        if state.global_step >= state.max_steps or self.steady_steps_observed < self.min_steady_steps:
+            return control
+        stop = steady_training(self.step_wall_times_s[1:], self.gradients[1:], self.min_steady_steps)
+        if self.sync_stop is not None:
+            stop = self.sync_stop(stop)
+        if stop:
+            self.early_stopped_steady = True
+            control.should_training_stop = True
+        return control
+
+
+def _steady_callback(args, torch, device, world):
+    # Keep Transformers out of lightweight imports, including kernel-only runs.
+    try:
+        from transformers import TrainerCallback
+    except ImportError:  # Offline trainer fixtures
+        TrainerCallback = object
+
+    if isinstance(TrainerCallback, type):
+        class Callback(SteadyStateEarlyStopCallback, TrainerCallback):
+            pass
+    else:  # A mocked Transformers module may supply a non-class attribute.
+        Callback = SteadyStateEarlyStopCallback
+
+    def sync_stop(stop):
+        # Rank zero owns the receipt. Local wall clocks can disagree near the CV cutoff.
+        flag = torch.tensor(int(stop), device=device)
+        torch.distributed.broadcast(flag, src=0)
+        return bool(flag.item())
+
+    return Callback(args.min_steady_steps, sync_stop=sync_stop if world > 1 else None)
+
 
 def load_deterministic_prompts(train_file: Path, count: int) -> list[str]:
     """Read the first usable prompts in file order, cycling short datasets."""
@@ -345,6 +411,10 @@ def _train_grpo(args, output_dir):
             train_dataset=Dataset.from_dict({"prompt": prompts}),
         )
         device = trainer.accelerator.device
+        callback = None
+        if args.early_stop_steady:
+            callback = _steady_callback(args, torch, device, world)
+            trainer.add_callback(callback)
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
         trainer.accelerator.wait_for_everyone()
@@ -395,10 +465,12 @@ def _train_grpo(args, output_dir):
             if timings["rollout"] and timings["train_step"]
             else (None, [])
         )
+        if callback is not None:
+            steady_tot = callback.step_wall_times_s[1:]
         steady_tps = steady_step_ms = steady_source = steady_toks = None
         # A partial profile is not a steady-state measurement. Never compare a
         # subset of an incomplete run against the full post-warmup window.
-        if (trainer.state.global_step >= 3 and len(steady_tot) == trainer.state.global_step - 1
+        if (steady_tot and len(steady_tot) == trainer.state.global_step - 1
                 and sum(steady_tot) > 0):
             steady_step_ms = 1000.0 * sum(steady_tot) / len(steady_tot)
             # Estimate steady-state tokens proportionally from history or step share
@@ -419,6 +491,13 @@ def _train_grpo(args, output_dir):
             steady_step_time_ms=steady_step_ms, profile=profile,
         )
         payload["grad_norms"] = grad_norms
+        payload.update(
+            early_stopped_steady=bool(callback and callback.early_stopped_steady),
+            steady_steps_observed=max(0, trainer.state.global_step - 1),
+            steady_step_times_s=steady_tot, wall_time_s=elapsed,
+        )
+        if callback is not None:
+            payload["step_wall_times_s"] = callback.step_wall_times_s
         payload["nonzero_grad_steps"] = sum(g > 0 for g in grad_norms)
         payload["nonfinite_grad_steps"] = nonfinite_grad_steps
         payload["missing_grad_steps"] = missing_grad_steps
@@ -448,12 +527,15 @@ def parse_args(argv=None):
     parser.add_argument("--model-dir", default="")
     parser.add_argument("--train-file", default="")
     parser.add_argument("--max-steps", type=int, default=4)
+    parser.add_argument("--early-stop-steady", action="store_true")
+    parser.add_argument("--min-steady-steps", type=int, default=4)
     parser.add_argument("--batch-size", "--per-device-batch-size", dest="batch_size", type=int, default=2)
     parser.add_argument("--num-generations", type=int, default=4)
     parser.add_argument("--max-completion-length", type=int, default=128)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
-    if min(args.max_steps, args.batch_size, args.num_generations, args.max_completion_length) < 1:
+    if min(args.max_steps, args.min_steady_steps, args.batch_size, args.num_generations,
+           args.max_completion_length) < 1:
         parser.error("step, batch, generation and length arguments must be positive")
     if args.mode == "grpo-trainer" and not (args.model_dir and args.train_file):
         parser.error("grpo-trainer requires --model-dir and --train-file")

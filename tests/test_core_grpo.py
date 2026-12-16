@@ -11,6 +11,7 @@ from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from agent_framework.pilots.grpo_loop import bench_driver, evaluator, loop
@@ -134,7 +135,7 @@ class GrpoTests(unittest.TestCase):
         ]
         result = loop.run_grpo_loop(
             self.spec, self.work, propose, run_trial_fn=Mock(side_effect=arms),
-            config=loop.GrpoLoopConfig(max_rounds=6, chain_best=True),
+            config=loop.GrpoLoopConfig(max_rounds=6, chain_best=True, confirm_completion_length=0),
         )
         parent, slower, drift, winner, missing, unstable = result.history
         self.assertEqual(parent["metric_basis"], "overall")
@@ -149,6 +150,66 @@ class GrpoTests(unittest.TestCase):
         self.assertIn("baseline_drift", unstable["reasons"])
         self.assertEqual([r["promoted"] for r in result.history], [True, False, False, True, False, False])
         self.assertEqual(result.best_name, "p4")
+
+    def test_steady_stop_and_realistic_confirmation(self):
+        # Step 0 warms up. A bad gradient and a slow step each break the window.
+        durations = [20, 1, 1, 1, 1, 3, 1, 1, 1, 1]
+        gradients = [0, 1, 0, math.nan, 1, 1, 1, 1, 1, 1]
+        ticks = iter(t for i, d in enumerate(durations) for t in (30 * i, 30 * i + d))
+        callback = bench_driver.SteadyStateEarlyStopCallback(clock=ticks.__next__)
+        state = SimpleNamespace(global_step=0, max_steps=12)
+        control = SimpleNamespace(should_training_stop=False)
+        for grad in gradients:
+            callback.on_step_begin(None, state, control)
+            state.global_step += 1
+            callback.on_log(None, state, control, logs={"grad_norm": grad})
+            self.assertEqual(control.should_training_stop, state.global_step == len(durations))
+        self.assertTrue(callback.early_stopped_steady)
+        self.assertEqual(callback.steady_steps_observed, len(durations) - 1)
+        self.assertEqual(callback.step_wall_times_s, durations)
+
+        train = self.root / "train.jsonl"
+        train.write_text('{"prompt":"real prompt"}\n')
+        launches = []
+
+        def driver(command, *, cwd, env, timeout, **kwargs):
+            args = bench_driver.parse_args(command[command.index("--mode"):])
+            length = args.max_completion_length
+            launches.append((length, cwd.name))
+            self.assertEqual(Path(args.train_file), train)
+            confirm = length == 512
+            self.assertEqual((args.max_steps, args.early_stop_steady, timeout),
+                             (8, True, 1200) if confirm else (4, False, 420))
+            n = 1 + args.min_steady_steps if confirm else args.max_steps
+            source = Path(env["PYTHONPATH"].split(os.pathsep)[0])
+            rate = (101 if confirm else 120) if cwd.name == "candidate" else 100
+            receipt = dict(tokens_per_s=rate, step_time_ms=1000, peak_mem_mib=500, final_loss=1,
+                           loss_curve=[1] * n, steps_completed=n, grad_norm=1, grad_norms=[1] * n,
+                           trl_file=str(source / "trl/__init__.py"), mode=args.mode, world_size=1,
+                           kernel_used=args.mode, dtype="torch.bfloat16", device="cuda",
+                           steady_tokens_per_s=rate, early_stopped_steady=confirm,
+                           steady_steps_observed=n - 1, steady_step_times_s=[1] * (n - 1),
+                           token_accounting=dict(source="num_tokens", tokens=n * rate,
+                                                 steady_source="num_tokens_delta",
+                                                 steady_tokens=(n - 1) * rate, steady_steps=n - 1))
+            args.out.write_text(json.dumps(receipt))
+
+        with (patch.object(evaluator.subprocess, "run", driver),
+              patch.object(transport, "complete", return_value=json.dumps(self.edit)) as api):
+            result = loop.run_grpo_loop(replace(self.spec, train_file=str(train)), self.work,
+                                        loop.astra_proposer(self.root, self.repo),
+                                        config=loop.GrpoLoopConfig(max_rounds=1))
+        body = json.loads(api.call_args.args[1].splitlines()[-1])
+        self.assertEqual(body["staged_verification"]["stage2_realistic"]["max_completion_length"], 512)
+        self.assertEqual(launches, [(128, "baseline_profile")] + [
+            (length, arm) for length in (128, 512) for arm in ("baseline", "candidate", "rollback")
+        ])
+        row, = result.history
+        self.assertEqual(row, json.loads((self.work / "summary.json").read_text())["history"][0])
+        self.assertEqual(row["stage1_screen"]["status"], "PASS")
+        self.assertEqual(row["stage2_realistic"]["status"], "REJECT")
+        self.assertEqual(row["reasons"], ["stage2_confirm_failed", "insufficient_speedup"])
+        self.assertEqual((row["status"], row["promoted"], result.best_name), ("REJECT", False, None))
 
     def test_token_accounting_and_gradient_guards(self):
         train = self.root / "train.jsonl"

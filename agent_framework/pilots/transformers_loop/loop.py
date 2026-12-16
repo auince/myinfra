@@ -26,12 +26,18 @@ DEFAULT_TARGETS = (
 )
 
 _INSTRUCTIONS = """Optimize greedy Transformers CausalLM inference in place for the supplied GPU.
-Preserve all official APIs, inputs, outputs and generation semantics, including other modes.
-Edit existing function bodies only. No wrappers, dependencies, new files or benchmark changes.
+Enforce all standing rules:
+1. In-place edits only inside existing function bodies — zero wrappers, zero added complexity or dependencies.
+2. Preserve 100% official APIs, inputs, outputs, and exact greedy token-ID equivalence for drop-in replacement.
+3. Two-stage realistic verification: short runs (e.g. 128 tokens) are Stage-1 screening ONLY; passing
+   candidates automatically escalate to Stage-2 realistic long-decode simulation (>=512 tokens on real
+   dataset prompts, exiting early once steady-state TPOT/TPS stabilizes; longer cycles are acceptable).
+   Target real long-decode bottlenecks (KV-cache allocation/update, fused RMSNorm/RoPE/SwiGLU, attention/MLP
+   dispatch, generation loop overhead) and do NOT stop early solely from short-decode results.
 Return only JSON {"name":"...", "file_edits":{"path":[{"old":"...", "new":"..."}]}}.
 Each old string must occur exactly once. Use disjoint anchors without line numbers.
 Learn from the measured history. Only exact generated IDs can pass.
-If no worthwhile experiments remain, return {"action":"stop","reason":"..."}.
+If verified evidence shows no worthwhile optimization headroom remains, return {"action":"stop","reason":"..."}.
 """
 
 
@@ -125,6 +131,23 @@ def apply_overlay(source, proposal, overlay, targets):
         (overlay / name).write_text(text, encoding="utf-8")
 
 
+def _stage_settings(spec):
+    return dict(max_new_tokens=spec.max_new_tokens, min_new_tokens=spec.min_new_tokens,
+                num_prompts=spec.num_prompts,
+                early_stop_steady=spec.early_stop_steady, min_steady_prompts=spec.min_steady_prompts,
+                timeout_s=spec.timeout_s)
+
+
+def _stage_result(spec, verdict):
+    m = verdict.candidate
+    return dict(**_stage_settings(spec), status=verdict.status, reasons=verdict.reasons,
+                speedup=verdict.speedup, correctness_ok=verdict.correctness_ok,
+                baseline_drift=verdict.baseline_drift, baseline_tokens_per_s=verdict.baseline.tokens_per_s,
+                tokens_per_s=m.tokens_per_s, ttft_ms=m.ttft_ms, tpot_ms=m.tpot_ms,
+                early_stopped_steady=m.early_stopped_steady,
+                steady_prompts_observed=m.steady_prompts_observed)
+
+
 def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS, max_rounds=None,
                           duration_s=None, grace_s=None, chain_best=False, clock=time.monotonic):
     work = Path(work_dir).resolve()
@@ -143,11 +166,15 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
     traces.mkdir(mode=0o700)
     workload = dict(num_prompts=spec.num_prompts, generation_length=spec.max_new_tokens,
                     device_map=spec.device_map, min_speedup=spec.min_speedup, chain_best=chain_best)
+    confirmation = spec.confirmation()
+    staged = dict(stage1_screen=_stage_settings(spec),
+                  stage2_realistic=_stage_settings(confirmation) if confirmation else None)
     snapshot = record_run_snapshot(
         work, track="transformers", python_bin=spec.python_bin, devices=spec.devices,
         repo_dirs={"transformers": repo}, source_root=spec.source_root,
         sandbox={"isolation_mode": "isolated_overlay_subprocess"},
         workload=dict(workload, model_dir=spec.model_dir, train_file=spec.train_file,
+                      staged_verification=staged,
                       target_files=targets, **(controller.scheduling() if controller else {})),
     ) or {}
     bwrap = snapshot.get("sandbox", {}).get("bwrap_usable") is True
@@ -155,6 +182,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
     history = []
     counts = Counter()
     best = None
+    best_screen_speedup = 0.0
     best_speedup = 0.0
 
     def monitor(termination=None):
@@ -173,11 +201,28 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
         root = work / f"round_{idx:04d}"
         overlay = root / "overlay"
         source = best if chain_best and best else spec.source_root
-        row = dict(round=idx, status="INVALID", promoted=False, reasons=[], speedup=0.0)
+        row = dict(round=idx, status="INVALID", promoted=False, reasons=[], speedup=0.0,
+                   stage1_screen=None, stage2_realistic=None)
+        confirming = False
+
+        def measure(workload_spec, directory):
+            arms = iter(("b1", "c", "b2"))
+
+            def trial(path):
+                return run_transformers_subprocess(workload_spec, directory / next(arms), path, bwrap=bwrap)
+
+            _admit(controller)
+            started = clock()
+            verdict = evaluate_transformers_bcb(workload_spec, trial, overlay)
+            if controller:
+                controller.record_trial(clock() - started)
+            return verdict
+
         try:
             _admit(controller)
             require_free(spec)
             context = dict(round=idx, history=history[-8:], hardware=hardware, workload=workload,
+                           staged_verification=staged,
                            parent_speedup=best_speedup if source == best else 1.0)
             proposal = _propose(config_dir, traces, source, targets, context, controller)
             if proposal.get("action") == "stop":
@@ -188,38 +233,42 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
                 break
             apply_overlay(source, proposal, overlay, targets)
             row.update(name=proposal["name"], files=list(proposal["file_edits"]))
-            arms = iter(("b1", "c", "b2"))
-
-            def trial(path):
-                return run_transformers_subprocess(spec, root / next(arms), path, bwrap=bwrap)
-
-            _admit(controller)
-            started = clock()
-            verdict = evaluate_transformers_bcb(spec, trial, overlay)
-            if controller:
-                controller.record_trial(clock() - started)
+            verdict = measure(spec, root)
+            result = row["stage1_screen"] = _stage_result(spec, verdict)
+            improved = verdict.status == "PASS" and verdict.speedup > best_screen_speedup
+            if confirmation and improved:
+                confirming = True
+                write_env_snapshot(root / "stage1_screen.json", _safe_json(asdict(verdict)))
+                verdict = measure(confirmation, root / "stage2_realistic")
+                result = row["stage2_realistic"] = _stage_result(confirmation, verdict)
+                improved = verdict.status == "PASS" and verdict.speedup > best_speedup
             write_env_snapshot(root / "verdict.json", _safe_json(asdict(verdict)))
-            m = verdict.candidate
-            row.update(status=verdict.status, reasons=verdict.reasons, speedup=verdict.speedup,
-                       tokens_per_s=m.tokens_per_s, ttft_ms=m.ttft_ms, tpot_ms=m.tpot_ms,
-                       baseline_tokens_per_s=verdict.baseline.tokens_per_s)
-            if verdict.status == "PASS" and verdict.speedup > best_speedup:
-                old_best = best
+            row.update(result)
+            if confirming and verdict.status != "PASS":
+                row["reasons"] = ["stage2_confirm_failed", *verdict.reasons]
+            elif confirmation and verdict.status == "PASS" and not improved:
+                row.update(status="REJECT", reasons=["no_gain_over_parent"])
+            if improved:
+                if best:
+                    shutil.rmtree(best)
                 best, best_speedup = overlay, verdict.speedup
+                best_screen_speedup = row["stage1_screen"]["speedup"]
                 row["promoted"] = True
-                if old_best:
-                    shutil.rmtree(old_best)
-        except _Expired:
-            termination = "time_budget"
-            break
-        except GpuBusy as exc:
-            termination = f"gpu_busy: {exc}"
-            break
         except transport.TransportError:
             termination = "director_failed"
             break
-        except (KeyError, TypeError, ValueError, SyntaxError, subprocess.SubprocessError) as exc:
-            row["reasons"] = [type(exc).__name__]
+        except (_Expired, GpuBusy, KeyError, TypeError, ValueError, SyntaxError,
+                OSError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, (_Expired, GpuBusy)):
+                termination = "time_budget" if isinstance(exc, _Expired) else f"gpu_busy: {exc}"
+                if not confirming:
+                    break
+            reason = termination if termination != "max_rounds" else type(exc).__name__
+            row.update(status="INVALID", reasons=[reason])
+            if confirming:
+                row["stage2_realistic"] = dict(**staged["stage2_realistic"], status="INVALID",
+                                               reasons=[reason])
+                row["reasons"] = ["stage2_confirm_failed", reason]
         finally:
             if overlay != best and overlay.exists():
                 shutil.rmtree(overlay)
@@ -228,6 +277,8 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
         with (work / "journal.jsonl").open("a", encoding="utf-8") as journal:
             journal.write(json.dumps(history[-1], allow_nan=False) + "\n")
         monitor()
+        if termination != "max_rounds":
+            break
 
     summary = monitor(termination)
     if controller:

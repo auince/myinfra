@@ -144,7 +144,7 @@ class InfrastructureTests(unittest.TestCase):
         (src / "transformers/__init__.py").touch()
         (src / target).write_text("def step(x):\n    return x * 1\n")
         spec = inference.TransformersWorkloadSpec("model", "train", str(repo), num_prompts=1,
-                                                   device_map="auto")
+                                                   device_map="auto", confirm_max_new_tokens=0)
         launches = []
 
         def propose(config, prompt, trace):
@@ -196,6 +196,70 @@ class InfrastructureTests(unittest.TestCase):
         changed_api = dict(name="bad", file_edits={target: [dict(old="step(x)", new="step(x, y)")]})
         with self.assertRaisesRegex(ValueError, "interface"):
             loop.apply_overlay(src, changed_api, self.root / "bad", (target,))
+
+    def test_transformers_steady_stop_and_realistic_confirmation(self):
+        # Stable throughput alone cannot mask a large change in time per output token.
+        def variable_tpot(i):
+            return [i], [1, 2], 0.8 if i == 0 else 0.1, 1.0
+
+        rows, metrics = bench_driver.measure_prompts(range(8), variable_tpot, early_stop_steady=True)
+        self.assertEqual((len(rows), metrics["early_stopped_steady"]), (5, True))
+
+        repo, work = self.root / "repo", self.root / "run"
+        target = "transformers/cache_utils.py"
+        (repo / "transformers").mkdir(parents=True)
+        (repo / "transformers/__init__.py").touch()
+        (repo / target).write_text("def step(x):\n    return x * 1\n")
+        train = self.root / "train.jsonl"
+        train.write_text("".join(json.dumps({"prompt": str(i)}) + "\n" for i in range(8)))
+        spec = inference.TransformersWorkloadSpec("model", str(train), str(repo), max_new_tokens=128,
+                                                  min_free_mem_mib=0)
+        proposal = dict(name="fast", file_edits={target: [dict(old="x * 1", new="x")]})
+        launches = []
+
+        def driver(command, *, cwd, env, timeout, **kwargs):
+            length = int(command[command.index("--max-new-tokens") + 1])
+            count = int(command[command.index("--num-prompts") + 1])
+            steady = "--early-stop-steady" in command
+            launches.append((length, cwd.name))
+            self.assertEqual((count, steady, timeout), (8, True, 1200) if length == 512 else (4, False, 420))
+            prompts = bench_driver.load_deterministic_prompts(
+                Path(command[command.index("--train-file") + 1]), count)
+            candidate = cwd.name == "c"
+            rate = 120 if candidate else 100
+
+            def generate(prompt):
+                ids = [int(prompt)] * length
+                if candidate and length == 512:
+                    ids[-1] += 1  # Fast, but the final long-decode ID differs.
+                return [1], ids, 0.01, length / rate
+
+            if steady:
+                self.assertEqual(command[command.index("--min-steady-prompts") + 1], "4")
+                self.assertEqual(command[command.index("--min-new-tokens") + 1], "512")
+            rows, metrics = bench_driver.measure_prompts(prompts, generate, early_stop_steady=steady)
+            self.assertEqual((metrics["early_stopped_steady"], metrics["steady_prompts_observed"]),
+                             (steady, 4))
+            source = Path(env["PYTHONPATH"].split(os.pathsep)[0])
+            receipt = dict(tokens_per_s=rate, ttft_ms=10, tpot_ms=metrics["prompt_tpot_ms"][0],
+                           token_ids=[r[1] for r in rows], peak_mem_mib=500, dtype="torch.float16",
+                           input_sha256="a" * 64, transformers_file=str(source / "transformers/__init__.py"),
+                           **metrics)
+            (cwd / "metrics.json").write_text(json.dumps(receipt))
+
+        with (patch.object(loop, "record_run_snapshot", return_value={}),
+              patch.object(loop, "_propose", return_value=proposal) as propose,
+              patch.object(subprocess, "run", driver)):
+            result = loop.run_transformers_loop(spec, work, self.root, targets=(target,), max_rounds=1)
+        stages = propose.call_args.args[4]["staged_verification"]
+        self.assertEqual(stages["stage2_realistic"]["max_new_tokens"], 512)
+        self.assertEqual(launches, [(n, arm) for n in (128, 512) for arm in ("b1", "c", "b2")])
+        row, = result["history"]
+        self.assertEqual(row, json.loads((work / "summary.json").read_text())["history"][0])
+        self.assertEqual(row["stage1_screen"]["status"], "PASS")
+        self.assertEqual(row["stage2_realistic"]["status"], "REJECT")
+        self.assertEqual(row["reasons"], ["stage2_confirm_failed", "token_mismatch"])
+        self.assertEqual((row["status"], row["promoted"], result["best_overlay"]), ("REJECT", False, None))
 
     def test_launcher_config_and_site_slot_guard(self):
         def launch(name, *args, **settings):

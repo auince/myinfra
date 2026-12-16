@@ -7,10 +7,11 @@ import math
 import os
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 from pathlib import Path
 
 from ..grpo_loop.evaluator import check_gpus_free
+from ..grpo_loop.steady_state import steady_decode
 
 
 @dataclass(frozen=True)
@@ -26,14 +27,37 @@ class TransformersWorkloadSpec:
     min_speedup: float = 1.02
     min_free_mem_mib: float = 8192
     timeout_s: float = 420
+    _: KW_ONLY
+    min_new_tokens: int = 0
+    early_stop_steady: bool = False
+    min_steady_prompts: int = 4
+    confirm_max_new_tokens: int | None = None
+    confirm_num_prompts: int = 8
+    confirm_min_steady_prompts: int = 4
+    confirm_timeout_s: float = 1200
 
     def __post_init__(self):
         if (not self.devices or not all(d.isdecimal() for d in self.devices)
                 or self.device_map not in ("cuda:0", "auto")
-                or min(self.num_prompts, self.max_new_tokens) < 1
-                or not all(math.isfinite(x) and x > 0 for x in (self.min_speedup, self.timeout_s))
+                or not 0 <= self.min_new_tokens <= self.max_new_tokens
+                or min(self.num_prompts, self.max_new_tokens, self.min_steady_prompts,
+                       self.confirm_num_prompts, self.confirm_min_steady_prompts) < 1
+                or not all(math.isfinite(x) and x > 0
+                           for x in (self.min_speedup, self.timeout_s, self.confirm_timeout_s))
                 or not math.isfinite(self.min_free_mem_mib) or self.min_free_mem_mib < 0):
             raise ValueError("invalid Transformers workload")
+        if self.confirm_max_new_tokens and self.confirm_max_new_tokens < 512:
+            raise ValueError("confirm_max_new_tokens must be zero or at least 512")
+
+    def confirmation(self):
+        length = self.confirm_max_new_tokens
+        if length is None:
+            length = 512 if self.max_new_tokens < 512 else 0
+        if not length:
+            return None
+        return replace(self, max_new_tokens=length, min_new_tokens=512, num_prompts=self.confirm_num_prompts,
+                       early_stop_steady=True, min_steady_prompts=self.confirm_min_steady_prompts,
+                       timeout_s=self.confirm_timeout_s, confirm_max_new_tokens=0)
 
     @property
     def checkout(self):
@@ -57,6 +81,10 @@ class TransformersMeasurement:
     input_sha256: str
     transformers_file: str
     from_driver: bool = field(default=False, compare=False)
+    early_stopped_steady: bool = False
+    steady_prompts_observed: int = 0
+    prompt_tpot_ms: list[float] | None = None
+    prompt_tokens_per_s: list[float] | None = None
 
 
 @dataclass
@@ -104,6 +132,10 @@ def run_transformers_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False
         "--num-prompts", str(spec.num_prompts), "--max-new-tokens", str(spec.max_new_tokens),
         "--device-map", spec.device_map, "--out", str(out),
     ]
+    if spec.min_new_tokens:
+        command.extend(["--min-new-tokens", str(spec.min_new_tokens)])
+    if spec.early_stop_steady:
+        command.extend(["--early-stop-steady", "--min-steady-prompts", str(spec.min_steady_prompts)])
     if bwrap:
         command = [
             "bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--ro-bind", "/", "/",
@@ -122,6 +154,18 @@ def run_transformers_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False
     return TransformersMeasurement(**receipt)
 
 
+def _complete_prompts(spec, m):
+    count = len(m.token_ids)
+    if not m.early_stopped_steady:
+        return count == spec.num_prompts
+    return (
+        spec.early_stop_steady and m.early_stopped_steady is True
+        and spec.min_steady_prompts <= count == m.steady_prompts_observed < spec.num_prompts
+        and len(m.prompt_tpot_ms or ()) == len(m.prompt_tokens_per_s or ()) == count
+        and steady_decode(m.prompt_tpot_ms, m.prompt_tokens_per_s, spec.min_steady_prompts)
+    )
+
+
 def _errors(spec, m, root):
     if m.from_driver is not True:
         yield "missing_driver_identity"
@@ -133,8 +177,8 @@ def _errors(spec, m, root):
     if not all(type(x) in (int, float) and math.isfinite(x) and x > 0
                for x in (m.tokens_per_s, m.ttft_ms, m.peak_mem_mib)):
         yield "invalid_measurement"
-    if (not isinstance(m.token_ids, list) or len(m.token_ids) != spec.num_prompts
-            or not all(isinstance(row, list) and 0 < len(row) <= spec.max_new_tokens
+    if (not isinstance(m.token_ids, list) or not _complete_prompts(spec, m)
+            or not all(isinstance(row, list) and max(1, spec.min_new_tokens) <= len(row) <= spec.max_new_tokens
                        and all(type(i) is int and i >= 0 for i in row) for row in m.token_ids)):
         yield "invalid_token_ids"
     elif (not math.isfinite(m.tpot_ms) or m.tpot_ms < 0

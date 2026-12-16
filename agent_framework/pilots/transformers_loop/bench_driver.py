@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from ..grpo_loop.bench_driver import load_deterministic_prompts
+from ..grpo_loop.steady_state import steady_decode
 
 
 def select_dtype(torch):
@@ -15,6 +16,22 @@ def select_dtype(torch):
     except TypeError:  # Older Torch lacks the emulation switch.
         native = torch.cuda.get_device_capability()[0] >= 8
     return torch.bfloat16 if native else torch.float16
+
+
+def measure_prompts(prompts, generate, *, early_stop_steady=False, min_steady_prompts=4):
+    """Measure complete prompts after the separate warmup generation."""
+    rows, tpot, rates = [], [], []
+    for prompt in prompts:
+        row = generate(prompt)
+        rows.append(row)
+        _, ids, ttft, elapsed = row
+        tpot.append(1000 * (elapsed - ttft) / (len(ids) - 1) if len(ids) > 1 else 0)
+        rates.append(len(ids) / elapsed)
+        if early_stop_steady and steady_decode(tpot, rates, min_steady_prompts):
+            break
+    return rows, dict(early_stopped_steady=len(rows) < len(prompts),
+                      steady_prompts_observed=len(rows), prompt_tpot_ms=tpot,
+                      prompt_tokens_per_s=rates)
 
 
 def benchmark(args):
@@ -31,6 +48,8 @@ def benchmark(args):
     ).eval()
     if model.device.type != "cuda" or model.dtype != dtype:
         raise ValueError("unexpected model placement or dtype")
+    # A maximum alone permits EOS to turn a long-decode trial into a short one.
+    limits = {"min_new_tokens": args.min_new_tokens} if args.min_new_tokens else {}
 
     def generate(prompt):
         batch = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=1024)
@@ -52,7 +71,7 @@ def benchmark(args):
         output = model.generate(
             **batch, do_sample=False, num_beams=1, num_return_sequences=1,
             max_new_tokens=args.max_new_tokens, stopping_criteria=criteria,
-            return_dict_in_generate=False, use_cache=True,
+            return_dict_in_generate=False, use_cache=True, **limits,
         )
         torch.cuda.synchronize()
         end = time.perf_counter()
@@ -67,7 +86,8 @@ def benchmark(args):
     with torch.inference_mode():
         generate(prompts[0])  # Exclude lazy initialization from all arms.
         torch.cuda.reset_peak_memory_stats()
-        rows = [generate(prompt) for prompt in prompts]
+        rows, steady = measure_prompts(prompts, generate, early_stop_steady=args.early_stop_steady,
+                                       min_steady_prompts=args.min_steady_prompts)
     inputs, outputs, first, elapsed = zip(*rows)
     tokens = sum(map(len, outputs))
     decode_steps = tokens - len(rows)
@@ -79,6 +99,7 @@ def benchmark(args):
         tpot_ms=1000 * decode_s / decode_steps if decode_steps else 0,
         peak_mem_mib=torch.cuda.max_memory_allocated() / 2**20, dtype=str(model.dtype),
         transformers_file=str(Path(transformers.__file__).resolve()),
+        **steady,
     )
 
 
@@ -88,9 +109,16 @@ def main():
     parser.add_argument("--train-file", type=Path, required=True)
     parser.add_argument("--num-prompts", type=int, required=True)
     parser.add_argument("--max-new-tokens", type=int, required=True)
+    parser.add_argument("--min-new-tokens", type=int, default=0)
+    parser.add_argument("--early-stop-steady", action="store_true")
+    parser.add_argument("--min-steady-prompts", type=int, default=4)
     parser.add_argument("--device-map", choices=("auto", "cuda:0"), required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if min(args.min_steady_prompts, args.num_prompts, args.max_new_tokens) < 1:
+        parser.error("prompt and token counts must be positive")
+    if not 0 <= args.min_new_tokens <= args.max_new_tokens:
+        parser.error("--min-new-tokens must be between zero and --max-new-tokens")
     args.out.write_text(json.dumps(benchmark(args), allow_nan=False), encoding="utf-8")
 
 

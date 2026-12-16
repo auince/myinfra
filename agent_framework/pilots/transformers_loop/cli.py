@@ -27,6 +27,11 @@ def main(argv=None):
     parser.add_argument("--targets", default=",".join(DEFAULT_TARGETS), help="comma-separated package paths")
     parser.add_argument("--num-prompts", type=int, default=4)
     parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument("--confirm-max-new-tokens", type=int,
+                        help="default 512 for short decodes, 0 disables confirmation")
+    parser.add_argument("--confirm-num-prompts", type=int, default=8)
+    parser.add_argument("--confirm-min-steady-prompts", type=int, default=4)
+    parser.add_argument("--confirm-timeout-s", type=float, default=1200)
     parser.add_argument("--min-speedup", type=float, default=1.02)
     parser.add_argument("--min-free-mem-mib", type=float, default=8192)
     parser.add_argument("--timeout-s", type=float, default=420)
@@ -46,6 +51,10 @@ def main(argv=None):
             args.model_dir, args.train_file, args.transformers_repo, args.python,
             devices=tuple(d.strip() for d in args.devices.split(",")), device_map=args.device_map,
             num_prompts=args.num_prompts, max_new_tokens=args.max_new_tokens,
+            confirm_max_new_tokens=args.confirm_max_new_tokens,
+            confirm_num_prompts=args.confirm_num_prompts,
+            confirm_min_steady_prompts=args.confirm_min_steady_prompts,
+            confirm_timeout_s=args.confirm_timeout_s,
             min_speedup=args.min_speedup, min_free_mem_mib=args.min_free_mem_mib,
             timeout_s=args.timeout_s,
         )

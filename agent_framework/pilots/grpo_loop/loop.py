@@ -11,7 +11,7 @@ import shutil
 import sys
 import time
 from contextlib import suppress
-from dataclasses import asdict, dataclass, fields
+from dataclasses import KW_ONLY, asdict, dataclass, fields, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -67,11 +67,30 @@ class GrpoLoopConfig:
     chain_best: bool = False
     duration_s: int | None = None
     grace_s: int | None = None
+    _: KW_ONLY
+    confirm_completion_length: int | None = None
+    confirm_steps: int = 8
+    confirm_min_steady_steps: int = 4
+    confirm_timeout_s: float = 1200
 
     def __post_init__(self):
+        if ((self.confirm_completion_length is not None and self.confirm_completion_length < 0)
+                or min(self.confirm_steps, self.confirm_min_steady_steps) < 1
+                or not math.isfinite(self.confirm_timeout_s) or self.confirm_timeout_s <= 0):
+            raise ValueError("invalid GRPO confirmation settings")
         for path in self.target_files or ():
             if path not in GRPO_TARGET_FILES:
                 raise ValueError(f"unknown GRPO target: {path}")
+
+    def confirmation(self, spec: GrpoWorkloadSpec) -> GrpoWorkloadSpec | None:
+        length = self.confirm_completion_length
+        if length is None:
+            length = 512 if spec.max_completion_length < 512 else 0
+        if spec.mode != "grpo-trainer" or not length:
+            return None
+        return replace(spec, max_completion_length=length, max_steps=self.confirm_steps,
+                       early_stop_steady=True, min_steady_steps=self.confirm_min_steady_steps,
+                       timeout_s=self.confirm_timeout_s)
 
 
 @dataclass
@@ -216,6 +235,45 @@ def _device_context(snapshot, devices):
     ]
 
 
+def _stage_settings(spec):
+    return dict(max_completion_length=spec.max_completion_length, max_steps=spec.max_steps,
+                early_stop_steady=spec.early_stop_steady, min_steady_steps=spec.min_steady_steps,
+                timeout_s=spec.timeout_s)
+
+
+def _stage_result(spec, verdict):
+    return dict(
+        **_stage_settings(spec), status=verdict.status, speedup=verdict.speedup,
+        reasons=verdict.reasons, correctness_ok=verdict.correctness_ok,
+        overall_speedup=verdict.overall_speedup, steady_speedup=verdict.steady_speedup,
+        metric_basis=verdict.metric_basis, overall_valid=verdict.overall_valid,
+        steady_valid=verdict.steady_valid, loss_rel_diff=verdict.loss_rel_diff,
+        candidate_peak_mem_mib=verdict.candidate.peak_mem_mib,
+        baseline_peak_mem_mib=verdict.baseline.peak_mem_mib,
+        early_stopped_steady=verdict.candidate.early_stopped_steady,
+        steady_steps_observed=verdict.candidate.steady_steps_observed,
+    )
+
+
+def _beats_parent(result, parent, chain_best, min_speedup):
+    """Compare only like workloads, using the incumbent's valid metric basis."""
+    if parent is None:
+        return result["speedup"] > 0
+    basis = parent["metric_basis"]
+    previous, current = parent[basis + "_speedup"], result[basis + "_speedup"]
+    if chain_best:
+        result.update(parent_best_speedup=previous, parent_metric_basis=basis)
+    if current is None or not result[basis + "_valid"]:
+        problem = "missing" if current is None else "invalid"
+        result["promotion_blocked_reason"] = f"{problem}_{basis}_metric"
+        return False
+    if chain_best:
+        ratio = current / previous
+        result["speedup_vs_parent"] = round(ratio, 4)
+        return ratio > 1.0 and ratio >= min_speedup
+    return current > previous
+
+
 def run_grpo_loop(
     spec: GrpoWorkloadSpec, work_dir: Path, propose_fn, *, run_trial_fn=None,
     config: GrpoLoopConfig | None = None, clock=time.monotonic,
@@ -226,6 +284,9 @@ def run_grpo_loop(
     trajectories = work_dir / "trajectories"
     trajectories.mkdir(parents=True)
     config = config or GrpoLoopConfig()
+    confirmation = config.confirmation(spec)
+    staged = dict(stage1_screen=_stage_settings(spec),
+                  stage2_realistic=_stage_settings(confirmation) if confirmation else None)
     # A distributed B-C-B uses all configured GPUs for one serial trial.
     controller = (
         TimeBudgetController(config.duration_s, grace_s=config.grace_s, clock=clock)
@@ -260,6 +321,7 @@ def run_grpo_loop(
             max_steps=spec.max_steps, per_device_batch_size=spec.per_device_batch_size,
             num_generations=spec.num_generations, max_completion_length=spec.max_completion_length,
             chain_best=config.chain_best, target_files=targets,
+            staged_verification=staged,
             **({"kernel": spec.kernel, "available_targets": available} if spec.mode == "kernel-bench" else {}),
             **(controller.scheduling() if controller else {}),
         ),
@@ -273,6 +335,9 @@ def run_grpo_loop(
     configure = getattr(propose_fn, "configure_run", None)
     if callable(configure):
         configure(spec.mode, _device_context(snapshot, spec.devices), controller)
+    set_stages = getattr(propose_fn, "set_staged_verification", None)
+    if callable(set_stages):
+        set_stages(staged)
     if spec.mode == "kernel-bench" and run_trial_fn is None and not available:
         return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, "no_kernel_target", []))
 
@@ -310,9 +375,7 @@ def run_grpo_loop(
     history = []
     counts = dict(PASS=0, REJECT=0, INVALID=0)
     best_name = None
-    best_overall_speedup = 0.0
-    best_steady_speedup = None
-    best_metric_basis = "overall"
+    best_screen = best_result = None
     best_overlay = None
     best_kernel = None
     stagnant = 0
@@ -328,17 +391,30 @@ def run_grpo_loop(
                 break
         root = work_dir / f"round_{idx:02d}"
         overlay = root / "overlay"
-        arms = iter(("baseline", "candidate", "rollback"))
 
-        def trial(path):
-            return run_trl_subprocess(trial_spec, root / next(arms), path)
+        def measure(workload, directory):
+            arms = iter(("baseline", "candidate", "rollback"))
+
+            def trial(path):
+                return run_trl_subprocess(workload, directory / next(arms), path)
+
+            admission()
+            if controller:
+                start = clock()
+            verdict = evaluate_grpo_bcb(workload, run_trial_fn or trial, overlay)
+            if controller:
+                controller.record_trial(clock() - start)
+            return verdict
 
         record = dict(round=idx, proposal=None, verdict=None, overlay_path=None, error=None, diagnostic=None)
         row = dict(round=idx, name=None, status="INVALID", speedup=0.0, reasons=[], error=None,
+                   stage1_screen=None, stage2_realistic=None, promoted=False,
                    overall_speedup=None, steady_speedup=None, metric_basis=None,
                    diagnostic=None, candidate_peak_mem_mib=None, baseline_peak_mem_mib=None)
         base_repo = repo
         trial_spec = spec
+        confirming = False
+        improved = False
         try:
             if config.chain_best and best_overlay is not None:
                 base_repo = best_overlay
@@ -414,63 +490,58 @@ def run_grpo_loop(
                     termination = f"gpu_busy_external: {busy}"
                     _save(root / "not_started.json", dict(reason=termination, proposal=record["proposal"]))
                     break
-            admission()
-            if controller is not None:
-                start = clock()
-            verdict = evaluate_grpo_bcb(trial_spec, run_trial_fn or trial, overlay)
-            if controller is not None:
-                controller.record_trial(clock() - start)
+            verdict = measure(trial_spec, root)
+            result = row["stage1_screen"] = _stage_result(trial_spec, verdict)
+            improved = _beats_parent(result, best_screen, config.chain_best, spec.min_speedup)
+            if confirmation and verdict.status == "PASS" and improved:
+                confirming = True
+                record["stage1_screen"] = asdict(verdict)
+                admission()
+                if run_trial_fn is None and spec.min_free_mem_mib > 0:
+                    busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
+                    if busy:
+                        termination = f"gpu_busy_external: {busy}"
+                        raise RuntimeError(termination)
+                verdict = measure(confirmation, root / "stage2_realistic")
+                result = row["stage2_realistic"] = _stage_result(confirmation, verdict)
+                improved = _beats_parent(result, best_result, config.chain_best, spec.min_speedup)
             record["verdict"] = asdict(verdict)
-            row.update(status=verdict.status, speedup=verdict.speedup, reasons=verdict.reasons,
-                       overall_speedup=verdict.overall_speedup, steady_speedup=verdict.steady_speedup,
-                       metric_basis=verdict.metric_basis, kernel=trial_spec.kernel,
-                       overall_valid=verdict.overall_valid, steady_valid=verdict.steady_valid,
-                       loss_rel_diff=verdict.loss_rel_diff,
-                       candidate_peak_mem_mib=verdict.candidate.peak_mem_mib,
-                       baseline_peak_mem_mib=verdict.baseline.peak_mem_mib)
+            row.update(result, kernel=trial_spec.kernel)
+            if "promotion_blocked_reason" in result:
+                record["promotion_blocked_reason"] = result["promotion_blocked_reason"]
+            if confirming and verdict.status != "PASS":
+                row["reasons"] = ["stage2_confirm_failed", *verdict.reasons]
+            elif confirmation and verdict.status == "PASS" and not improved:
+                reason = result.get("promotion_blocked_reason", "no_gain_over_parent")
+                row.update(status="REJECT", reasons=[reason])
             if getattr(verdict, "grad_rel_diff", None) is not None:
                 row["grad_rel_diff"] = verdict.grad_rel_diff
             if verdict.candidate.profile is not None:
                 row["candidate_profile"] = verdict.candidate.profile
             if verdict.baseline.profile is not None:
                 row["baseline_profile"] = verdict.baseline.profile
-        except _TimeExpired:
-            termination = "time_budget"
-            root.mkdir(exist_ok=True)
-            _save(root / "not_started.json", dict(reason=termination, proposal=record["proposal"]))
-            break
         except Exception as exc:
+            if isinstance(exc, _TimeExpired):
+                termination = "time_budget"
+                if not confirming:
+                    root.mkdir(exist_ok=True)
+                    _save(root / "not_started.json", dict(reason=termination, proposal=record["proposal"]))
+                    break
             record["error"] = row["error"] = type(exc).__name__
             record["diagnostic"] = row["diagnostic"] = _exception_diagnostic(exc)
+            row["status"] = "INVALID"
+            if confirming:
+                reason = termination if termination != "max_rounds" else type(exc).__name__
+                row["stage2_realistic"] = dict(**staged["stage2_realistic"], status="INVALID",
+                                               reasons=[reason])
+                row["reasons"] = ["stage2_confirm_failed", reason]
 
         counts[row["status"]] += 1
         stagnant += 1
-        improved = row["speedup"] > 0
-        if best_name is not None and row["metric_basis"] is not None:
-            # A trial's own verdict may use a different metric from the incumbent.
-            if best_metric_basis == "steady":
-                parent_speedup, child_speedup = best_steady_speedup, row["steady_speedup"]
-            else:
-                parent_speedup, child_speedup = best_overall_speedup, row["overall_speedup"]
-            if config.chain_best:
-                row.update(parent_best_speedup=parent_speedup, parent_metric_basis=best_metric_basis)
-            if child_speedup is None or not row[best_metric_basis + "_valid"]:
-                improved = False
-                problem = "missing" if child_speedup is None else "invalid"
-                row["promotion_blocked_reason"] = f"{problem}_{best_metric_basis}_metric"
-                record["promotion_blocked_reason"] = row["promotion_blocked_reason"]
-            elif config.chain_best:
-                ratio = child_speedup / parent_speedup
-                row["speedup_vs_parent"] = round(ratio, 4)
-                improved = ratio >= max(1.0, spec.min_speedup)
-            else:
-                improved = child_speedup > parent_speedup
         record["promoted"] = row["promoted"] = row["status"] == "PASS" and improved
         if row["promoted"]:
             best_name = row["name"]
-            best_overall_speedup = row["overall_speedup"]
-            best_steady_speedup = row["steady_speedup"]
-            best_metric_basis = row["metric_basis"]
+            best_screen, best_result = row["stage1_screen"], result
             best_overlay = overlay
             if spec.mode == "kernel-bench" and run_trial_fn is None:
                 best_kernel = trial_spec.kernel
@@ -482,11 +553,13 @@ def run_grpo_loop(
         with (work_dir / "journal.jsonl").open("a", encoding="utf-8") as journal:
             journal.write(json.dumps(history[-1], allow_nan=False) + "\n")
         _save(work_dir / "monitor.json", inspect_grpo_run(work_dir))
+        if termination != "max_rounds":
+            break
         if stagnant >= config.max_stagnant_rounds:
             termination = "max_stagnant_rounds"
             break
 
-    best_speedup = best_steady_speedup if best_metric_basis == "steady" else best_overall_speedup
+    best_speedup = best_result["speedup"] if best_result else 0.0
     summary = GrpoLoopSummary(len(history), counts["PASS"], counts["REJECT"], counts["INVALID"],
                               best_name, best_speedup, termination, history)
     return finish(summary)
@@ -591,6 +664,7 @@ def astra_proposer(
     baseline_profile: dict | None = None
     retry_feedback: str | None = None
     time_budget: dict | None = None
+    staged_verification = {}
     round_windows: dict[int, dict[str, list[dict]]] = {}
     skill_guidance = ""
     mode, hardware, controller = "grpo-trainer", [], None
@@ -603,6 +677,10 @@ def astra_proposer(
             re.search(r"\bL40\b", d.get("name") or "") for d in hardware
         ):
             skill_guidance = _load_grpo_fast_path_skill()
+
+    def set_staged_verification(stages):
+        nonlocal staged_verification
+        staged_verification = stages
 
     def set_source_root(root: Path):
         nonlocal source_root
@@ -650,19 +728,26 @@ def astra_proposer(
                 must_propose = inline_mode or turn > max_read_turns
                 if mode == "kernel-bench":
                     goal = (
-                        "Measure a TRL kernel microbenchmark. Only the edited kernel(s) in available_files "
-                        "will be benchmarked. Focus on the active forward and backward paths. "
-                        "Keep the same target as a promoted parent. Do not infer trainer or rollout speedups. "
+                        "Measure a TRL kernel microbenchmark (screening signal only). Only the edited "
+                        "kernel(s) in available_files will be benchmarked. Focus on bottlenecks that also "
+                        "transfer to real long-sequence forward and backward paths. Keep the same target "
+                        "as a promoted parent. Do not claim full end-to-end saturation from kernel-bench alone. "
                     )
                 else:
                     goal = (
                         "Optimize TRL GRPO end-to-end. Use the supplied phase profile to prioritize "
-                        "both rollout and training, including forward, backward and optimizer cost. "
+                        "both rollout (generation/KV cache/sampling) and training (forward, backward, "
+                        "logprob/loss, optimizer/FSDP). Treat short runs (e.g. <=128 tokens) as Stage-1 "
+                        "screening ONLY: once Stage-1 passes, Stage-2 automatically escalates to realistic "
+                        "simulation on real dataset prompts (>=512 tokens) with early exit once steady-state "
+                        "metrics stabilize (longer cycle times are expected and acceptable). Target real "
+                        "long-sequence bottlenecks rather than 128-token micro-noise. "
                     )
                 header = (
                     goal + "Use the selected hardware below. If unknown, do not assume a GPU model. "
-                    "Optimize in place. Preserve public APIs, inputs, outputs, token, loss and gradient "
-                    "semantics and safe fallbacks. Do not add wrappers or public configuration. "
+                    "Optimize in place without adding framework complexity or wrappers. Preserve all "
+                    "official APIs, inputs, outputs, token, loss and gradient semantics and safe fallbacks "
+                    "for seamless drop-in replacement. "
                     "Use file_edits mapping paths to [{old, new}] or target_file and edits. "
                     "Optional focused helpers may be added via new_files under trl/kernels/.\n"
                 )
@@ -683,6 +768,7 @@ def astra_proposer(
                     round=idx,
                     attempt=attempt,
                     workload=workload_hint, mode=mode, hardware=hardware,
+                    staged_verification=staged_verification,
                     available_files=list(available_files),
                     baseline_profile=baseline_profile,
                     history=history,
@@ -692,9 +778,11 @@ def astra_proposer(
                 if budget is not None:
                     body["time_budget"] = budget
                     header += (
-                        "Use time_budget.phase to explore, exploit or wrap up. Allow time for a full "
-                        "baseline-candidate-rollback trial. If verified results show no worthwhile "
-                        'headroom, you may instead return {"action":"stop","reason":"..."}.\n'
+                        "Use time_budget.phase to explore, exploit or wrap up, reserving sufficient window "
+                        "for both Stage-1 screening and Stage-2 realistic confirmation (do not stop solely "
+                        "because a short <=128-token check showed no gain while real long-sequence rollout "
+                        "or training phases remain unexplored). Only return {\"action\":\"stop\",\"reason\":\"...\"} "
+                        "after verified evidence confirms no worthwhile headroom.\n"
                     )
                 # Keep fast_path_skill in every stateless turn so the propose turn retains full guidance.
                 if skill_guidance:
@@ -751,6 +839,7 @@ def astra_proposer(
                           exclusive=True)
 
     propose.configure_run = configure_run
+    propose.set_staged_verification = set_staged_verification
     propose.set_source_root = set_source_root
     propose.set_baseline_profile = set_baseline_profile
     propose.set_retry_feedback = set_retry_feedback
@@ -802,6 +891,11 @@ def main(argv=None):
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--num-generations", type=int, default=4)
     parser.add_argument("--max-completion-length", type=int, default=128)
+    parser.add_argument("--confirm-completion-length", type=int,
+                        help="default 512 for short trainer runs, 0 disables confirmation")
+    parser.add_argument("--confirm-steps", type=int, default=8)
+    parser.add_argument("--confirm-min-steady-steps", type=int, default=4)
+    parser.add_argument("--confirm-timeout-s", type=float, default=1200)
     parser.add_argument("--min-speedup", type=float, default=1.03)
     parser.add_argument("--min-free-mem-mib", type=float, default=0.0,
                         help="Abort cleanly before API spend if any target GPU has less free VRAM (MiB)")
@@ -819,6 +913,10 @@ def main(argv=None):
                 args.max_rounds = 200 if args.duration is not None else 6
             config = GrpoLoopConfig(max_rounds=args.max_rounds,
                                     duration_s=args.duration, grace_s=args.grace_s,
+                                    confirm_completion_length=args.confirm_completion_length,
+                                    confirm_steps=args.confirm_steps,
+                                    confirm_min_steady_steps=args.confirm_min_steady_steps,
+                                    confirm_timeout_s=args.confirm_timeout_s,
                                     max_stagnant_rounds=args.max_stagnant_rounds,
                                     target_files=targets, chain_best=args.chain_best)
         except ValueError as exc:

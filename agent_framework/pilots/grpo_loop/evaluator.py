@@ -14,6 +14,8 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Literal
 
+from .steady_state import steady_training
+
 
 _SECRET_RE = re.compile(
     r"(?:Authorization\s*:\s*(?:(?:Bearer|Basic)\s+)?\S+|Bearer\s+\S+|sk-[A-Za-z0-9_-]{12,}|"
@@ -72,6 +74,8 @@ class GrpoWorkloadSpec:
     max_grad_rel_diff: float = 0.05
     max_mem_overhead_ratio: float = 1.25
     min_free_mem_mib: float = 0.0
+    early_stop_steady: bool = field(default=False, kw_only=True)
+    min_steady_steps: int = field(default=4, kw_only=True)
 
 
 _KERNEL_IDS = {
@@ -161,6 +165,11 @@ class GrpoMeasurement:
     missing_grad_steps: list[int] | None = None
     # Only the launcher can decide whether an actual driver receipt is complete.
     receipt_errors: list[str] = field(default_factory=list, compare=False)
+    early_stopped_steady: bool = False
+    steady_steps_observed: int = 0
+    steady_step_times_s: list[float] | None = None
+    step_wall_times_s: list[float] | None = None
+    wall_time_s: float | None = None
 
 
 @dataclass
@@ -227,21 +236,36 @@ def _matches_driver_identity(m: GrpoMeasurement, spec: GrpoWorkloadSpec) -> bool
     )
 
 
+def _complete_steps(spec: GrpoWorkloadSpec, m: GrpoMeasurement) -> bool:
+    if not m.early_stopped_steady:
+        return m.steps_completed == spec.max_steps
+    return (
+        spec.mode == "grpo-trainer" and spec.early_stop_steady and m.early_stopped_steady is True
+        and spec.min_steady_steps <= m.steady_steps_observed == m.steps_completed - 1
+        and m.steps_completed < spec.max_steps
+        and len(m.steady_step_times_s or ()) == m.steady_steps_observed
+        and len(m.grad_norms or ()) == m.steps_completed
+        and steady_training(m.steady_step_times_s, m.grad_norms[1:], spec.min_steady_steps)
+        and m.steady_tokens_per_s is not None and math.isfinite(m.steady_tokens_per_s)
+        and m.steady_tokens_per_s > 0
+    )
+
+
 def _receipt_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement, source_root: Path) -> list[str]:
     """Check the external driver's proof against the launcher's workload and paths."""
     if spec.mode == "synthetic":
         return []
     errors = []
-    if not m.device or not m.dtype or not m.kernel_used or m.steps_completed != spec.max_steps:
+    if not m.device or not m.dtype or not m.kernel_used or not _complete_steps(spec, m):
         errors.append("missing_execution_identity")
     if spec.mode == "grpo-trainer":
         accounting = m.token_accounting or {}
         if (not accounting.get("source") or not (accounting.get("tokens") or 0) > 0
                 or (m.steady_tokens_per_s is not None and (
                     not accounting.get("steady_source") or not (accounting.get("steady_tokens") or 0) > 0
-                    or accounting.get("steady_steps") != spec.max_steps - 1))):
+                    or accounting.get("steady_steps") != m.steps_completed - 1))):
             errors.append("missing_token_accounting")
-        if len(m.grad_norms or ()) != spec.max_steps:
+        if len(m.grad_norms or ()) != m.steps_completed:
             errors.append("incomplete_gradient_evidence")
         return errors
 
@@ -298,7 +322,7 @@ def validate_baseline(spec: GrpoWorkloadSpec, measurement: GrpoMeasurement) -> N
         errors.append("missing_driver_identity")
     if spec.trl_repo and not _source_inside(m.trl_file, Path(spec.trl_repo).resolve()):
         errors.append("control_trl_source_mismatch")
-    if m.steps_completed != spec.max_steps:
+    if not _complete_steps(spec, m):
         errors.append("incomplete_control_steps")
     if not math.isfinite(m.tokens_per_s) or m.tokens_per_s <= 0:
         errors.append("invalid_throughput")
@@ -318,6 +342,7 @@ def evaluate_grpo_bcb(
     candidate = run_trial_fn(candidate_overlay)
     b2 = run_trial_fn(None)
     arms = (b1, candidate, b2)
+    same_steps = b1.steps_completed == candidate.steps_completed == b2.steps_completed
 
     overall_drift = abs(b1.tokens_per_s - b2.tokens_per_s) / max(b1.tokens_per_s, 1e-9)
     use_steady = (
@@ -356,7 +381,14 @@ def evaluate_grpo_bcb(
             if any(value != values[0] for value in values[1:]):
                 reasons.append(key + "_mismatch")
     if spec.mode == "grpo-trainer":
-        account_fields = ("source", "steady_source", "steady_steps") if use_steady else ("source",)
+        account_fields = ("source", "steady_source") if use_steady else ("source",)
+        # Early stops may differ by arm. Each receipt still accounts for every
+        # completed step. Never compare warmup-inclusive rates across unequal runs.
+        if not same_steps and spec.early_stop_steady:
+            if not use_steady:
+                reasons.append("incomparable_step_counts")
+        elif use_steady:
+            account_fields += ("steady_steps",)
         if any((m.token_accounting or {}).get(key) != (b1.token_accounting or {}).get(key)
                for key in account_fields for m in (candidate, b2)):
             reasons.append("token_accounting_mismatch")
@@ -379,7 +411,7 @@ def evaluate_grpo_bcb(
             for m in (b1, b2)
         ):
             reasons.append("control_source_mismatch")
-    if not all(m.steps_completed >= spec.max_steps for m in (b1, b2)):
+    if not all(_complete_steps(spec, m) for m in (b1, b2)):
         reasons.append("incomplete_control_steps")
     if spec.mode == "grpo-trainer" and _zero_grad_collapse(b1, candidate, b2):
         reasons.append("zero_grad_collapse")
@@ -398,7 +430,7 @@ def evaluate_grpo_bcb(
     loss_ok = all(_finite_loss(m) for m in arms) and (
         spec.mode == "grpo-trainer" or loss_rel_diff <= spec.max_loss_rel_diff
     )
-    steps_ok = candidate.steps_completed >= spec.max_steps
+    steps_ok = _complete_steps(spec, candidate)
     if not loss_ok:
         reasons.append("loss_mismatch")
     if not steps_ok:
@@ -453,7 +485,7 @@ def evaluate_grpo_bcb(
         metric_basis="steady" if use_steady else "overall",
         overall_drift=overall_drift,
         steady_drift=steady_drift,
-        overall_valid=not invalid and overall_drift <= spec.max_baseline_drift,
+        overall_valid=not invalid and same_steps and overall_drift <= spec.max_baseline_drift,
         steady_valid=not invalid and use_steady and steady_drift <= spec.max_baseline_drift,
     )
 
@@ -462,7 +494,7 @@ _DRIVER = "agent_framework.pilots.grpo_loop.bench_driver"
 
 
 def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
-    return [
+    command = [
         spec.python_bin, "-B", "-m", _DRIVER,
         "--mode", spec.mode,
         "--kernel", spec.kernel,
@@ -474,6 +506,9 @@ def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
         "--max-completion-length", str(spec.max_completion_length),
         "--out", str(out),
     ]
+    if spec.mode == "grpo-trainer" and spec.early_stop_steady:
+        command.extend(["--early-stop-steady", "--min-steady-steps", str(spec.min_steady_steps)])
+    return command
 
 
 def _run_local_ranks(command, env, work_dir, world, timeout):
