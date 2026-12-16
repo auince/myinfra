@@ -26,6 +26,11 @@ function ancestors(ids, byId) {
   return found;
 }
 
+function metricValue(value) {
+  if (!Number.isFinite(value)) return value;
+  return value.toFixed(Math.abs(value) >= 100 ? 2 : 4).replace(/\.?0+$/, '');
+}
+
 function metrics(s, label) {
   if (!s) return `<div><b>${label}</b><p>未执行或未记录</p></div>`;
   const values = [s.baseline_metric, s.candidate_metric, s.rollback_metric];
@@ -35,7 +40,7 @@ function metrics(s, label) {
     <div class="compare">${['基线', '候选', '回滚']
       .map((name, i) => {
         const n = values[i];
-        return `<div><small>${name}</small><code>${esc(n)}</code><div class="rail"><i style="width:${max && Number.isFinite(n) ? Math.max(0, (100 * n) / max) : 0}%"></i></div></div>`;
+        return `<div><small>${name}</small><code>${esc(metricValue(n))}</code><div class="rail"><i style="width:${max && Number.isFinite(n) ? Math.max(0, (100 * n) / max) : 0}%"></i></div></div>`;
       })
       .join('')}</div>
     <div class="result">${badge('drift', '漂移 ' + pct(s.drift))}${badge(exact == null ? '' : exact ? 'PASS' : 'failed', '正确性 ' + (exact == null ? '—' : exact ? '通过' : '失败'))}

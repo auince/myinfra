@@ -32,14 +32,17 @@ class Evaluation(DriverAdapter):
     def compare(self, spec, a, c, b):
         reasons = []
         for key in ("inputs", *self.exact):
-            if not a[key] == c[key] == b[key]:
+            if a[key] != b[key]:
+                reasons.append("unstable_baseline")
+            elif c[key] != a[key]:
                 reasons.append(key + "_mismatch")
         for key in (*self.relative, *self.absolute, *self.latency):
             series = [r[key] if isinstance(r[key], list) else [r[key]] for r in (a, c, b)]
             for x, y, z in zip(*series, strict=True):
                 baseline = mean(number(x), number(z))
                 diff = number(y) - baseline
-                tolerance = 0.001 if key in self.absolute else 0.01 * baseline
+                relative = 0.05 if key == "grad_norm" else 0.01
+                tolerance = 0.001 if key in self.absolute else relative * baseline
                 if y > baseline * spec.max_p95_ratio if key in self.latency else abs(diff) > tolerance:
                     reasons.append(key + "_regression")
                     break

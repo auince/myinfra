@@ -26,7 +26,8 @@ from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_repl
 from .qwen3_loop import transport
 from .source_overlay import apply_overlay, validate_targets
 from .stage_gate import (
-    escalation_reason, failure_reason, request_decision, retry_suffix, screen_threshold, validate_director_plan,
+    PrematureStop, escalation_reason, failure_reason, request_decision, retry_suffix,
+    screen_threshold, validate_director_plan,
 )
 from .unified_prompts import UNIFIED_DIRECTOR_PROMPT, UNIFIED_OPTIMIZER_PROMPT
 
@@ -60,11 +61,24 @@ class WavePlanner:
         self.unknown = []
         self.pending = []
         self.wave = 0
+        self.parent = None
+        self.same_parent_waves = 0
+        self.last_promotion_wave = 0
+
+    @property
+    def waves_since_promotion(self):
+        return self.wave - self.last_promotion_wave
 
     def plan(self, *, task_id, history, hardware, workload, best_id, parents, slots, chain_best=False):
+        recent = history[-12:]
+        convergence = dict(waves_since_promotion=self.waves_since_promotion,
+                           same_parent_waves=self.same_parent_waves,
+                           recent_abstentions=sum("optimizer_abstained" in r.get("reasons", []) for r in recent),
+                           total_rounds=len(history))
         self.wave += 1
         context = dict(task_id=task_id, round=len(history) + 1, wave=self.wave, branches_per_wave=slots,
-                       hardware=hardware, workload=workload, history=history[-12:], best_node_id=best_id,
+                       hardware=hardware, workload=workload, history=recent, best_node_id=best_id,
+                       convergence_state=convergence,
                        eligible_parents=[best_id] if chain_best else list(parents),
                        available_skills=task_skills.list_skill_catalog(), loaded_director_skills=self.loaded,
                        unknown_skills=self.unknown, user_guidance=[])
@@ -78,15 +92,25 @@ class WavePlanner:
             reply = complete_with_retry(self.config, prompt, path, self.controller, self.retries)
             return parse_json_reply(reply)
 
-        plan = request_decision(consult, context, history)
+        def validate_stop(plan):
+            reason = plan.get("reason")
+            if isinstance(reason, str) and _cites_confirmation(history, reason):
+                return
+            screens = [r for r in history if _evaluated(r, "stage1_screen")]
+            if (any(_evaluated(r, "stage2_realistic") for r in history) or len(screens) < 6
+                    or not isinstance(reason, str) or not _cites_node(screens, reason)):
+                raise PrematureStop("stop requires a completed Stage-2 node ID or, without Stage-2, "
+                                    "six evaluated Stage-1 trials and a cited Stage-1 node ID")
+
+        plan = request_decision(consult, context, history,
+                                validate_stop=validate_stop if self.require_confirmation else None)
         validate_director_plan(plan, parents)
-        if (plan["action"] == "stop" and self.require_confirmation
-                and not _cites_confirmation(history, plan["reason"])):
-            raise ValueError("stop requires confirmation evidence")
         self.loaded, self.unknown = task_skills.load_skills(plan.get("director_skills", list(self.loaded)))
         ack_guidance(self.traces.parent, ids, context["round"], None)
         self.guidance = context["user_guidance"]
-        self.parent = best_id if chain_best else plan["parent_id"]
+        parent = best_id if chain_best else plan["parent_id"]
+        self.same_parent_waves = self.same_parent_waves + 1 if parent == self.parent else 1
+        self.parent = parent
         self.pending = plan["branches"][:slots]
         self.plan_data = plan
         return bool(self.pending)
@@ -243,11 +267,18 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
                           label, spec.devices, evaluate)
 
 
+def _evaluated(row, stage):
+    result = row.get(stage)
+    return isinstance(result, dict) and result.get("status") in ("PASS", "REJECT")
+
+
 def _cites_confirmation(history, reason):
+    return _cites_node((r for r in history if _evaluated(r, "stage2_realistic")), reason)
+
+
+def _cites_node(history, reason):
     return any(
-        isinstance(r.get("stage2_realistic"), dict)
-        and r["stage2_realistic"].get("status") in ("PASS", "REJECT")
-        and r.get("node_id")
+        r.get("node_id")
         and re.search(rf"(?<![A-Za-z0-9_]){re.escape(r['node_id'])}(?![A-Za-z0-9_])", reason)
         for r in history
     )
@@ -270,7 +301,7 @@ def _checked(result, spec, confirmation):
 
 def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=None,
                      branches_per_wave=3, max_rounds=None, duration_s=None, grace_s=None, unlimited=False,
-                     chain_best=False, api_retries=2, scheduler_queue=None, task_id=None,
+                     max_stagnant_waves: int = 12, chain_best=False, api_retries=2, scheduler_queue=None, task_id=None,
                      clock=time.monotonic, workload_ref=None, snapshot_fn=None, measure_fn=None):
     """Plan waves from qualified parents. Each round consumes one branch slot."""
     if isinstance(adapter, str):
@@ -287,6 +318,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         raise FileExistsError("run directory already populated")
     if type(branches_per_wave) is not int or branches_per_wave < 1:
         raise ValueError("expected positive branches_per_wave")
+    if type(max_stagnant_waves) is not int or max_stagnant_waves < 1:
+        raise ValueError("expected positive max_stagnant_waves")
     if type(api_retries) is not int or api_retries < 0:
         raise ValueError("expected nonnegative api_retries")
     duration_s, max_rounds, unlimited = loop_budget(duration_s, max_rounds, unlimited)
@@ -324,6 +357,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     def monitor(termination=None):
         summary = dict(task_id=task_id, rounds_run=len(history), passes=counts["PASS"],
                        rejects=counts["REJECT"], invalids=counts["INVALID"],
+                       abstentions=counts["optimizer_abstained"],
                        screen_only=counts["SCREEN_ONLY"], termination=termination,
                        best_node_id=best_id, best_speedup=best_speedup,
                        best_overlay=str(parents[best_id].relative_to(work)) if best_id != "base" else None)
@@ -347,6 +381,9 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     monitor()
     termination = "max_rounds"
     while termination == "max_rounds" and (max_rounds is None or len(history) < max_rounds):
+        if planner.waves_since_promotion >= max_stagnant_waves and any(r.get("node_id") for r in history):
+            termination = "stagnation"
+            break
         wave = planner.wave + 1
         slots = branches_per_wave if max_rounds is None else min(branches_per_wave, max_rounds - len(history))
         try:
@@ -390,6 +427,15 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     lambda ctx: _optimize(config, traces, source, targets, ctx, controller, api_retries),
                     body, history,
                 )
+                if isinstance(proposal, dict) and (
+                        proposal.get("action") == "skip" or
+                        (isinstance(proposal.get("file_edits"), dict) and not proposal["file_edits"]
+                         and not proposal.get("new_files"))):
+                    reason = proposal.get("reason") or proposal.get("diagnosis") or "optimizer_abstained"
+                    row.update(status="INVALID", reasons=["optimizer_abstained"], diagnostic=clean_text(reason)[:600])
+                    counts["optimizer_abstained"] += 1
+                    record(row)
+                    continue
                 apply_proposal(source, proposal, overlay, targets, package)
                 row.update(name=proposal["name"], files=list(proposal["file_edits"]))
                 write_env_snapshot(root / "proposal.json", proposal)
@@ -412,6 +458,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                         if result["speedup"] > best_speedup:
                             best_id, best_speedup = node_id, result["speedup"]
                             row["promoted"] = True
+                            planner.last_promotion_wave = wave
                 row.update(result)
                 if label == "stage2_realistic" and row["status"] != "PASS":
                     row["reasons"] = ["stage2_confirm_failed", *row["reasons"]]

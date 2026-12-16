@@ -56,7 +56,7 @@ def retry_suffix(context):
     return f"_attempt_{context['attempt']}" if "attempt" in context else ""
 
 
-def request_decision(request, context, history):
+def request_decision(request, context, history, *, validate_stop=None):
     """Retry a premature stop in the same round, keeping each API trace separate."""
     for attempt in range(1, 4):
         proposal = request(context)
@@ -64,6 +64,8 @@ def request_decision(request, context, history):
             return proposal
         try:
             require_evaluation(history)
+            if validate_stop:
+                validate_stop(proposal)
             return proposal
         except PrematureStop as exc:
             if attempt == 3:

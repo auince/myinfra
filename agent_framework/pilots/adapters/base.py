@@ -81,6 +81,8 @@ class DriverAdapter(TaskAdapter):
         if "VLLM_USE_FLASHINFER_SAMPLER" not in env and shutil.which("ninja") is None:
             env["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         env.update(
+            PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+            CUBLAS_WORKSPACE_CONFIG=":4096:8",
             HOME=str(work),
             XDG_CACHE_HOME=str(work / "xdg"),
             TRITON_CACHE_DIR=str(work / "triton"),
@@ -164,7 +166,7 @@ class DriverAdapter(TaskAdapter):
             reasons.append("insufficient_speedup")
         return dict(
             result,
-            status="REJECT" if reasons else "PASS",
+            status="INVALID" if "unstable_baseline" in reasons else "REJECT" if reasons else "PASS",
             correctness_ok=ok,
             reasons=reasons,
             device=row["device"],
