@@ -1,6 +1,8 @@
 import argparse
 import hashlib
 import importlib
+import importlib.util
+import sys
 import json
 import math
 import time
@@ -29,6 +31,26 @@ def stamp(device):
     return time.perf_counter()
 
 
+def load_pipeline(args, default_module_name):
+    if getattr(args, "pipeline", None) is None:
+        return importlib.import_module("agent_framework.pilots.eval_pipelines." + default_module_name)
+    if getattr(args, "root", None) is None:
+        raise ValueError("pipeline requires an overlay root")
+    path = args.pipeline.resolve(strict=True)
+    if not path.is_relative_to(args.root.resolve(strict=True)) or path.suffix != ".py" or not path.is_file():
+        raise ValueError("expected a Python pipeline inside the overlay")
+    name = "_pipeline." + path.stem
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
 def cli(run, argv=None):
     p = argparse.ArgumentParser(description=run.__doc__)
     for key in ("data", "model", "out"):
@@ -37,6 +59,7 @@ def cli(run, argv=None):
     p.add_argument("--device", choices=("cpu", "cuda:0"), default="cuda:0")
     p.add_argument("--package")
     p.add_argument("--root", type=Path)
+    p.add_argument("--pipeline", type=Path)
     p.add_argument("--num-clips", type=int)
     args = p.parse_args(argv)
     if args.package:

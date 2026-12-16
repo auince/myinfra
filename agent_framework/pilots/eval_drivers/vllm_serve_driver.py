@@ -3,7 +3,7 @@ import operator
 from itertools import chain
 from time import perf_counter
 
-from .common import cli, digest, percentile, records
+from .common import cli, digest, load_pipeline, percentile, records
 
 
 def prompts(root, tok, n):
@@ -67,15 +67,12 @@ def replay(engine, params, inputs, limit, clock=perf_counter):
 def run(args):
     """Qwen3-4B local engine. Data directory contains gsm8k.jsonl and ultrachat.jsonl."""
     from transformers import AutoTokenizer
-    from vllm import EngineArgs, LLMEngine, SamplingParams
+    from vllm import SamplingParams
 
     if args.device != "cuda:0":
         raise ValueError("requires CUDA")
-    engine = LLMEngine.from_engine_args(
-        EngineArgs(
-            model=str(args.model), max_model_len=4352, max_num_seqs=4, enable_prefix_caching=False, seed=42
-        )
-    )
+    pipeline = load_pipeline(args, "vllm_serve_pipeline")
+    engine = pipeline.build_engine(args.model, args.device)
     params = SamplingParams(temperature=0, max_tokens=256)
     n = 128 if args.stage == 1 else 512
     inputs = prompts(args.data, AutoTokenizer.from_pretrained(args.model), n)

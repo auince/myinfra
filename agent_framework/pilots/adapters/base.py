@@ -53,6 +53,18 @@ def mean(a, b):
 
 class DriverAdapter(TaskAdapter):
     spec_type = Workload
+    pipeline_file: str | None = None
+
+    def extra_sources(self, spec):
+        if not self.pipeline_file:
+            return {}
+        path = Path(__file__).resolve().parents[1] / "eval_pipelines" / self.pipeline_file
+        return {f"_pipeline/{self.pipeline_file}": path}
+
+    def targets(self, spec, requested):
+        if requested is None and self.pipeline_file:
+            return (*self.default_targets, f"_pipeline/{self.pipeline_file}")
+        return super().targets(spec, requested)
 
     def package(self, spec):
         return self.default_targets[0].split("/")[0]
@@ -119,6 +131,10 @@ class DriverAdapter(TaskAdapter):
             str(root),
             *self.extra_args(spec),
         ]
+        if overlay is not None and self.pipeline_file:
+            candidate_pipe = root / "_pipeline" / self.pipeline_file
+            if candidate_pipe.is_file():
+                cmd.extend(["--pipeline", str(candidate_pipe)])
         if bwrap:
             cmd = [
                 "bwrap",

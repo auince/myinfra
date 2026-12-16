@@ -18,7 +18,8 @@ Interpret `gpu_telemetry` (`power_draw_w_mean`, `power_limit_w`, `power_wall_rat
 
 1. **Compute-Bound Training & Large-Batch Dense Workloads (SFT, GRPO/RLHF, CNN Training, Large-Batch Detection/Embedding)**
    - Healthy peak regimes typically achieve high sustained SM residency (`gpu_util_mean_pct >= 85-95%`) and approach the thermal/power wall (`power_wall_ratio` moving substantially upward toward rated limits).
-   - Low `power_wall_ratio` paired with low GPU utilization usually indicates host Python overhead, synchronous D2H/CPU syncs, dataloader/JPEG decode starvation, tiny fragmented kernel launch gaps, or collective/barrier stalls — **do not stop early while these gaps remain**.
+   - Low `power_wall_ratio` paired with low GPU utilization (`gpu_util_mean_pct < 75%`) usually indicates host Python overhead, synchronous D2H/CPU syncs, dataloader/JPEG decode starvation, tiny fragmented kernel launch gaps, or collective/barrier stalls — **do not stop early while these gaps remain**.
+   - **Actionable routing**: Whenever `_pipeline/*.py` is in `targets`, co-optimize data loading (`num_workers`, `pin_memory`, `persistent_workers`), async `non_blocking` H2D prefetch, fused optimizers, `torch.compile`, and engine scheduler settings in `_pipeline/*.py` (preserving exact task data and judge semantics) — never box yourself into only editing model layers while host starvation persists. Conversely, when GPU utilization is high and model compute/memory dominates, escalate to `L4`–`L6` private `@triton.jit` kernels or `<package>/_myinfra_kernels/*.py`.
 
 2. **Memory-Bandwidth-Bound, Low-Batch, Single-Request, or Edge Latency Workloads (BS=1 Decode, Streaming Inference)**
    - Bottleneck is DRAM bandwidth (bytes transferred per token/frame) or launch overhead rather than ALU saturation; an optimization that eliminates redundant tensors, fuses elementwise chains, or cuts KV traffic can simultaneously **improve TPOT/FPS AND reduce power draw**.

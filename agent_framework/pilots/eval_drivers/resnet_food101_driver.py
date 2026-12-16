@@ -1,6 +1,6 @@
 import random
 
-from .common import cli, digest, stamp
+from .common import cli, digest, load_pipeline, stamp
 
 
 def samples(root, n):
@@ -41,9 +41,8 @@ def run(args):
     model.load_state_dict(torch.load(args.model, map_location="cpu", weights_only=True))
     model.fc = torch.nn.Linear(model.fc.in_features, 101)
     model.to(args.device)
-    opt = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+    pipeline = load_pipeline(args, "resnet_food101_pipeline")
     norm = [T.ToTensor(), T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])]
-    aug = T.Compose([T.RandomResizedCrop(224), T.RandomHorizontalFlip(), *norm])
     test = T.Compose([T.Resize(256), T.CenterCrop(224), *norm])
 
     def batches(rows, transform):
@@ -55,16 +54,17 @@ def run(args):
                 labels.append(label)
             yield torch.stack(images).to(args.device), torch.tensor(labels, device=args.device)
 
-    sizes = []
+    fc_before = model.fc.weight.detach().clone()
+    expected = [min(128, len(train) - i) for i in range(0, len(train), 128)]
+    inputs = digest([train, val])
     start = stamp(args.device)
-    train_loss = 0.0
-    for x, y in batches(train, aug):
-        opt.zero_grad(set_to_none=True)
-        loss = torch.nn.functional.cross_entropy(model(x), y)
-        loss.backward()
-        opt.step()
-        sizes.append(len(y))
-        train_loss += loss.detach() * len(y)
+    result = pipeline.run_training(model, train, args.device)
+    sizes = result["batches"]
+    if sizes != expected:
+        raise ValueError("incomplete training batches")
+    model = result["model"]
+    if not torch.any(model.fc.weight != fc_before):
+        raise ValueError("weights_not_updated")
     model.eval()
     correct = loss_sum = 0
     with torch.no_grad():
@@ -74,12 +74,12 @@ def run(args):
             loss_sum += torch.nn.functional.cross_entropy(logits, y, reduction="sum").item()
     elapsed = stamp(args.device) - start
     return {
-        "inputs": digest([train, val]),
+        "inputs": inputs,
         "batches": sizes,
         "validation": len(val),
         "top1": correct / len(val),
         "loss": loss_sum / len(val),
-        "train_loss": train_loss.item() / len(train),
+        "train_loss": result["train_loss"],
         "elapsed_s": elapsed,
         "images_per_s": sum(sizes) / elapsed,
     }

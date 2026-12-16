@@ -1,7 +1,7 @@
 import functools
 import operator
 
-from .common import cli, digest, records, stamp
+from .common import cli, digest, load_pipeline, records, stamp
 
 
 def encode(tokenizer, messages):
@@ -62,7 +62,7 @@ def run(args):
         base(), LoraConfig(task_type="CAUSAL_LM", r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"])
     )
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4)
+    pipeline = load_pipeline(args, "sft_lora_pipeline")
 
     def forward(row):
         ids, labels, _ = row
@@ -72,33 +72,24 @@ def run(args):
             use_cache=False,
         )
 
-    losses, grads = [], []
+    inputs = digest(rows)
     tokens = sum(x[2] for x in train)
-    model.train()
+    input_tokens = sum(len(x[0]) for x in train)
     start = stamp(args.device)
-    for i in range(0, n, 16):
-        batch = train[i : i + 16]
-        denom = sum(x[2] for x in batch)
-        opt.zero_grad(set_to_none=True)
-        total = 0.0
-        for row in batch:
-            loss = forward(row).loss * (row[2] / denom)
-            loss.backward()
-            total += loss.detach()
-        grads.append(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
-        opt.step()
-        losses.append(total.item())
+    result = pipeline.run_training(model, train, args.device)
     elapsed = stamp(args.device) - start
+    model = result.pop("model")
+    losses, grads = result["loss"], result["grad_norm"]
     model.eval()
     with torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
         nll = sum(forward(x).loss.item() * x[2] for x in held) / sum(x[2] for x in held)
         logits = forward(held[0]).logits[:, -1].clone()
         model.save_pretrained(tmp)
-        del opt, model
+        del model
         model = PeftModel.from_pretrained(base(), tmp).eval()
         reload_ok = torch.allclose(logits, forward(held[0]).logits[:, -1], atol=1e-4, rtol=1e-4)
     return {
-        "inputs": digest(rows),
+        "inputs": inputs,
         "conversations": n,
         "held_out": len(held),
         "steps": len(losses),
@@ -106,7 +97,7 @@ def run(args):
         "grad_norm": grads,
         "held_out_nll": nll,
         "reload_ok": reload_ok,
-        "input_tokens": sum(len(x[0]) for x in train),
+        "input_tokens": input_tokens,
         "padding_tokens": 0,
         "supervised_tokens": tokens,
         "elapsed_s": elapsed,

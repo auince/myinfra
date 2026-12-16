@@ -22,5 +22,6 @@ Optimize effective **supervised tokens/s** on variable-length conversational dat
    - Eliminate redundant `.to(dtype)` casts, contiguous copies, and dropout overhead in `LoraLayer` / linear wrappers when `lora_dropout == 0`; fuse scaling (`scaling * B(A(x))`) cleanly.
 3. **Cross-Entropy Loss & Gradient Accumulation**
    - Avoid materializing unnecessary full float32 copies of `[B, T-1, V]` logits; fuse shift/ignore-index cross-entropy reductions while matching reference supervised NLL and reload equivalence strictly.
-4. **Correctness & Convergence Gate**
+4. **Correctness, Pipeline Co-Optimization & L5/L6 Escalation**
    - Report true non-padding supervised tokens separately from total input tokens; validate held-out supervised NLL, LoRA adapter reload equivalence, and training loss/grad trajectory.
+   - When `_pipeline/sft_lora_pipeline.py` is in `targets`, co-optimize batching/packing (grouping micro-batches by length or packing without altering global step effective updates), `AdamW(fused=True)` / `foreach=True`, `torch.amp.autocast`, and selective `torch.compile` inside `_pipeline/sft_lora_pipeline.py`, alongside in-place `peft/tuners/lora/layer.py` / private `@triton.jit` LoRA projection & norm kernels (`L5`/`L6`).

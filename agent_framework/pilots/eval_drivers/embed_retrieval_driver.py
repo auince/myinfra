@@ -1,7 +1,7 @@
 import csv
 import math
 
-from .common import cli, digest, percentile, records, stamp
+from .common import cli, digest, load_pipeline, percentile, records, stamp
 
 
 def scores(ranked, positive):
@@ -34,17 +34,12 @@ def dataset(root, n, q):
 
 def run(args):
     """Qwen3-Embedding-0.6B and BEIR root containing scifact/ and fiqa/ with train qrels."""
-    import torch
     from transformers import AutoModel, AutoTokenizer
 
     n, q = (1024, 32) if args.stage == 1 else (4096, 128)
     tok = AutoTokenizer.from_pretrained(args.model, padding_side="left")
-    model = AutoModel.from_pretrained(args.model, torch_dtype="auto").to(args.device).eval()
-
-    @torch.inference_mode()
-    def embed(texts):
-        inputs = tok(texts, padding=True, return_tensors="pt").to(args.device)
-        return torch.nn.functional.normalize(model(**inputs).last_hidden_state[:, -1].float(), dim=-1)
+    pipeline = load_pipeline(args, "embed_retrieval_pipeline")
+    model = pipeline.prepare_model(AutoModel.from_pretrained(args.model, torch_dtype="auto"), args.device)
 
     elapsed = 0
     latencies = []
@@ -56,12 +51,12 @@ def run(args):
         keys = list(docs)
         texts = list(docs.values())
         start = stamp(args.device)
-        index = torch.cat([embed(texts[i : i + 8]) for i in range(0, n, 8)])
+        index = pipeline.encode_corpus(model, tok, texts, args.device)
         elapsed += stamp(args.device) - start
         values = []
         for k, text in queries.items():
             start = stamp(args.device)
-            vector = embed(["Instruct: Retrieve relevant documents for this query\nQuery: " + text])
+            vector = pipeline.encode_query(model, tok, text, args.device)
             ranked = [keys[i] for i in (vector @ index.T)[0].topk(100).indices.tolist()]
             latencies.append((stamp(args.device) - start) * 1000)
             values.append(scores(ranked, rel[k]))

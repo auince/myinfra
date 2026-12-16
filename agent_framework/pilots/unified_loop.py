@@ -24,9 +24,9 @@ from agent_framework.time_budget import TimeBudgetController, loop_budget
 
 from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit
 from .qwen3_loop import transport
-from .source_overlay import apply_overlay, validate_targets
+from .source_overlay import apply_overlay, source_path, validate_targets
 from .stage_gate import (
-    PrematureStop, escalation_reason, failure_reason, request_decision, retry_suffix,
+    LAYERS, PrematureStop, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
     screen_threshold, validate_director_plan,
 )
 from .unified_prompts import UNIFIED_DIRECTOR_PROMPT, UNIFIED_OPTIMIZER_PROMPT
@@ -64,6 +64,15 @@ class WavePlanner:
         self.parent = None
         self.same_parent_waves = 0
         self.last_promotion_wave = 0
+        self.active_layer = None
+        self.layers_tried = Counter()
+        self.layers_passed = Counter()
+
+    def layer_state(self):
+        return dict(active_layer=self.active_layer,
+                    layers_tried={layer: self.layers_tried[layer] for layer in LAYERS},
+                    layers_passed={layer: self.layers_passed[layer] for layer in LAYERS},
+                    unexplored_layers=[layer for layer in LAYERS if not self.layers_tried[layer]])
 
     @property
     def waves_since_promotion(self):
@@ -78,7 +87,7 @@ class WavePlanner:
         self.wave += 1
         context = dict(task_id=task_id, round=len(history) + 1, wave=self.wave, branches_per_wave=slots,
                        hardware=hardware, workload=workload, history=recent, best_node_id=best_id,
-                       convergence_state=convergence,
+                       convergence_state=convergence, layer_state=self.layer_state(),
                        eligible_parents=[best_id] if chain_best else list(parents),
                        available_skills=task_skills.list_skill_catalog(), loaded_director_skills=self.loaded,
                        unknown_skills=self.unknown, user_guidance=[])
@@ -105,6 +114,7 @@ class WavePlanner:
         plan = request_decision(consult, context, history,
                                 validate_stop=validate_stop if self.require_confirmation else None)
         validate_director_plan(plan, parents)
+        self.active_layer = normalize_layer(plan.get("layer"))
         self.loaded, self.unknown = task_skills.load_skills(plan.get("director_skills", list(self.loaded)))
         ack_guidance(self.traces.parent, ids, context["round"], None)
         self.guidance = context["user_guidance"]
@@ -139,7 +149,9 @@ class WavePlanner:
         bodies, unknown = task_skills.load_skills(names)
         selected = dict(director_skills=list(self.loaded), optimizer_skills=list(bodies),
                         unknown_skills=list(dict.fromkeys(self.unknown + unknown)))
-        meta = dict(wave=self.wave, branch=branch, director_reason=plan["reason"], selected_skills=selected)
+        layer = normalize_layer(branch.get("layer")) or normalize_layer(plan.get("layer"))
+        self.active_layer = layer
+        meta = dict(wave=self.wave, branch=branch, layer=layer, director_reason=plan["reason"], selected_skills=selected)
         prompt = dict(assigned_skills=bodies, unknown_skills=selected["unknown_skills"], user_guidance=self.guidance)
         # Include messages arriving while the Director was generating this wave.
         peek_guidance(self.traces.parent, prompt)
@@ -147,12 +159,14 @@ class WavePlanner:
         return meta, prompt
 
 
-def apply_proposal(source, proposal, overlay, targets, package):
+def apply_proposal(source, proposal, overlay, targets, package, *, extra_sources=None):
+    if not isinstance(proposal, dict):
+        raise ValueError("invalid proposal")
     patch = dict(proposal)
     for key in ("diagnosis", "rationale"):
         if not isinstance(patch.pop(key, ""), str):
             raise ValueError("invalid proposal text")
-    apply_overlay(source, patch, overlay, targets, package_name=package)
+    apply_overlay(source, patch, overlay, targets, package_name=package, extra_sources=extra_sources)
 
 
 def _safe_json(value):
@@ -194,7 +208,11 @@ def _outline_source(text: str) -> list[str]:
 
 
 def _read_window(source_root: Path, rel_file: str, start_line: int, end_line: int, max_lines: int = 260) -> str:
-    lines = (source_root / rel_file).read_text(encoding="utf-8").splitlines()
+    return _window((source_root / rel_file).read_text(encoding="utf-8"), start_line, end_line, max_lines)
+
+
+def _window(text: str, start_line: int, end_line: int, max_lines: int = 260) -> str:
+    lines = text.splitlines()
     lo = max(1, int(start_line))
     hi = min(len(lines), max(lo, int(end_line)), lo + max_lines - 1)
     return "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1))
@@ -212,8 +230,9 @@ def _complete(config, traces, label, prompt, context, controller, api_retries, *
     return parse_json_reply(answer, allow_reads=allow_reads)
 
 
-def _optimize(config, traces, source, targets, context, controller, api_retries):
-    files = {name: (source / name).read_text(encoding="utf-8") for name in targets}
+def _optimize(config, traces, source, targets, context, controller, api_retries, *, extra_sources=None):
+    files = {name: source_path(source, name, extra_sources or {}).read_text(encoding="utf-8")
+             for name in targets}
     if sum(map(len, files.values())) <= 45_000:
         context["sources"] = files
     else:
@@ -232,7 +251,7 @@ def _optimize(config, traces, source, targets, context, controller, api_retries)
             name = window["file"]
             if name not in files:
                 raise ValueError("unapproved source window")
-            lines = _read_window(source, name, window["start_line"], window["end_line"])
+            lines = _window(files[name], window["start_line"], window["end_line"])
             context["windows"].append(dict(file=name, lines=lines))
     raise ValueError("too many source requests")
 
@@ -323,7 +342,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     if type(api_retries) is not int or api_retries < 0:
         raise ValueError("expected nonnegative api_retries")
     duration_s, max_rounds, unlimited = loop_budget(duration_s, max_rounds, unlimited)
-    validate_targets(spec.source_root, targets, package)
+    extra_sources = adapter.extra_sources(spec) if hasattr(adapter, "extra_sources") else {}
+    validate_targets(spec.source_root, targets, package, extra_sources=extra_sources)
     controller = (TimeBudgetController(duration_s, grace_s=grace_s, clock=clock)
                   if duration_s is not None else None)
     allocator = NodeIdAllocator(task_id)
@@ -355,7 +375,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     planner = WavePlanner(config, traces, controller, api_retries)
 
     def monitor(termination=None):
-        summary = dict(task_id=task_id, rounds_run=len(history), passes=counts["PASS"],
+        summary = dict(**planner.layer_state(), task_id=task_id, rounds_run=len(history), passes=counts["PASS"],
                        rejects=counts["REJECT"], invalids=counts["INVALID"],
                        abstentions=counts["optimizer_abstained"],
                        screen_only=counts["SCREEN_ONLY"], termination=termination,
@@ -368,6 +388,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
 
     def record(row):
         nonlocal termination
+        if row.get("layer") and row["status"] == "PASS":
+            planner.layers_passed[row["layer"]] += 1
         history.append(_safe_json(row))
         counts[row["status"]] += 1
         if row["node_id"] is not None:
@@ -422,26 +444,31 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             try:
                 body = dict(task_id=task_id, round=row["round"], node_id=node_id,
                             parent_id=parent_id, parent_ids=[parent_id], hardware=hardware, workload=workload,
+                            allowed_new_file_prefix=f"{package}/_myinfra_kernels/",
                             history=history[-8:], **meta, **prompt)
                 proposal = request_decision(
-                    lambda ctx: _optimize(config, traces, source, targets, ctx, controller, api_retries),
+                    lambda ctx: _optimize(config, traces, source, targets, ctx, controller, api_retries,
+                                          extra_sources=extra_sources),
                     body, history,
                 )
                 if isinstance(proposal, dict) and (
                         proposal.get("action") == "skip" or
-                        (isinstance(proposal.get("file_edits"), dict) and not proposal["file_edits"]
-                         and not proposal.get("new_files"))):
+                        (any(k in proposal for k in ("file_edits", "new_files"))
+                         and all(proposal.get(k, {}) == {} for k in ("file_edits", "new_files")))):
                     reason = proposal.get("reason") or proposal.get("diagnosis") or "optimizer_abstained"
                     row.update(status="INVALID", reasons=["optimizer_abstained"], diagnostic=clean_text(reason)[:600])
                     counts["optimizer_abstained"] += 1
                     record(row)
                     continue
-                apply_proposal(source, proposal, overlay, targets, package)
-                row.update(name=proposal["name"], files=list(proposal["file_edits"]))
+                apply_proposal(source, proposal, overlay, targets, package, extra_sources=extra_sources)
+                row.update(name=proposal["name"], files=[*proposal.get("file_edits", {}), *proposal.get("new_files", {})])
                 write_env_snapshot(root / "proposal.json", proposal)
                 requested = proposal.get("screen_min_speedup", plan.get("screen_min_speedup", threshold))
                 row["screen_threshold_used"] = screen_threshold(spec.min_speedup, confirmation, requested)
                 screen = replace(spec, min_speedup=row["screen_threshold_used"]) if confirmation else spec
+                if meta["layer"]:
+                    planner.layers_tried[meta["layer"]] += 1
+                    monitor()
                 result = measure_fn(adapter, screen, root, overlay, node, label, scheduler_queue,
                                     bwrap, controller, clock)
                 row[label] = _checked(result, screen, False)

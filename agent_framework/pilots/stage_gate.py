@@ -4,6 +4,18 @@ import math
 import subprocess
 
 
+LAYERS = ("L1", "L2", "L3", "L4", "L5", "L6")
+_LAYER_NAMES = ("logic", "semantics", "graph", "subgraph", "operator", "hardware")
+
+
+def normalize_layer(value) -> str | None:
+    if isinstance(value, str):
+        for layer, name in zip(LAYERS, _LAYER_NAMES):
+            if value.lower() in (layer.lower(), name, f"{layer.lower()}_{name}"):
+                return layer
+    return None
+
+
 SCREEN_FIELDS = frozenset({"screen_min_speedup", "escalate_to_stage2"})
 
 
@@ -86,6 +98,8 @@ def validate_director_plan(plan, parents):
     validate_screen_options(plan)
 
     def selections(obj, keys):
+        if obj.get("layer") is not None and normalize_layer(obj["layer"]) is None:
+            raise ValueError("invalid optimization layer")
         for key in keys:
             names = obj.get(key, [])
             if not isinstance(names, list) or not all(
@@ -103,7 +117,7 @@ def validate_director_plan(plan, parents):
         raise ValueError("invalid director action")
     required = {"focus", "hypothesis", "instructions"}
     for branch in branches:
-        if (not isinstance(branch, dict) or set(branch) - {"skills", "skill_ids"} != required
+        if (not isinstance(branch, dict) or set(branch) - {"skills", "skill_ids", "layer"} != required
                 or not all(isinstance(branch[k], str) and branch[k].strip() for k in required)):
             raise ValueError("invalid director branch")
         selections(branch, ("skills", "skill_ids"))

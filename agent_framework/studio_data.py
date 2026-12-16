@@ -25,7 +25,7 @@ STAGE_KEYS = """status speedup reasons correctness_ok iou_match max_abs_err base
     unique_images_verified detections_observed steady_prompts_observed steady_steps_observed
     num_images max_steps max_new_tokens""".split()
 PLAN_KEYS = """action name reason rationale diagnosis hypothesis focus instructions branches parent_id
-    requests windows file target_file start_line end_line edits file_edits screen_min_speedup
+    requests windows file target_file start_line end_line edits file_edits new_files screen_min_speedup
     escalate_to_stage2 layer director_skills optimizer_skills skills selected_skills""".split()
 
 

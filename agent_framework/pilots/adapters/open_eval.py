@@ -52,6 +52,7 @@ class Evaluation(DriverAdapter):
 class SFT(Evaluation):
     name = "sft_lora"
     driver = "sft_lora_driver"
+    pipeline_file = "sft_lora_pipeline.py"
     default_targets = ("peft/tuners/lora/layer.py",)
     rate = "supervised_tokens_per_s"
 
@@ -86,6 +87,7 @@ class SFT(Evaluation):
 class Food(Evaluation):
     name = "resnet_food101"
     driver = "resnet_food101_driver"
+    pipeline_file = "resnet_food101_pipeline.py"
     default_targets = ("torchvision/models/resnet.py",)
     rate = "images_per_s"
 
@@ -103,6 +105,7 @@ class Food(Evaluation):
 class Retrieval(Evaluation):
     name = "embed_retrieval"
     driver = "embed_retrieval_driver"
+    pipeline_file = "embed_retrieval_pipeline.py"
     default_targets = ("transformers/models/qwen3/modeling_qwen3.py",)
     elapsed = "index_s"
     rate = "docs_per_s"
@@ -128,6 +131,7 @@ class Retrieval(Evaluation):
 class Serving(Evaluation):
     name = "vllm_serve"
     driver = "vllm_serve_driver"
+    pipeline_file = "vllm_serve_pipeline.py"
     default_targets = ("vllm/model_executor/models/qwen3.py",)
     rate = "output_tokens_per_s"
 

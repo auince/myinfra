@@ -8,6 +8,7 @@ analysis. Never run a candidate (including its JIT) outside the isolated worker.
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import os
 import py_compile
@@ -206,7 +207,8 @@ def _inline(call, bindings):
 class _Scope(ast.NodeVisitor):
     """Collect bindings before resolving uses, including references before a local assignment."""
 
-    def __init__(self, parent=None, *, is_class=False, comprehension=False):
+    def __init__(self, parent=None, *, is_class=False, comprehension=False, runtime=False):
+        self.runtime = runtime
         self.parent = parent
         self.is_class = is_class
         self.comprehension = comprehension
@@ -219,7 +221,7 @@ class _Scope(ast.NodeVisitor):
 
     def child(self, **kwargs):
         # Methods and comprehension bodies do not close over the class namespace.
-        scope = _Scope(self.parent if self.is_class else self, **kwargs)
+        scope = _Scope(self.parent if self.is_class else self, runtime=self.runtime, **kwargs)
         self.children.append(scope)
         return scope
 
@@ -239,6 +241,9 @@ class _Scope(ast.NodeVisitor):
             self.bind(node.id)
 
     def visit_Attribute(self, node):
+        if (self.runtime and node.attr == "benchmark" and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "cudnn"):
+            return self.generic_visit(node)
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             base = node.value
             while isinstance(base, ast.Attribute):
@@ -370,7 +375,54 @@ def _baseline_loads(tree):
 _baseline = BaselineIndex(_baseline_loads)
 
 
-def _guard(before, edited):
+_RUNTIME_IMPORTS = frozenset("""
+torch.utils torch.utils.data torch.utils.checkpoint torch.amp torch.cuda torch.cuda.amp
+torch.backends torch.backends.cudnn torch.backends.cuda torch.nn.utils torch.optim
+torchvision torchvision.models torchvision.transforms torchvision.transforms.v2 torchvision.io
+PIL PIL.Image itertools collections contextlib dataclasses random peft transformers vllm
+""".split())
+
+
+def _allowed_import(module, imports, package):
+    if module in _IMPORTS or (module in imports and module in _RUNTIME_IMPORTS):
+        return True
+    if not module or not all(part.isidentifier() and not part.startswith("__")
+                             and part not in _FORBIDDEN | _BUILTIN_CALLS for part in module.split(".")):
+        return False
+    return module in imports or (
+        isinstance(package, str) and package.isidentifier()
+        and module.split(".")[:2] == [package, "_myinfra_kernels"]
+    )
+
+
+def _runtime_attributes(tree, parents):
+    """Grant exceptions to individual AST references with unambiguous import origins."""
+    scope = _Scope(runtime=True)
+    scope.visit(tree)
+    origins = dict(scope.uses())
+    allowed = set()
+    for ref, parent in parents.items():
+        if not isinstance(ref, ast.Attribute):
+            continue
+        base = ref.value
+        called = isinstance(parent, ast.Call) and parent.func is ref
+        if ref.attr == "benchmark" and not called and (
+            isinstance(base, ast.Attribute) and base.attr == "cudnn"
+            or isinstance(base, ast.Name) and base.id == "cudnn"
+        ):
+            allowed.add(ref)
+        elif called and ref.attr == "set_float32_matmul_precision":
+            if isinstance(base, ast.Name) and base.id == "torch" and origins.get(base) == {"torch"}:
+                allowed.add(ref)
+        elif called and ref.attr == "open":
+            if (isinstance(base, ast.Name) and origins.get(base) == {"PIL.Image"}
+                    or isinstance(base, ast.Attribute) and base.attr == "Image"
+                    and isinstance(base.value, ast.Name) and origins.get(base.value) == {"PIL"}):
+                allowed.add(ref)
+    return allowed
+
+
+def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allowed_package=None):
     # Validate all new/changed nodes, including calls altered via partial-token edits.
     # Preserve existing unrelated imports and idioms from the trusted baseline.
     seen, function_names, baseline_loads = _baseline(before)
@@ -400,6 +452,12 @@ def _guard(before, edited):
     references, local_names = {}, set()
     _triton_paths(tree, references=references, local_names=local_names)
 
+    imports = set(extra_imports)
+    if allow_runtime_tuning:
+        imports.update(_RUNTIME_IMPORTS)
+    trusted_attributes = None
+    runtime = _runtime_attributes(tree, parents) if allow_runtime_tuning else set()
+
     def is_tl_load(ref):
         parent = parents.get(ref)
         return (
@@ -422,6 +480,21 @@ def _guard(before, edited):
         if not isinstance(n, (ast.stmt, ast.expr, ast.alias)):
             continue
         key = ast.dump(n)
+        # Recheck authority even if only the binding changed in a child wave.
+        if (allow_runtime_tuning and isinstance(n, ast.Attribute) and n not in runtime
+                and n.attr in ("open", "set_float32_matmul_precision") and seen[key]):
+            if trusted_attributes is None:
+                original = ast.parse(before)
+                ancestry = {c: p for p in ast.walk(original) for c in ast.iter_child_nodes(p)}
+                granted = _runtime_attributes(original, ancestry)
+                trusted_attributes = Counter(
+                    _load_key(ref, ancestry) for ref in ancestry
+                    if isinstance(ref, ast.Attribute) and ref.attr in ("open", "set_float32_matmul_precision")
+                    and ref not in granted
+                )
+            origin = _load_key(n, parents)
+            _require(trusted_attributes[origin] > 0, "unsupported symbol", token=n.attr)
+            trusted_attributes[origin] -= 1
         if seen[key] > 0:
             seen[key] -= 1
             continue
@@ -434,14 +507,18 @@ def _guard(before, edited):
         if isinstance(n, (ast.ImportFrom, ast.Import)):
             for a in n.names:
                 module = n.module if isinstance(n, ast.ImportFrom) else a.name
+                supported = _allowed_import(module, imports, allowed_package)
+                if allow_runtime_tuning and a.asname:
+                    _require(a.asname not in _FORBIDDEN | _BUILTIN_CALLS
+                             and not a.asname.startswith("__"), "unsafe imported name")
                 _require(
-                    module in _IMPORTS
+                    supported
                     and not getattr(n, "level", 0)
                     and a.name != "*"
                     and not a.name.startswith("__"),
                     "unsupported import",
                     token=("." * n.level + (module or "") if isinstance(n, ast.ImportFrom)
-                           and (n.level or module not in _IMPORTS) else a.name),
+                           and (n.level or not supported) else a.name),
                 )
                 if module == "torch.utils.cpp_extension" and isinstance(n, ast.ImportFrom):
                     _require(a.name == "load_inline", "unsupported native loader")
@@ -456,8 +533,8 @@ def _guard(before, edited):
                 )
             _require(
                 not name.startswith("__")
-                and (name not in _FORBIDDEN or is_tl_load(n))
-                and (name not in _BUILTIN_CALLS or n in local_names
+                and (name not in _FORBIDDEN or is_tl_load(n) or n in runtime)
+                and (name not in _BUILTIN_CALLS or n in runtime or n in local_names
                      or isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
                 and name not in blocked_aliases,
                 "unsupported symbol",
@@ -473,21 +550,34 @@ def _guard(before, edited):
                     _require(
                         not ident.startswith("__")
                         and ident not in blocked_aliases
-                        and (ident not in _BUILTIN_CALLS or ref is not n.func and ref in local_names)
-                        and (ident not in _FORBIDDEN or is_tl_load(ref)),
+                        and (ident not in _BUILTIN_CALLS or ref in runtime or ref is not n.func and ref in local_names)
+                        and (ident not in _FORBIDDEN or is_tl_load(ref) or ref in runtime),
                         "unsafe call target",
                         token=ident,
                     )
             if isinstance(n.func, ast.Subscript):
                 _require(isinstance(n.func.value, (ast.Name, ast.Attribute)), "unsafe dispatch")
         if isinstance(n, ast.Constant) and isinstance(n.value, (str, bytes)):
-            _require(type(n.value) is str and not _DENY_TEXT.search(n.value), "unsafe literal")
+            _require(type(n.value) is str and not _DENY_TEXT.search(n.value)
+                     and not (allow_runtime_tuning and n.value == ".."), "unsafe literal")
 
 
-def explain_preflight(before: str, edits, *, guard=_guard) -> tuple[str, str] | None:
+def explain_preflight(before: str, edits, *, guard=_guard, extra_imports=(),
+                      allow_runtime_tuning=False, allowed_package=None) -> tuple[str, str] | None:
     """Return a stable reason and retry guidance without echoing source or exception text."""
     try:
-        guard(before, _apply(before, edits))
+        options = {}
+        if extra_imports or allow_runtime_tuning or allowed_package is not None:
+            options = dict(extra_imports=extra_imports, allow_runtime_tuning=allow_runtime_tuning,
+                           allowed_package=allowed_package)
+            if guard is not _guard:
+                signature = inspect.signature(guard)
+                try:
+                    signature.bind(before, before, **options)
+                except TypeError:
+                    signature.bind(before, before)
+                    options = {}
+        guard(before, _apply(before, edits), **options)
     except SyntaxError:
         return "invalid Python syntax", "invalid Python syntax"
     except (TypeError, RecursionError, OverflowError, ValueError) as exc:
@@ -511,7 +601,10 @@ def explain_preflight(before: str, edits, *, guard=_guard) -> tuple[str, str] | 
         if reason == "unsafe call target" and token == "hasattr":
             reason = "unsupported symbol"
         if reason == "unsupported import":
-            advice = "use absolute, explicit imports from " + ", ".join(sorted(_IMPORTS))
+            permitted = _IMPORTS.union(extra_imports, _RUNTIME_IMPORTS if allow_runtime_tuning else ())
+            if allowed_package:
+                permitted.add(allowed_package + "._myinfra_kernels")
+            advice = "use absolute, explicit imports from " + ", ".join(sorted(permitted))
         elif reason == "unsupported symbol":
             advice = "use direct local variables or allowed torch/triton operations"
         elif reason == "unsafe call target":
