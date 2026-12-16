@@ -39,6 +39,7 @@ def main(argv=None):
     parser.add_argument("--duration", type=parse_duration_s, help="soft wall-clock budget, e.g. 1h30m")
     parser.add_argument("--grace-s", type=int, help="grace period for an admitted trial")
     parser.add_argument("--chain-best", action="store_true")
+    parser.add_argument("--branches-per-wave", type=int, default=1)
     args = parser.parse_args(argv)
     if args.max_rounds is not None and args.max_rounds < 1:
         parser.error("--max-rounds must be positive")
@@ -68,7 +69,7 @@ def main(argv=None):
         summary = run_transformers_loop(
             spec, args.run, args.config, targets=tuple(t.strip() for t in args.targets.split(",")),
             max_rounds=args.max_rounds, duration_s=args.duration, grace_s=args.grace_s,
-            chain_best=args.chain_best,
+            chain_best=args.chain_best, branches_per_wave=args.branches_per_wave,
         )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

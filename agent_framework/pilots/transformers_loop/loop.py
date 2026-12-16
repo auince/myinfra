@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import shutil
 import subprocess
@@ -12,10 +11,12 @@ from dataclasses import asdict
 from pathlib import Path
 
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
+from agent_framework.multi_task_scheduler import run_experiment
+from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController
 
 from ..grpo_loop.loop import _device_context, _outline_source, _read_window, _safe_json
-from ..kernel_loop.materialize import _apply, _guard
+from ..source_overlay import apply_overlay, validate_targets
 from ..qwen3_loop import transport
 from .evaluator import GpuBusy, evaluate_transformers_bcb, require_free, run_transformers_subprocess
 
@@ -38,6 +39,8 @@ Return only JSON {"name":"...", "file_edits":{"path":[{"old":"...", "new":"..."}
 Each old string must occur exactly once. Use disjoint anchors without line numbers.
 Learn from the measured history. Only exact generated IDs can pass.
 If verified evidence shows no worthwhile optimization headroom remains, return {"action":"stop","reason":"..."}.
+When running with canonical lineage IDs (base -> A1, A2, ... -> B1, B2...) or under the shared
+multi-task scheduler, focus each branch cleanly on its assigned parent without cross-task assumptions.
 """
 
 
@@ -86,51 +89,6 @@ def _propose(config_dir, traces, source, targets, context, controller):
     raise ValueError("too many read requests")
 
 
-def _interface(source):
-    """Compare module and class definitions, decorators and complete function signatures."""
-    tree = ast.parse(source)
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            node.body = []
-    return ast.dump(tree)
-
-
-def _validate_targets(source, targets):
-    package = source / "transformers"
-    if package.is_symlink() or not (package / "__init__.py").is_file() or not targets:
-        raise ValueError("expected Transformers source checkout and at least one target")
-    for name in targets:
-        path = source / name
-        if (not name.startswith("transformers/") or path.suffix != ".py"
-                or path.resolve() != path or not path.is_file()):
-            raise ValueError(f"invalid source target: {name}")
-
-
-def apply_overlay(source, proposal, overlay, targets):
-    """Validate before copying. Never edit a checkout, symlink or shared inode."""
-    _validate_targets(source, targets)
-    changes = proposal.get("file_edits")
-    if (set(proposal) != {"name", "file_edits"} or not isinstance(proposal["name"], str)
-            or not proposal["name"].strip() or not isinstance(changes, dict)
-            or not changes or not changes.keys() <= set(targets)
-            or overlay.resolve().is_relative_to(source.resolve())):
-        raise ValueError("expected in-place edits to approved files")
-    edits = {}
-    for name, replacements in changes.items():
-        before = (source / name).read_text(encoding="utf-8")
-        after = _apply(before, replacements)
-        _guard(before, after)
-        compile(after, name, "exec")
-        if _interface(before) != _interface(after):
-            raise ValueError("changed public interface or module structure")
-        edits[name] = after
-    # A sparse namespace package would be shadowed by the pristine __init__.py.
-    shutil.copytree(source / "transformers", overlay / "transformers",
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    for name, text in edits.items():
-        (overlay / name).write_text(text, encoding="utf-8")
-
-
 def _stage_settings(spec):
     return dict(max_new_tokens=spec.max_new_tokens, min_new_tokens=spec.min_new_tokens,
                 num_prompts=spec.num_prompts,
@@ -149,14 +107,18 @@ def _stage_result(spec, verdict):
 
 
 def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS, max_rounds=None,
-                          duration_s=None, grace_s=None, chain_best=False, clock=time.monotonic):
+                          duration_s=None, grace_s=None, chain_best=False, clock=time.monotonic,
+                          scheduler_queue=None, task_id="transformers", branches_per_wave=1):
+    if type(branches_per_wave) is not int or branches_per_wave < 1:
+        raise ValueError("expected positive branches_per_wave")
+    allocator = NodeIdAllocator(task_id)
     work = Path(work_dir).resolve()
     repo = spec.checkout
     if work.is_relative_to(repo) or repo.is_relative_to(work):
         raise ValueError("keep run and checkout directories separate")
     if work.exists() and any(work.iterdir()):
         raise FileExistsError("run directory already populated")
-    _validate_targets(spec.source_root, targets)
+    validate_targets(spec.source_root, targets)
     if max_rounds is None and duration_s is None:
         max_rounds = 6
     controller = (TimeBudgetController(duration_s, grace_s=grace_s, clock=clock)
@@ -164,7 +126,10 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     traces = work / "api-traces"
     traces.mkdir(mode=0o700)
-    workload = dict(num_prompts=spec.num_prompts, generation_length=spec.max_new_tokens,
+    lineage_path = work / "lineage.json"
+    allocator.write_lineage(lineage_path)
+    workload = dict(task_id=task_id, branches_per_wave=branches_per_wave,
+                    num_prompts=spec.num_prompts, generation_length=spec.max_new_tokens,
                     device_map=spec.device_map, min_speedup=spec.min_speedup, chain_best=chain_best)
     confirmation = spec.confirmation()
     staged = dict(stage1_screen=_stage_settings(spec),
@@ -182,6 +147,8 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
     history = []
     counts = Counter()
     best = None
+    best_id = "base"
+    source = spec.source_root
     best_screen_speedup = 0.0
     best_speedup = 0.0
 
@@ -200,8 +167,15 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
         idx = len(history) + 1
         root = work / f"round_{idx:04d}"
         overlay = root / "overlay"
-        source = best if chain_best and best else spec.source_root
-        row = dict(round=idx, status="INVALID", promoted=False, reasons=[], speedup=0.0,
+        slot = (idx - 1) % branches_per_wave + 1
+        if slot == 1:
+            if source not in (spec.source_root, best):
+                shutil.rmtree(source)
+            source = best if chain_best and best else spec.source_root
+            parent_id = best_id if source == best else "base"
+            parent_speedup = best_speedup if source == best else 1.0
+        node = allocator.branch_context(parent_id, slot, branches_per_wave, lineage_path)
+        row = dict(**node, round=idx, status="INVALID", promoted=False, reasons=[], speedup=0.0,
                    stage1_screen=None, stage2_realistic=None)
         confirming = False
 
@@ -211,19 +185,24 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
             def trial(path):
                 return run_transformers_subprocess(workload_spec, directory / next(arms), path, bwrap=bwrap)
 
-            _admit(controller)
-            started = clock()
-            verdict = evaluate_transformers_bcb(workload_spec, trial, overlay)
-            if controller:
-                controller.record_trial(clock() - started)
-            return verdict
+            def evaluate():
+                _admit(controller)
+                started = clock()
+                verdict = evaluate_transformers_bcb(workload_spec, trial, overlay)
+                if controller:
+                    controller.record_trial(clock() - started)
+                return verdict
+
+            return run_experiment(scheduler_queue, task_id, node["node_id"], node["parent_ids"],
+                                  "stage2_realistic" if confirming else "stage1_screen",
+                                  spec.devices, evaluate)
 
         try:
             _admit(controller)
-            require_free(spec)
-            context = dict(round=idx, history=history[-8:], hardware=hardware, workload=workload,
-                           staged_verification=staged,
-                           parent_speedup=best_speedup if source == best else 1.0)
+            if scheduler_queue is None:
+                require_free(spec)
+            context = dict(**node, round=idx, history=history[-8:], hardware=hardware, workload=workload,
+                           staged_verification=staged, parent_speedup=parent_speedup)
             proposal = _propose(config_dir, traces, source, targets, context, controller)
             if proposal.get("action") == "stop":
                 reason = proposal.get("reason")
@@ -249,8 +228,10 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
             elif confirmation and verdict.status == "PASS" and not improved:
                 row.update(status="REJECT", reasons=["no_gain_over_parent"])
             if improved:
-                if best:
+                # A chained parent is needed until the last sibling is built.
+                if best and best != source:
                     shutil.rmtree(best)
+                best_id = node["node_id"]
                 best, best_speedup = overlay, verdict.speedup
                 best_screen_speedup = row["stage1_screen"]["speedup"]
                 row["promoted"] = True
@@ -280,6 +261,8 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=DEFAULT_TARGETS
         if termination != "max_rounds":
             break
 
+    if source not in (spec.source_root, best):
+        shutil.rmtree(source)
     summary = monitor(termination)
     if controller:
         update_run_workload(work, **controller.scheduling())

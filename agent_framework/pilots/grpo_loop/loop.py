@@ -17,6 +17,8 @@ from tempfile import TemporaryDirectory
 
 from agent_framework import skills_loader
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload
+from agent_framework.multi_task_scheduler import run_experiment
+from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, parse_duration_s
 
 from .evaluator import (
@@ -222,6 +224,10 @@ def _exception_diagnostic(exc: Exception) -> str | None:
     return sanitize_diagnostic(str(raw)) if raw else None
 
 
+class _GpuBusy(Exception):
+    pass
+
+
 class _TimeExpired(Exception):
     """A proposal or source read finished too late to admit more work."""
 
@@ -277,12 +283,18 @@ def _beats_parent(result, parent, chain_best, min_speedup):
 def run_grpo_loop(
     spec: GrpoWorkloadSpec, work_dir: Path, propose_fn, *, run_trial_fn=None,
     config: GrpoLoopConfig | None = None, clock=time.monotonic,
+    scheduler_queue=None, task_id="grpo", branches_per_wave=1,
 ) -> GrpoLoopSummary:
+    if type(branches_per_wave) is not int or branches_per_wave < 1:
+        raise ValueError("expected positive branches_per_wave")
+    allocator = NodeIdAllocator(task_id)
     if work_dir.exists() and any(work_dir.iterdir()):
         raise FileExistsError(f"run directory already populated: {work_dir}")
     # Claim even a pre-created empty run directory before taking a snapshot.
     trajectories = work_dir / "trajectories"
     trajectories.mkdir(parents=True)
+    lineage_path = work_dir / "lineage.json"
+    allocator.write_lineage(lineage_path)
     config = config or GrpoLoopConfig()
     confirmation = config.confirmation(spec)
     staged = dict(stage1_screen=_stage_settings(spec),
@@ -320,7 +332,8 @@ def run_grpo_loop(
             mode=spec.mode, model_dir=spec.model_dir, train_file=spec.train_file,
             max_steps=spec.max_steps, per_device_batch_size=spec.per_device_batch_size,
             num_generations=spec.num_generations, max_completion_length=spec.max_completion_length,
-            chain_best=config.chain_best, target_files=targets,
+            chain_best=config.chain_best, target_files=targets, task_id=task_id,
+            branches_per_wave=branches_per_wave,
             staged_verification=staged,
             **({"kernel": spec.kernel, "available_targets": available} if spec.mode == "kernel-bench" else {}),
             **(controller.scheduling() if controller else {}),
@@ -341,17 +354,26 @@ def run_grpo_loop(
     if spec.mode == "kernel-bench" and run_trial_fn is None and not available:
         return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, "no_kernel_target", []))
 
-    # Capture an initial baseline profile for grpo-trainer runs so Round 1 sees exact phase hotspots.
+    def require_free():
+        if run_trial_fn is None and spec.min_free_mem_mib > 0:
+            busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
+            if busy:
+                raise _GpuBusy(f"gpu_busy_external: {busy}")
+
+    # The initial profile also uses hardware and must wait for its own lease.
     if spec.mode == "grpo-trainer" and run_trial_fn is None:
-        gpu_busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
-        if gpu_busy:
-            summary = GrpoLoopSummary(0, 0, 0, 0, None, 0.0, f"gpu_busy_external: {gpu_busy}", [])
-            return finish(summary)
+        def profile():
+            admission()
+            require_free()
+            return run_trl_subprocess(spec, work_dir / "baseline_profile", None)
+
         try:
-            if controller is not None and controller.should_stop_before_epoch():
-                return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, "time_budget", []))
-            base_m = run_trl_subprocess(spec, work_dir / "baseline_profile", None)
+            base_m = run_experiment(scheduler_queue, task_id, "base", (), "baseline_profile",
+                                    spec.devices, profile)
             validate_baseline(spec, base_m)
+        except (_GpuBusy, _TimeExpired) as exc:
+            reason = "time_budget" if isinstance(exc, _TimeExpired) else str(exc)
+            return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, reason, []))
         except Exception as exc:
             summary = GrpoLoopSummary(
                 0, 0, 0, 0, None, 0.0, "baseline_failed", [],
@@ -377,6 +399,7 @@ def run_grpo_loop(
     best_name = None
     best_screen = best_result = None
     best_overlay = None
+    best_id = "base"
     best_kernel = None
     stagnant = 0
     termination = "max_rounds"
@@ -384,11 +407,21 @@ def run_grpo_loop(
         if controller is not None and controller.should_stop_before_epoch():
             termination = "time_budget"
             break
-        if run_trial_fn is None and spec.min_free_mem_mib > 0:
-            gpu_busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
-            if gpu_busy:
-                termination = f"gpu_busy_external: {gpu_busy}"
+        if scheduler_queue is None:
+            try:
+                require_free()
+            except _GpuBusy as exc:
+                termination = str(exc)
                 break
+        slot = (idx - 1) % branches_per_wave + 1
+        if slot == 1:
+            parent_id = best_id if config.chain_best else "base"
+            base_repo = best_overlay if parent_id != "base" else repo
+            parent_screen, parent_result = best_screen, best_result
+        node = allocator.branch_context(parent_id, slot, branches_per_wave, lineage_path)
+        set_node = getattr(propose_fn, "set_node_context", None)
+        if callable(set_node):
+            set_node(node)
         root = work_dir / f"round_{idx:02d}"
         overlay = root / "overlay"
 
@@ -398,26 +431,36 @@ def run_grpo_loop(
             def trial(path):
                 return run_trl_subprocess(workload, directory / next(arms), path)
 
-            admission()
-            if controller:
-                start = clock()
-            verdict = evaluate_grpo_bcb(workload, run_trial_fn or trial, overlay)
-            if controller:
-                controller.record_trial(clock() - start)
-            return verdict
+            def evaluate():
+                admission()
+                require_free()
+                start = clock() if controller else None
+                verdict = evaluate_grpo_bcb(workload, run_trial_fn or trial, overlay)
+                if controller:
+                    controller.record_trial(clock() - start)
+                return verdict
 
-        record = dict(round=idx, proposal=None, verdict=None, overlay_path=None, error=None, diagnostic=None)
-        row = dict(round=idx, name=None, status="INVALID", speedup=0.0, reasons=[], error=None,
+            return run_experiment(scheduler_queue, task_id, node["node_id"], node["parent_ids"],
+                                  "stage2_realistic" if confirming else "stage1_screen",
+                                  spec.devices, evaluate)
+
+        def beats_best(result, parent, incumbent):
+            # Compare siblings against the same parent, then rank qualifying siblings.
+            if not _beats_parent(result, parent, config.chain_best, spec.min_speedup):
+                return False
+            return incumbent is parent or _beats_parent(result, incumbent, False, spec.min_speedup)
+
+        record = dict(**node, round=idx, proposal=None, verdict=None, overlay_path=None,
+                      error=None, diagnostic=None)
+        row = dict(**node, round=idx, name=None, status="INVALID", speedup=0.0, reasons=[], error=None,
                    stage1_screen=None, stage2_realistic=None, promoted=False,
                    overall_speedup=None, steady_speedup=None, metric_basis=None,
                    diagnostic=None, candidate_peak_mem_mib=None, baseline_peak_mem_mib=None)
-        base_repo = repo
         trial_spec = spec
         confirming = False
         improved = False
         try:
-            if config.chain_best and best_overlay is not None:
-                base_repo = best_overlay
+            if parent_id != "base":
                 set_source_root = getattr(propose_fn, "set_source_root", None)
                 if callable(set_source_root):
                     set_source_root(base_repo)
@@ -484,27 +527,16 @@ def run_grpo_loop(
             )
             record["overlay_path"] = str(overlay_path)
             admission()
-            if run_trial_fn is None and spec.min_free_mem_mib > 0:
-                busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
-                if busy:
-                    termination = f"gpu_busy_external: {busy}"
-                    _save(root / "not_started.json", dict(reason=termination, proposal=record["proposal"]))
-                    break
             verdict = measure(trial_spec, root)
             result = row["stage1_screen"] = _stage_result(trial_spec, verdict)
-            improved = _beats_parent(result, best_screen, config.chain_best, spec.min_speedup)
+            improved = beats_best(result, parent_screen, best_screen)
             if confirmation and verdict.status == "PASS" and improved:
                 confirming = True
                 record["stage1_screen"] = asdict(verdict)
                 admission()
-                if run_trial_fn is None and spec.min_free_mem_mib > 0:
-                    busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
-                    if busy:
-                        termination = f"gpu_busy_external: {busy}"
-                        raise RuntimeError(termination)
                 verdict = measure(confirmation, root / "stage2_realistic")
                 result = row["stage2_realistic"] = _stage_result(confirmation, verdict)
-                improved = _beats_parent(result, best_result, config.chain_best, spec.min_speedup)
+                improved = beats_best(result, parent_result, best_result)
             record["verdict"] = asdict(verdict)
             row.update(result, kernel=trial_spec.kernel)
             if "promotion_blocked_reason" in result:
@@ -521,8 +553,8 @@ def run_grpo_loop(
             if verdict.baseline.profile is not None:
                 row["baseline_profile"] = verdict.baseline.profile
         except Exception as exc:
-            if isinstance(exc, _TimeExpired):
-                termination = "time_budget"
+            if isinstance(exc, (_TimeExpired, _GpuBusy)):
+                termination = "time_budget" if isinstance(exc, _TimeExpired) else str(exc)
                 if not confirming:
                     root.mkdir(exist_ok=True)
                     _save(root / "not_started.json", dict(reason=termination, proposal=record["proposal"]))
@@ -541,6 +573,7 @@ def run_grpo_loop(
         record["promoted"] = row["promoted"] = row["status"] == "PASS" and improved
         if row["promoted"]:
             best_name = row["name"]
+            best_id = node["node_id"]
             best_screen, best_result = row["stage1_screen"], result
             best_overlay = overlay
             if spec.mode == "kernel-bench" and run_trial_fn is None:
@@ -665,6 +698,7 @@ def astra_proposer(
     retry_feedback: str | None = None
     time_budget: dict | None = None
     staged_verification = {}
+    node_context = {}
     round_windows: dict[int, dict[str, list[dict]]] = {}
     skill_guidance = ""
     mode, hardware, controller = "grpo-trainer", [], None
@@ -677,6 +711,10 @@ def astra_proposer(
             re.search(r"\bL40\b", d.get("name") or "") for d in hardware
         ):
             skill_guidance = _load_grpo_fast_path_skill()
+
+    def set_node_context(context):
+        nonlocal node_context
+        node_context = context
 
     def set_staged_verification(stages):
         nonlocal staged_verification
@@ -750,6 +788,9 @@ def astra_proposer(
                     "for seamless drop-in replacement. "
                     "Use file_edits mapping paths to [{old, new}] or target_file and edits. "
                     "Optional focused helpers may be added via new_files under trl/kernels/.\n"
+                    "Use the provided canonical node_id/parent_id lineage (base -> A1, A2, A3 -> B1, B2...) "
+                    "and branch focus when generating distinct hypotheses. When running under a shared "
+                    "multi-task scheduler, hardware trials run serially without contention.\n"
                 )
                 if must_propose:
                     header += (
@@ -765,7 +806,7 @@ def astra_proposer(
                         "name, diagnosis, rationale, and (file_edits / new_files / target_file+edits).\n"
                     )
                 body = dict(
-                    round=idx,
+                    **node_context, round=idx,
                     attempt=attempt,
                     workload=workload_hint, mode=mode, hardware=hardware,
                     staged_verification=staged_verification,
@@ -839,6 +880,7 @@ def astra_proposer(
                           exclusive=True)
 
     propose.configure_run = configure_run
+    propose.set_node_context = set_node_context
     propose.set_staged_verification = set_staged_verification
     propose.set_source_root = set_source_root
     propose.set_baseline_profile = set_baseline_profile
@@ -882,6 +924,7 @@ def main(argv=None):
     parser.add_argument("--kernel", default="auto")
     parser.add_argument("--targets", help="comma-separated TRL source paths")
     parser.add_argument("--max-rounds", type=int)
+    parser.add_argument("--branches-per-wave", type=int, default=1)
     parser.add_argument("--duration", type=parse_duration_s, help="soft time budget, e.g. 1h30m")
     parser.add_argument("--grace-s", type=int, help="grace period for in-flight work in seconds")
     parser.add_argument("--chain-best", action="store_true",
@@ -936,7 +979,8 @@ def main(argv=None):
             args.config, args.trl_repo, trace_dir=args.run / "traces",
             workload_hint=f"mode={args.mode} devices={args.devices} kernel={args.kernel}",
         )
-        summary = run_grpo_loop(spec, args.run, propose, config=config)
+        summary = run_grpo_loop(spec, args.run, propose, config=config,
+                                branches_per_wave=args.branches_per_wave)
     print(json.dumps(asdict(summary), allow_nan=False))
 
 

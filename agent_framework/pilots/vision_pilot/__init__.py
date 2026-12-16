@@ -2,15 +2,21 @@
 
 _LOOP_EXPORTS = ("VisionLoopConfig", "VisionLoopSummary", "VisionProposal", "run_vision_loop")
 
+_YOLO_EXPORTS = ("YoloWorkloadSpec", "run_yolo_loop", "run_yolo_subprocess", "evaluate_yolo_bcb")
+
 __all__ = [
     "VisionWorkloadSpec", "VisionMeasurement", "VisionVerdict",
     "benchmark_callable", "box_iou", "compare_detections", "evaluate_bcb",
-    *_LOOP_EXPORTS,
+    *_LOOP_EXPORTS, *_YOLO_EXPORTS,
 ]
 
 
 def __getattr__(name):
-    # Keep both CLI modules unloaded until their APIs are requested.
+    # Keep CLI modules unloaded until their APIs are requested.
+    if name in _YOLO_EXPORTS:
+        from . import yolo_loop
+
+        return getattr(yolo_loop, name)
     if name in _LOOP_EXPORTS:
         from . import loop
 

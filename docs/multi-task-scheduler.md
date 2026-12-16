@@ -1,0 +1,79 @@
+# Running optimization pilots on shared hardware
+
+Run from the repository root with Python 3.11. Put all tasks sharing the hardware in **one** manifest and launch a single scheduler process. Separate scheduler processes have independent queues.
+
+```sh
+python3.11 -m agent_framework.multi_task_scheduler \
+  --manifest /runs/tasks.json --session-dir /runs/session-01 --duration 2h
+```
+
+Each task needs a unique directory-safe ID. Use a fresh session directory outside the source checkouts. The optional duration overrides each task's wall-clock budget, including time spent waiting in the queue. An admitted trial finishes before the lease is released.
+
+Example `tasks.json` using local paths and one GPU:
+
+```json
+{
+  "tasks": [
+    {
+      "task_id": "TRL-GRPO",
+      "pilot": "grpo",
+      "kwargs": {
+        "config_dir": "/private/astra",
+        "python_bin": "/envs/train/bin/python",
+        "trl_repo": "/src/trl",
+        "mode": "grpo-trainer",
+        "model_dir": "/models/qwen",
+        "train_file": "/datasets/prompts.jsonl",
+        "devices": ["0"],
+        "chain_best": true,
+        "branches_per_wave": 3
+      }
+    },
+    {
+      "task_id": "YOLO",
+      "pilot": "yolo",
+      "kwargs": {
+        "config_dir": "/private/astra",
+        "python_bin": "/envs/vision/bin/python",
+        "ultralytics_repo": "/src/ultralytics",
+        "weights": "/models/detect.pt",
+        "images_dir": "/datasets/validation",
+        "devices": ["0"]
+      }
+    },
+    {
+      "task_id": "Transformers",
+      "pilot": "transformers",
+      "kwargs": {
+        "config_dir": "/private/astra",
+        "python_bin": "/envs/decode/bin/python",
+        "transformers_repo": "/src/transformers",
+        "model_dir": "/models/qwen",
+        "train_file": "/datasets/prompts.jsonl",
+        "devices": ["0"],
+        "chain_best": true
+      }
+    }
+  ]
+}
+```
+
+Use the existing private Responses configuration directory containing `config.toml`, `api.key` and `allowed_endpoint.sha256`. YOLO expects `model = "gpt-6.3-astra"`. Keep credentials out of manifests. Each target Python environment needs the dependencies for its checkout. Run generated code on an isolated worker. The YOLO and Transformers pilots also use bubblewrap when the host probe finds it usable.
+
+The task threads plan independently. One worker runs each baseline, candidate and rollback sequence without interleaving. It rotates between ready tasks and checks that every GPU involved in a task switch has less than 500 MiB in use. Missing or busy readings block that switch and time out after 60 seconds. See `scheduler_journal.jsonl` for dispatch order and `scheduler_summary.json` for counts. Each task keeps its own environment snapshot, source overlays, prompts, lineage and results in its task directory.
+
+Each task starts at `base`. Branches from that checkout receive `A1`, `A2`, etc. Children of any A-generation parent share the B counter. GRPO and Transformers use the best verified parent for the next wave when `chain_best` is enabled. With chaining off they continue editing the original checkout in private copies. `max_rounds` counts individual proposals.
+
+## Standalone YOLO
+
+```sh
+python3.11 -m agent_framework.pilots.vision_pilot.yolo_loop \
+  --run /runs/detection-01 --config /private/astra \
+  --python /envs/vision/bin/python --ultralytics-repo /src/ultralytics \
+  --weights /models/detect.pt --images-dir /datasets/validation \
+  --num-images 8 --branches-per-wave 3 --max-rounds 6
+```
+
+Use representative images with known detections. Without an image directory the driver generates seeded synthetic inputs, which may yield empty detections. Each arm records per-batch latency and per-image normalized XYXY, confidence and class rows in `metrics.json`.
+
+The default screen uses 15 single-image batches. Each passing candidate gets a fresh confirmation with up to 60 batches of four images. Confirmation can end early when the coefficient of variation over the latest six batch latencies is at most 0.08. Only confirmed candidates can become parents. Setting `--confirm-repeats 0` records screening results without promoting them.
