@@ -44,18 +44,18 @@ def trace(path, label, ts, idx, payload):
     write(folder / "proposal.json", dict(text=json.dumps(payload), response_model=model))
 
 
-def build_demo(root):
+def build_demo(root, examples=EXAMPLES, gpu="NVIDIA L40"):
     now = int(time.time())
-    start = now - len(EXAMPLES) * len(BRANCHES) * 60
+    start = now - len(examples) * len(BRANCHES) * 60
     leases = []
-    for j, (name, pilot, route, file, rate, gain) in enumerate(EXAMPLES):
+    for j, (name, pilot, route, file, rate, gain) in enumerate(examples):
         path = root / name
         work = dict(min_speedup=1.02, branches_per_wave=3)
         write(path / "env_snapshot.json", dict(track=pilot, workload=work,
-              gpus=dict(devices=[dict(name="NVIDIA L40")] * 2)))
+              gpus=dict(devices=[dict(name=gpu)] * 2)))
         rows, lineage = [], {"base": dict(parent_ids=[])}
         for i, (node, parents, level, fraction, hypothesis) in enumerate(BRANCHES, 1):
-            ts = start + ((i - 1) * len(EXAMPLES) + j) * 60
+            ts = start + ((i - 1) * len(examples) + j) * 60
             # Distinct curves while keeping the same comparable final checkpoint.
             if fraction and .1 < fraction < 1:
                 fraction *= 1 + .05 * ((i * (j + 1) % 7) - 3)
@@ -92,7 +92,7 @@ def build_demo(root):
             leases.append(dict(task_id=name, node_id=node, event="completed", at=ts + 55,
                                started_at=ts + 20 + (j * i) % 12, finished_at=ts + 55, devices=["0", "1"],
                                label="stage2_realistic" if confirm else "stage1_screen"))
-        if name == "YOLO":
+        if name in ("YOLO", "I2_YOLO_COCO"):
             lineage["E1"] = dict(parent_ids=["D1"], metadata=dict(layer="L5", hypothesis="复验连续内存布局"))
         write(path / "lineage.json", dict(task_id=name, nodes=lineage))
         (path / "journal.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -103,8 +103,35 @@ def build_demo(root):
         mark_guidance_applied(path, [msg["id"]], round_idx=11, node_id="D1")
         append_message(path, "director", f"{name} 的 D1 已通过复验，当前提速 {1+gain:.3f}×。",
                        kind="chat", status="answered")
-    leases.append(dict(task_id="YOLO", node_id="E1", event="dispatched", at=now - 4,
+    leases.append(dict(task_id=examples[0][0], node_id="E1", event="dispatched", at=now - 4,
                        label="stage1_screen", devices=["0", "1"]))
     write(root / "scheduler_summary.json", dict(completed=len(leases) - 1))
     (root / "scheduler_journal.jsonl").write_text("".join(json.dumps(r) + "\n" for r in
                                                        sorted(leases, key=lambda x: x["at"])))
+
+
+def build_demo_fleet(root):
+    machines = [
+        ("fhy4090", "RTX 4090", 24564, 450, [(94, 379, 21470, 73), (81, 315, 18340, 68)],
+         [("T1_GRPO_4B", *EXAMPLES[3][1:]), ("I1_vLLM_4B", *EXAMPLES[4][1:])]),
+        ("newmeng2", "RTX 4070 Ti SUPER", 16376, 285, [(87, 242, 13712, 66), (2, 19, 412, 37)],
+         [("T2_SFT_LoRA", "transformers", "低秩微调", "peft/lora.py", 149, .243),
+          ("I3_Embed_BEIR", "transformers", "向量检索", "modeling.py", 310, .192)]),
+        ("newmeng3", "TITAN Xp", 12288, 250, [(75, 201, 9850, 78), (91, 229, 11240, 82)],
+         [("I2_YOLO_COCO", *EXAMPLES[0][1:]), ("T3_ResNet18_Food101", "resnet", "图像分类",
+                                               "resnet.py", 208, .159)]),
+    ]
+    fleet = {}
+    for index, (name, model, total, limit, samples, examples) in enumerate(machines):
+        session = root / name / "Demo"
+        if not session.exists():
+            build_demo(session, examples, model)
+            if name == "newmeng2":
+                write(session / "I3_Embed_BEIR/quota_freeze.json",
+                      dict(frozen=True, reason="insufficient", probe_count=4, backoff_s=480,
+                           next_probe_at=int(time.time()) + 480))
+        gpus = [dict(index=i, name=model, util=u, power=p, limit=limit, used=m, total=total, temp=t)
+                for i, (u, p, m, t) in enumerate(samples)]
+        fleet[name] = session, dict(gpus=gpus, latency_ms=12 + index*17,
+                                    disk=[dict(total=2**40, free=(375 + index*143)*2**30)])
+    return fleet

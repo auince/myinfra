@@ -1,3 +1,4 @@
+import { fleetStrip } from './nodes.mjs';
 import { $, esc, icon, badge, speed, pct, color, clock, taskLink, empty, gain, delta } from './api.mjs';
 import { evolution, gantt, distribution, funnel, sparkline } from './charts.mjs';
 
@@ -27,7 +28,7 @@ function kpis(d, session) {
   const previous = recent.at(-2);
   const diff = (key) => (previous ? delta(k[key] - previous[key], '', 0, '较上次更新') : '');
   const values = [
-    ['运行中任务', k.running, `共 ${k.tasks} 个任务`, trend('running'), diff('running'), '按更新采样'],
+    ['运行中任务', k.running, `共 ${k.total_tasks ?? k.tasks} 个任务`, trend('running'), diff('running'), '按更新采样'],
     [
       '最佳提速',
       speed(k.best_speedup),
@@ -72,13 +73,13 @@ function kpis(d, session) {
 }
 
 function matrix(d) {
-  return `<div class="scroll"><table><thead><tr><th>任务</th><th>状态</th><th>层级</th><th>最优节点</th><th>提速</th><th>通过 / 拒绝 / 无效</th><th aria-label="查看"></th></tr></thead><tbody>
+  return `<div class="scroll"><table><thead><tr><th>任务</th><th>机器</th><th>状态</th><th>层级</th><th>最优节点</th><th>提速</th><th>通过 / 拒绝 / 无效</th><th aria-label="查看"></th></tr></thead><tbody>
   ${d.tasks
     .map(
       (
         t,
         i,
-      ) => `<tr data-href="${taskLink(t.id)}"><td><a class="id" href="${taskLink(t.id)}"><i style="--swatch:${color(i)}"></i>${esc(t.id)}</a></td>
+      ) => `<tr data-href="${taskLink(t.id)}"><td><a class="id" href="${taskLink(t.id)}"><i style="--swatch:${color(i)}"></i>${esc(t.task_id)}</a></td><td>${esc(t.node_name)}</td>
     <td>${badge(t.status)}</td><td>${badge('layer', t.active_layer || '—')}</td><td>${esc(t.best_node)}</td><td><strong>${speed(t.best_speedup)}</strong></td>
     <td><span class="good">${esc(t.passes)}</span> / ${esc(t.rejects)} / ${esc(t.invalids)}</td><td>${icon('next')}</td></tr>`,
     )
@@ -130,10 +131,11 @@ export function dashboard(d, session) {
   $('#page').innerHTML =
     `<div class="title"><h1>运行总览</h1><span class="snapshot">${icon('chip')}${esc(d.hardware.join(' / ') || '硬件未上报')}${disk ? icon('disk') + '可用 ' + (disk.free / 2 ** 30).toFixed(1) + ' GiB' : ''}</span></div>
   ${kpis(d, session)}
+  ${fleetStrip(d.nodes)}
   <div class="columns">
     <section class="panel"><div class="heading"><h2>多任务提速演进</h2><small>各轮最佳通过值</small></div>${evolution(d.speedup_series)}</section>
     <section class="panel"><div class="heading"><h2>GPU 串行租约</h2><small>按任务分配</small></div>${gantt(d.gpu_timeline, d.tasks)}</section>
-    <section class="panel"><div class="heading"><h2>实时任务矩阵</h2><a class="link" href="#/tasks">查看任务${icon('next')}</a></div>${matrix(d)}</section>
+    <section class="panel"><div class="heading"><h2>实时任务矩阵</h2><a class="link" href="#/tasks${session}">查看任务${icon('next')}</a></div>${matrix(d)}</section>
     <section class="panel"><div class="heading"><h2>实时事件</h2>
       <div class="pager"><small id="range"></small>
       <button type="button" id="newer" aria-label="较新事件">${icon('next')}</button>

@@ -12,11 +12,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import director_chat as chat
 from . import studio_data as data
+from .studio_fleet import AmbiguousTask, FleetManager
 
 STATIC = Path(__file__).resolve().parents[1] / "web/studio"
 TYPES = {"html": "text/html", "css": "text/css", "mjs": "text/javascript"}
 ASSETS = {"index.html", "styles.css", "app.mjs", "dashboard.mjs", "charts.mjs",
-          "tasks.mjs", "agent_panel.mjs", "tree.mjs", "api.mjs"}
+          "tasks.mjs", "agent_panel.mjs", "tree.mjs", "api.mjs", "nodes.mjs"}
 API = "/api/v1/"
 
 
@@ -49,7 +50,7 @@ def director_reply(config, detail, message):
 class Studio(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, runs_dirs, config_dir=None, *, poll_interval=1.5):
+    def __init__(self, address, runs_dirs, config_dir=None, *, poll_interval=1.5, fleet_config=None, demo=False):
         self.roots = [Path(root).resolve() for root in runs_dirs]
         self.config = Path(config_dir) if config_dir else None
         self.interval = poll_interval
@@ -58,12 +59,17 @@ class Studio(ThreadingHTTPServer):
         self.checked = 0
         self.version = 0
         self.signature = None
-        super().__init__(address, Handler)
+        self.fleet = FleetManager(self.roots, fleet_config, demo=demo)
+        try:
+            super().__init__(address, Handler)
+        except Exception:
+            self.fleet.close()
+            raise
 
     def revision(self):
         with self.lock:
             if time.monotonic() >= self.checked:
-                signature = data.signature(self.roots)
+                signature = self.fleet.signature()
                 if signature != self.signature:
                     self.version += 1
                     self.signature = signature
@@ -72,6 +78,7 @@ class Studio(ThreadingHTTPServer):
 
     def server_close(self):
         self.stop.set()
+        self.fleet.close()
         super().server_close()
 
     def handle_error(self, request, client_address):
@@ -125,24 +132,16 @@ class Handler(BaseHTTPRequestHandler):
             heartbeat = time.monotonic()
             self.server.stop.wait(self.server.interval)
 
-    def post_chat(self, path, detail):
+    def body(self):
         if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
             raise ValueError
         size = int(self.headers.get("Content-Length", 0))
         if not 0 < size <= 16384:
             raise ValueError
-        body = data.obj(json.loads(self.rfile.read(size)))
-        mode = body.get("mode", "guidance")
-        if mode not in ("guidance", "ask"):
+        body = json.loads(self.rfile.read(size))
+        if not isinstance(body, dict):
             raise ValueError
-        guidance = mode == "guidance"
-        user = chat.append_message(path, "user", body.get("text"), kind="guidance" if guidance else "chat",
-                                   status="queued" if guidance else "answered")
-        answer = director_reply(self.server.config, detail, user)
-        if path.resolve(strict=True) != path:
-            raise ValueError
-        reply = chat.append_message(path, "director", answer, kind="chat", status="answered")
-        self.respond(dict(user_message=user, director_reply=reply, chat=chat.list_messages(path)))
+        return body
 
     def route(self, post):
         url = urlsplit(self.path)
@@ -160,44 +159,49 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond({"error": "not found"}, 404)
         if not post and path == API + "stream":
             return self.stream()
-        tasks, sessions = data.discover(self.server.roots)
-        filters = parse_qs(url.query, keep_blank_values=True).get("session", [""])
-        if len(filters) != 1:
-            raise ValueError("ambiguous session")
-        session = filters[0]
-        roots = [root for root, name in sessions.items() if not session or name == session]
-        timeline = [lease for root in roots for lease in data.leases(root, tasks)]
-        if not post and path in (API + "overview", API + "tasks"):
-            summary_only = path.endswith("/tasks")
-            details = [data.detail(key, work, sessions[root], timeline, summary_only=summary_only)
-                       for key, (work, root, _) in tasks.items() if root in roots]
-            if summary_only:
-                return self.respond(details)
-            return self.respond(data.overview(details, timeline, sessions, self.server.roots, session))
+        fleet = self.server.fleet
+        if path == API + "nodes" and self.command != "DELETE":
+            return self.respond(fleet.add_node(self.body()) if post else fleet.list_nodes())
+        if path == API + "nodes/probe" and self.command == "POST":
+            return self.respond(fleet.probe_node(self.body()))
+        match = re.fullmatch(API + r"nodes/([a-zA-Z0-9_-]+)(?:/(test|sync|toggle|delete))?", path)
+        if match and post:
+            name, action = match.groups()
+            if (self.command == "DELETE" and not action) or (self.command == "POST" and action == "delete"):
+                return self.respond(fleet.remove_node(name))
+            if self.command == "POST":
+                if action == "toggle":
+                    body = self.body() if self.headers.get("Content-Length", "0") != "0" else {}
+                    return self.respond(fleet.toggle_node(name, body.get("enabled")))
+                if action in ("test", "sync"):
+                    return self.respond((fleet.probe_node if action == "test" else fleet.sync_node)(name))
+        if self.command == "DELETE":
+            raise KeyError
+        query = parse_qs(url.query, keep_blank_values=True)
+        if any(len(query.get(k, [])) > 1 for k in ("session", "node")):
+            raise ValueError
+        scope = (query.get("node", [""])[0], query.get("session", [""])[0])
+        if not post and path == API + "overview":
+            return self.respond(fleet.aggregate_overview(*scope))
+        if not post and path == API + "tasks":
+            return self.respond(fleet.aggregate_tasks(*scope))
         match = re.fullmatch(API + r"tasks/([^/]+)(/chat)?", path)
         if match and bool(match[2]) == post:
-            matches = [key for key, (_, root, name) in tasks.items()
-                       if root in roots and match[1] in (key, name)]
-            if len(matches) > 1:
-                return self.respond({"error": "ambiguous task, specify session"}, 409)
-            if not matches:
-                return self.respond({"error": "not found"}, 404)
-            key, = matches
-            work, root, _ = tasks[key]
-            if work.resolve(strict=True) != work or not any(work.is_relative_to(r) for r in self.server.roots):
-                raise ValueError
-            detail = data.detail(key, work, sessions[root], timeline)
             if post:
-                return self.post_chat(work, detail)
-            return self.respond(detail)
+                return self.respond(fleet.post_task_chat(match[1], self.body(), self.server.config, *scope))
+            return self.respond(fleet.get_task_detail(match[1], *scope))
         self.respond({"error": "not found"}, 404)
 
     def do_GET(self):
-        post = self.command == "POST"
+        post = self.command != "GET"
         if post:
             self.close_connection = True
         try:
             self.route(post)
+        except KeyError:
+            self.respond({"error": "not found"}, 404)
+        except AmbiguousTask:
+            self.respond({"error": "ambiguous task, specify session"}, 409)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
         except (ValueError, TypeError, RecursionError, OverflowError):
@@ -206,30 +210,27 @@ class Handler(BaseHTTPRequestHandler):
             self.respond({"error": "unavailable"}, 503)
 
     do_POST = do_GET
+    do_DELETE = do_GET
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs-dir", type=Path, action="append", default=[])
+    parser.add_argument("--fleet-config", type=Path)
     parser.add_argument("--config-dir", type=Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--demo", action="store_true")
     args = parser.parse_args(argv)
-    if not args.runs_dir and not args.demo:
-        parser.error("provide --runs-dir or --demo")
-    with tempfile.TemporaryDirectory() as temp:
-        if args.demo:
-            from .studio_demo import build_demo
-            root = Path(temp) / "Demo"
-            build_demo(root)
-            args.runs_dir.append(root)
-        with Studio((args.host, args.port), args.runs_dir, args.config_dir) as server:
-            print(f"MyInfra Studio http://{args.host}:{server.server_port}/", flush=True)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
+    if not args.runs_dir and not args.demo and not args.fleet_config:
+        parser.error("provide --runs-dir, --fleet-config or --demo")
+    with Studio((args.host, args.port), args.runs_dir, args.config_dir,
+                fleet_config=args.fleet_config, demo=args.demo) as server:
+        print(f"MyInfra Studio http://{args.host}:{server.server_port}/", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":

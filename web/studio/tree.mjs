@@ -105,7 +105,7 @@ export function mountTree(tree, best, params) {
     <button type="button" id="fit">${icon('fit')}适配</button><button type="button" id="best">${icon('star')}聚焦最优</button>
     </div></div><div id="inspector"></div>`;
   const canvas = $('.canvas');
-  let picked = params.get('node'),
+  let picked = params.get('candidate'),
     zoom = Number(params.get('zoom')) || 0;
   let scale = 1,
     graph,
@@ -144,7 +144,7 @@ export function mountTree(tree, best, params) {
     $('#fit').disabled = !visible.length;
     if (picked && !keep.has(picked)) {
       picked = null;
-      setFilter('node', null);
+      setFilter('candidate', null);
     }
     if (!visible.length) {
       graph = null;
@@ -202,7 +202,7 @@ export function mountTree(tree, best, params) {
   const view = () => ({ x: canvas.scrollLeft / scale, y: canvas.scrollTop / scale });
   function pick(id, jump) {
     picked = id;
-    setFilter('node', picked);
+    setFilter('candidate', picked);
     draw(view());
     if (jump) {
       center(id);

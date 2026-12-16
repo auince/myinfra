@@ -1,6 +1,6 @@
 import {
   $,
-  esc,
+  esc, clock, taskScope,
   speed,
   icon,
   layers,
@@ -30,7 +30,7 @@ function generations(depth) {
   return cols.map((i) => (i === null ? '…' : generation(i) + (i ? '*' : ''))).join(' → ');
 }
 
-export function taskList(tasks, params) {
+export function taskList(tasks, params, nodes) {
   function filter(key, title) {
     const values = [...new Set(tasks.map((t) => String(t[key])))];
     return chips(
@@ -45,14 +45,14 @@ export function taskList(tasks, params) {
   }
   $('#page').innerHTML = `<div class="title"><h1>任务 <small id="count" aria-live="polite"></small></h1>
     <label class="search">${icon('search')}<input type="search" id="search" name="q" autocomplete="off" aria-label="搜索任务" placeholder="搜索任务、路线或节点" value="${esc(params.get('q') || '')}"><kbd>/</kbd></label></div>
-    <div class="filters">${filter('pilot', 'Pilot')}${filter('status', '状态')}</div><div id="rows"></div>`;
+    <div class="filters">${chips('node', '机器', [['', '全部机器'], ...nodes.map(n => [n.id,n.name])], params.get('node') || '')}${filter('pilot', 'Pilot')}${filter('status', '状态')}</div><div id="rows"></div>`;
   const search = $('#search');
   function draw() {
     const query = search.value.trim().toLowerCase();
     const rows = tasks.filter(
       (t) =>
         ['status', 'pilot'].every((k) => !params.get(k) || params.get(k) === String(t[k])) &&
-        [t.id, t.route, t.pilot, t.best_node, t.active_layer, t.session, t.hardware]
+        [t.id, t.node_name, t.route, t.pilot, t.best_node, t.active_layer, t.session, t.hardware]
           .join(' ')
           .toLowerCase()
           .includes(query),
@@ -62,7 +62,7 @@ export function taskList(tasks, params) {
       rows
         .map(
           (t) => `<article class="panel task" data-href="${taskLink(t.id)}">
-      <div><h2><a href="${taskLink(t.id)}">${esc(t.id)}</a> ${badge(t.status)}</h2><small>${esc(t.pilot)}　${esc(t.hardware || t.session)}</small></div>
+      <div><h2><a href="${taskLink(t.id)}">${esc(t.task_id)}</a> ${badge(t.status)}</h2>${badge("machine",t.node_name)} <small>${esc(t.session)}　${esc(t.pilot)}　${esc(t.hardware || t.session)}</small></div>
       <div><small>当前技术路线</small><b>${badge('layer', t.active_layer || '—')} ${esc(t.route)}</b></div>
       <div><small>优化树　${esc(t.generations)} 代 / ${esc(t.nodes)} 节点</small><code>${generations(t.generations)}</code></div>
       <div><small>最优节点 ${esc(t.best_node)}</small><div class="result"><strong>${speed(t.best_speedup)}</strong>${gain(t.best_speedup)}</div></div>
@@ -91,8 +91,11 @@ export function workspace(d, params, refresh) {
   const stage = (n, title) =>
     `<div><small>Stage-${n} ${title}</small><div class="result">${badge('threshold', speed(g['stage' + n]))} ${g['stage' + n + '_status'] ? badge(g['stage' + n + '_status']) : ''}</div></div>`;
   $('#page').innerHTML =
-    `<div class="title"><div class="crumb"><a href="#/tasks">任务</a>${icon('next')}<h1>${esc(t.id)}</h1>${badge(t.status)}<small>${esc(t.pilot)}</small></div>
+    `<div class="title"><div class="crumb"><a href="#/tasks${taskScope(t.id)}">任务</a>${badge("machine", t.node_name)}${icon('next')}<h1>${esc(t.task_id)}</h1>${badge(t.status)}<small>${esc(t.pilot)}</small></div>
     <button type="button" class="primary" id="toggle" aria-controls="drawer" aria-expanded="false">${icon('chat')}总控对话 ${t.queued_guidance ? esc(t.queued_guidance) : ''}</button></div>
+    ${t.status === 'frozen' ? `<aside class="freeze-banner" role="status">${icon('snow')}<strong>API 余额封存中</strong>
+      <span>原因　${esc(t.quota_freeze?.reason || '等待额度恢复')}</span><span>已探测 ${esc(t.quota_freeze?.probe_count ?? 0)} 次</span>
+      <span>退避 ${esc(t.quota_freeze?.backoff_s)} 秒</span><span>下次探测 ${clock(t.quota_freeze?.next_probe_at)}</span></aside>` : ''}
     <section class="panel route"><div class="pipelines"><div><h2>当前技术路线 <small>${esc(t.route)}</small></h2>
       <div class="steps">${r.steps.map((s, i) => `<span aria-current="${i === r.current_step ? 'step' : 'false'}" class="${i === r.current_step ? 'current' : i < r.current_step ? 'previous' : ''}">${esc(s)}</span>`).join(icon('next'))}</div></div>
       <div><h2>优化层级 <small>${esc(layers[active] || '未报告')}</small></h2>
@@ -104,6 +107,6 @@ export function workspace(d, params, refresh) {
     <section class="panel" id="tree"></section><section class="panel" id="history"></section>`;
   const cleanup = mountTree(d.tree, t.best_node, params);
   agentHistory(d.conversations, params);
-  mountChat(t.id, d.chat, refresh);
+  mountChat(t.id, d.chat, refresh, t.node_kind);
   return cleanup;
 }

@@ -1,4 +1,5 @@
-import { $, request, sessionQuery, stream, options, icon, clock, empty } from './api.mjs';
+import { machines } from './nodes.mjs';
+import { $, request, scopeQuery, stream, options, icon, clock, empty } from './api.mjs';
 import { dashboard } from './dashboard.mjs';
 import { taskList, workspace } from './tasks.mjs';
 import { bindTooltips } from './charts.mjs';
@@ -7,6 +8,7 @@ let source,
   cleanup,
   revision = 0,
   paused = false,
+  node = '', streamScope = '',
   session = '',
   sessions = [],
   current,
@@ -42,7 +44,7 @@ $('#find').onclick = () => {
   if ($('#search')) $('#search').select();
   else {
     focusSearch = true;
-    location.hash = '#/tasks';
+    location.hash = $('#tasks').hash;
   }
 };
 window.addEventListener('keydown', (event) => {
@@ -66,10 +68,13 @@ window.addEventListener('keydown', (event) => {
       $('#theme').click();
       break;
     case '1':
-      location.hash = '#/';
+      location.hash = $('#overview').hash;
       break;
     case '2':
-      location.hash = '#/tasks';
+      location.hash = $('#tasks').hash;
+      break;
+    case '3':
+      location.hash = $('#nodes').hash;
       break;
     case '/':
       $('#find').click();
@@ -91,7 +96,7 @@ function updateSource() {
   $('#pause').title = label;
   $('#pause').setAttribute('aria-label', label);
   if (paused) status('已暂停');
-  else source = stream(refresh, status);
+  else source = stream(refresh, status, streamScope);
 }
 async function refresh() {
   const id = ++revision;
@@ -99,11 +104,19 @@ async function refresh() {
   const taskPage = route.startsWith('#/tasks');
   const key = taskPage && route.split('/')[2];
   const params = new URLSearchParams(location.hash.split('?')[1]);
-  if (key) {
-    const task = new URLSearchParams('id=' + key).get('id');
-    session = params.get('session') || (task.includes('::') ? task.split('::')[0] : '');
+  const fleetPage = route === '#/nodes';
+  const parts = new URLSearchParams('id=' + (key || '')).get('id').split('::');
+  node = params.get('node') || (parts.length === 3 ? parts[0] : '');
+  session = params.get('session') || parts.at(-2) || '';
+  const q = scopeQuery(node, session);
+  $('#tasks').href = '#/tasks' + q;
+  $('#overview').href = '#/' + q;
+  $('#nodes').href = '#/nodes' + q;
+  if (streamScope !== q) {
+    streamScope = q;
+    updateSource();
   }
-  const view = route + sessionQuery(session);
+  const view = route + q;
   const switching = current !== view;
   if (switching) {
     cleanup?.();
@@ -117,22 +130,19 @@ async function refresh() {
     window.scrollTo(0, 0);
     current = view;
   }
-  for (const name of ['overview', 'tasks'])
-    $('#' + name).setAttribute('aria-current', (taskPage ? 'tasks' : 'overview') === name ? 'page' : 'false');
+  for (const name of ['overview', 'tasks', 'nodes'])
+    $('#' + name).setAttribute('aria-current', (fleetPage ? 'nodes' : taskPage ? 'tasks' : 'overview') === name ? 'page' : 'false');
   try {
-    const q = sessionQuery(session);
-    const path = key ? 'tasks/' + key : taskPage ? 'tasks' : 'overview';
-    const [data, all] = await Promise.all([
-      request(path + q),
-      !sessions.length && taskPage ? request('overview') : null,
-    ]);
+    const path = key ? 'tasks/' + key : taskPage ? 'tasks' : fleetPage ? 'nodes' : 'overview';
+    const [data, all] = await Promise.all([request(path + q), taskPage ? request('nodes') : null]);
+    const nodes = all ?? (fleetPage ? data : data.nodes);
     if (revision !== id) return;
     // Pin a legacy bare link as soon as it resolves, including across live refreshes.
     if (key && key !== encodeURIComponent(data.task.id)) {
       session = data.task.session;
       params.set('session', session);
       const canonical = '#/tasks/' + encodeURIComponent(data.task.id);
-      current = canonical + sessionQuery(session);
+      current = canonical + scopeQuery(node, session);
       history.replaceState(null, '', canonical + '?' + params);
     }
     const expanded = [...document.querySelectorAll('[data-turn][open]')].map((el) => el.dataset.turn);
@@ -140,20 +150,22 @@ async function refresh() {
     const focus = page.contains(document.activeElement) ? document.activeElement : null;
     const caret = focus?.selectionStart;
     const end = focus?.selectionEnd;
-    sessions = all?.sessions ?? data.sessions ?? sessions;
+    $('#node-filter').innerHTML = options([['', '全部机器'], ...nodes.map(n => [n.id,n.name])], node);
+    sessions = [...new Set(nodes.filter(n => !node || n.id === node).flatMap(n => n.sessions))];
     $('#sessions').innerHTML = options(
       [['', '全部会话'], ...sessions.map((n) => [n, n === 'Demo' ? 'Demo 演示' : n])],
       session,
     );
-    if (sessions.length === 1 && !session) $('#sessions').selectedIndex = 1;
+
     notice.hidden = true;
     $('#tooltip').hidden = true;
     cleanup?.();
-    if (key) cleanup = workspace(data, params, refresh);
-    else if (!(taskPage ? data : data.tasks).length)
+    if (fleetPage) machines(nodes, node, refresh);
+    else if (key) cleanup = workspace(data, params, refresh);
+    else if (!taskPage && !data.tasks.length && !nodes.length)
       page.innerHTML = empty('暂无任务。请在运行目录启动任务，或使用 --demo 预览。');
-    else if (taskPage) taskList(data, params);
-    else dashboard(data, session);
+    else if (taskPage) taskList(data, params, nodes);
+    else dashboard(data, q);
     for (const el of document.querySelectorAll('[data-turn]'))
       if (expanded.includes(el.dataset.turn)) el.open = true;
     for (const [name, y, x] of scroll) if (y || x) $(name)?.scrollTo(x, y);
@@ -186,11 +198,19 @@ $('#pause').onclick = () => {
   paused = !paused;
   updateSource();
 };
-$('#sessions').onchange = (e) => {
-  session = e.target.value;
-  if (location.hash.startsWith('#/tasks/')) location.hash = '#/tasks';
-  else refresh();
-};
+$('#nodes').insertAdjacentHTML('afterbegin', icon('server'));
+function changeScope(machine, run) {
+  const [route, query] = location.hash.split('?');
+  const params = new URLSearchParams(query);
+  const detail = route.startsWith('#/tasks/');
+  const next = detail ? new URLSearchParams() : params;
+  for (const [key, value] of [['node', machine], ['session', run]])
+    if (value) next.set(key, value);
+    else next.delete(key);
+  location.hash = (detail ? '#/tasks' : route || '#/') + (next.size ? '?' + next : '');
+}
+$('#sessions').onchange = e => changeScope(node, e.target.value);
+$('#node-filter').onchange = e => changeScope(e.target.value, '');
 page.onclick = (e) => {
   const row = e.target.closest('[data-href]');
   if (row && !e.target.closest('a')) location.hash = row.dataset.href;

@@ -1,7 +1,7 @@
 /* Hallmark · shape: app screen · genre: modern-minimal · theme: Antigravity Luminous Light + OpenCode Obsidian Dark (by request) · modes: light+dark
  * idea: "Track a GPU lease down to the edit that changed throughput" · vibe: "quiet technical experiment workbench"
  * paper: #F8FAFD · surface: absolute · accent: cobalt · display: system-ui · body: system-ui
- * nav: two tabs · signature: horizontal lineage with merged candidates · states: loading, empty, error, full
+ * nav: three tabs · signature: horizontal lineage with merged candidates · states: loading, empty, error, full
  * axes: light/grotesk/cool · posture: full-palette for parallel tasks · imagery: none · v2.0.0 */
 /* Hallmark · pre-emit critique: P4 H4 E4 S5 R4 V4 · weakest: H, separate the task controls from the chart and keep comparisons aligned by stage */
 :root {
@@ -2013,4 +2013,75 @@ textarea {
     transition: none !important;
     animation: none !important;
   }
+}
+
+/* Fleet telemetry uses the same scales and surface tokens as the task view. */
+.frozen, .freeze-banner, .connecting, .degraded { color: var(--orange); background: var(--sand); }
+.online { color: var(--green); background: var(--mint); }
+.offline { color: var(--red); background: var(--blush); }
+.disabled { color: var(--muted); background: var(--quiet); }
+.machine { color: var(--blue); background: var(--sky); }
+.pill i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.fleet-strip, .fleet-kpis, .node-cards, .connection-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+  gap: var(--gap);
+  overflow-wrap: anywhere;
+}
+.fleet-strip a, .fleet-kpis > div { display: grid; gap: 8px; min-width: 0; }
+.fleet-strip a { padding: 12px; border-radius: 8px; color: var(--secondary); }
+.fleet-strip b, .gpu-bars > div, .machine-counts, .machine-actions, .machine-tags, .freeze-banner, .segmented {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.fleet-strip b, .gpu-bars > div, .machine-counts { justify-content: space-between; }
+.fleet-strip a:hover { background: var(--quiet); }
+.fleet-kpis { grid-template-columns: repeat(auto-fit,minmax(min(100%,132px),1fr)); }
+.fleet-kpis strong { font: 600 24px var(--mono); }
+.node-cards { grid-template-columns: repeat(auto-fit,minmax(min(100%,350px),1fr)); }
+.machine-card { display: flex; flex-direction: column; gap: 12px; }
+.machine-card .heading { margin: 0; }
+.machine-card h2, .machine-card .pill, .task h2, .crumb h1 { white-space: normal; overflow-wrap: anywhere; }
+.machine-card .icon, .freeze-banner .icon { vertical-align: middle; }
+.machine-tags small, .machine-actions a { margin-right: auto; }
+.gpu-bars, .machine-counts { border-top: 1px solid var(--rule); padding-top: 16px; }
+.gpu-bars { display: grid; gap: 8px; font-size: 13px; color: var(--secondary); font-variant-numeric: tabular-nums; }
+.gpu-bars b { color: var(--ink); font-size: 14px; }
+.gpu-bars progress { width: 100%; height: 6px; accent-color: var(--meter,var(--blue)); }
+.gpu-bars progress::-webkit-progress-value { background: var(--meter,var(--blue)); }
+.power-bar { --meter: var(--amber); }
+.memory-bar { --meter: var(--teal); }
+.disk-bar { --meter: var(--slate); }
+.machine-counts { margin-top: auto; font-size: 13px; }
+.machine-actions button { padding: 8px; }
+.machine-actions [data-action=delete] { color: var(--red); }
+.freeze-banner { gap: 12px; padding: 16px; border-radius: var(--radius); border: 1px solid var(--amber); }
+#enroll summary { cursor: pointer; width: fit-content; }
+#enroll summary::-webkit-details-marker { display: none; }
+.onboard-form { margin-top: var(--gap); display: grid; gap: var(--gap); grid-template-columns: minmax(0,1fr); }
+.connection-fields label { display: grid; gap: 8px; font-size: 13px; }
+.connection-fields input { width: 100%; min-width: 0; padding: 8px; background: var(--paper); color: var(--ink); border: 1px solid var(--hard); border-radius: 7px; }
+.segmented { background: var(--quiet); border-radius: 10px; padding: 4px; width: fit-content; }
+.segmented button { background: transparent; border-color: transparent; }
+.segmented [aria-pressed=true] { background: var(--surface); color: var(--blue); box-shadow: var(--shadow); }
+.onboard-form output:not(:empty) { padding: 8px 12px; border-radius: 8px; }
+@media (max-width: 80rem) {
+  .bar { gap: 8px; }
+  .tools select { max-width: 110px; }
+  nav kbd, #updated { display: none; }
+}
+@media (max-width: 68rem) {
+  nav .icon, .tools kbd { display: none; }
+  nav a { padding-inline: 8px; }
+}
+@media (max-width: 45rem) {
+  .tools select { max-width: 26%; min-width: 0; }
+  .tools button { padding: 4px; }
+  #live, #find { display: none; }
+  .brand { font-size: 14px; }
+  nav a { padding-inline: 4px; }
+  .bar { gap: 4px; }
+  .machine-actions a { flex-basis: 100%; }
 }

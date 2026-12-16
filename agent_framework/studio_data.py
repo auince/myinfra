@@ -1,5 +1,6 @@
 """Project known run artifacts into the Studio's public, path-free view."""
 
+import fcntl
 import hashlib
 import json
 import math
@@ -10,7 +11,7 @@ import stat
 from collections import Counter, defaultdict
 
 from .api_quota_freeze import safe_result
-from .director_chat import clean_text, list_messages
+from .director_chat import _messages, clean_text
 from .pilots.proposal_api import parse_json_reply
 
 TASK = ("lineage.json", "journal.jsonl", "summary.json", "monitor.json")
@@ -147,7 +148,7 @@ def signature(roots):
     tasks, sessions = discover(roots)
     paths = [session / f for session in sessions for f in SESSION]
     for path, _, _ in tasks.values():
-        paths.extend(path / f for f in (*TASK, "director_chat.jsonl", "env_snapshot.json"))
+        paths.extend(path / f for f in (*TASK, "quota_freeze.json", "director_chat.jsonl", "env_snapshot.json"))
         paths.extend(f for pair in trace_files(path) for f in pair)
     result = []
     for path in paths:
@@ -374,6 +375,20 @@ def conversations(path, nodes, history, chat):
     return sorted(turns, key=lambda t: (number(t["ts"]) or 0, number(t["round"]) or 0))
 
 
+def mailbox_snapshot(path):
+    """Read without the writer's permission repair or exclusive lock."""
+    if regular(path):
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    fcntl.flock(stream, fcntl.LOCK_SH)
+                    return _messages(stream)
+        except OSError:
+            pass
+    return []
+
+
 def detail(key, path, session, timeline, *, summary_only=False):
     lineage, env = read(path / "lineage.json"), read(path / "env_snapshot.json")
     summary = read(path / "summary.json")
@@ -430,8 +445,9 @@ def detail(key, path, session, timeline, *, summary_only=False):
         state = "completed" if summary or info.get("termination") else "running"
     if "fail" in str(info.get("termination")):
         state = "failed"
-    chat = list_messages(path) if regular(path / "director_chat.jsonl") else []
-    task = dict(id=key, task_id=key.split("::", 1)[-1], session=session, status=state, pilot=pilot, hardware=hardware,
+    chat = mailbox_snapshot(path / "director_chat.jsonl")
+    task = dict(node_id="local", node_name="本机 Local", node_kind="local", node_status="online",
+                id=key, task_id=key.rsplit("::", 1)[-1], session=session, status=state, pilot=pilot, hardware=hardware,
                 route=route, active_layer=active, best_node=safe_id(info.get("best_node_id"), best["id"]),
                 best_speedup=number(info.get("promoted_speedup"), info.get("best_speedup")) or best["speedup"],
                 passes=number(info.get("passes"), counts["PASS"]), rejects=number(info.get("rejects"), counts["REJECT"]),

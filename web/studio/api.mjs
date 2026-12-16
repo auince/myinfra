@@ -1,13 +1,13 @@
-export async function request(path, body) {
+export async function request(path, body, method = body ? "POST" : "GET") {
   const response = await fetch(
     '/api/v1/' + path,
     body
       ? {
-          method: 'POST',
+          method,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         }
-      : {},
+      : { method },
   );
   if (response.status === 409) throw Error('多个会话有同名任务，请在任务列表选择会话。');
   if (!response.ok)
@@ -15,8 +15,8 @@ export async function request(path, body) {
   return response.json();
 }
 
-export function stream(update, status) {
-  const source = new EventSource('/api/v1/stream');
+export function stream(update, status, query = '') {
+  const source = new EventSource('/api/v1/stream' + query);
   source.onopen = () => status('实时');
   source.onerror = () => status('重连中');
   source.addEventListener('update', update);
@@ -39,8 +39,17 @@ export const esc = (value) =>
 export const speed = (n) => (Number.isFinite(n) ? n.toFixed(3) + '×' : '—');
 export const pct = (n) => (Number.isFinite(n) ? (100 * n).toFixed(1) + '%' : '—');
 export const clock = (t) => (t ? new Date(t * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—');
-export const sessionQuery = (session) => session ? '?session=' + encodeURIComponent(session) : '';
-export const taskLink = (id) => '#/tasks/' + encodeURIComponent(id) + sessionQuery(id.split('::')[0]);
+export function scopeQuery(node, session) {
+  const q = new URLSearchParams();
+  if (node) q.set('node', node);
+  if (session) q.set('session', session);
+  return q.size ? '?' + q : '';
+}
+export function taskScope(id) {
+  const parts = id.split('::');
+  return scopeQuery(parts.length === 3 ? parts[0] : 'local', parts.at(-2));
+}
+export const taskLink = (id) => '#/tasks/' + encodeURIComponent(id) + taskScope(id);
 export const empty = (message) => `<div class="empty">${esc(message)}</div>`;
 export const options = (values, selected) =>
   values
@@ -50,6 +59,8 @@ export const options = (values, selected) =>
     )
     .join('');
 export const labels = {
+  online: '在线', offline: '离线', degraded: '降级', connecting: '连接中', disabled: '已停用',
+  local: '本地', http: 'HTTP 节点', ssh: 'SSH 主机',
   running: '运行中',
   frozen: '余额封存中',
   completed: '已完成',
@@ -70,6 +81,11 @@ export const layers = ['运行时逻辑', '计算语义', '全图规划', '子�
 export const colors = ['blue', 'teal', 'amber', 'violet', 'rose', 'indigo', 'slate'];
 export const color = (i) => `var(--${colors[i % colors.length]})`;
 const paths = {
+  server: 'M3 3h18v7H3zM3 14h18v7H3zM6 6.5h2M6 17.5h2',
+  plus: 'M12 4v16M4 12h16',
+  trash: 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7',
+  plug: 'M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4',
+  snow: 'M12 2v20M3 7l18 10M3 17 21 7M9 4l3 3 3-3M9 20l3-3 3 3',
   moon: 'M21 13.5A9.3 9.3 0 0 1 10.5 3 9.3 9.3 0 1 0 21 13.5Z',
   sun: 'M17 12a5 5 0 1 0-10 0 5 5 0 1 0 10 0M12 1v2M12 21v2M1 12h2M21 12h2M4 4l1.5 1.5M18.5 18.5L20 20M4 20l1.5-1.5M18.5 5.5L20 4',
   search: 'M17 10a7 7 0 1 0-14 0 7 7 0 1 0 14 0M15 15l6 6',
@@ -127,6 +143,12 @@ export function bindChips(root, params, draw) {
       const button = event.target.closest('[data-value]');
       if (!button) return;
       const key = group.dataset.group;
+      if (key === 'node') {
+        const filter = $('#node-filter');
+        filter.value = button.dataset.value;
+        filter.dispatchEvent(new Event('change'));
+        return;
+      }
       params.set(key, button.dataset.value);
       setFilter(key, button.dataset.value);
       for (const item of group.children) item.setAttribute('aria-pressed', item === button);

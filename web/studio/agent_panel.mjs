@@ -1,4 +1,4 @@
-import { $, esc, icon, badge, labels, request, sessionQuery, empty, clock, chips, bindChips } from './api.mjs';
+import { $, esc, icon, badge, labels, request, taskScope, empty, clock, chips, bindChips } from './api.mjs';
 
 function diffLines(text, sign) {
   if (typeof text !== 'string' || !text) return '';
@@ -151,7 +151,7 @@ function renderMessages(messages) {
   if (bottom) box.scrollTop = box.scrollHeight;
 }
 
-export function mountChat(id, chat, refresh) {
+export function mountChat(id, chat, refresh, kind) {
   const drawer = $('#drawer');
   const toggle = $('#toggle');
   toggle.setAttribute('aria-expanded', drawer.open);
@@ -187,6 +187,7 @@ export function mountChat(id, chat, refresh) {
     <div id="chatError" role="alert"></div>
     <div class="heading"><select id="mode" aria-label="发送模式"><option value="guidance">建议入队</option><option value="ask">仅提问</option></select>
     <button class="primary" type="submit">${icon('send')}发送</button></div></form>`;
+  if (kind === 'ssh') $('#mode option[value=ask]').remove();
   $('#close').onclick = () => {
     drawer.close();
     $('#toggle')?.focus({ preventScroll: true });
@@ -223,7 +224,7 @@ export function mountChat(id, chat, refresh) {
     input.readOnly = button.disabled = true;
     error.textContent = '';
     try {
-      const data = await request('tasks/' + encodeURIComponent(id) + '/chat' + sessionQuery(id.split('::')[0]), {
+      const data = await request('tasks/' + encodeURIComponent(id) + '/chat' + taskScope(id), {
         text,
         mode: $('#mode').value,
       });

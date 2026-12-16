@@ -106,16 +106,23 @@ export function gantt(leases, tasks) {
     overlap = false,
     uncertain = rows.length !== leases.length;
   const lanes = new Map();
+  const machines = new Map(tasks.map(t => [t.id, t.node_id]));
+  const occupiedUntil = new Map();
   for (const row of rows) {
     const end = row.active ? now : row.end;
     if (!Number.isFinite(end) || end < row.start) {
       uncertain = true;
       continue;
     }
-    const gap = row.start - last;
+    const machine = machines.get(row.task_id);
+    const devices = row.devices.length ? row.devices : ['unknown'];
+    const keys = devices.map(device => machine + ':' + device);
+    const previous = Math.max(...keys.map(key => occupiedUntil.get(key) ?? -Infinity));
+    const gap = Number.isFinite(previous) ? row.start - previous : null;
+    for (const key of keys) occupiedUntil.set(key, Math.max(end, occupiedUntil.get(key) ?? -Infinity));
     if (gap < 0 && end > row.start) overlap = true;
     const lane = lanes.get(row.task_id) ?? [];
-    lane.push({ ...row, end, gap: row === rows[0] ? null : gap });
+    lane.push({ ...row, end, gap });
     lanes.set(row.task_id, lane);
     last = Math.max(last, end);
   }
@@ -128,10 +135,10 @@ export function gantt(leases, tasks) {
       text(x(t), h + 26, clock(t).slice(0, last - first < 300 ? 8 : 5), i === 4 ? 'end' : 'middle') +
       `<path class="gridline" d="M${x(t)} 3V${h}"/>`;
   }
-  tasks.forEach(({ id }, i) => {
+  tasks.forEach(({ id, task_id: name = id }, i) => {
     const y = 10 + i * 39;
     plot +=
-      text(0, y + 15, id.length > 10 ? id.slice(0, 9) + '…' : id, 'start') +
+      text(0, y + 15, name.length > 10 ? name.slice(0, 9) + '…' : name, 'start') +
       `<rect x="88" y="${y}" width="395" height="21" rx="4" class="track"/>`;
     for (const row of lanes.get(id) ?? []) {
       const gap = row.gap == null ? '首条租约' : row.gap < 0 ? '重叠 ' + seconds(-row.gap) : seconds(row.gap);

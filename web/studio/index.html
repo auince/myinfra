@@ -29,6 +29,7 @@
         <nav aria-label="主导航">
           <a href="#/" id="overview" aria-keyshortcuts="1">仪表盘<kbd>1</kbd></a>
           <a href="#/tasks" id="tasks" aria-keyshortcuts="2">任务<kbd>2</kbd></a>
+          <a href="#/nodes" id="nodes" aria-keyshortcuts="3">机器<kbd>3</kbd></a>
         </nav>
         <div class="tools">
           <button
@@ -42,6 +43,7 @@
           <time id="updated">--:--:--</time>
           <button type="button" id="pause" aria-label="暂停更新"></button>
           <button type="button" id="refresh" aria-label="立即刷新" title="立即刷新"></button>
+          <select aria-label="机器" id="node-filter"><option value="">全部机器</option></select>
           <select aria-label="会话" id="sessions">
             <option value="">全部会话</option>
           </select>
