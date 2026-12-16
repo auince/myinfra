@@ -127,8 +127,8 @@ def _terminal_failure(event):
     return "provider_failed"
 
 
-def _text(response, model, *, web_search=False):
-    if response.get("model") != model:
+def _text(response, model, *, web_search=False, allowed_models=None):
+    if response.get("model") not in (allowed_models or (model,)):
         raise TransportError("model_mismatch")
     if response.get("status") != "completed":
         raise TransportError("incomplete_response")
@@ -188,7 +188,8 @@ def complete(directory: Path, prompt: str, work: Path, *, web_search=False) -> s
     try:
         with build_opener(_NoRedirect()).open(req, timeout=180) as stream:
             response = _read(stream, trace)
-        answer = _text(response, target.model, web_search=web_search)
+        answer = _text(response, target.model, web_search=web_search,
+                       allowed_models=target.allowed_response_models or (target.model,))
         if key in answer:
             raise TransportError("unsafe_output")
     except HTTPError as error:
@@ -208,7 +209,8 @@ def complete(directory: Path, prompt: str, work: Path, *, web_search=False) -> s
                  "network" if isinstance(cause, OSError) else "protocol")
     else:
         _write(work / "proposal.json", dict(response=_sha(response["id"].encode()),
-                                            model=target.model, text=answer))
+                                            model=target.model, response_model=response.get("model"),
+                                            text=answer))
         if trace:
             trace.finish(answer=answer)
         return answer

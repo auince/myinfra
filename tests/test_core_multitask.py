@@ -1,5 +1,6 @@
 """Task-local planning, exclusive hardware leases and YOLO replay without ML dependencies."""
 
+import hashlib
 import json
 import os
 import sys
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from agent_framework import env_snapshot
+from agent_framework.drivers.api import load_target
 from agent_framework.multi_task_scheduler import (
     HardwareLeaseQueue, MultiTaskScheduler, ScheduledExperiment, TaskSpec,
 )
@@ -23,6 +25,7 @@ from agent_framework.pilots.kernel_loop import council, layers, recall
 from agent_framework.pilots.kernel_loop.dispatch import Site
 from agent_framework.pilots.kernel_loop.observe import save, sha
 from agent_framework.pilots.kernel_loop.planner import load
+from agent_framework.pilots.proposal_api import parse_json_reply
 from agent_framework.pilots.qwen3_loop import transport
 from agent_framework.pilots.transformers_loop import evaluator, loop as transformers
 from agent_framework.pilots.vision_pilot import yolo_driver, yolo_loop
@@ -346,6 +349,68 @@ class MultiTaskTests(unittest.TestCase):
             self.assertIsNone(refused.result)
             retried = blocked.submit(ScheduledExperiment("b", "A2", (), "trial", lambda: 2, ("0",)))
             self.assertEqual(retried.result, 2)
+
+    def test_allowed_response_models_and_fenced_multiread_reply(self):
+        model, alias = "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017-nvfp4"
+        config = self.root / "config.toml"
+        settings = (f'model="{model}"\nmodel_provider="fixture"\n[model_providers.fixture]\n'
+                    'base_url="https://fixture.invalid"\nwire_api="responses"')
+        config.write_text(f'allowed_response_models=[" {alias} ", "{alias}", "{model}"]\n' + settings)
+        (self.root / "api.key").write_text(os.urandom(16).hex())
+        (self.root / "allowed_endpoint.sha256").write_text(
+            hashlib.sha256(b"https://fixture.invalid/responses").hexdigest())
+        for path in (config, self.root / "api.key", self.root / "allowed_endpoint.sha256"):
+            path.chmod(0o600)
+
+        def complete(label, response_model):
+            work = self.root / label
+            work.mkdir()
+            response = dict(id="fixture", model=response_model, status="completed", output=[
+                dict(type="message", role="assistant", content=[dict(type="output_text", text="{}")]),
+            ])
+            with patch.object(transport, "build_opener") as opener:
+                stream = opener.return_value.open.return_value.__enter__.return_value
+                stream.headers.get_content_type.return_value = "application/json"
+                stream.read.return_value = json.dumps(response).encode()
+                self.assertEqual(transport.complete(self.root, "propose", work), "{}")
+                self.assertEqual(json.loads(opener.return_value.open.call_args.args[0].data)["model"], model)
+            return load(work / "proposal.json")
+
+        self.assertEqual(load_target(None, config).allowed_response_models, (model, alias))
+        receipt = complete("alias", alias)
+        self.assertEqual((receipt["model"], receipt["response_model"]), (model, alias))
+        with self.assertRaisesRegex(transport.TransportError, "^model_mismatch$"):
+            complete("unlisted", "other")
+        config.write_text(settings)
+        self.assertEqual(load_target(None, config).allowed_response_models, ())
+        self.assertEqual(complete("exact", model)["response_model"], model)
+        with self.assertRaisesRegex(transport.TransportError, "^model_mismatch$"):
+            complete("unpinned", alias)
+        for invalid in ('"alias"', '[]', '[""]', '["alias", "  "]', '["alias", 1]'):
+            config.write_text(f"allowed_response_models={invalid}\n" + settings)
+            with self.assertRaisesRegex(ValueError, "^Invalid allowed_response_models$"):
+                load_target(None, config)
+
+        edit = proposal("layout", 1, 2)
+        bare = json.dumps(edit)
+        fenced = f"```json\n{bare}\n```"
+        self.assertEqual(parse_json_reply(bare), edit)
+        self.assertEqual(parse_json_reply(fenced), edit)
+        with self.assertRaises(ValueError):
+            parse_json_reply(f"{fenced}\n{fenced}")
+
+        repo = self.yolo_checkout()
+        (repo / TARGET).write_text(SOURCE + "#" * 45_000)  # Trigger outline mode in both pilots.
+        windows = [dict(file=TARGET, start_line=i, end_line=i) for i in (1, 2)]
+        batch = json.dumps(dict(action="read", requests=windows))
+        joined = "\n".join(json.dumps(dict(action="read", **w)) for w in windows)
+        for propose in (yolo_loop._optimize, transformers._propose):
+            context = dict(node_id="A1", round=1)
+            replies = [f"```json\n{batch}\n```", f"```\n{joined}\n```", fenced]
+            with patch.object(transport, "complete", side_effect=replies):
+                self.assertEqual(propose(self.root, self.root, repo, (TARGET,), context, None, 0), edit)
+            self.assertEqual([w["lines"] for w in context["windows"]],
+                             ["1: def step(x):", "2:     return x * 1"] * 2)
 
     def test_yolo_multiread_transport_retry_and_manifest_compat(self):
         self.enterContext(patch("time.sleep", side_effect=AssertionError("unexpected sleep")))

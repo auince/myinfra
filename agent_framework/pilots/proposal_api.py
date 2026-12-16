@@ -1,4 +1,6 @@
-"""Budget-aware provider calls for the inference pilots."""
+"""Budget-aware provider calls and reply parsing for the inference pilots."""
+
+import json
 
 from .qwen3_loop import transport
 
@@ -39,6 +41,31 @@ def complete_with_retry(config, prompt, trace, controller, api_retries):
         else:
             _admit(controller)
             return answer
+
+
+def parse_json_reply(answer, *, allow_reads=False):
+    """Keep plans and edits singular. Only read windows can span multiple objects."""
+    remaining = answer.strip()
+    if remaining.startswith("```") and remaining.endswith("```"):
+        remaining = remaining[3:-3].removeprefix("json").strip()
+    decoder = json.JSONDecoder()
+    requests = []
+    while True:
+        data, end = decoder.raw_decode(remaining)
+        remaining = remaining[end:].lstrip()
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        if not allow_reads or data.get("action") != "read":
+            if remaining or requests:
+                raise ValueError("expected a single plan or proposal")
+            return data
+        windows = data.get("requests", [data])
+        if (not isinstance(windows, list) or not windows or len(requests) + len(windows) > 4
+                or not all(isinstance(window, dict) for window in windows)):
+            raise ValueError("expected one to four read windows")
+        requests.extend(windows)
+        if not remaining:
+            return dict(action="read", requests=requests)
 
 
 def provider_failure_limit(history):

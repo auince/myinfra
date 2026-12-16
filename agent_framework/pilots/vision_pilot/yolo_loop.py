@@ -22,7 +22,7 @@ from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, parse_duration_s
 
 from ..grpo_loop.loop import _device_context, _outline_source, _read_window, _safe_json
-from ..proposal_api import _Expired, _admit, complete_with_retry, provider_failure_limit
+from ..proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit
 from ..qwen3_loop import transport
 from ..source_overlay import apply_overlay as _apply_overlay, validate_targets
 from ..stage_gate import escalation_reason, request_decision, retry_suffix, screen_threshold, validate_screen_options
@@ -226,27 +226,7 @@ def evaluate_yolo_bcb(spec, trial, overlay):
                            correctness_ok=correct and not unstable, iou_match=match, max_abs_err=worst))
 
 
-def _parse_reply(answer, *, allow_reads=False):
-    """Keep plans and edits singular. Only read windows can span multiple objects."""
-    decoder = json.JSONDecoder()
-    remaining = answer.lstrip()
-    requests = []
-    while True:
-        data, end = decoder.raw_decode(remaining)
-        remaining = remaining[end:].lstrip()
-        if not isinstance(data, dict):
-            raise ValueError("expected a JSON object")
-        if not allow_reads or data.get("action") != "read":
-            if remaining or requests:
-                raise ValueError("expected a single plan or proposal")
-            return data
-        windows = data.get("requests", [data])
-        if (not isinstance(windows, list) or not windows or len(requests) + len(windows) > 4
-                or not all(isinstance(window, dict) for window in windows)):
-            raise ValueError("expected one to four read windows")
-        requests.extend(windows)
-        if not remaining:
-            return dict(action="read", requests=requests)
+_parse_reply = parse_json_reply
 
 
 def _complete(config, traces, label, prompt, context, controller, api_retries, *, allow_reads=False):
@@ -254,7 +234,7 @@ def _complete(config, traces, label, prompt, context, controller, api_retries, *
         context["time_budget"] = controller.snapshot_dict()
     prompt += json.dumps(context, ensure_ascii=False, allow_nan=False)
     answer = complete_with_retry(config, prompt, traces / label, controller, api_retries)
-    return _parse_reply(answer, allow_reads=allow_reads)
+    return parse_json_reply(answer, allow_reads=allow_reads)
 
 
 def _optimize(config, traces, source, targets, context, controller, api_retries):

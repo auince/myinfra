@@ -19,6 +19,7 @@ class Target:
     endpoint: str = "https://api.openai.com/v1/responses"
     key_env: str = "OPENAI_API_KEY"
     service_tier: str | None = None
+    allowed_response_models: tuple[str, ...] = ()
 
 
 def load_target(model, config=None):
@@ -44,13 +45,20 @@ def load_target(model, config=None):
         raise ValueError("Missing API model")
     if tier is not None and (not isinstance(tier, str) or not tier.strip()):
         raise ValueError("Invalid service_tier")
+    allowed_response_models = ()
+    if "allowed_response_models" in settings:
+        entries = settings["allowed_response_models"]
+        if (not isinstance(entries, list) or not entries
+                or not all(isinstance(s, str) and s.strip() for s in entries)):
+            raise ValueError("Invalid allowed_response_models")
+        allowed_response_models = tuple(dict.fromkeys([model, *(s.strip() for s in entries)]))
     if not isinstance(base, str) or any(c.isspace() or c in "\\?#" for c in base):
         raise ValueError("Invalid provider base_url")
     parts = urlsplit(base)
     if (parts.scheme != "https" or not parts.hostname or parts.username is not None
             or parts.port == 0):
         raise ValueError("Expected an HTTPS base_url without credentials")
-    return Target(model, base.rstrip("/") + "/responses", "MYINFRA_API_KEY", tier)
+    return Target(model, base.rstrip("/") + "/responses", "MYINFRA_API_KEY", tier, allowed_response_models)
 
 
 class _NoRedirect(HTTPRedirectHandler):

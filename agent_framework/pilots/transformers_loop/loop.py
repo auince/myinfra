@@ -16,7 +16,7 @@ from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController
 
 from ..grpo_loop.loop import _device_context, _outline_source, _read_window, _safe_json
-from ..proposal_api import _Expired, _admit, complete_with_retry, provider_failure_limit
+from ..proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit
 from ..qwen3_loop import transport
 from ..source_overlay import apply_overlay, validate_targets
 from ..stage_gate import PrematureStop, escalation_reason, request_decision, retry_suffix, screen_threshold
@@ -67,18 +67,17 @@ def _propose(config_dir, traces, source, targets, context, controller, api_retri
             context["time_budget"] = controller.snapshot_dict()
         work = traces / f"round_{context['round']:04d}{retry_suffix(context)}_turn_{turn}"
         answer = complete_with_retry(config_dir, prompt + json.dumps(context), work, controller, api_retries)
-        data = json.loads(answer)
-        if not isinstance(data, dict):
-            raise ValueError("expected JSON object")
+        data = parse_json_reply(answer, allow_reads=can_read)
         if data.get("action") != "read":
             return data
         if not can_read:
             break
-        name = data["file"]
-        if name not in files:
-            raise ValueError("unapproved source window")
-        lines = _read_window(source, name, data["start_line"], data["end_line"])
-        context["windows"].append(dict(file=name, lines=lines))
+        for window in data["requests"]:
+            name = window["file"]
+            if name not in files:
+                raise ValueError("unapproved source window")
+            lines = _read_window(source, name, window["start_line"], window["end_line"])
+            context["windows"].append(dict(file=name, lines=lines))
     raise ValueError("too many read requests")
 
 
