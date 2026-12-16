@@ -1,6 +1,9 @@
 """Offline coverage for source overlays, layer accounting and frozen drivers."""
 
+import hashlib
 import json
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -109,6 +112,110 @@ def train():
         before = "from PIL import Image as I\nI.open(p)"
         with self.assertRaises(ValueError):
             _guard(before, before.replace("from PIL", "from torch"), allow_runtime_tuning=True)
+
+    def test_director_retries_in_same_wave(self):
+        valid = dict(action="branch", parent_id="base", reason="test",
+                     branches=[dict(focus="ops", hypothesis="speed", instructions="try")])
+        for i, malformed in enumerate(("{", json.dumps(dict(valid, parent_id="unknown")))):
+            traces = self.root / f"traces{i}"
+            traces.mkdir()
+            planner = unified_loop.WavePlanner(self.root, traces, None, 0)
+            with patch.object(unified_loop.transport, "complete",
+                              side_effect=[malformed, json.dumps(valid)]) as complete:
+                self.assertTrue(planner.plan(task_id="task", history=[], hardware=[], workload={},
+                                             best_id="base", parents=["base"], slots=1))
+            first, second = complete.call_args_list
+            self.assertEqual(first.args[2], traces / "director_0001")
+            self.assertEqual(second.args[2], traces / "director_0001_attempt_2")
+            ctx = json.loads(second.args[1].splitlines()[-1])
+            self.assertEqual((ctx["wave"], ctx["attempt"]), (1, 2))
+            self.assertTrue(ctx["retry_feedback"])
+            self.assertEqual(planner.pending, valid["branches"])
+
+    def test_director_failure_streak_and_immediate_errors(self):
+        history = []
+        for wave in range(1, 6):
+            if wave == 3:
+                history.append(dict(reasons=[]))
+            row, fatal = unified_loop.planning_failure("task", history, wave, ValueError("bad plan"))
+            self.assertEqual(fatal, "director_failed" if wave == 5 else None)
+            history.append(row)
+        permanent = unified_loop.transport.TransportError(next(iter(unified_loop.transport.PERMANENT_ERRORS)))
+        self.assertEqual(unified_loop.planning_failure("task", [], 1, permanent)[1], "provider_failed")
+        for error in (permanent, unified_loop._Expired()):
+            request = MagicMock(side_effect=error)
+            with self.assertRaises(type(error)):
+                unified_loop.request_decision(request, {}, [])
+            request.assert_called_once()
+
+    def test_layer_depth(self):
+        branch = dict(focus="ops", hypothesis="speed", instructions="try")
+        plan = dict(action="branch", parent_id="base", reason="test", layer="L2", branches=[branch] * 3)
+        edit = json.dumps(dict(name="kernel", new_files={self.kernel: "x = 1"}))
+        replies = [json.dumps(plan), "{}", edit, edit]
+        results = [dict(status="REJECT", speedup=s, correctness_ok=True, reasons=["insufficient_speedup"])
+                   for s in (1.029, 1.03)]
+        with patch.object(unified_loop, "complete_with_retry", side_effect=replies):
+            summary = unified_loop.run_unified_loop(
+                GenericWorkloadSpec(self.source, "pkg"), self.root / "depth", self.root, targets=[self.target],
+                max_rounds=3, branches_per_wave=3, measure_fn=MagicMock(side_effect=results),
+                snapshot_fn=lambda *a, **kw: {})
+        self.assertEqual([r["status"] for r in summary["history"]], ["INVALID", "REJECT", "REJECT"])
+        self.assertEqual(summary["layers_evaluated"], dict(dict.fromkeys(LAYERS, 0), L2=2))
+        self.assertEqual(summary["layers_near_miss"], dict(dict.fromkeys(LAYERS, 0), L2=1))
+        self.assertEqual(summary["min_evals_per_layer"], 6)
+
+    def test_runtime_compile_and_indexing(self):
+        for code in ("import torch\ntorch.compile(model)", "import torch as t\nt.compile(model)", "x[i]"):
+            _guard("", code, allow_runtime_tuning=True)
+        with self.assertRaises(ValueError):
+            _guard("", "import torch\ntorch.compile(model)")
+        for code in ("compile(x)", "from builtins import compile", "foo.compile()",
+                     "import torch\ndef f(torch): torch.compile(model)", "import torch\nf = torch.compile",
+                     "x.__getitem__(i)"):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                _guard("", code, allow_runtime_tuning=True)
+
+    def test_queue_pipeline_scope(self):
+        for code in ("import queue\nq = queue.Queue()", "from queue import Queue, Empty",
+                     "from queue import SimpleQueue, LifoQueue, PriorityQueue, Full"):
+            _guard("", code, allow_runtime_tuning=True, is_pipeline=True)
+            for runtime, pipeline in ((True, False), (False, True), (False, False)):
+                with self.assertRaises(ValueError):
+                    _guard("", code, allow_runtime_tuning=runtime, is_pipeline=pipeline)
+        with self.assertRaises(ValueError):
+            _guard("", "from queue import threading", allow_runtime_tuning=True, is_pipeline=True)
+        with self.assertRaises(ValueError):
+            self.apply(self.source, "queue_kernel", new_files={self.kernel: "import queue"})
+
+    def test_short_arm_tmpdir(self):
+        spec = Workload(self.source, self.root, self.root, stage=2)
+        parent = Path(self.enterContext(TemporaryDirectory(dir="/tmp"))) / "short"
+        for fail in (False, True):
+            work = self.root / ("w" * 70) / str(fail)
+            expected = parent / f"myi_{hashlib.sha256(os.fsencode(work)).hexdigest()[:10]}"
+
+            def run(cmd, *, env, cwd, **kwargs):
+                self.assertEqual(env["TMPDIR"], str(expected))
+                self.assertLessEqual(len(env["TMPDIR"]), 64)
+                self.assertEqual(expected.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(env["HOME"], str(work))
+                self.assertEqual(env["XDG_CACHE_HOME"], str(work / "xdg"))
+                end = cmd.index("--")
+                self.assertEqual(cmd[end - 3:end], ["--bind", str(expected), str(expected)])
+                (expected / "child").touch()
+                if fail:
+                    raise subprocess.CalledProcessError(1, cmd)
+                (cwd / "metrics.json").write_text("{}")
+
+            with patch.dict(os.environ, TMPDIR=str(parent)), patch("subprocess.run", run):
+                if fail:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        Food().run_arm(spec, work, None, bwrap=True)
+                else:
+                    self.assertEqual(Food().run_arm(spec, work, None, bwrap=True), {})
+            self.assertFalse(expected.exists())
+            self.assertTrue(parent.is_dir())
 
     def test_layers_in_studio(self):
         contexts = []

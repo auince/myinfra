@@ -1,5 +1,6 @@
 """Fresh interpreter per arm, with one logical GPU mapped to the leased index."""
 
+import hashlib
 import json
 import math
 import os
@@ -49,6 +50,28 @@ def number(x, positive=False):
 
 def mean(a, b):
     return (a + b) / 2
+
+
+def _short_tmpdir(work):
+    """Leave room for multiprocessing AF_UNIX socket names inside deep arm paths."""
+    if len(str(work)) <= 64:
+        return None
+    name = f"myi_{hashlib.sha256(os.fsencode(work)).hexdigest()[:10]}"
+    for parent in (os.environ.get("TMPDIR"), "/tmp"):
+        if not parent:
+            continue
+        base = Path(parent).absolute()
+        candidate = base / name
+        if len(str(candidate)) > 64:
+            continue
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            candidate.mkdir(mode=0o700)
+        except OSError:
+            # Never reuse or remove a directory owned by another run.
+            continue
+        return candidate
+    return None
 
 
 class DriverAdapter(TaskAdapter):
@@ -104,7 +127,6 @@ class DriverAdapter(TaskAdapter):
             PYTHONPATH=os.pathsep.join(map(str, (root, Path(__file__).resolve().parents[3]))),
             CUDA_VISIBLE_DEVICES=",".join(spec.devices),
             HF_HUB_OFFLINE="1",
-            TMPDIR=str(work),
             TORCHINDUCTOR_CACHE_DIR=str(work / "cache"),
             VLLM_CACHE_ROOT=str(work / "vllm-cache"),
         )
@@ -135,36 +157,44 @@ class DriverAdapter(TaskAdapter):
             candidate_pipe = root / "_pipeline" / self.pipeline_file
             if candidate_pipe.is_file():
                 cmd.extend(["--pipeline", str(candidate_pipe)])
-        if bwrap:
-            cmd = [
-                "bwrap",
-                "--die-with-parent",
-                "--unshare-net",
-                "--unshare-pid",
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev-bind",
-                "/dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--bind",
-                str(work),
-                str(work),
-                "--",
-                *cmd,
-            ]
-        with (work / "driver.log").open("x") as log:
-            subprocess.run(
-                cmd,
-                cwd=work,
-                env=env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=True,
-                timeout=spec.timeout_s,
-            )
+        created_tmp = _short_tmpdir(work)
+        try:
+            tmpdir = created_tmp or work
+            env["TMPDIR"] = str(tmpdir)
+            if bwrap:
+                cmd = [
+                    "bwrap",
+                    "--die-with-parent",
+                    "--unshare-net",
+                    "--unshare-pid",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev-bind",
+                    "/dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--bind",
+                    str(work),
+                    str(work),
+                    *(["--bind", str(tmpdir), str(tmpdir)] if tmpdir != work else []),
+                    "--",
+                    *cmd,
+                ]
+            with (work / "driver.log").open("x") as log:
+                subprocess.run(
+                    cmd,
+                    cwd=work,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    check=True,
+                    timeout=spec.timeout_s,
+                )
+        finally:
+            if created_tmp is not None:
+                shutil.rmtree(created_tmp, ignore_errors=True)
         return json.loads(out.read_bytes())
 
     def judge_bcb(self, spec, trial, overlay):

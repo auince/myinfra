@@ -3,6 +3,8 @@
 import math
 import subprocess
 
+from ..director_chat import clean_text
+
 
 LAYERS = ("L1", "L2", "L3", "L4", "L5", "L6")
 _LAYER_NAMES = ("logic", "semantics", "graph", "subgraph", "operator", "hardware")
@@ -68,21 +70,22 @@ def retry_suffix(context):
     return f"_attempt_{context['attempt']}" if "attempt" in context else ""
 
 
-def request_decision(request, context, history, *, validate_stop=None):
-    """Retry a premature stop in the same round, keeping each API trace separate."""
+def request_decision(request, context, history, *, validate_stop=None, validate_plan=None):
+    """Retry malformed replies and premature stops within the same round."""
     for attempt in range(1, 4):
-        proposal = request(context)
-        if proposal.get("action") != "stop":
-            return proposal
         try:
-            require_evaluation(history)
-            if validate_stop:
-                validate_stop(proposal)
+            proposal = request(context)
+            if proposal.get("action") == "stop":
+                require_evaluation(history)
+                if validate_stop is not None:
+                    validate_stop(proposal)
+            elif validate_plan is not None:
+                validate_plan(proposal)
             return proposal
-        except PrematureStop as exc:
+        except (ValueError, TypeError, KeyError) as exc:
             if attempt == 3:
                 raise
-            context = dict(context, retry_feedback=str(exc), attempt=attempt + 1)
+            context = dict(context, retry_feedback=clean_text(str(exc))[:600], attempt=attempt + 1)
 
 
 def failure_reason(exc):

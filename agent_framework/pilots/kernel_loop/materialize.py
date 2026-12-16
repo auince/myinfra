@@ -398,7 +398,8 @@ def _allowed_import(module, imports, package):
 _SAFE_CLASS_DUNDERS = frozenset({
     "__init__", "__len__", "__getitem__", "__iter__", "__next__", "__call__", "__enter__", "__exit__",
 })
-_CONTEXT_ATTRIBUTES = frozenset({"open", "set_float32_matmul_precision", "synchronize", "__init__"})
+_PIPELINE_QUEUE = frozenset({"Queue", "SimpleQueue", "LifoQueue", "PriorityQueue", "Empty", "Full"})
+_CONTEXT_ATTRIBUTES = frozenset({"compile", "open", "set_float32_matmul_precision", "synchronize", "__init__"})
 _PIPELINE_FUTURES = frozenset({
     "ThreadPoolExecutor", "as_completed", "wait", "Future", "FIRST_COMPLETED", "ALL_COMPLETED",
 })
@@ -439,6 +440,9 @@ def _runtime_attributes(tree, parents, *, is_pipeline=False):
             allowed.add(ref)
         elif called and ref.attr == "set_float32_matmul_precision":
             if isinstance(base, ast.Name) and base.id == "torch" and origins.get(base) == {"torch"}:
+                allowed.add(ref)
+        elif called and ref.attr == "compile":
+            if isinstance(base, ast.Name) and origins.get(base) == {"torch"}:
                 allowed.add(ref)
         elif called and ref.attr == "open":
             if (isinstance(base, ast.Name) and origins.get(base) == {"PIL.Image"}
@@ -543,6 +547,11 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                         n, source_rel_path, allowed_package, imports
                     )
                     token = "." * n.level + (module or "")
+                elif module == "queue":
+                    supported = allow_runtime_tuning and is_pipeline and (
+                        isinstance(n, ast.Import) or a.name in _PIPELINE_QUEUE
+                    )
+                    token = a.name
                 elif module == "concurrent.futures" and allow_runtime_tuning:
                     # A module binding would expose the process pool as well.
                     supported = is_pipeline and isinstance(n, ast.ImportFrom) and a.name in _PIPELINE_FUTURES

@@ -144,7 +144,7 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
         _compile_source(name, text)
         try:
             _guard("", text, allow_runtime_tuning=True, allowed_package=package_name,
-                   source_rel_path=name, is_pipeline=name in extras)
+                   source_rel_path=name, is_pipeline=False)
         except ValueError as exc:
             token = getattr(exc, "token", None)
             hint = f" ({token!r})" if token and len(token) <= 128 else ""

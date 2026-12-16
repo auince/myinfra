@@ -42,9 +42,12 @@ def planning_failure(task_id, history, wave, exc):
     row = dict(task_id=task_id, wave=wave, round=len(history) + 1, node_id=None,
                status="INVALID", promoted=False, reasons=[reason], speedup=0.0,
                stage1_screen=None, stage2_realistic=None)
-    if not provider:
+    if provider:
+        fatal = str(exc) in transport.PERMANENT_ERRORS or provider_failure_limit([*history, row])
+    else:
         row["diagnostic"] = clean_text(str(exc))[:600]
-    fatal = not provider or str(exc) in transport.PERMANENT_ERRORS or provider_failure_limit([*history, row])
+        recent = [*history[-2:], row]
+        fatal = len(recent) == 3 and all("director_failed" in r.get("reasons", []) for r in recent)
     return row, reason if fatal else None
 
 
@@ -67,11 +70,16 @@ class WavePlanner:
         self.active_layer = None
         self.layers_tried = Counter()
         self.layers_passed = Counter()
+        self.layers_evaluated = Counter()
+        self.layers_near_miss = Counter()
 
     def layer_state(self):
         return dict(active_layer=self.active_layer,
                     layers_tried={layer: self.layers_tried[layer] for layer in LAYERS},
                     layers_passed={layer: self.layers_passed[layer] for layer in LAYERS},
+                    layers_evaluated={layer: self.layers_evaluated[layer] for layer in LAYERS},
+                    layers_near_miss={layer: self.layers_near_miss[layer] for layer in LAYERS},
+                    min_evals_per_layer=6,
                     unexplored_layers=[layer for layer in LAYERS if not self.layers_tried[layer]])
 
     @property
@@ -102,6 +110,9 @@ class WavePlanner:
             return parse_json_reply(reply)
 
         def validate_stop(plan):
+            validate_director_plan(plan, parents)
+            if not self.require_confirmation:
+                return
             reason = plan.get("reason")
             if isinstance(reason, str) and _cites_confirmation(history, reason):
                 return
@@ -112,8 +123,8 @@ class WavePlanner:
                                     "six evaluated Stage-1 trials and a cited Stage-1 node ID")
 
         plan = request_decision(consult, context, history,
-                                validate_stop=validate_stop if self.require_confirmation else None)
-        validate_director_plan(plan, parents)
+                                validate_stop=validate_stop,
+                                validate_plan=lambda p: validate_director_plan(p, parents))
         self.active_layer = normalize_layer(plan.get("layer"))
         self.loaded, self.unknown = task_skills.load_skills(plan.get("director_skills", list(self.loaded)))
         ack_guidance(self.traces.parent, ids, context["round"], None)
@@ -388,8 +399,15 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
 
     def record(row):
         nonlocal termination
-        if row.get("layer") and row["status"] == "PASS":
-            planner.layers_passed[row["layer"]] += 1
+        layer = row.get("layer")
+        if layer:
+            if row["status"] == "PASS":
+                planner.layers_passed[layer] += 1
+            if row.get("stage1_screen") is not None:
+                planner.layers_evaluated[layer] += 1
+            speedup = row.get("speedup")
+            if row["status"] == "REJECT" and isinstance(speedup, (int, float)) and speedup >= 1.03:
+                planner.layers_near_miss[layer] += 1
         history.append(_safe_json(row))
         counts[row["status"]] += 1
         if row["node_id"] is not None:
