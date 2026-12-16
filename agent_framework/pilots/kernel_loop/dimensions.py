@@ -4,6 +4,7 @@ import os
 import re
 from pathlib import Path
 
+from . import pid_namespace
 from . import verifier as v
 from .bundle_judge import _inputs
 from .materialize import _apply
@@ -248,6 +249,10 @@ def _assess(root, label, tasks, device, replacements):
                 if k.startswith("scratch/" + task + "/") or k == task + ".control"
             }
         )
+    stamps = pid_namespace.bindings(root, all_tasks)
+    if stamps:
+        for task, identity in zip(all_tasks, identities, strict=True):
+            identity["pid"] = stamps[task]["pid"]
     for k in ("pid", "instance", "run"):
         _check(len({i[k] for i in identities}) == len(all_tasks))
     binding = v._digest(

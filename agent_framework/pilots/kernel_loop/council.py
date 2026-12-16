@@ -21,7 +21,7 @@ from agent_framework.env_snapshot import record_run_snapshot, update_run_workloa
 from agent_framework.time_budget import TimeBudgetController, parse_duration_s
 
 from ..qwen3_loop.transport import TransportError, complete
-from . import admission, feedback, nsys_probe
+from . import admission, feedback, nsys_probe, pid_namespace
 from .artifact_cache import ContentAddressedBuildCache
 from .audit import audit, replay
 from .build_window import wait_to_clone
@@ -699,6 +699,7 @@ def run(
             raise ValueError("different site controls")
         workload = scope
         s.first = obs["baseline"]
+        pid_namespace.require_current(s.root, s.first)
         perf = inspect_baseline(s.root, s.first)
         if perf["status"] != "READY":
             raise ValueError("invalid baseline")

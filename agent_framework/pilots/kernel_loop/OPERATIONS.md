@@ -131,3 +131,9 @@ C9 通过 `council` 命令行启用。C10 和 C12 由调用方显式接入 Pytho
 调用方只在返回的 `decision` 为 `PROMOTE_TO_E2E` 时提交端到端测试。
 编译失败、数值不符、速度不足、超时或崩溃均为 `REJECT_PREFLIGHT`。
 门控记录 `preflight.done`，完整结果见工作目录下的 `preflight-{label}.json`。
+
+### 在隔离 PID 的站点更新观察
+
+使用 `bwrap --unshare-pid` 的 Linux 站点升级控制器后，请为每张卡选择新的观察号。原观察可按旧规则回放。新旧进程证据不能混用。若提示 `missing host PID evidence`，先检查控制器能否读取本次启动器子进程的 `/proc` 信息，再以未占用的观察号重测原版。
+
+控制器把内核报告的宿主 PID、沙箱 PID 和采样时间写入沙箱之外的 `<task>.control`。每次独立验收都核对这条记录、进程起止快照、启动时钟和实例摘要。原始证据保留沙箱 PID。使用宿主 PID 复判时，原提取结果留在 `proof-<label>/sandbox/`，冻结裁判再次执行全部门槛。宿主 PID 重复、实例复用、证据混用或缺失均使验收失效。

@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import pid_namespace
 from .build_window import launching
 from .profile import rank
 
@@ -80,7 +81,9 @@ def launch(root, task, checkout=None, *, probe=None):
     try:
         with launching(root, task), (root / (task + ".control")).open("xb") as out:
             launch_attempted = True
-            proc = subprocess.run(
+            isolated = probe is None and pid_namespace.isolated(root)
+            execute = pid_namespace.run if isolated else subprocess.run
+            proc = execute(
                 cmd,
                 cwd=root,
                 stdout=out,

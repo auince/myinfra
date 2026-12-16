@@ -10,6 +10,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+from . import pid_namespace
 from .artifact_cache import ContentAddressedBuildCache, compute_cache_key
 from .audit import validate_saved, winner
 from .evidence import artifacts
@@ -308,6 +309,7 @@ def cycle(root, source, name, config, device, rounds, trials, resume=False):
         raise ValueError("invalid or finished cycle")
     obs = load(work / "observation.json")
     first = obs["baseline"]
+    pid_namespace.require_current(root, first)
     history = []
     stop = "budget"
     for turn in range(1, rounds + 1):

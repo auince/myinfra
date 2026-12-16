@@ -416,7 +416,11 @@ def _verify(root, label, first, candidate, last, device):
 
         code, _, err = extract(root, label, tasks, device, build)
     else:
+        from . import pid_namespace
+
         code, _, err = _execute(root, "extract.py", label, *tasks, device)
+        if not err:
+            code = pid_namespace.project(root, proof, tasks, code)
     _check(not err, _extract_failure(err))
     _folder(proof)
     _check((proof / "verdict.json").is_file(), "missing_verdict")

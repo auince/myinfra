@@ -6,6 +6,7 @@ import json
 import math
 from collections import Counter
 
+from . import pid_namespace
 from .observe import sha
 from .recovery import _regular
 from .verifier import _digest, _load, _unique
@@ -86,16 +87,22 @@ def engine_pid(root, work, label, site, meta, row):
     for field in ("matched", "symbols"):
         _check(type(done[field]) is int and done[field] == probe[field])
     proof = root / ("proof-" + label)
+    capture_task = "UPROF" + label.upper()
+    stamps = pid_namespace.bindings(root, [*first["ids"], capture_task])
     pids, instances = set(), set()
     for role, task in zip(("b1", "c", "b2"), first["ids"], strict=True):
         record = _load(_regular(proof / (role + ".json")))
         identity = _engine(root, task, site.device, meta["commit" if role == "c" else "base"])
+        if stamps:
+            _check(record["host_engine"] == stamps[task])
+            identity = (stamps[task]["pid"], identity[1])
         _check(identity == (record["pid"], record["instance"]))
         pids.add(identity[0])
         instances.add(identity[1])
-    pid, instance = _engine(root, "UPROF" + label.upper(), site.device, meta["commit"])
+    local_pid, instance = _engine(root, capture_task, site.device, meta["commit"])
+    pid = stamps[capture_task]["pid"] if stamps else local_pid
     _check(len(pids) == len(instances) == 3 and pid not in pids and instance not in instances)
-    return pid
+    return local_pid  # Kineto records sandbox-local PIDs.
 
 
 def trace(path, *, engine=None):

@@ -26,6 +26,13 @@ def replay(root, label):
         from .bundle_judge import check_saved
 
         check_saved(root, label)
+    if "host_tasks" in plan:
+        from . import pid_namespace
+
+        try:
+            pid_namespace.check_saved(root, proof, plan)
+        except Exception as exc:
+            raise ValueError("invalid host process evidence") from exc
     args = [str(proof / (k + ".json")) for k in ("plan", "b1", "c", "b2")]
     run = subprocess.run(
         [sys.executable, "-I", "-B", "-S", str(judge), *args],

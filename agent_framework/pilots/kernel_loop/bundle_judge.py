@@ -10,6 +10,7 @@ import re
 import tempfile
 from pathlib import Path
 
+from . import pid_namespace
 from . import verifier as v
 from .materialize import _apply, bundle_sha256
 from .multi_evidence import entries
@@ -150,6 +151,7 @@ def _combined(root, label, tasks, device, build, parts, inputs, *, replay):
         _check(score == _score(verdict))
         receipts.append(dict(row, verdict_sha256=v._sha(directory / "verdict.json")))
         plan = v._load(files["plan"])
+        pid_namespace.check_saved(root, directory, plan)
         _check(
             plan["base_sha256"] == row["base_sha256"]
             and plan["candidate_sha256"] == row["source_sha256"]
