@@ -9,7 +9,7 @@ import tokenize
 from io import BytesIO
 from pathlib import Path
 
-from .kernel_loop.materialize import _apply, _guard, explain_preflight
+from .kernel_loop.materialize import _SAFE_CLASS_DUNDERS, _apply, _guard, explain_preflight
 from .stage_gate import SCREEN_FIELDS, validate_screen_options
 
 
@@ -31,11 +31,27 @@ def _interface(source):
     return signatures
 
 
-def _interface_preserved(before, after):
+def _interface_preserved(before, after, *, allow_new_public=False):
     old, new = _interface(before), _interface(after)
-    return (all(new.get(key) == signature for key, signature in old.items())
-            and all(key[-1].startswith("_") and not key[-1].startswith("__")
-                    for key in new.keys() - old.keys()))
+    if not all(new.get(key) == signature for key, signature in old.items()):
+        return False
+    if allow_new_public:
+        return True
+
+    def private(name):
+        return name.startswith("_") and not name.startswith("__")
+
+    added = new.keys() - old.keys()
+    for key in added:
+        name = key[-1]
+        if private(name):
+            continue
+        if name.startswith("__") and name not in _SAFE_CLASS_DUNDERS:
+            return False
+        # Every added ancestor is itself checked, including public outer classes.
+        if not any(private(key[i - 1]) and key[:i] in added for i in range(1, len(key))):
+            return False
+    return True
 
 
 def source_path(source, name, extra_sources):
@@ -93,9 +109,10 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
             or overlay.resolve().is_relative_to(source.resolve()) or overlay.is_symlink()
             or extras and ((overlay / "_pipeline").exists() or (overlay / "_pipeline").is_symlink())):
         raise ValueError("expected in-place edits to approved files")
-    options = dict(allow_runtime_tuning=True, allowed_package=package_name)
     edits = {}
     for name, replacements in changes.items():
+        options = dict(allow_runtime_tuning=True, allowed_package=package_name,
+                       source_rel_path=name, is_pipeline=name in extras)
         before = source_path(source, name, extras).read_text(encoding="utf-8")
         try:
             after = _apply(before, replacements)
@@ -103,7 +120,7 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
             feedback = explain_preflight(before, replacements, **options)
             raise ValueError(feedback[1] if feedback else "invalid edit") from exc
         _compile_source(name, after)
-        if not _interface_preserved(before, after):
+        if not _interface_preserved(before, after, allow_new_public=name in extras):
             raise ValueError("changed public interface or module structure")
         try:
             _guard(before, after, **options)
@@ -126,7 +143,8 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
             raise ValueError("expected non-empty kernel source up to 256 KiB")
         _compile_source(name, text)
         try:
-            _guard("", text, **options)
+            _guard("", text, allow_runtime_tuning=True, allowed_package=package_name,
+                   source_rel_path=name, is_pipeline=name in extras)
         except ValueError as exc:
             token = getattr(exc, "token", None)
             hint = f" ({token!r})" if token and len(token) <= 128 else ""

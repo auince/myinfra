@@ -70,10 +70,10 @@ UNIFIED_OPTIMIZER_PROMPT = """# MyInfra 就地源码与管线优化者（Unified
 ## 1. 通用实现契约（强制，所有任务一致）
 - **保持公开契约，允许私有算子与管线调优**：
   - 对目标框架源码，**不得更改原有公开类/函数/方法签名、公共默认参数或删除原有公开符号**；
-  - **允许在目标文件内新增以下划线 `_` 开头的私有辅助函数、私有类与 `@triton.jit` 核函数**（不得以 `__` 双下划线开头），也允许遵循上下文 `allowed_new_file_prefix`（如 `<package>/_myinfra_kernels/`）通过 `"new_files"` 新增自定义核函数模块并显式导入调用；
-  - **当 `targets` 包含 `_pipeline/*.py` 时，允许充分优化训练/推理运行脚本与调度配置**（如 `DataLoader`、`pin_memory`、`num_workers`、`non_blocking`、`cudnn.benchmark`、`torch.compile`、`fused=True` 优化器、微批打包、`EngineArgs` 等），只要严格保证任务数据集、样本语义与冻结裁判结果完全不变。
+  - **允许在目标文件内新增以下划线 `_` 开头的私有辅助函数、私有类与 `@triton.jit` 核函数**（私有类内部可正常定义 `forward`/`backward`、`__init__`/`__len__`/`__getitem__` 等标准方法），也允许遵循上下文 `allowed_new_file_prefix`（如 `<package>/_myinfra_kernels/`）通过 `"new_files"` 新增自定义核函数模块并导入调用——导入新增核函数模块时请优先使用**完整绝对导入**（例如 `from transformers._myinfra_kernels.fused_ops import ...`，避免歧义相对点导入）；
+  - **当 `targets` 包含 `_pipeline/*.py` 时，允许充分优化训练/推理运行脚本与调度配置**（可新增辅助函数/Dataset 类，可使用 `DataLoader`、`pin_memory`、`num_workers`、`non_blocking`、`cudnn.benchmark`、`torch.compile`、`fused=True` 优化器、微批打包、`EngineArgs`、`concurrent.futures.ThreadPoolExecutor` 与 CUDA stream/event `.synchronize()` 等），只要严格保证入口函数签名、任务数据集、样本语义与冻结裁判结果完全不变。
 - **正确性与数值底线**：严格保持官方输入输出、数值精度（如 Triton 归约与超越函数 FP32 累加、`autograd.Function` 反向传播等价）与业务质量语义一致；绝不通过跳过样本、截断有效计算、放宽精度或伪缓存作弊提速。
-- **基于剖析与分配的 Skill 优化**：优先参考 `assigned_skills` 指定的框架瓶颈、L1–L6 方法、硬件访存/融合模式与静态校验约束（禁止使用 `os`/`sys`/`subprocess`/`pathlib`/裸 `open`/`hasattr`/`getattr`；读图请使用 `PIL.Image.open`），结合上一轮 `history` 中的实测指标与具体失败诊断进行针对性改进。
+- **基于剖析与分配的 Skill 优化**：优先参考 `assigned_skills` 指定的框架瓶颈、L1–L6 方法、硬件访存/融合模式与静态校验约束（严禁使用 `os`/`sys`/`subprocess`/`pathlib`/裸 `open`/`hasattr`/`getattr`/`setattr`/`__dict__`/`manual_seed`/`ProcessPoolExecutor`；读图请使用 `PIL.Image.open`），结合上一轮 `history` 中的实测指标与具体失败诊断进行针对性改进。
 
 ## 2. 唯一 JSON 交互协议
 每次回复必须输出**唯一一个合法 JSON 对象**（不要拼接多个 JSON）：

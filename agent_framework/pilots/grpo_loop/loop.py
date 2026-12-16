@@ -22,7 +22,7 @@ from agent_framework.multi_task_scheduler import run_experiment
 from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, loop_budget, parse_round_limit
 
-from ..kernel_loop.materialize import _apply, _guard
+from ..kernel_loop.materialize import _apply, _guard, explain_preflight
 from ..unified_loop import WavePlanner, _device_context, _outline_source, _read_window, _safe_json, planning_failure
 from ..stage_gate import failure_reason
 from ..proposal_api import _Expired, _retryable, complete_with_retry, parse_json_reply, provider_failure_limit
@@ -184,13 +184,24 @@ def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> 
         if not source.resolve().is_relative_to(resolved_repo):
             raise ValueError("target outside repository")
         original = source.read_text(encoding="utf-8")
-        edited = _apply(original, edits)
-        _guard(original, edited)
+        try:
+            edited = _apply(original, edits)
+            _guard(original, edited)
+        except (ValueError, SyntaxError) as exc:
+            feedback = explain_preflight(original, edits)
+            if feedback:
+                raise ValueError(feedback[1]) from exc
+            raise
         compile(edited, target, "exec")
         edited_contents[target] = edited
 
     for rel_path, content in new_files.items():
-        _guard("", content)
+        try:
+            _guard("", content)
+        except ValueError as exc:
+            token = getattr(exc, "token", None)
+            hint = f" ({token!r})" if token and len(token) <= 128 else ""
+            raise ValueError(f"{rel_path}: {exc}{hint} - use only approved kernel imports and operations") from exc
         compile(content, rel_path, "exec")
         edited_contents[rel_path] = content
 

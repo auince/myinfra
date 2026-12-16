@@ -13,6 +13,7 @@ from agent_framework.pilots import unified_loop
 from agent_framework.pilots.adapters.base import Workload
 from agent_framework.pilots.adapters.open_eval import Food, Retrieval, SFT, Serving
 from agent_framework.pilots.eval_drivers import common, resnet_food101_driver
+from agent_framework.pilots.grpo_loop import loop as grpo
 from agent_framework.pilots.kernel_loop.materialize import _guard, explain_preflight
 from agent_framework.pilots.kernel_loop.methods import select_methods
 from agent_framework.pilots.source_overlay import _interface_preserved, apply_overlay, validate_targets
@@ -196,3 +197,159 @@ def train():
               patch.object(resnet_food101_driver, "load_pipeline", return_value=pipeline),
               self.assertRaisesRegex(ValueError, "weights_not_updated")):
             resnet_food101_driver.run(SimpleNamespace(stage=1, data="data", device="cpu", model="model"))
+
+    def test_new_private_class_methods(self):
+        helpers = """class _ImageDataset(Dataset):
+    def __init__(self, rows):
+        super().__init__()
+        self.rows = rows
+    def __len__(self): return len(self.rows)
+    def __getitem__(self, i): return self.rows[i]
+
+class _LoraFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x): return x
+    @staticmethod
+    def backward(ctx, grad): return grad
+"""
+        self.apply(self.source, "private", file_edits={
+            self.target: [dict(old=self.original, new=helpers + self.original)]
+        })
+        self.assertTrue(_interface_preserved("", "class _Outer:\n    class Inner:\n        def run(self): pass"))
+        self.assertFalse(_interface_preserved("class _Old: pass", "class _Old:\n    def run(self): pass"))
+
+    def test_package_public_additions(self):
+        before = "class Qwen3RMSNorm: pass\n"
+        (self.source / self.target).write_text(before)
+        for new in ("class Qwen3RMSNorm:\n    def forward(self): pass", before + "class PublicHelper: pass",
+                    before + "def public_helper(): pass", before + "class _Bad:\n    def __reduce__(self): pass"):
+            with self.subTest(new=new), self.assertRaisesRegex(ValueError, "changed public interface"):
+                self.apply(self.source, "bad", file_edits={self.target: [dict(old=before, new=new)]})
+
+    def test_pipeline_public_helpers_and_entrypoint(self):
+        code = """from concurrent.futures import ThreadPoolExecutor
+class Worker:
+    def finish(self): stream.synchronize()
+def public_helper(): return Worker()
+def train(): return public_helper()
+"""
+        edits = [dict(old=self.pipe.read_text(), new=code)]
+        self.apply(self.source, "public", file_edits={self.pipeline: edits})
+        edits[0]["new"] = code.replace("train()", "train(x)")
+        with self.assertRaisesRegex(ValueError, "changed public interface"):
+            self.apply(self.source, "bad", file_edits={self.pipeline: edits})
+
+    def test_runtime_dunder_limits(self):
+        for name in ("init", "len", "getitem", "iter", "next", "call", "enter", "exit"):
+            method = f"def __{name}__(self): pass"
+            _guard("", "class C:\n    " + method, allow_runtime_tuning=True)
+            with self.assertRaises(ValueError):
+                _guard("", "class C:\n    " + method)
+            with self.assertRaises(ValueError):
+                _guard("", method, allow_runtime_tuning=True)
+        for name in ("getattr", "getattribute", "setattr", "delattr", "del", "new", "reduce",
+                     "reduce_ex", "import", "subclasses"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                _guard("", f"class C:\n    def __{name}__(self): pass", allow_runtime_tuning=True)
+        for code in ("obj.__init__()", "super().__init__", "obj.__dict__", "super().__reduce__()"):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                _guard("", code, allow_runtime_tuning=True, is_pipeline=True)
+
+    def test_relative_kernel_imports(self):
+        opts = dict(allow_runtime_tuning=True, allowed_package="transformers",
+                    source_rel_path="transformers/models/qwen3/modeling_qwen3.py")
+        good = "from ..._myinfra_kernels.fused_ops import _op"
+        self.assertIsNone(explain_preflight("pass", [dict(old="pass", new=good)], **opts))
+        for module in (".torch", "._myinfra_kernels", ".._myinfra_kernels", "...._myinfra_kernels",
+                       "...other", "..._myinfra_kernels.os", "..._myinfra_kernels_extra"):
+            with self.subTest(module=module), self.assertRaises(ValueError):
+                _guard("", f"from {module} import x", **opts)
+        for change in (dict(allow_runtime_tuning=False), dict(source_rel_path=None),
+                       dict(allowed_package="other")):
+            with self.assertRaises(ValueError):
+                _guard("", good, **(opts | change))
+        self.apply(self.source, "relative", file_edits={self.target: [
+            dict(old="class Model", new="from ._myinfra_kernels import fused_ops\nclass Model")
+        ]}, new_files={self.kernel: "from . import helper"})
+
+    def test_pipeline_permissions(self):
+        opts = dict(allow_runtime_tuning=True, is_pipeline=True)
+        for code in ("from concurrent.futures import ThreadPoolExecutor as Pool, as_completed, wait, "
+                     "Future, FIRST_COMPLETED, ALL_COMPLETED", "torch.cuda.synchronize()",
+                     "stream.synchronize()", "event.synchronize()"):
+            _guard("", code, **opts)
+            for partial in (dict(allow_runtime_tuning=True), dict(is_pipeline=True)):
+                with self.subTest(code=code), self.assertRaises(ValueError):
+                    _guard("", code, **partial)
+        for code in ("import concurrent.futures", "from concurrent.futures import ThreadPoolExecutor, unknown",
+                     "from concurrent.futures import ProcessPoolExecutor as Pool", "ProcessPoolExecutor()",
+                     "from concurrent.futures import wait as judge", "x = stream.synchronize", "synchronize()",
+                     "torch.manual_seed(1)", "open(p)", "hasattr(x,y)", "getattr(x,y)", "setattr(x,y,z)",
+                     "eval(x)", "exec(x)", "compile(x)", "judge()", "harness()", "verdict()"):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                _guard("", code, **opts)
+        for module in ("os", "sys", "subprocess", "socket", "pathlib", "shutil", "tempfile", "agent_framework"):
+            with self.subTest(module=module), self.assertRaises(ValueError):
+                _guard("", "import " + module, **opts)
+
+    def test_child_cannot_capture_call_only_attributes(self):
+        for target in ("stream.synchronize", "super().__init__"):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "unsupported symbol"):
+                _guard(target + "()", "alias = " + target, allow_runtime_tuning=True, is_pipeline=True)
+
+    def test_preflight_identifies_violation(self):
+        for code, token in (("from concurrent.futures import ProcessPoolExecutor", "ProcessPoolExecutor"),
+                            ("from ...other import x", "...other"), ("x.__dict__", "__dict__"),
+                            ("torch.manual_seed(1)", "manual_seed")):
+            feedback = explain_preflight("pass", [dict(old="pass", new=code)], allow_runtime_tuning=True,
+                                         is_pipeline=True, allowed_package="pkg", source_rel_path=self.pipeline)
+            self.assertIn(token, feedback[1])
+            self.assertIn(": ", feedback[1])
+
+    def test_grpo_edit_diagnostics(self):
+        target = "trl/trainer/utils.py"
+        path = self.source / target
+        path.parent.mkdir(parents=True)
+        path.write_text("pass")
+        for old, new, message in (("pass", "x.__dict__", "__dict__"), ("pass", "if", "invalid Python syntax"),
+                                  ("missing", "x", "anchor must occur exactly once")):
+            proposal = grpo.GrpoProposal("test", target, [dict(old=old, new=new)])
+            with self.subTest(new=new), self.assertRaisesRegex(ValueError, message):
+                grpo.apply_overlay(self.source, proposal, self.root / "grpo")
+
+    def test_grpo_new_file_diagnostics(self):
+        proposal = grpo.GrpoProposal("test", new_files={"trl/kernels/test.py": "torch.manual_seed(1)"})
+        with self.assertRaisesRegex(ValueError, "trl/kernels/test.py.*manual_seed"):
+            grpo.apply_overlay(self.source, proposal, self.root / "grpo")
+
+
+class ScoreTests(unittest.TestCase):
+    def test_food_noise_and_direction(self):
+        row = dict(inputs="x", loss=1, train_loss=1, images_per_s=1)
+        for x, y, z, count, reject in (
+            (.5, .6, .52, 202, False), (.5, .5, .52, 202, False), (.5, .485, .5, None, False),
+            (.5, .484, .5, 202, True), (.5, .486, .52, 202, False), (.5, .485, .52, 202, True),
+            (.5, .48, .5, 40, False), (0, -.001, 0, 202, True), (.5, float("nan"), .5, 202, True),
+            (.5, 1.1, .5, 202, True),
+        ):
+            with self.subTest(x=x, y=y, z=z, count=count):
+                _, reasons = Food().compare(None, dict(row, top1=x), dict(row, top1=y, validation=count),
+                                            dict(row, top1=z))
+                self.assertEqual(reasons, ["top1_regression"] if reject else [])
+
+    def test_other_metric_limits(self):
+        for adapter in (Food(), Retrieval(), SFT(), Serving()):
+            row = {k: 1 for k in (*adapter.relative, *adapter.absolute, *adapter.latency, *adapter.exact)}
+            row.update(inputs="x", **{adapter.rate: 1})
+            for key in row.keys() - {"inputs", adapter.rate, "top1"}:
+                tolerance = .001 if key in adapter.absolute else .01
+                if key in adapter.latency or key == "grad_norm":
+                    tolerance = .05
+                if key in adapter.exact:
+                    tolerance = 0
+                suffix = "_mismatch" if key in adapter.exact else "_regression"
+                with self.subTest(key=key):
+                    spec = SimpleNamespace(max_p95_ratio=1.05)
+                    for delta, expected in ((tolerance * .9, []), (tolerance + .001, [key + suffix])):
+                        _, reasons = adapter.compare(spec, row, dict(row, **{key: 1 + delta}), row)
+                        self.assertEqual(reasons, expected)

@@ -395,7 +395,28 @@ def _allowed_import(module, imports, package):
     )
 
 
-def _runtime_attributes(tree, parents):
+_SAFE_CLASS_DUNDERS = frozenset({
+    "__init__", "__len__", "__getitem__", "__iter__", "__next__", "__call__", "__enter__", "__exit__",
+})
+_CONTEXT_ATTRIBUTES = frozenset({"open", "set_float32_matmul_precision", "synchronize", "__init__"})
+_PIPELINE_FUTURES = frozenset({
+    "ThreadPoolExecutor", "as_completed", "wait", "Future", "FIRST_COMPLETED", "ALL_COMPLETED",
+})
+
+
+def _relative_kernel_import(node, source_rel_path, package, imports):
+    if not package or not source_rel_path:
+        return False
+    parts = Path(source_rel_path).parts[:-1]
+    if len(parts) < node.level or parts[0] != package or not all(p.isidentifier() for p in parts):
+        return False
+    parent = parts[:len(parts) - node.level + 1]
+    resolved = ".".join((*parent, node.module)) if node.module else ".".join(parent)
+    return (resolved.split(".")[:2] == [package, "_myinfra_kernels"]
+            and _allowed_import(resolved, imports, package))
+
+
+def _runtime_attributes(tree, parents, *, is_pipeline=False):
     """Grant exceptions to individual AST references with unambiguous import origins."""
     scope = _Scope(runtime=True)
     scope.visit(tree)
@@ -406,7 +427,12 @@ def _runtime_attributes(tree, parents):
             continue
         base = ref.value
         called = isinstance(parent, ast.Call) and parent.func is ref
-        if ref.attr == "benchmark" and not called and (
+        if called and is_pipeline and ref.attr == "synchronize":
+            allowed.add(ref)
+        elif (called and ref.attr == "__init__" and isinstance(base, ast.Call)
+              and isinstance(base.func, ast.Name) and base.func.id == "super"):
+            allowed.add(ref)
+        elif ref.attr == "benchmark" and not called and (
             isinstance(base, ast.Attribute) and base.attr == "cudnn"
             or isinstance(base, ast.Name) and base.id == "cudnn"
         ):
@@ -422,7 +448,8 @@ def _runtime_attributes(tree, parents):
     return allowed
 
 
-def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allowed_package=None):
+def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allowed_package=None,
+           source_rel_path=None, is_pipeline=False):
     # Validate all new/changed nodes, including calls altered via partial-token edits.
     # Preserve existing unrelated imports and idioms from the trusted baseline.
     seen, function_names, baseline_loads = _baseline(before)
@@ -456,7 +483,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
     if allow_runtime_tuning:
         imports.update(_RUNTIME_IMPORTS)
     trusted_attributes = None
-    runtime = _runtime_attributes(tree, parents) if allow_runtime_tuning else set()
+    forbidden = _FORBIDDEN | {"ProcessPoolExecutor"} if allow_runtime_tuning else _FORBIDDEN
+    runtime = _runtime_attributes(tree, parents, is_pipeline=is_pipeline) if allow_runtime_tuning else set()
 
     def is_tl_load(ref):
         parent = parents.get(ref)
@@ -482,14 +510,14 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
         key = ast.dump(n)
         # Recheck authority even if only the binding changed in a child wave.
         if (allow_runtime_tuning and isinstance(n, ast.Attribute) and n not in runtime
-                and n.attr in ("open", "set_float32_matmul_precision") and seen[key]):
+                and n.attr in _CONTEXT_ATTRIBUTES and seen[key]):
             if trusted_attributes is None:
                 original = ast.parse(before)
                 ancestry = {c: p for p in ast.walk(original) for c in ast.iter_child_nodes(p)}
-                granted = _runtime_attributes(original, ancestry)
+                granted = _runtime_attributes(original, ancestry, is_pipeline=is_pipeline)
                 trusted_attributes = Counter(
                     _load_key(ref, ancestry) for ref in ancestry
-                    if isinstance(ref, ast.Attribute) and ref.attr in ("open", "set_float32_matmul_precision")
+                    if isinstance(ref, ast.Attribute) and ref.attr in _CONTEXT_ATTRIBUTES
                     and ref not in granted
                 )
             origin = _load_key(n, parents)
@@ -500,30 +528,37 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             continue
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _require(
-                not n.name.startswith("__") or n.name in function_names, "unsafe special method"
+                not n.name.startswith("__") or n.name in function_names
+                or (allow_runtime_tuning and isinstance(parents.get(n), ast.ClassDef)
+                    and n.name in _SAFE_CLASS_DUNDERS),
+                "unsafe special method", token=n.name,
             )
         if isinstance(n, (ast.Global, ast.Nonlocal, ast.Delete)):
             raise ValueError("unsafe state change")
         if isinstance(n, (ast.ImportFrom, ast.Import)):
             for a in n.names:
                 module = n.module if isinstance(n, ast.ImportFrom) else a.name
-                supported = _allowed_import(module, imports, allowed_package)
+                if isinstance(n, ast.ImportFrom) and n.level:
+                    supported = allow_runtime_tuning and _relative_kernel_import(
+                        n, source_rel_path, allowed_package, imports
+                    )
+                    token = "." * n.level + (module or "")
+                elif module == "concurrent.futures" and allow_runtime_tuning:
+                    # A module binding would expose the process pool as well.
+                    supported = is_pipeline and isinstance(n, ast.ImportFrom) and a.name in _PIPELINE_FUTURES
+                    token = a.name
+                else:
+                    supported = _allowed_import(module, imports, allowed_package)
+                    token = module if not supported else a.name
                 if allow_runtime_tuning and a.asname:
-                    _require(a.asname not in _FORBIDDEN | _BUILTIN_CALLS
-                             and not a.asname.startswith("__"), "unsafe imported name")
-                _require(
-                    supported
-                    and not getattr(n, "level", 0)
-                    and a.name != "*"
-                    and not a.name.startswith("__"),
-                    "unsupported import",
-                    token=("." * n.level + (module or "") if isinstance(n, ast.ImportFrom)
-                           and (n.level or not supported) else a.name),
-                )
+                    _require(a.asname not in forbidden | _BUILTIN_CALLS
+                             and not a.asname.startswith("__"), "unsafe imported name", token=a.asname)
+                _require(supported and a.name != "*" and not a.name.startswith("__"),
+                         "unsupported import", token=token)
                 if module == "torch.utils.cpp_extension" and isinstance(n, ast.ImportFrom):
                     _require(a.name == "load_inline", "unsupported native loader")
                 if isinstance(n, ast.ImportFrom):
-                    _require(a.name not in _FORBIDDEN | _BUILTIN_CALLS, "unsafe imported name")
+                    _require(a.name not in forbidden | _BUILTIN_CALLS, "unsafe imported name", token=a.name)
         if isinstance(n, (ast.Name, ast.Attribute)):
             name = n.id if isinstance(n, ast.Name) else n.attr
             if name in inline_names:
@@ -532,8 +567,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                     isinstance(parent, ast.Call) and parent.func is n, "indirect inline loader"
                 )
             _require(
-                not name.startswith("__")
-                and (name not in _FORBIDDEN or is_tl_load(n) or n in runtime)
+                (not name.startswith("__") or n in runtime)
+                and (name not in forbidden or is_tl_load(n) or n in runtime)
                 and (name not in _BUILTIN_CALLS or n in runtime or n in local_names
                      or isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
                 and name not in blocked_aliases,
@@ -548,10 +583,10 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 if isinstance(ref, (ast.Name, ast.Attribute)):
                     ident = ref.id if isinstance(ref, ast.Name) else ref.attr
                     _require(
-                        not ident.startswith("__")
+                        (not ident.startswith("__") or ref in runtime)
                         and ident not in blocked_aliases
                         and (ident not in _BUILTIN_CALLS or ref in runtime or ref is not n.func and ref in local_names)
-                        and (ident not in _FORBIDDEN or is_tl_load(ref) or ref in runtime),
+                        and (ident not in forbidden or is_tl_load(ref) or ref in runtime),
                         "unsafe call target",
                         token=ident,
                     )
@@ -563,13 +598,16 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
 
 
 def explain_preflight(before: str, edits, *, guard=_guard, extra_imports=(),
-                      allow_runtime_tuning=False, allowed_package=None) -> tuple[str, str] | None:
+                      allow_runtime_tuning=False, allowed_package=None,
+                      source_rel_path=None, is_pipeline=False) -> tuple[str, str] | None:
     """Return a stable reason and retry guidance without echoing source or exception text."""
     try:
         options = {}
-        if extra_imports or allow_runtime_tuning or allowed_package is not None:
+        if extra_imports or allow_runtime_tuning or allowed_package is not None or source_rel_path or is_pipeline:
             options = dict(extra_imports=extra_imports, allow_runtime_tuning=allow_runtime_tuning,
                            allowed_package=allowed_package)
+            if source_rel_path is not None or is_pipeline:
+                options.update(source_rel_path=source_rel_path, is_pipeline=is_pipeline)
             if guard is not _guard:
                 signature = inspect.signature(guard)
                 try:
@@ -605,7 +643,11 @@ def explain_preflight(before: str, edits, *, guard=_guard, extra_imports=(),
             if allowed_package:
                 permitted.add(allowed_package + "._myinfra_kernels")
             advice = "use absolute, explicit imports from " + ", ".join(sorted(permitted))
-        elif reason == "unsupported symbol":
+            if allow_runtime_tuning and is_pipeline and token == "ProcessPoolExecutor":
+                advice = "use ThreadPoolExecutor from concurrent.futures for pipeline threads"
+            elif token.startswith(".") and allowed_package and allow_runtime_tuning:
+                advice = f"relative imports must resolve inside {allowed_package}._myinfra_kernels"
+        elif reason in ("unsupported symbol", "unsafe imported name", "unsafe special method"):
             advice = "use direct local variables or allowed torch/triton operations"
         elif reason == "unsafe call target":
             advice = "avoid forbidden call targets"

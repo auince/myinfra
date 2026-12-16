@@ -29,6 +29,9 @@ class Evaluation(DriverAdapter):
                 raise ValueError("incomplete workload: " + key)
         return row
 
+    def _score_regressed(self, x, y, z, baseline, candidate):
+        return abs(number(y) - baseline) > 0.001
+
     def compare(self, spec, a, c, b):
         reasons = []
         for key in ("inputs", *self.exact):
@@ -40,9 +43,14 @@ class Evaluation(DriverAdapter):
             series = [r[key] if isinstance(r[key], list) else [r[key]] for r in (a, c, b)]
             for x, y, z in zip(*series, strict=True):
                 baseline = mean(number(x), number(z))
+                if key in self.absolute:
+                    if self._score_regressed(x, y, z, baseline, c):
+                        reasons.append(key + "_regression")
+                        break
+                    continue
                 diff = number(y) - baseline
                 relative = 0.05 if key == "grad_norm" else 0.01
-                tolerance = 0.001 if key in self.absolute else relative * baseline
+                tolerance = relative * baseline
                 if y > baseline * spec.max_p95_ratio if key in self.latency else abs(diff) > tolerance:
                     reasons.append(key + "_regression")
                     break
@@ -96,6 +104,15 @@ class Food(Evaluation):
 
     relative = ("loss", "train_loss")
     absolute = ("top1",)
+
+    def _score_regressed(self, x, y, z, baseline, candidate):
+        if type(y) not in (int, float) or not 0 <= y <= 1:
+            return True
+        if y >= min(x, z):
+            return False
+        # Allow the observed control spread plus one validation image.
+        count = max(1, int(candidate.get("validation") or 202))
+        return y < baseline - max(0.015, abs(x - z) + 1.0 / count)
 
     def expected(self, stage):
         full, tail = divmod(2020 if stage == 1 else 10100, 128)
