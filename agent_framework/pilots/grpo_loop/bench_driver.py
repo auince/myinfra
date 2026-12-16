@@ -594,8 +594,22 @@ def _train_grpo(args, output_dir):
             steady_tokens=steady_toks, steady_steps=len(steady_tot) if steady_tps else 0,
         )
         model = getattr(trainer.model, "module", trainer.model)
-        dtype = str(getattr(model, "dtype", ""))
-        payload["dtype"] = dtype if dtype.startswith("torch.") else None
+        # FSDP2 can keep FP32 parameters while computing in lower precision.
+        param_dtype = str(getattr(model, "dtype", ""))
+        mp = getattr(getattr(trainer, "accelerator", None), "mixed_precision", None)
+        mp_dtype = None
+        if isinstance(mp, str):
+            mp_dtype = {"bf16": "torch.bfloat16", "fp16": "torch.float16"}.get(mp)
+        if mp_dtype is None:
+            trainer_args = getattr(trainer, "args", None)
+            if getattr(trainer_args, "bf16", False) is True:
+                mp_dtype = "torch.bfloat16"
+            elif getattr(trainer_args, "fp16", False) is True:
+                mp_dtype = "torch.float16"
+        effective = mp_dtype or param_dtype
+        payload["dtype"] = effective if effective.startswith("torch.") else None
+        if param_dtype.startswith("torch."):
+            payload["param_dtype"] = param_dtype
         return payload
     finally:
         for attr, orig in saved_methods.items():
