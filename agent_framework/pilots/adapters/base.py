@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, replace
@@ -73,10 +74,19 @@ class DriverAdapter(TaskAdapter):
         root = Path(overlay or spec.source_root).resolve()
         env = {
             k: os.environ[k]
-            for k in ("HOME", "PATH", "LD_LIBRARY_PATH", "CUDA_HOME", "HF_HOME")
+            for k in ("PATH", "LD_LIBRARY_PATH", "CUDA_HOME", "HF_HOME",
+                      "OMP_NUM_THREADS", "VLLM_USE_FLASHINFER_SAMPLER")
             if k in os.environ
         }
+        if "VLLM_USE_FLASHINFER_SAMPLER" not in env and shutil.which("ninja") is None:
+            env["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         env.update(
+            HOME=str(work),
+            XDG_CACHE_HOME=str(work / "xdg"),
+            TRITON_CACHE_DIR=str(work / "triton"),
+            CUDA_CACHE_PATH=str(work / "cuda"),
+            MPLCONFIGDIR=str(work / "mpl"),
+            VLLM_NO_USAGE_STATS="1",
             PYTHONPATH=os.pathsep.join(map(str, (root, Path(__file__).resolve().parents[3]))),
             CUDA_VISIBLE_DEVICES=",".join(spec.devices),
             HF_HUB_OFFLINE="1",

@@ -195,10 +195,13 @@ def _optimize(config, traces, source, targets, context, controller, api_retries)
     else:
         context["outlines"] = {name: _outline_source(text) for name, text in files.items()}
     context["windows"] = []
-    for turn in range(1, 5):
+    max_read_turns = 4
+    for turn in range(1, max_read_turns + 2):
+        remaining = max_read_turns - (turn - 1)
+        context["read_turns_remaining"] = remaining
         label = f"optimizer_{context['node_id']}{retry_suffix(context)}_turn_{turn}"
         data = _complete(config, traces, label, UNIFIED_OPTIMIZER_PROMPT, context, controller,
-                         api_retries, allow_reads=True)
+                         api_retries, allow_reads=(remaining > 0))
         if data.get("action") != "read":
             return data
         for window in data["requests"]:

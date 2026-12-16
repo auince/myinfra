@@ -57,6 +57,7 @@ UNIFIED_OPTIMIZER_PROMPT = """# MyInfra 就地源码优化者（Unified Optimize
 每次回复必须输出**唯一一个合法 JSON 对象**（不要拼接多个 JSON）：
 - 若尚未完整掌握目标源码上下文，请求读取 1–4 个代码窗口：
   `{"action":"read","requests":[{"file":"授权目标路径","start_line":1,"end_line":240}]}`
+- 上下文中的 `read_turns_remaining` 表示剩余读取轮次；当其为 `0` 时禁止再返回 `action: "read"`，必须基于已读取的代码窗口直接提交就地补丁 JSON。
 - 掌握上下文后直接提交就地补丁 JSON：
   `{"name":"简短英文标识","diagnosis":"中文瓶颈诊断","rationale":"中文优化原理","file_edits":{"授权目标路径":[{"old":"唯一原文片段","new":"替换片段"}]}}`
   - 每个 `old` 必须在目标文件当前版本中严格唯一匹配；不重叠修改会按原文件位置原子应用。

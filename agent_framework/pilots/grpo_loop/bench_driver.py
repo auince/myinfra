@@ -300,16 +300,23 @@ def ground_truth_reward(completions, **columns):
     return scores
 
 
+def ground_truth_shaped(completions, **columns):
+    truth = ground_truth_reward(completions, **columns)
+    return [t + 0.05 * f for t, f in zip(truth, format_reward(completions))]
+
+
 def resolve_reward(name, columns):
     if name == "auto":
         name = "ground_truth" if any(k in columns for k in _TARGETS) else "format"
     if name in ("ground_truth", "ground_truth_reward"):
         return ground_truth_reward
+    if name == "ground_truth_shaped":
+        return ground_truth_shaped
     if name in ("format", "format_reward"):
         return format_reward
     module, sep, symbol = name.partition(":")
     if not sep or not symbol.isidentifier():
-        raise ValueError("expected auto, ground_truth, format or module:function")
+        raise ValueError("expected auto, ground_truth, ground_truth_shaped, format or module:function")
     fn = getattr(importlib.import_module(module), symbol)
     if not callable(fn):
         raise ValueError("reward must be callable")
