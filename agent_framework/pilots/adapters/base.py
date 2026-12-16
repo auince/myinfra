@@ -1,0 +1,161 @@
+"""Fresh interpreter per arm, with one logical GPU mapped to the leased index."""
+
+import json
+import math
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from ...task_registry import TaskAdapter
+
+
+@dataclass(frozen=True)
+class Workload:
+    source_root: Path
+    data: str
+    model: str
+    stage: int = 1
+    devices: tuple[str, ...] = ("0",)
+    python_bin: str = sys.executable
+    min_speedup: float = 1.02
+    screen_min_speedup: float | None = None
+    timeout_s: float = 7200
+    max_p95_ratio: float = 1.05
+
+    def __post_init__(self):
+        for k in ("source_root", "data", "model"):
+            object.__setattr__(self, k, Path(getattr(self, k)).resolve())
+        if (
+            self.stage not in (1, 2)
+            or len(self.devices) > 1
+            or any(
+                not math.isfinite(x) or x <= 0 for x in (self.min_speedup, self.max_p95_ratio, self.timeout_s)
+            )
+        ):
+            raise ValueError("invalid stage, limits or single GPU binding")
+
+    def confirmation(self):
+        return replace(self, stage=2)
+
+
+def number(x, positive=False):
+    if type(x) not in (int, float) or not math.isfinite(x) or x < 0 or (positive and not x):
+        raise ValueError("invalid metric")
+    return x
+
+
+def mean(a, b):
+    return (a + b) / 2
+
+
+class DriverAdapter(TaskAdapter):
+    spec_type = Workload
+
+    def package(self, spec):
+        return self.default_targets[0].split("/")[0]
+
+    def validate(self, spec, targets):
+        super().validate(spec, targets)
+        if not spec.data.exists() or not spec.model.exists():
+            raise ValueError("expected local data and weights")
+
+    def snapshot_inputs(self, spec):
+        return {"data": str(spec.data), "model": str(spec.model)}
+
+    def extra_args(self, spec):
+        return []
+
+    def run_arm(self, spec, work_dir, overlay, *, bwrap=False):
+        work = Path(work_dir).resolve()
+        work.mkdir(parents=True, mode=0o700)
+        root = Path(overlay or spec.source_root).resolve()
+        env = {
+            k: os.environ[k]
+            for k in ("HOME", "PATH", "LD_LIBRARY_PATH", "CUDA_HOME", "HF_HOME")
+            if k in os.environ
+        }
+        env.update(
+            PYTHONPATH=os.pathsep.join(map(str, (root, Path(__file__).resolve().parents[3]))),
+            CUDA_VISIBLE_DEVICES=",".join(spec.devices),
+            HF_HUB_OFFLINE="1",
+            TMPDIR=str(work),
+            TORCHINDUCTOR_CACHE_DIR=str(work / "cache"),
+            VLLM_CACHE_ROOT=str(work / "vllm-cache"),
+        )
+        out = work / "metrics.json"
+        python = str(Path(spec.python_bin).absolute()) if "/" in spec.python_bin else spec.python_bin
+        cmd = [
+            python,
+            "-B",
+            "-m",
+            "agent_framework.pilots.eval_drivers." + self.driver,
+            "--model",
+            str(spec.model),
+            "--data",
+            str(spec.data),
+            "--stage",
+            str(spec.stage),
+            "--out",
+            str(out),
+            "--device",
+            "cuda:0" if spec.devices else "cpu",
+            "--package",
+            self.package(spec),
+            "--root",
+            str(root),
+            *self.extra_args(spec),
+        ]
+        if bwrap:
+            cmd = [
+                "bwrap",
+                "--die-with-parent",
+                "--unshare-net",
+                "--unshare-pid",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev-bind",
+                "/dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--bind",
+                str(work),
+                str(work),
+                "--",
+                *cmd,
+            ]
+        with (work / "driver.log").open("x") as log:
+            subprocess.run(
+                cmd,
+                cwd=work,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=True,
+                timeout=spec.timeout_s,
+            )
+        return json.loads(out.read_bytes())
+
+    def judge_bcb(self, spec, trial, overlay):
+        rows = []
+        for path in (None, overlay, None):
+            row = trial(path)
+            if row["device"] != ("cuda:0" if spec.devices else "cpu"):
+                raise ValueError("unexpected device")
+            rows.append(self.metrics(spec, row))
+        a, c, b = rows
+        result, reasons = self.compare(spec, a, c, b)
+        speed = number(result["speedup"], True)
+        ok = not reasons
+        if speed < spec.min_speedup:
+            reasons.append("insufficient_speedup")
+        return dict(
+            result,
+            status="REJECT" if reasons else "PASS",
+            correctness_ok=ok,
+            reasons=reasons,
+            device=row["device"],
+        )
