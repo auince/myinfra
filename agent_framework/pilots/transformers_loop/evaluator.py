@@ -1,0 +1,179 @@
+"""Launch independent baseline, candidate and rollback drivers and judge their receipts."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..grpo_loop.evaluator import check_gpus_free
+
+
+@dataclass(frozen=True)
+class TransformersWorkloadSpec:
+    model_dir: str
+    train_file: str
+    transformers_repo: str
+    python_bin: str = sys.executable
+    devices: tuple[str, ...] = ("0",)
+    device_map: str = "cuda:0"
+    num_prompts: int = 4
+    max_new_tokens: int = 64
+    min_speedup: float = 1.02
+    min_free_mem_mib: float = 8192
+    timeout_s: float = 420
+
+    def __post_init__(self):
+        if (not self.devices or not all(d.isdecimal() for d in self.devices)
+                or self.device_map not in ("cuda:0", "auto")
+                or min(self.num_prompts, self.max_new_tokens) < 1
+                or not all(math.isfinite(x) and x > 0 for x in (self.min_speedup, self.timeout_s))
+                or not math.isfinite(self.min_free_mem_mib) or self.min_free_mem_mib < 0):
+            raise ValueError("invalid Transformers workload")
+
+    @property
+    def checkout(self):
+        repo = Path(self.transformers_repo).resolve()
+        return repo.parent if repo.name == "src" and (repo.parent / ".git").exists() else repo
+
+    @property
+    def source_root(self):
+        src = self.checkout / "src"
+        return src if (src / "transformers/__init__.py").is_file() else self.checkout
+
+
+@dataclass
+class TransformersMeasurement:
+    tokens_per_s: float
+    token_ids: list[list[int]]
+    ttft_ms: float
+    tpot_ms: float
+    peak_mem_mib: float
+    dtype: str
+    input_sha256: str
+    transformers_file: str
+    from_driver: bool = field(default=False, compare=False)
+
+
+@dataclass
+class TransformersVerdict:
+    status: str
+    reasons: list[str]
+    speedup: float
+    correctness_ok: bool
+    baseline_drift: float
+    baseline: TransformersMeasurement
+    candidate: TransformersMeasurement
+    rollback: TransformersMeasurement
+
+
+class GpuBusy(RuntimeError):
+    """The free memory guard failed before or after a driver."""
+
+
+def require_free(spec):
+    busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
+    if busy:
+        raise GpuBusy(busy)
+
+
+def run_transformers_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
+    work = work_dir.resolve()
+    if work.is_relative_to(spec.checkout):
+        raise ValueError("driver directory inside checkout")
+    work.mkdir(mode=0o700, parents=True)
+    roots = [spec.source_root, Path(__file__).resolve().parents[3]]
+    if overlay_dir is not None:
+        roots.insert(0, overlay_dir.resolve())
+    roots.extend(Path(p).absolute() for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p)
+    env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "CUDA_HOME", "HF_HOME",
+                                      "HF_HUB_CACHE", "HOME") if k in os.environ}
+    env.update(PYTHONPATH=os.pathsep.join(map(str, roots)), CUDA_VISIBLE_DEVICES=",".join(spec.devices),
+               PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1", TMPDIR=str(work),
+               TOKENIZERS_PARALLELISM="false")
+    python = str(Path(spec.python_bin).absolute()) if os.sep in spec.python_bin else spec.python_bin
+    model = str(Path(spec.model_dir).absolute()) if Path(spec.model_dir).exists() else spec.model_dir
+    out = work / "metrics.json"
+    command = [
+        python, "-B", "-m", "agent_framework.pilots.transformers_loop.bench_driver",
+        "--model-dir", model, "--train-file", str(Path(spec.train_file).absolute()),
+        "--num-prompts", str(spec.num_prompts), "--max-new-tokens", str(spec.max_new_tokens),
+        "--device-map", spec.device_map, "--out", str(out),
+    ]
+    if bwrap:
+        command = [
+            "bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--ro-bind", "/", "/",
+            "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind", str(work), str(work),
+            "--", *command,
+        ]
+    require_free(spec)
+    try:
+        with (work / "driver.log").open("x") as log:
+            subprocess.run(command, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, check=True, timeout=spec.timeout_s)
+    finally:
+        require_free(spec)
+    receipt = json.loads(out.read_bytes())
+    receipt["from_driver"] = True
+    return TransformersMeasurement(**receipt)
+
+
+def _errors(spec, m, root):
+    if m.from_driver is not True:
+        yield "missing_driver_identity"
+    if not m.transformers_file or Path(m.transformers_file).resolve() != root / "transformers/__init__.py":
+        yield "source_mismatch"
+    if (m.dtype not in ("torch.float16", "torch.bfloat16")
+            or not isinstance(m.input_sha256, str) or len(m.input_sha256) != 64):
+        yield "missing_execution_identity"
+    if not all(type(x) in (int, float) and math.isfinite(x) and x > 0
+               for x in (m.tokens_per_s, m.ttft_ms, m.peak_mem_mib)):
+        yield "invalid_measurement"
+    if (not isinstance(m.token_ids, list) or len(m.token_ids) != spec.num_prompts
+            or not all(isinstance(row, list) and 0 < len(row) <= spec.max_new_tokens
+                       and all(type(i) is int and i >= 0 for i in row) for row in m.token_ids)):
+        yield "invalid_token_ids"
+    elif (not math.isfinite(m.tpot_ms) or m.tpot_ms < 0
+          or m.tpot_ms == 0 and any(len(row) > 1 for row in m.token_ids)):
+        yield "invalid_tpot"
+
+
+def evaluate_transformers_bcb(spec, run_trial_fn, candidate_overlay):
+    """Controls always come from the pristine checkout, even when chaining."""
+    if candidate_overlay.resolve() == spec.source_root:
+        raise ValueError("expected a separate candidate overlay")
+    b1 = run_trial_fn(None)
+    try:
+        candidate = run_trial_fn(candidate_overlay)
+    finally:
+        b2 = run_trial_fn(None)
+    arms = (b1, candidate, b2)
+    roots = (spec.source_root, candidate_overlay.resolve(), spec.source_root)
+    reasons = list(dict.fromkeys(error for arm, root in zip(arms, roots)
+                                 for error in _errors(spec, arm, root)))
+    if not b1.dtype == candidate.dtype == b2.dtype:
+        reasons.append("dtype_mismatch")
+    if not b1.input_sha256 == candidate.input_sha256 == b2.input_sha256:
+        reasons.append("input_mismatch")
+    if b1.token_ids != b2.token_ids:
+        reasons.append("unstable_baseline")
+    speedup = drift = 0.0
+    if not reasons:
+        drift = abs(b1.tokens_per_s - b2.tokens_per_s) / b1.tokens_per_s
+        speedup = candidate.tokens_per_s / ((b1.tokens_per_s + b2.tokens_per_s) / 2)
+        if not math.isfinite(speedup):
+            reasons.append("invalid_throughput")
+        if drift > 0.15:
+            reasons.append("baseline_drift")
+    invalid = bool(reasons)
+    if candidate.token_ids != b1.token_ids:
+        reasons.append("token_mismatch")
+    correct = not reasons
+    if not invalid and speedup < spec.min_speedup:
+        reasons.append("insufficient_speedup")
+    status = "INVALID" if invalid else "REJECT" if reasons else "PASS"
+    return TransformersVerdict(status, reasons, speedup, correct, drift, *arms)

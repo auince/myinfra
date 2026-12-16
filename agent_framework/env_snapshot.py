@@ -138,9 +138,9 @@ print(json.dumps(versions))
 """
 
 
-def _target_python(python_bin: str, trl_repo=None) -> dict:
-    root = str(Path(trl_repo).resolve()) if trl_repo else ""
-    output = _probe(python_bin, "-c", _VERSION_PROBE, root, *_VERSION_FIELDS, timeout=20)
+def _target_python(python_bin: str, source_root=None) -> dict:
+    root = str(Path(source_root).resolve()) if source_root else ""
+    output = _probe(python_bin, "-B", "-c", _VERSION_PROBE, root, *_VERSION_FIELDS, timeout=20)
     try:
         # Imports can print banners. Only consume the requested version fields.
         versions = json.loads(output.splitlines()[-1]) if output else {}
@@ -191,11 +191,13 @@ def collect_env_snapshot(
     *, track: str, run_id: str, python_bin: str | None = None,
     devices: tuple[str, ...] | list[str] | None = None,
     repo_dirs: dict[str, str | Path] | None = None, sandbox: dict | None = None,
-    workload: dict | None = None, probe_external: bool = True,
+    workload: dict | None = None, probe_external: bool = True, source_root: Path | None = None,
 ) -> dict:
     """Collect explicit metadata only. Callers should supply safe workload fields."""
     captured = datetime.now(timezone.utc).isoformat()
     repos = {**(repo_dirs or {}), "myinfra": _ROOT}
+    if source_root is None and track == "grpo":
+        source_root = repos.get("trl")
     nvcc = _probe("nvcc", "--version") if probe_external else None
     release = re.search(r"\brelease\s+(\d+(?:\.\d+)+)", nvcc or "")
     return _safe({
@@ -207,7 +209,7 @@ def collect_env_snapshot(
         "runtime": {
             "controller_python": {"executable": sys.executable, "version": platform.python_version()},
             "target_python": (
-                _target_python(python_bin, repos.get("trl") if track == "grpo" else None)
+                _target_python(python_bin, source_root)
                 if python_bin and probe_external else None
             ),
         },

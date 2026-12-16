@@ -127,7 +127,7 @@ def _terminal_failure(event):
     return "provider_failed"
 
 
-def _text(response, model):
+def _text(response, model, *, web_search=False):
     if response.get("model") != model:
         raise TransportError("model_mismatch")
     if response.get("status") != "completed":
@@ -137,6 +137,8 @@ def _text(response, model):
     parts = []
     for item in response["output"]:
         if item["type"] == "reasoning":
+            continue
+        if web_search and item["type"] == "web_search_call" and item.get("status") == "completed":
             continue
         if item["type"] != "message" or item.get("role") != "assistant":
             raise TransportError("unexpected_output")
@@ -150,7 +152,7 @@ def _text(response, model):
     return answer
 
 
-def complete(directory: Path, prompt: str, work: Path) -> str:
+def complete(directory: Path, prompt: str, work: Path, *, web_search=False) -> str:
     """Reserve a fresh work directory before the POST. No redirects or retries."""
     directory, work = Path(directory), Path(work)
     files = [directory / f for f in ("config.toml", "api.key", "allowed_endpoint.sha256")]
@@ -169,6 +171,9 @@ def complete(directory: Path, prompt: str, work: Path) -> str:
         raise PermissionError("invalid secret or prompt")
     body = dict(model=target.model, store=False, stream=True, instructions=INSTRUCTIONS,
                 input=[dict(role="user", content=[dict(type="input_text", text=prompt)])])
+    if web_search:
+        body["tools"] = [{"type": "web_search"}]
+        body["tool_choice"] = "required"
     if target.service_tier:
         body["service_tier"] = target.service_tier
     req = Request(target.endpoint, json.dumps(body).encode(), headers={
@@ -183,7 +188,7 @@ def complete(directory: Path, prompt: str, work: Path) -> str:
     try:
         with build_opener(_NoRedirect()).open(req, timeout=180) as stream:
             response = _read(stream, trace)
-        answer = _text(response, target.model)
+        answer = _text(response, target.model, web_search=web_search)
         if key in answer:
             raise TransportError("unsafe_output")
     except HTTPError as error:

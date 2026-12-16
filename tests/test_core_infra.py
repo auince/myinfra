@@ -1,5 +1,6 @@
 """Offline checks of host evidence, launch contracts and distributed diagnostics."""
 
+import hashlib
 import json
 import os
 import shlex
@@ -11,10 +12,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from agent_framework import env_snapshot
+from agent_framework import env_snapshot, hardware_fallback
 from agent_framework.pilots.grpo_loop import evaluator
 from agent_framework.pilots.kernel_loop import council
 from agent_framework.pilots.kernel_loop.dispatch import Site
+from agent_framework.pilots.qwen3_loop import transport
+from agent_framework.pilots.transformers_loop import bench_driver, loop
+from agent_framework.pilots.transformers_loop import evaluator as inference
 
 TESTS = Path(__file__).resolve().parent
 
@@ -29,7 +33,7 @@ class InfrastructureTests(unittest.TestCase):
         path.chmod(0o644)
         (self.root / ".git").mkdir()
 
-        def probe(tool, *args):
+        def probe(tool, *args, **kwargs):
             if tool == "git":
                 return "# branch.oid " + "a" * 40 + "\n# branch.head main\n? canary"
 
@@ -64,6 +68,134 @@ class InfrastructureTests(unittest.TestCase):
             env_snapshot.write_env_snapshot(path, {})
         self.assertEqual(json.loads(path.read_text()), snapshot)
         self.assertEqual(set(self.root.iterdir()), {self.root / ".git", path})
+
+    def test_hardware_fallback_detection_and_decision(self):
+        gpu = dict(index="1", name="NVIDIA TITAN Xp", memory_total_mib=12288)
+        runtime = {"torch.__version__": "2.6", "torch.version.cuda": "12.4",
+                   "vllm.__version__": "0.8", "transformers.__version__": "4.51"}
+        snapshot = dict(gpus=dict(devices=[dict(index="0", compute_cap="8.9"), gpu],
+                                  selected_devices=["1"]), runtime=dict(target_python=runtime),
+                        host=dict(hostname="private-canary"))
+        check = hardware_fallback.detect_framework_compatibility(snapshot, "vllm")
+        self.assertFalse(check["compatible"])
+        self.assertEqual(check["compute_capability"], 6.1)
+        self.assertEqual(check["recommended_fallbacks"], ["transformers", "llama.cpp"])
+        discover = hardware_fallback.discover_fallback_engine
+        offline = discover(snapshot, "vllm")
+        self.assertEqual((offline["selected_framework"], offline["target_pilot"]),
+                         ("transformers", "transformers_loop"))
+        minimal = discover(snapshot, "vllm", installed_frameworks={"torch"})
+        self.assertEqual(minimal["target_pilot"], "llamacpp")
+        self.assertIn("sm_61", minimal["install_steps"][0])
+        gpu["memory_total_mib"] = 4096
+        self.assertEqual(discover(snapshot, "vllm")["selected_framework"], "llama.cpp")
+        gpu.update(memory_total_mib=12288, compute_capability="6.1")
+
+        config = self.root / "config"
+        config.mkdir()
+        settings = ('model="fixture"\nmodel_provider="astra"\n[model_providers.astra]\n'
+                    'base_url="https://astra.invalid"\nwire_api="responses"')
+        for name, value in {"config.toml": settings, "api.key": "secret-canary",
+                            "allowed_endpoint.sha256": hashlib.sha256(
+                                b"https://astra.invalid/responses").hexdigest()}.items():
+            (config / name).write_text(value)
+            (config / name).chmod(0o600)
+        answer = dict(selected_framework="transformers", target_pilot="transformers_loop",
+                      rationale="FP16 fits", install_steps=[], citations=["https://example.org"])
+        response = dict(id="fixture", model="fixture", status="completed", output=[
+            dict(type="web_search_call", status="completed"),
+            dict(type="message", role="assistant", content=[dict(type="output_text", text=json.dumps(answer))]),
+        ])
+        with (patch.object(transport, "build_opener") as opener,
+              patch.object(transport, "_read", return_value=response),
+              patch.dict(os.environ, MYINFRA_ENABLE_WEB_SEARCH="0")):
+            self.assertEqual(discover(snapshot, "vllm", api_config=config), offline)
+            opener.assert_not_called()
+            os.environ["MYINFRA_ENABLE_WEB_SEARCH"] = "1"
+            web = discover(snapshot, "vllm", api_config=config, run_dir=self.root)
+            body = json.loads(opener.return_value.open.call_args.args[0].data)
+            self.assertEqual(body["tools"], [{"type": "web_search"}])
+            self.assertNotIn("canary", json.dumps(body))
+            self.assertEqual((web["source"], web["citations"]), ("web_search", answer["citations"]))
+            gpu["compute_cap"] = "8.9"
+            self.assertTrue(discover(snapshot, "vllm", api_config=config)["compatibility"]["compatible"])
+            opener.assert_called_once()
+        gpu["compute_cap"] = "6.1"
+        for failure in (TimeoutError("secret-canary"), "not JSON"):
+            with patch.object(transport, "complete", side_effect=[failure]):
+                result = discover(snapshot, "vllm", api_config=config, enable_web_search=True,
+                                  run_dir=self.root)
+            self.assertEqual(result, offline)
+        path = self.root / "fallback_decision.json"
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertNotIn("canary", path.read_text())
+        self.assertEqual(json.loads(path.read_text()), offline)
+
+    def test_transformers_loop_verdict_and_correctness(self):
+        torch = Mock()
+        torch.cuda.is_bf16_supported.side_effect = [False, True]
+        self.assertIs(bench_driver.select_dtype(torch), torch.float16)
+        torch.cuda.is_bf16_supported.assert_called_once_with(including_emulation=False)
+        self.assertIs(bench_driver.select_dtype(torch), torch.bfloat16)
+        repo, work = self.root / "repo", self.root / "run"
+        src = repo / "src"
+        target = "transformers/cache_utils.py"
+        (src / "transformers").mkdir(parents=True)
+        (src / "transformers/__init__.py").touch()
+        (src / target).write_text("def step(x):\n    return x * 1\n")
+        spec = inference.TransformersWorkloadSpec("model", "train", str(repo), num_prompts=1,
+                                                   device_map="auto")
+        launches = []
+
+        def propose(config, prompt, trace):
+            idx = len(launches) // 3 + 1
+            old = 1 if idx == 1 else 2
+            return json.dumps(dict(name=f"p{idx}", file_edits={
+                target: [dict(old=f"x * {old}", new=f"x * {idx + 1}")]}))
+
+        def driver(command, *, cwd, env, **kwargs):
+            launches.append(cwd.name)
+            idx = int(cwd.parent.name.split("_")[-1])
+            candidate = cwd.name == "c"
+            roots = env["PYTHONPATH"].split(os.pathsep)
+            expected = cwd.parent / "overlay" if candidate else src
+            self.assertEqual(Path(roots[0]), expected)
+            self.assertEqual(Path(roots[int(candidate)]), src)
+            self.assertEqual(command[command.index("--device-map") + 1], "auto")
+            self.assertIn(f"x * {idx + 1 if candidate else 1}", (expected / target).read_text())
+            origin = src if idx == 4 else expected
+            rate = 100
+            if candidate:
+                rate = 101 if idx == 5 else 120
+            elif idx == 3 and cwd.name == "b2":
+                rate = 116
+            receipt = dict(tokens_per_s=rate, ttft_ms=5, tpot_ms=2, peak_mem_mib=8000,
+                           dtype="torch.float16", input_sha256="a" * 64, from_driver=False,
+                           token_ids=[[1, 3 if candidate and idx == 2 else 2]],
+                           transformers_file=str(origin / "transformers/__init__.py"))
+            (cwd / "metrics.json").write_text(json.dumps(receipt))
+
+        with (patch.object(env_snapshot, "_probe", return_value=None),
+              patch.object(inference, "check_gpus_free", return_value=None) as guard,
+              patch.object(transport, "complete", propose), patch.object(subprocess, "run", driver)):
+            result = loop.run_transformers_loop(
+                spec, work, self.root, targets=(target,), chain_best=True, max_rounds=5,
+                duration_s=30, grace_s=3, clock=lambda: 0,
+            )
+        self.assertEqual(launches, ["b1", "c", "b2"] * 5)
+        self.assertGreaterEqual(guard.call_count, len(launches))
+        self.assertEqual([(r["status"], r["reasons"]) for r in result["history"]], [
+            ("PASS", []), ("REJECT", ["token_mismatch"]), ("INVALID", ["baseline_drift"]),
+            ("INVALID", ["source_mismatch"]), ("REJECT", ["insufficient_speedup"]),
+        ])
+        self.assertIn("x * 1", (src / target).read_text())
+        self.assertIn("x * 2", (work / result["best_overlay"] / target).read_text())
+        self.assertEqual(json.loads((work / "monitor.json").read_text())["best_speedup"], 1.2)
+        self.assertEqual(json.loads((work / "env_snapshot.json").read_text())["workload"]["grace_s"], 3)
+        self.assertFalse(json.loads((work / "round_0002/verdict.json").read_text())["correctness_ok"])
+        changed_api = dict(name="bad", file_edits={target: [dict(old="step(x)", new="step(x, y)")]})
+        with self.assertRaisesRegex(ValueError, "interface"):
+            loop.apply_overlay(src, changed_api, self.root / "bad", (target,))
 
     def test_launcher_config_and_site_slot_guard(self):
         def launch(name, *args, **settings):

@@ -16,9 +16,10 @@ from .topup import OUTCOMES
 # These are private to the pilot, never installed in the frozen method catalog.
 _ROOT = Path(__file__).parent / "skills"
 _PINS = {
-    "director": "2c87cc69f005108a867dfe3ecf9fa1347d748ab565698148ff8d8a73a6a3654d",
+    "director": "bb0d680977c66e04950c95cc17e5d7ac772d63d5ea37f8140678bda77d89dd01",
     "optimizer": "fa2a3cd5cefe6ffb76865709c5f1ddc8853b5db64e35b97e033841f56fda9083",
 }
+_DIRECTOR_V5 = "2c87cc69f005108a867dfe3ecf9fa1347d748ab565698148ff8d8a73a6a3654d"
 _PREVIOUS_DIRECTOR = "1f09554572ca66af5e00e9aec2ee41a02c23d2e78bae63e50e45dbbe0baa9372"
 _LEGACY_DIRECTOR = "54884f30938128fff5529bb15fca24b33c01c91e25b201122f54d4cd915c1b59"
 _PARENTS = {"continue": 1, "merge": 2, "brainstorm": 1, "advance": 0, "stop": 0}
@@ -393,9 +394,11 @@ def replay_director(snapshot, digest, *, delivery=None):
     current = director_prompt(snapshot, delivery=delivery)
     if digest == _PINS["director"]:
         return current
-    if "time_budget" in snapshot:
+    if digest == _DIRECTOR_V5:
+        path = "director/director-v5.md"
+    elif "time_budget" in snapshot:
         raise ValueError("unrecognized director version")
-    if digest == _PREVIOUS_DIRECTOR:
+    elif digest == _PREVIOUS_DIRECTOR:
         path = "director/director-v4.md"
     elif digest == _LEGACY_DIRECTOR and snapshot.get("admission", {}).get("version", 1) < 4:
         path = "director/director-v3.md"
