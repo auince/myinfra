@@ -13,7 +13,7 @@ from pathlib import Path
 from . import judge
 from .guard import check_source
 from .profile import instruction
-from .transport import complete
+from ..proposal_api import complete_reserved
 
 SOURCE = "vllm/config/vllm.py"
 ANCHOR = "        default_config = OPTIMIZATION_LEVEL_TO_CONFIG[self.optimization_level]"
@@ -84,7 +84,7 @@ def main():
         subprocess.run([sys.executable, "-IB", str(host), str(work.resolve())], check=True,
                        timeout=1200, env={"PATH": os.defpath, "HOME": str(Path.home())})
     decision = optimize(args.work, args.source / SOURCE, instruction(args.eager, args.graph), execute,
-                        lambda prompt, work: complete(args.controller, prompt, work))
+                        lambda prompt, work: complete_reserved(args.controller, prompt, work, run_dir=work))
     print(json.dumps(decision, sort_keys=True))
     return {"PASS": 0, "REJECT": 1, "INVALID": 2}[decision["status"]]
 

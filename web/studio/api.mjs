@@ -51,6 +51,7 @@ export const options = (values, selected) =>
     .join('');
 export const labels = {
   running: '运行中',
+  frozen: '余额封存中',
   completed: '已完成',
   queued: '已入队',
   failed: '失败',

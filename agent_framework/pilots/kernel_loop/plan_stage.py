@@ -1,4 +1,4 @@
-from ..qwen3_loop.transport import complete
+from ..proposal_api import complete_reserved as complete
 from .observe import save, sha
 from .planner import catalog, load, propose
 from .verifier import inspect_baseline

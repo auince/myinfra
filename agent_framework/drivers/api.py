@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -21,6 +22,34 @@ class Target:
     service_tier: str | None = None
     allowed_response_models: tuple[str, ...] = ()
     strict_model_match: bool = False
+    quota_probe_initial_s: float = 60.0
+    quota_probe_max_s: float = 3600.0
+    quota_probe_multiplier: float = 2.0
+    balance_url: str | None = None
+
+    def __post_init__(self):
+        validate_probe_policy(self.quota_probe_initial_s, self.quota_probe_max_s, self.quota_probe_multiplier)
+        if self.balance_url is not None:
+            url = self.balance_url
+            if not isinstance(url, str) or any(c.isspace() or not c.isprintable() or c in "\\#" for c in url):
+                raise ValueError("Invalid balance_url")
+            parts = urlsplit(url)
+            if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                    or parts.port == 0 or parts[:2] != urlsplit(self.endpoint)[:2]):
+                raise ValueError("Expected balance_url on the provider HTTPS origin")
+            object.__setattr__(self, "balance_url", parts.geturl())
+
+
+def validate_probe_policy(initial, maximum, multiplier):
+    if (any(type(v) not in (int, float) or not math.isfinite(v) for v in (initial, maximum, multiplier))
+            or not 0 < initial <= maximum or multiplier < 1):
+        raise ValueError("Invalid quota probe policy")
+
+
+def probe_settings(settings, provider):
+    return {key: settings.get(key, provider.get(key, default)) for key, default in (
+        ("quota_probe_initial_s", 60.0), ("quota_probe_max_s", 3600.0), ("quota_probe_multiplier", 2.0)
+    )}
 
 
 def load_target(model, config=None):
@@ -62,7 +91,9 @@ def load_target(model, config=None):
     if (parts.scheme != "https" or not parts.hostname or parts.username is not None
             or parts.port == 0):
         raise ValueError("Expected an HTTPS base_url without credentials")
-    return Target(model, base.rstrip("/") + "/responses", "MYINFRA_API_KEY", tier, allowed_response_models, strict)
+    return Target(model, base.rstrip("/") + "/responses", "MYINFRA_API_KEY", tier, allowed_response_models, strict,
+                  balance_url=settings.get("balance_url", provider.get("balance_url")),
+                  **probe_settings(settings, provider))
 
 
 class _NoRedirect(HTTPRedirectHandler):

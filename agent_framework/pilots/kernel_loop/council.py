@@ -20,6 +20,7 @@ from statistics import mean
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload
 from agent_framework.time_budget import TimeBudgetController, parse_duration_s
 
+from ..proposal_api import complete_reserved
 from ..qwen3_loop.transport import TransportError, complete
 from . import admission, feedback, nsys_probe, pid_namespace
 from .artifact_cache import ContentAddressedBuildCache
@@ -103,7 +104,7 @@ def send(config, role, prompt, dest, delivery=None, *, attempt=0, controller=Non
         save(dest / "role.json", receipt)
         event(tree, "api.start", request=request, role=role)
         try:
-            return complete(config, prompt, dest)
+            return complete_reserved(config, prompt, dest, run_dir=tree, controller=controller, send=complete)
         finally:
             event(tree, "api.end", request=request, role=role)
 

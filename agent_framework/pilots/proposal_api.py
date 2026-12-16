@@ -3,6 +3,7 @@
 import json
 import re
 
+from ..api_quota_freeze import wait_for_quota_recovery, wait_if_frozen
 from .qwen3_loop import transport
 
 
@@ -31,20 +32,51 @@ def _retryable(error):
 
 def complete_with_retry(config, prompt, trace, controller, api_retries, *, on_success=None):
     """Retry the same turn without reusing a failed request's private receipts."""
-    for attempt in range(api_retries + 1):
+    run_dir = trace.parent.parent if trace.parent.name == "api-traces" else None
+    attempt = resumes = 0
+    work = trace
+    while True:
+        wait_if_frozen(config, run_dir=run_dir, controller=controller)
         _admit(controller)
-        work = trace.with_name(f"{trace.name}_retry_{attempt}") if attempt else trace
         work.mkdir(mode=0o700)
         try:
             answer = transport.complete(config, prompt, work)
         except transport.TransportError as exc:
-            if attempt == api_retries or not _retryable(exc):
+            if transport.is_quota_error(exc):
+                wait_for_quota_recovery(config, str(exc), run_dir=run_dir,
+                                        trace_root=trace.parent if run_dir else None, controller=controller)
+                resumes += 1
+                work = trace.with_name(f"{trace.name}_resume_{resumes}")
+            elif attempt >= api_retries or not _retryable(exc):
                 raise
+            else:
+                attempt += 1
+                work = trace.with_name(f"{trace.name}_retry_{attempt}")
         else:
             if on_success is not None:
                 on_success()
             _admit(controller)
             return answer
+
+
+def complete_reserved(config, prompt, work, *, run_dir=None, controller=None, send=None):
+    """Keep the final receipts at the fixed paths required by kernel and Qwen audits."""
+    resumes = 0
+    while True:
+        wait_if_frozen(config, run_dir=run_dir, controller=controller)
+        try:
+            return (send or transport.complete)(config, prompt, work)
+        except transport.TransportError as exc:
+            if not transport.is_quota_error(exc):
+                raise
+            resumes += 1
+            archive = work / f"quota_attempt_{resumes:04d}"
+            archive.mkdir(mode=0o700)
+            for name in ("request.json", "transport.json", "api-trace"):
+                receipt = work / name
+                if receipt.exists():
+                    receipt.rename(archive / name)
+            wait_for_quota_recovery(config, str(exc), run_dir=run_dir, trace_root=work, controller=controller)
 
 
 def parse_json_reply(answer, *, allow_reads=False):

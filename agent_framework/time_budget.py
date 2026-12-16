@@ -84,6 +84,12 @@ class TimeBudgetController:
         if not math.isfinite(elapsed_s) or elapsed_s < 0:
             raise ValueError("invalid elapsed duration")
         self._start = clock() - elapsed_s
+        self._paused_s = 0.0
+
+    def add_paused_time(self, seconds: float):
+        if type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 0:
+            self._start += seconds
+            self._paused_s += seconds
 
     def record_trial(self, duration_s: float):
         if type(duration_s) in (int, float) and duration_s > 0 and math.isfinite(duration_s):
@@ -140,6 +146,7 @@ class TimeBudgetController:
             remaining_s=round(remaining), progress_pct=min(100.0, 100 * elapsed / self.target_s),
             phase=self._phase(elapsed), avg_trial_s=self.avg_trial_s(),
             estimated_remaining_trials=self._estimate(remaining), grace_s=self.grace_s,
+            **({"paused_s": round(self._paused_s, 1)} if self._paused_s else {}),
         )
 
     def scheduling(self) -> dict:

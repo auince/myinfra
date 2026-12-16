@@ -9,6 +9,7 @@ import shutil
 import stat
 from collections import Counter, defaultdict
 
+from .api_quota_freeze import safe_result
 from .director_chat import clean_text, list_messages
 from .pilots.proposal_api import parse_json_reply
 
@@ -423,7 +424,9 @@ def detail(key, path, session, timeline, *, summary_only=False):
     route = info.get("technical_route") or info.get("route") or work.get("mode") or (
         "多分支搜索" if work.get("branches_per_wave", 1) != 1 else "最优父节点迭代" if work.get("chain_best") else "候选评测")
     state = str(info.get("status", "")).lower()
-    if state not in ("running", "completed", "failed", "paused", "queued", "stopped"):
+    if state == "frozen" and info.get("termination"):
+        state = "completed"
+    if state not in ("frozen", "running", "completed", "failed", "paused", "queued", "stopped"):
         state = "completed" if summary or info.get("termination") else "running"
     if "fail" in str(info.get("termination")):
         state = "failed"
@@ -436,6 +439,16 @@ def detail(key, path, session, timeline, *, summary_only=False):
                 generations=max(n["generation"] for n in nodes),
                 time_budget=dict(target_s=target, elapsed_s=elapsed, progress_pct=percent),
                 queued_guidance=sum(m["status"] == "queued" and m["kind"] == "guidance" for m in chat))
+    freeze = read(path / "quota_freeze.json")
+    if not freeze and not info.get("termination"):
+        freeze = obj(info.get("quota_freeze"))
+    if freeze.get("frozen") is True and not info.get("termination"):
+        task["status"] = state = "frozen"
+        metadata = {k: number(freeze[k]) for k in (
+            "frozen_at", "probe_count", "backoff_s", "next_probe_at", "last_probe_at"
+        ) if k in freeze}
+        task["quota_freeze"] = dict(metadata, frozen=True, reason=safe_result(freeze.get("reason")),
+                                    last_probe_result=safe_result(freeze.get("last_probe_result")))
     if summary_only:
         return task
     lease = next((t for t in timeline if t["task_id"] == key and t["active"]), None)

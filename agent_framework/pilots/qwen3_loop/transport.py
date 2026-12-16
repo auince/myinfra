@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
@@ -32,14 +35,31 @@ def _write(path, data):
         os.fsync(out.fileno())
 
 
+QUOTA_ERRORS = frozenset({
+    "http_402", "provider_failed_insufficient_quota", "provider_failed_quota",
+    "provider_failed_usage_limit_reached", "provider_failed_insufficient_balance",
+    "provider_failed_billing_hard_limit_reached",
+})
+_BALANCE = re.compile(
+    r"insufficient[ _-]?(quota|balance|credit|fund)|credit balance.*too low|out of credits|"
+    r"billing.*hard.*limit|余额不足|额度不足|欠费", re.I)
+
+
+def is_quota_error(error) -> bool:
+    return str(error) in QUOTA_ERRORS
+
+
 def _classify(code, raw):
-    if code in (401, 403):
+    if code in (401, 402):
         return f"http_{code}"
     try:
         error = json.loads(raw)["error"]
         reason = _terminal_failure(error)
-        if reason in PERMANENT_ERRORS:
+        if reason in QUOTA_ERRORS or reason in PERMANENT_ERRORS:
             return reason
+        message = error.get("message")
+        if code in (400, 403, 429) and isinstance(message, str) and _BALANCE.search(message):
+            return "provider_failed_insufficient_quota"
         if code == 400:
             if error.get("code") in ("upstream_rejected", "request_rejected"):
                 return "http_400_upstream_rejected"
@@ -47,14 +67,14 @@ def _classify(code, raw):
                 return "http_400_upstream_error"
             if error.get("type") == "invalid_request":
                 return "http_400_invalid_request"
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         pass
     return "http_400_unclassified" if code == 400 else f"http_{code}"
 
 
 PERMANENT_ERRORS = frozenset({
-    "http_401", "http_403", "provider_failed_invalid_api_key", "provider_failed_insufficient_quota",
-    "provider_failed_quota", "provider_failed_model_not_found", "provider_failed_invalid_request_error",
+    "http_401", "http_403", "provider_failed_invalid_api_key",
+    "provider_failed_model_not_found", "provider_failed_invalid_request_error",
     "http_400_invalid_request",
 })
 
@@ -110,10 +130,11 @@ def _terminal_failure(event):
         "service_unavailable", "timeout", "upstream_error", "stream_incomplete",
         "stream_disconnected", "response_failed", "request_timeout", "upstream_timeout",
         "stream_error", "connection_error", "invalid_api_key", "usage_limit_reached",
+        "insufficient_balance", "billing_hard_limit_reached", "payment_required",
         "quota", "max_output_tokens", "content_filter", "model_overloaded", "internal_server_error",
     )
     response = event.get("response")
-    frames = [event, event.get("error")]
+    frames = [event, event.get("error"), event.get("incomplete_details")]
     if isinstance(response, dict):
         frames.extend([response.get("error"), response.get("incomplete_details")])
     labels = []
@@ -124,10 +145,12 @@ def _terminal_failure(event):
             value = frame.get(key)
             if value in allowed:
                 label = "provider_failed_" + value
-                if label in PERMANENT_ERRORS:
+                if value == "payment_required":
+                    return "http_402"
+                if label in QUOTA_ERRORS:
                     return label
                 labels.append(label)
-    return labels[0] if labels else "provider_failed"
+    return next((label for label in labels if label in PERMANENT_ERRORS), labels[0] if labels else "provider_failed")
 
 
 def _text(response, model, *, web_search=False, allowed_models=None, strict_model_match=False):
@@ -241,3 +264,77 @@ def complete(directory: Path, prompt: str, work: Path, *, web_search=False) -> s
     if trace:
         trace.finish(reason=reason, http=http, fault=fault)
     raise TransportError(reason)
+
+
+def _credit(value):
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        amount = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return amount if math.isfinite(amount) else None
+
+
+def probe_balance(directory: Path, *, timeout: float = 30.0) -> str | None:
+    target, key = _provider_config(directory)
+    if not target.balance_url:
+        return None
+    request = Request(target.balance_url, headers={"Authorization": "Bearer " + key})
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=timeout) as stream:
+            raw = stream.read(LIMIT + 1)
+        data = json.loads(raw) if len(raw) <= LIMIT else None
+    except HTTPError as exc:
+        exc.close()
+        return None
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for frame in (data, data.get("data")):
+        if not isinstance(frame, dict):
+            continue
+        for field in ("remaining", "balance", "available_balance", "credit_balance", "total_available"):
+            amount = _credit(frame.get(field))
+            if amount is not None:
+                return "available" if amount > 0 else "insufficient"
+        limit, used = _credit(frame.get("hard_limit_usd")), _credit(frame.get("total_usage"))
+        if limit is not None and used is not None:
+            return "available" if limit > used else "insufficient"
+    return None
+
+
+def probe_availability(directory: Path, work: Path | None = None, *, timeout: float = 30.0) -> tuple[bool, str]:
+    target, key = _provider_config(directory)
+    if work is not None:
+        work.mkdir(mode=0o700, parents=True)
+    body = dict(model=target.model, store=False, stream=True, max_output_tokens=1, instructions="Reply OK.",
+                input=[dict(role="user", content=[dict(type="input_text", text="ping")])])
+    request = Request(target.endpoint, json.dumps(body).encode(), headers={
+        "Content-Type": "application/json", "Accept": "text/event-stream", "Authorization": "Bearer " + key,
+    })
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=timeout) as stream:
+            response = _read(stream)
+        reason = ("recovered" if response.get("status") == "completed" and not response.get("error")
+                  else _terminal_failure(response))
+    except HTTPError as exc:
+        with exc:
+            try:
+                raw = exc.read(4096)
+            except (OSError, HTTPException):
+                raw = b""
+        reason = _classify(exc.code, raw)
+    except TransportError as exc:
+        reason = str(exc)
+    except Exception:
+        reason = "unknown_transport_or_protocol"
+    if reason == "provider_failed_max_output_tokens":
+        reason = "recovered"
+    ok = reason == "recovered"
+    if work is not None:
+        _write(work / "probe.json", dict(ok=ok, reason=reason))
+    if reason in PERMANENT_ERRORS:
+        raise TransportError(reason)
+    return ok, reason

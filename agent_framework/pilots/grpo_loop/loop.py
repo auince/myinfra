@@ -25,7 +25,7 @@ from agent_framework.time_budget import TimeBudgetController, loop_budget, parse
 from ..kernel_loop.materialize import _apply, _guard
 from ..unified_loop import WavePlanner, _device_context, _outline_source, _read_window, _safe_json, planning_failure
 from ..stage_gate import failure_reason
-from ..proposal_api import _Expired, _retryable, parse_json_reply, provider_failure_limit
+from ..proposal_api import _Expired, _retryable, complete_with_retry, parse_json_reply, provider_failure_limit
 from ..qwen3_loop import transport
 from ..stage_gate import (
     SCREEN_FIELDS, escalation_reason, require_evaluation, screen_threshold, validate_screen_options,
@@ -590,6 +590,8 @@ def run_grpo_loop(
                         if best_kernel and trial_spec.kernel != best_kernel:
                             raise ValueError(f"parent was measured with {best_kernel}, keep the same benchmark")
                     break
+                except _Expired:
+                    raise _TimeExpired from None
                 except _TimeExpired:
                     raise
                 except Exception as prop_exc:
@@ -764,7 +766,6 @@ def astra_proposer(
     config_dir: Path, trl_repo: Path, *, trace_dir: Path | None = None, workload_hint: str = "",
     max_read_turns: int = 3, inline_source_limit_bytes: int = 45_000,
 ):
-    from agent_framework.pilots.qwen3_loop.transport import complete
 
     attempts = {}
 
@@ -814,10 +815,9 @@ def astra_proposer(
     def _call_model(payload_prompt: str, idx: int, attempt: int, turn: int) -> str:
         if trace_dir is not None:
             work = trace_dir / f"round_{idx:02d}_attempt_{attempt:02d}_turn_{turn:02d}"
-            work.mkdir(mode=0o700)
-            return complete(config_dir, payload_prompt, work)
+            return complete_with_retry(config_dir, payload_prompt, work, controller, api_retries=0)
         with TemporaryDirectory() as scratch:
-            return complete(config_dir, payload_prompt, Path(scratch))
+            return complete_with_retry(config_dir, payload_prompt, Path(scratch) / "call", controller, api_retries=0)
 
     def propose(idx, history, available_files):
         attempt = attempts[idx] = attempts.get(idx, 0) + 1
