@@ -213,15 +213,15 @@ def _errors(spec, m, root):
     if not all(type(x) in (int, float) and math.isfinite(x) and x > 0
                for x in (m.tokens_per_s, m.ttft_ms, m.peak_mem_mib)):
         yield "invalid_measurement"
-    if m.placement is not None or m.peak_by_device_mib is not None:
-        peaks = m.peak_by_device_mib or {}
-        devices = {f"cuda:{i}" for i in range(len(spec.devices))}
-        if (not isinstance(peaks, dict) or not peaks or not isinstance(m.placement, dict) or
-                not all(isinstance(v, str) for v in m.placement.values()) or
-                set(peaks) != set(m.placement.values()) or not set(peaks) <= devices or
-                not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in peaks.values()) or
-                max(peaks.values()) != m.peak_mem_mib):
-            yield "invalid_device_evidence"
+    peaks = m.peak_by_device_mib
+    devices = {f"cuda:{i}" for i in range(len(spec.devices))}
+    if (not isinstance(peaks, dict) or not peaks or not isinstance(m.placement, dict)
+            or not all(isinstance(v, str) for v in m.placement.values())
+            or set(peaks) != set(m.placement.values()) or not set(peaks) <= devices
+            or m.device not in peaks
+            or not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in peaks.values())
+            or max(peaks.values()) != m.peak_mem_mib):
+        yield "invalid_device_evidence"
     if (not isinstance(m.token_ids, list) or not _complete_prompts(spec, m)
             or not all(isinstance(row, list) and max(1, spec.min_new_tokens) <= len(row) <= spec.max_new_tokens
                        and all(type(i) is int and i >= 0 for i in row) for row in m.token_ids)):

@@ -21,8 +21,26 @@ CHUNKED = "trl/kernels/chunked_logprob.py"
 ENTROPY = "trl/kernels/logprob_entropy.py"
 
 
+def training_receipt(rate, n=4):
+    """A single-device receipt with a fixed 100 tokens per optimizer update."""
+    dt = 100 / rate
+    times = [dt] * n
+    return dict(tokens_per_s=rate, step_time_ms=dt * 1000, wall_time_s=dt * n,
+                step_wall_times_s=times, input_sha256="a" * 64, param_dtype="torch.float32",
+                logged_steps=list(range(1, n + 1)), reward_curve=[.5] * n,
+                rank_evidence=[dict(rank=0, device="cuda:0", steps=n, step_wall_times_s=times,
+                                    elapsed_s=dt * n, peak_mem_mib=500, param_dtype="torch.float32")],
+                steady_tokens_per_s=rate, steady_steps_observed=n - 1, steady_step_times_s=times[1:],
+                token_accounting=dict(source="num_tokens", tokens=n * 100,
+                                      cumulative_tokens=list(range(100, 100 * n + 1, 100)),
+                                      steady_source="num_tokens_delta",
+                                      steady_tokens=(n - 1) * 100, steady_steps=n - 1))
+
+
 class GrpoTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("agent_framework.pilots.worker_launch._gpu_inventory",
+                                return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         self.root = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
         self.repo, self.work = self.root / "repo", self.root / "run"
@@ -49,8 +67,8 @@ class GrpoTests(unittest.TestCase):
         control = replace(self.base, from_driver=True, mode=self.spec.mode, world_size=1,
                           trl_file=str(self.repo / "trl/__init__.py"), kernel_used="grpo-trainer",
                           device="cuda", dtype="torch.bfloat16", grad_norms=[3] * 4,
-                          token_accounting=dict(source="num_tokens", tokens=1600))
-        candidate = replace(control, tokens_per_s=120)
+                          **training_receipt(100))
+        candidate = replace(control, **training_receipt(120))
         self.assertEqual(self.verdict(self.spec, control, candidate).status, "PASS")
         wrong = replace(control, trl_file=str(self.root / "other/trl/__init__.py"))
         for first, last in ((wrong, control), (control, wrong)):
@@ -185,15 +203,11 @@ class GrpoTests(unittest.TestCase):
             n = 1 + args.min_steady_steps if confirm else args.max_steps
             source = Path(env["PYTHONPATH"].split(os.pathsep)[0])
             rate = (101 if confirm else 120) if cwd.name == "candidate" else 100
-            receipt = dict(tokens_per_s=rate, step_time_ms=1000, peak_mem_mib=500, final_loss=1,
+            receipt = dict(peak_mem_mib=500, final_loss=1,
                            loss_curve=[1] * n, steps_completed=n, grad_norm=1, grad_norms=[1] * n,
                            trl_file=str(source / "trl/__init__.py"), mode=args.mode, world_size=1,
                            kernel_used=args.mode, dtype="torch.bfloat16", device="cuda",
-                           steady_tokens_per_s=rate, early_stopped_steady=confirm,
-                           steady_steps_observed=n - 1, steady_step_times_s=[1] * (n - 1),
-                           token_accounting=dict(source="num_tokens", tokens=n * rate,
-                                                 steady_source="num_tokens_delta",
-                                                 steady_tokens=(n - 1) * rate, steady_steps=n - 1))
+                           early_stopped_steady=confirm, **training_receipt(rate, n))
             args.out.write_text(json.dumps(receipt))
 
         with (patch.object(evaluator.subprocess, "run", driver),
@@ -228,7 +242,7 @@ class GrpoTests(unittest.TestCase):
             dict(loss=1, num_tokens=400 * step, grad_norm=g)
             for step, g in enumerate((3, math.nan, math.inf, 3), 1)
         ]
-        with patch.dict(sys.modules, torch=MagicMock(), trl=trl, datasets=MagicMock()):
+        with patch.dict(sys.modules, torch=MagicMock(), trl=trl, datasets=MagicMock(), transformers=MagicMock()):
             metrics = bench_driver.grpo_trainer(args)
         self.assertEqual(metrics["nonfinite_grad_steps"], [2, 3])
         self.assertEqual(metrics["grad_norms"], [3, 3])

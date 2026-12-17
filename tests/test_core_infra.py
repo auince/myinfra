@@ -30,6 +30,8 @@ def director_plan():
 
 class InfrastructureTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("agent_framework.pilots.worker_launch._gpu_inventory",
+                                return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         self.root = Path(self.enterContext(TemporaryDirectory(dir=TESTS)))
 
@@ -179,6 +181,7 @@ class InfrastructureTests(unittest.TestCase):
             elif idx == 3 and cwd.name == "b2":
                 rate = 116
             receipt = dict(tokens_per_s=rate, ttft_ms=5, tpot_ms=2, peak_mem_mib=8000,
+                           peak_by_device_mib={"cuda:0": 8000}, placement={"": "cuda:0"},
                            dtype="torch.float16", device="cuda:0", input_sha256="a" * 64, from_driver=False,
                            token_ids=[[1, 3 if candidate and idx == 2 else 2]],
                            transformers_file=str(origin / "transformers/__init__.py"))
@@ -253,6 +256,7 @@ class InfrastructureTests(unittest.TestCase):
                              (False, count))
             source = Path(env["PYTHONPATH"].split(os.pathsep)[0])
             receipt = dict(tokens_per_s=rate, ttft_ms=10, tpot_ms=metrics["prompt_tpot_ms"][0],
+                           peak_by_device_mib={"cuda:0": 500}, placement={"": "cuda:0"},
                            token_ids=[r[1] for r in rows], peak_mem_mib=500, dtype="torch.float16", device="cuda:0",
                            input_sha256="a" * 64, transformers_file=str(source / "transformers/__init__.py"),
                            **metrics)

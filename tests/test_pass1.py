@@ -359,6 +359,7 @@ class PilotTests(unittest.TestCase):
             return inference.TransformersMeasurement(
                 next(rates) if path else 100, [[1] * spec.max_new_tokens] * spec.num_prompts,
                 5, 2, 800, "torch.float16", "a" * 64, str((path or self.repo) / "transformers/__init__.py"),
+                peak_by_device_mib={"cuda:0": 800}, placement={"": "cuda:0"},
                 from_driver=True, device="cuda:0",
             )
 

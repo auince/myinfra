@@ -214,6 +214,7 @@ class GrpoMeasurement:
     rank_evidence: list[dict] | None = None
     input_sha256: str | None = None
     reward_curve: list[float] | None = None
+    logged_steps: list[int] | None = None
 
 
 @dataclass
@@ -303,6 +304,78 @@ def _complete_steps(spec: GrpoWorkloadSpec, m: GrpoMeasurement) -> bool:
     )
 
 
+def _positive(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _valid_updates(values, n):
+    return isinstance(values, list) and len(values) == n and all(_positive(v) for v in values)
+
+
+def _training_receipt_errors(spec, m):
+    """Require evidence for every real update, including fallback wall-clock runs."""
+    n = m.steps_completed
+    if type(n) is not int or n < 1:
+        yield "incomplete_steps"
+        return
+    if (not isinstance(m.input_sha256, str) or len(m.input_sha256) != 64
+            or any(c not in "0123456789abcdef" for c in m.input_sha256)
+            or m.param_dtype not in ("torch.float16", "torch.bfloat16", "torch.float32")):
+        yield "missing_execution_identity"
+    if (not isinstance(m.logged_steps, list) or len(m.logged_steps) != n
+            or any(type(v) is not int or v != i for i, v in enumerate(m.logged_steps, 1))):
+        yield "invalid_update_sequence"
+    if len(m.grad_norms or ()) != n:
+        yield "incomplete_gradient_evidence"
+    if len(m.loss_curve) != n or m.final_loss != m.loss_curve[-1]:
+        yield "incomplete_loss_evidence"
+    if (len(m.reward_curve or ()) != n or
+            not all(type(v) in (int, float) and math.isfinite(v) for v in m.reward_curve)):
+        yield "incomplete_reward_evidence"
+
+    rows = m.rank_evidence
+    if (not isinstance(rows, list) or not rows or len(rows) != len(spec.devices)
+            or any(not isinstance(row, dict) or row.get("rank") != idx or row.get("steps") != n
+                   or row.get("device") != f"cuda:{idx}" or row.get("param_dtype") != m.param_dtype
+                   or not _positive(row.get("peak_mem_mib")) or not _positive(row.get("elapsed_s"))
+                   or not _valid_updates(row.get("step_wall_times_s"), n)
+                   or sum(row["step_wall_times_s"]) > row["elapsed_s"] * (1 + 1e-9)
+                   for idx, row in enumerate(rows))
+            or max(row["peak_mem_mib"] for row in rows) != m.peak_mem_mib
+            or max(row["elapsed_s"] for row in rows) != m.wall_time_s
+            or rows[0]["step_wall_times_s"] != m.step_wall_times_s
+            or rows[0]["step_wall_times_s"][1:] != m.steady_step_times_s):
+        yield "invalid_rank_evidence"
+
+    counts = m.token_accounting
+    if (not isinstance(counts, dict) or not _positive(counts.get("tokens"))
+            or counts.get("source") not in ("num_tokens", "num_input_tokens_seen", "completion_length_estimate")):
+        yield "missing_token_accounting"
+        return
+    if (not _positive(m.wall_time_s) or not _positive(m.tokens_per_s)
+            or not math.isclose(m.tokens_per_s, counts["tokens"] / m.wall_time_s)
+            or not _positive(m.step_time_ms) or not math.isclose(m.step_time_ms, 1000 * m.wall_time_s / n)):
+        yield "invalid_wall_rate"
+    cumulative = counts.get("cumulative_tokens")
+    if counts["source"] == "num_tokens":
+        if (not _valid_updates(cumulative, n) or any(a > b for a, b in zip(cumulative, cumulative[1:]))
+                or cumulative[-1] != counts["tokens"]):
+            yield "invalid_cumulative_tokens"
+            return
+    elif cumulative:
+        yield "invalid_cumulative_tokens"
+        return
+    if cumulative and cumulative[-1] > cumulative[0]:
+        delta = cumulative[-1] - cumulative[0]
+        if (counts.get("steady_source") != "num_tokens_delta" or counts.get("steady_steps") != n - 1
+                or counts.get("steady_tokens") != delta or not _valid_updates(m.steady_step_times_s, n - 1)
+                or not _positive(m.steady_tokens_per_s)
+                or not math.isclose(m.steady_tokens_per_s, delta / sum(m.steady_step_times_s))):
+            yield "incomplete_steady_evidence"
+    elif m.steady_tokens_per_s is not None or counts.get("steady_steps") or counts.get("steady_tokens"):
+        yield "incomplete_steady_evidence"
+
+
 def _receipt_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement, source_root: Path) -> list[str]:
     """Check the external driver's proof against the launcher's workload and paths."""
     if spec.mode == "synthetic":
@@ -311,33 +384,7 @@ def _receipt_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement, source_root: Pat
     if not m.device or not m.dtype or not m.kernel_used or not _complete_steps(spec, m):
         errors.append("missing_execution_identity")
     if spec.mode == "grpo-trainer":
-        accounting = m.token_accounting or {}
-        if (not accounting.get("source") or not (accounting.get("tokens") or 0) > 0
-                or (m.steady_tokens_per_s is not None and (
-                    not accounting.get("steady_source") or not (accounting.get("steady_tokens") or 0) > 0
-                    or accounting.get("steady_steps") != m.steps_completed - 1))):
-            errors.append("missing_token_accounting")
-        if len(m.grad_norms or ()) != m.steps_completed:
-            errors.append("incomplete_gradient_evidence")
-        if len(m.loss_curve) != m.steps_completed:
-            errors.append("incomplete_loss_evidence")
-        if m.wall_time_s is not None:
-            if (not math.isfinite(m.wall_time_s) or m.wall_time_s <= 0 or
-                    not math.isclose(m.tokens_per_s, accounting.get("tokens", 0) / m.wall_time_s)):
-                errors.append("invalid_wall_rate")
-        if m.input_sha256 is not None:
-            if len(m.reward_curve or ()) != m.steps_completed:
-                errors.append("incomplete_reward_evidence")
-            rows = m.rank_evidence or []
-            if (len(rows) != len(spec.devices)
-                    or any(row.get("rank") != idx or row.get("steps") != m.steps_completed
-                           or row.get("device") != f"cuda:{idx}" or row.get("param_dtype") != m.param_dtype
-                           or not all(type(row.get(k)) in (int, float) and math.isfinite(row[k]) and row[k] > 0
-                                      for k in ("peak_mem_mib", "elapsed_s"))
-                           for idx, row in enumerate(rows))
-                    or not rows or max(row["peak_mem_mib"] for row in rows) != m.peak_mem_mib
-                    or max(row["elapsed_s"] for row in rows) != m.wall_time_s):
-                errors.append("invalid_rank_evidence")
+        errors.extend(_training_receipt_errors(spec, m))
         return errors
 
     expected = [spec.per_device_batch_size * spec.num_generations, spec.max_completion_length,
@@ -377,6 +424,9 @@ def _measurement_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement) -> list[str]
     if spec.mode != "synthetic" and m.from_driver and not _matches_driver_identity(m, spec):
         errors.append("missing_driver_identity")
     if spec.mode == "grpo-trainer":
+        if m.from_driver:
+            # Recheck injected or deserialized driver measurements at the verdict boundary.
+            errors.extend(_training_receipt_errors(spec, m))
         if m.from_driver and (m.grad_norm is None or m.grad_norms and m.grad_norm != m.grad_norms[-1]):
             errors.append("incomplete_gradient_evidence")
         if m.nonfinite_grad_steps or any(not math.isfinite(g) for g in m.grad_norms or ()):
@@ -412,6 +462,8 @@ def validate_baseline(spec: GrpoWorkloadSpec, measurement: GrpoMeasurement) -> N
         errors.append("invalid_throughput")
     if not _finite_loss(m) or (m.grad_norm is not None and not math.isfinite(m.grad_norm)):
         errors.append("invalid_control_numerics")
+    if spec.mode == "grpo-trainer" and not _has_positive_gradient(m):
+        errors.append("no_training_signal")
     if errors:
         raise ValueError(", ".join(dict.fromkeys(errors)))
 

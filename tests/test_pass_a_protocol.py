@@ -127,6 +127,7 @@ class ProtocolTests(unittest.TestCase):
                     return inference.TransformersMeasurement(
                         110 if overlay else 100, [[1] * spec.max_new_tokens] * spec.num_prompts,
                         1, 2, 10, "torch.float16", "0" * 64, str((overlay or self.repo) / "transformers/__init__.py"),
+                        peak_by_device_mib={"cuda:0": 10}, placement={"": "cuda:0"},
                         from_driver=True, device="cuda:0")
 
                 def trial(path):

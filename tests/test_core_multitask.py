@@ -57,6 +57,8 @@ def yolo_receipt(spec, path, latency):
 
 class MultiTaskTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("agent_framework.pilots.worker_launch._gpu_inventory",
+                                return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(patch.object(env_snapshot, "_probe", return_value=None))
@@ -149,6 +151,7 @@ class MultiTaskTests(unittest.TestCase):
             return evaluator.TransformersMeasurement(
                 rate if path else 100, [[1] * spec.max_new_tokens] * spec.num_prompts,
                 5, 2, 800, "torch.float16", "a" * 64, str((path or repo) / "transformers/__init__.py"),
+                peak_by_device_mib={"cuda:0": 800}, placement={"": "cuda:0"},
                 from_driver=True, device="cuda:0",
             )
 
@@ -481,6 +484,7 @@ class MultiTaskTests(unittest.TestCase):
             return evaluator.TransformersMeasurement(
                 120 if path else 100, [[1] * spec.max_new_tokens] * spec.num_prompts,
                 5, 2, 800, "torch.float16", "a" * 64, str((path or repo) / "transformers/__init__.py"),
+                peak_by_device_mib={"cuda:0": 800}, placement={"": "cuda:0"},
                 from_driver=True, device="cuda:0",
             )
 

@@ -702,6 +702,7 @@ def _train_grpo(args, output_dir):
             grad_norm=grad_norm, steady_tokens_per_s=steady_tps,
             steady_step_time_ms=steady_step_ms, profile=profile,
         )
+        payload["logged_steps"] = [row.get("step") for row in train_rows]
         payload["grad_norms"] = grad_norms
         payload["rank_evidence"] = ranks
         payload["input_sha256"] = input_sha256

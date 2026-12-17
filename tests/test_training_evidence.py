@@ -61,7 +61,7 @@ class TrainingEvidence(unittest.TestCase):
                         self.training_step(microstep)
                     self.optimizer.step()
                     self.state.global_step += 1
-                    sample = dict(loss=1., grad_norm=.5, reward=rewards[index], num_tokens=100 * (index+1))
+                    sample = dict(step=index + 1, loss=1., grad_norm=.5, reward=rewards[index], num_tokens=100 * (index+1))
                     self.state.log_history.append(sample)
                     self.callback.on_log(self.args, self.state, control, sample)
                 return NS(training_loss=1.)
@@ -128,12 +128,17 @@ class TrainingEvidence(unittest.TestCase):
     def test_early_stop_aligns_time_and_quality(self):
         base, fast = self.arm(), self.arm((.8, .8))
         baseline = replace(base, early_stopped_steady=True)
-        five = replace(fast, steps_completed=5, loss_curve=[1.] * 4 + [.3], final_loss=.3,
+        times = fast.step_wall_times_s + [20.]
+        elapsed = sum(times)
+        extra = dict(fast.rank_evidence[0], steps=5, elapsed_s=elapsed, step_wall_times_s=times)
+        five = replace(fast, steps_completed=5, logged_steps=[1, 2, 3, 4, 5],
+                       loss_curve=[1.] * 4 + [.3], final_loss=.3,
                        grad_norms=[.5] * 4 + [.1], grad_norm=.1, reward_curve=[.75] * 4 + [.2],
-                       steady_tokens_per_s=1., steady_step_times_s=fast.steady_step_times_s + [20.],
-                       steady_steps_observed=4,
+                       tokens_per_s=500 / elapsed, wall_time_s=elapsed, step_time_ms=elapsed * 200,
+                       step_wall_times_s=times, rank_evidence=[extra], steady_step_times_s=times[1:],
+                       steady_tokens_per_s=400 / sum(times[1:]), steady_steps_observed=4,
                        token_accounting=dict(fast.token_accounting, cumulative_tokens=[100, 200, 300, 400, 500],
-                                             steady_tokens=400, steady_steps=4))
+                                             tokens=500, steady_tokens=400, steady_steps=4))
         spec = replace(self.spec, max_steps=5, early_stop_steady=True, min_steady_steps=3)
         result = self.judge(baseline, five, spec=spec)
         self.assertEqual(result.status, "PASS", result.reasons)
@@ -158,11 +163,13 @@ class TrainingEvidence(unittest.TestCase):
         spec = replace(self.spec, devices=("2", "3"))
         second = dict(base.rank_evidence[0], device="cuda:1", rank=1)
         pair = replace(base, world_size=2, rank_evidence=[base.rank_evidence[0], second])
-        uneven = replace(fast, world_size=2, rank_evidence=[fast.rank_evidence[0], second])
+        uneven = replace(fast, world_size=2, rank_evidence=[fast.rank_evidence[0], second],
+                         wall_time_s=base.wall_time_s, tokens_per_s=base.tokens_per_s,
+                         step_time_ms=base.step_time_ms)
         verdict = self.judge(pair, uneven, spec=spec)
         self.assertEqual(verdict.status, "REJECT")
         self.assertAlmostEqual(verdict.speedup, 1.)
-        self.assertGreater(verdict.overall_speedup, 1.1)
+        self.assertAlmostEqual(verdict.overall_speedup, 1.)
 
     def test_configured_geometry_is_authoritative(self):
         spec = replace(self.spec, mode="kernel-bench", kernel="torch", hidden_size=96, vocab_size=384)
