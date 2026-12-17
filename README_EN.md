@@ -67,7 +67,7 @@
   <tr>
     <td width="50%">
       <strong>Auditable Domain Skills (<code>skills/</code>)</strong><br>
-      6 general performance-tuning skills and 2 L40 site-specific fast-path skills locked by <code>INDEX_SHA256</code>, supporting per-attempt scoped grants, revocation, and leakage audits.
+      The director selects cards for its own planning and each optimizer branch. The kernel tools use a separate index pinned by <code>INDEX_SHA256</code>.
     </td>
     <td width="50%">
       <strong>Zero-Dependency Web Monitor</strong><br>
@@ -195,7 +195,9 @@ Open `http://127.0.0.1:8765/?source=demo` to explore the interactive optimizatio
 
 ## Domain Skills
 
-`skills/` contains SHA-256 verified optimization skill cards loaded on demand by trusted launchers:
+The director and optimizer each use one stable role prompt. Adapters supply workload, metric and quality requirements. The director can read cards before the first plan and select a different or empty set for each branch. Runs snapshot the [task catalog](skills/README.md) and record digests of the cards delivered.
+
+The kernel tools use the following separate pinned index.
 
 | Scope | Skill ID | Purpose |
 | :--- | :--- | :--- |
@@ -241,7 +243,7 @@ myinfra/
 ├── docs/                    # Architecture, SOP & handoff docs (00–04)
 ├── integration/             # Local integration bundle & version pins
 ├── scripts/                 # L40 publishing, sandbox & loop scripts
-├── skills/                  # SHA-256 verified domain skill cards
+├── skills/                  # Runtime task cards and a separate pinned kernel index
 ├── tests/                   # 136+ unit & acceptance test suites
 └── web/
     └── monitor/             # Zero-dependency ES Module Web Monitor UI
