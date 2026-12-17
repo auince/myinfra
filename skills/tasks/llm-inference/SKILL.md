@@ -23,6 +23,6 @@ Focus on end-to-end prefill and autoregressive decode throughput (TPOT, TTFT, mi
    - Guard carefully against breaking multi-layer / GQA / hybrid attention state (`cache_utils.py`, `DynamicCache`).
 3. **Kernel & Math Path Fusion**
    - Fuse RMSNorm + residual, RoPE `cos`/`sin` slicing/application without unnecessary `.to(float32)` round-trips unless numerical equivalence requires it, and QKV/gate-up projections using contiguous views or Triton kernels.
-   - Check precision hygiene: always validate token-by-token equality over Stage-2 `>= 512`-token generations rather than 2-token early EOS runs.
+   - Match token IDs under the declared decoding policy. Report output-length distribution, early EOS and valid latency samples. Long decode claims require real long completions in the measured set.
 4. **Online Serving & Continuous Batching**
    - Optimize mixed short/medium/long prompt scheduling, KV block lookup/copy overhead, and sampling/logits processor overhead without changing sampling parameters or prefix-cache semantics.

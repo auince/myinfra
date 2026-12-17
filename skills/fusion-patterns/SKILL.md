@@ -4,9 +4,9 @@ description: Fuse memory-bound chains between GEMMs first, register fake/meta an
 scope: generic
 ---
 
-# Kernel Fusion Patterns (`L4` Engineering Rules)
+# Kernel Fusion Patterns
 
-Only enter `L4` custom kernel development after confirming via `Fast-Path Inventory` and `kernel_util.py` that no `L0-L3` solution eliminates the bottleneck.
+Consider fusion when measured repeated transfers or launches dominate and a simpler change has insufficient impact. Check actual kernel execution, compatibility and end-to-end gains.
 
 ## 1. Fuse Between GEMMs, Not Inside GEMMs Initially
 

@@ -30,11 +30,8 @@ Systematically explore and attribute performance across all six optimization lay
 - **`L6` (`hardware`) — Hardware-Mapped Kernel Scheduling & Register/SM Tuning**:
   - Architecture-specific block/warp/stage autotuning (`@triton.autotune`), vectorized 128-bit coalesced loads, shared-memory bank-conflict elimination, occupancy balancing (`num_warps`, `num_stages`), tensor-core tile alignment (`BLOCK_K >= 16`), or `load_inline` CUDA C++ kernels tailored to target compute capability (`sm_61`, `sm_80`, `sm_86`, `sm_89`, `sm_90`).
 
-## 2. Focused Depth-Per-Layer & Dynamic Escalation Discipline
-- Inspect `gpu_telemetry` + `layer_state` (`layers_evaluated`, `layers_near_miss`, `layers_passed`, `min_evals_per_layer`, `unexplored_layers`) at every wave:
-  - **Single-layer focused waves**: Dedicate all 3 branches of a wave to the same target layer (`plan.layer`) along orthogonal mechanisms or failure-driven refinements — avoid scattering `L1`, `L3`, `L5` across one branch each.
-  - **Minimum exploration depth (`>= 6` evaluated trials per applicable layer)**: Spend at least 2 full waves (`>= 6` non-INVALID evaluated trials) per applicable layer before declaring it saturated, unless 1 full evaluated wave + hardware telemetry clearly confirms zero remaining headroom.
-  - **Mandatory near-miss follow-up**: Whenever a candidate yields meaningful speedup (`>= 1.03x`) but triggers a correctness or tail-latency rejection (`ndcg_at_10_regression`, `query_p95_ms_regression`, `top1_regression`, `grad_norm_regression`), stay on that same layer next wave to fix the regression while keeping the speedup.
-  - If `gpu_util_mean_pct < 75%` or `power_wall_ratio < 0.65` in training/dense workloads, prioritize **`L1`/`L3` in `_pipeline/*.py`** alongside model code to eliminate data-loading/H2D/scheduler starvation first.
-  - Once GPU util is high or per-kernel launch/memory-bandwidth dominates and lower layers complete thorough exploration, dynamically escalate to **`L4`–`L6`** (private `@triton.jit` fused kernels or `<package>/_myinfra_kernels/*.py`).
-  - Before returning `action: "stop"`, verify every high-leverage applicable layer in `L1`–`L6` has either been thoroughly evaluated (`layers_evaluated`) or explicitly justified as infeasible under the invariant hardware/correctness contract.
+## Choosing depth and breadth
+Use the layers as a vocabulary for independent changes. Pick only applicable mechanisms.
+Compare time left, measured cost per intervention, estimated payoff, uncertainty and dependencies.
+Revisit a rejected proposal only when its mechanism is supported and the failed constraint can be repaired.
+Check pending work before proposing overlapping experiments. Explain convergence or a blocked evaluation with existing node evidence.

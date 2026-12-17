@@ -14,10 +14,10 @@ tags:
 
 # YOLO Object Detection Optimization Skill
 
-Optimize **true aggregate end-to-end FPS** (raw image bytes / batch through final CPU detection boxes) and control **P95 tail latency**, strictly satisfying `IoU >= 0.98` and zero missed/hallucinated boxes across **100% of declared unique validation images**:
+Use the declared timing boundary, unique coverage, box matching and tail latency requirements. Identify which input representation enters the timed region.
 
 1. **Pipeline Scheduling & Preprocessing (`_pipeline/yolo_pipeline.py`)**
-   - Eliminate CPU/DataLoader and host-device serialization bottlenecks by batching/pipelining JPEG decode, resize/letterbox preprocessing, async host-to-device staging (`pin_memory`, `non_blocking=True`), warm-up stabilization, and `model.eval()` / `torch.inference_mode()` execution inside `_pipeline/yolo_pipeline.py`, while preserving the frozen evaluation driver, input image list, and output box schema.
+   - For pre-decoded input, profile resize, transfers, batching and inference. Keep the supplied buffers immutable. Optimize file decoding only when the task exposes and measures it.
 2. **Backbone & Neck Blocks (`block.py`, `conv.py`, `ultralytics/*.py`)**
    - Package-wide edits across `ultralytics/` are permitted in the sandbox (`nn/modules/*`, `nn/tasks.py`, `models/yolo/detect/predict.py`, `utils/ops.py`). Eliminate repeated `cat` / `chunk` / `permute` / `.contiguous()` copies inside `C2f`, `C3k2`, `SPPF`, and attention blocks; fuse normalization/activation paths and keep static `channels_last`/contiguous tensor layouts where safe.
    - **Deserialized Checkpoint Safety**: Ultralytics checkpoints unpickled via `torch.load` bypass module `__init__` on existing submodules. Any new cached buffers or flags attached to modules MUST be initialized lazily via `try ... except AttributeError` in `forward` (never assume new `__init__` attributes already exist on unpickled instances).

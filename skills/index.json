@@ -26,10 +26,10 @@
     {
       "name": "action-ladder",
       "path": "action-ladder/SKILL.md",
-      "description": "L0->L4 optimization ladder, confirming ablations, straggler/GC/NUMA comm checks, and torch.compile poisoning defense.",
+      "description": "Choose reversible ablations by cost and evidence, including communication and host stalls.",
       "scope": "generic",
       "scripts": [],
-      "sha256": "1396e271991dfa86cff4073bcc8ed6eccdf9d5494ef6f0a471b05a89f508c6d1",
+      "sha256": "a9f2940d43108eca60c0e978b48323c4ba9e8a562c3c914418b94a76d4a6bae2",
       "script_sha256": {}
     },
     {
@@ -56,7 +56,7 @@
       "description": "Fuse memory-bound chains between GEMMs first, register fake/meta and autograd custom ops, and enforce FP32-safe reductions.",
       "scope": "generic",
       "scripts": [],
-      "sha256": "e5f5d013c636c376e7303145411fbfd96ef5d12e16cbcbe1da876217ed09b848",
+      "sha256": "fc8a829a613fd003b920953546c3ac3c6324fb76ecc215d2b269f0f25d5ad3e8",
       "script_sha256": {}
     },
     {
