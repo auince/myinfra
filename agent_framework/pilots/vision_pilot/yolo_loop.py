@@ -126,9 +126,12 @@ def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
                YOLO_AUTOINSTALL="false", YOLO_OFFLINE="true", TMPDIR=str(work))
     python = str(Path(spec.python_bin).absolute()) if os.sep in spec.python_bin else spec.python_bin
     out = work / "metrics.json"
+    # The driver and its mount table must agree even when a site aliases the data volume.
+    weights = Path(spec.weights).resolve()
+    images = Path(spec.images_dir).resolve() if spec.images_dir else None
     cmd = [
         python, "-B", str(Path(__file__).with_name("yolo_driver.py").resolve()),
-        "--weights", str(Path(spec.weights).resolve()), "--num-images", str(spec.num_images),
+        "--weights", str(weights), "--num-images", str(spec.num_images),
         "--imgsz", str(spec.imgsz), "--dtype", spec.dtype, "--warmup", str(spec.warmup),
         "--repeats", str(spec.repeats), "--batch-size", str(spec.batch_size),
         "--min-steady-batches", str(spec.min_steady_batches), "--out", str(out),
@@ -137,12 +140,12 @@ def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
         pipeline = roots[0] / PIPELINE
         if pipeline.is_file():
             cmd.extend(["--pipeline", str(pipeline)])
-    if spec.images_dir:
-        cmd.extend(["--images-dir", str(Path(spec.images_dir).resolve())])
+    if images:
+        cmd.extend(["--images-dir", str(images)])
     if spec.early_stop_steady:
         cmd.append("--early-stop-steady")
     cmd, expected_code = launch_command(
-        cmd, work, env, devices=spec.devices, readonly=(*roots, spec.weights, spec.images_dir),
+        cmd, work, env, devices=spec.devices, readonly=(*roots, weights, images),
         restricted=bwrap or isolated())
     with (work / "driver.log").open("x") as log:
         try:

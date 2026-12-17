@@ -36,6 +36,25 @@ class SandboxTests(unittest.TestCase):
         else:
             yolo.apply_overlay(self.repo, proposal, self.overlay, ("ultralytics/__init__.py",))
 
+    def test_mounts_match_driver_paths_across_storage_aliases(self):
+        from dataclasses import replace
+        alias = self.root / "alias"
+        alias.symlink_to(self.repo, target_is_directory=True)
+        (self.repo / "images").mkdir()
+        (self.repo / "weights").touch()
+        spec = replace(self.spec, weights=str(alias / "weights"), images_dir=str(alias / "images"))
+
+        def execute(cmd, **kwargs):
+            mounts = cmd[:cmd.index("--")]
+            for option in ("--weights", "--images-dir"):
+                value = cmd[cmd.index(option) + 1]
+                self.assertIn(value, mounts)
+                self.assertEqual(value, str(Path(value).resolve()))
+            Path(cmd[cmd.index("--out") + 1]).write_text("{}")
+
+        with patch.object(subprocess, "run", execute):
+            yolo.run_yolo_subprocess(spec, self.root / "arm", bwrap=True)
+
     def test_yolo_pipeline(self):
         judge = Path(yolo_driver.__file__)
         frozen = judge.read_bytes()
