@@ -4,8 +4,9 @@ import json
 import re
 
 from ..api_quota_freeze import wait_for_quota_recovery, wait_if_frozen
+from ..director_chat import guidance_receipt
 from .qwen3_loop import transport
-from .stage_gate import validate_inspect_action
+from .stage_gate import request_decision, validate_inspect_action
 
 
 class _Expired(Exception):
@@ -113,6 +114,23 @@ def parse_json_reply(answer, *, allow_reads=False, allow_inspects=False):
         requests.extend(windows)
         if not remaining:
             return dict(action="read", requests=requests)
+
+
+def request_patch(request, context, history):
+    """Keep the mailbox evidence of the successful attempt out of the edit schema."""
+    receipt = None
+
+    def propose(ctx):
+        nonlocal receipt
+        patch = request(ctx)
+        if not isinstance(patch, dict):
+            raise ValueError("expected a patch object")
+        patch = patch.copy()
+        receipt = guidance_receipt(ctx, patch.pop("adopted_guidance_ids", []))
+        return patch
+
+    proposal = request_decision(propose, context, history)
+    return proposal, receipt
 
 
 def provider_failure_limit(history):

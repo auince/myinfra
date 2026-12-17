@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from agent_framework.pilots.worker_launch import isolated
 
-from agent_framework.director_chat import clean_text, run_populated
+from agent_framework.director_chat import clean_text, commit_guidance, run_populated
 from agent_framework.task_contract import task_context
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
 from agent_framework.gpu_telemetry import GpuPowerMonitor
@@ -26,10 +26,10 @@ from ..unified_loop import (
     WavePlanner, _device_context, _optimize, _safe_json, planning_failure,
 )
 from ..stage_gate import OptimizerAbstained, abstention, failure_reason, modified_files
-from ..proposal_api import _Expired, _admit, provider_failure_limit
+from ..proposal_api import _Expired, _admit, provider_failure_limit, request_patch
 from ..qwen3_loop import transport
 from ..source_overlay import SourceScope, apply_overlay, merge_overlays
-from ..stage_gate import PrematureStop, escalation_reason, request_decision, screen_threshold
+from ..stage_gate import PrematureStop, confirmed_pass, escalation_reason, screen_threshold
 from .evaluator import GpuBusy, evaluate_transformers_bcb, require_free, run_transformers_subprocess
 
 DEFAULT_TARGETS = (
@@ -232,7 +232,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
             context = dict(**node, **inputs, **files, round=idx, history=history[-8:], hardware=hardware,
                            workload=task_context(workload),
                            staged_verification=staged, parent_speedup=parent_speedup)
-            proposal = request_decision(
+            proposal, guidance = request_patch(
                 lambda ctx: propose(config_dir, traces, source, files["target_files"], ctx, controller, api_retries),
                 context, history,
             )
@@ -245,6 +245,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
                 if not isinstance(proposal.pop(field, ""), str):
                     raise ValueError("invalid proposal text")
             apply_overlay(source, proposal, overlay, targets, allow_package_edits=scope.package_edits)
+            commit_guidance(work, row, guidance)
             row.update(name=proposal["name"], files=[*proposal.get("file_edits", {}), *proposal.get("new_files", {})])
             row["modified_files"] = modified_files(history, ids, row["files"])
             write_env_snapshot(root / "proposal.json", proposal)
@@ -270,7 +271,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
                 row["reasons"] = ["stage2_confirm_failed", *verdict.reasons]
             elif confirmation and verdict.status == "PASS" and (not confirming or not improved):
                 row.update(status="REJECT", reasons=["no_gain_over_parent"])
-            if improved and (confirmation is None or confirming):
+            if confirmed_pass(row) and improved:
                 parents[node["node_id"]] = (overlay, verdict.speedup)
                 best_id = node["node_id"]
                 best, best_speedup = overlay, verdict.speedup

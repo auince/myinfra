@@ -13,6 +13,7 @@ from agent_framework.pilots.worker_launch import isolated, launch_command, verif
 
 from ..grpo_loop.evaluator import check_gpus_free
 from ..grpo_loop.steady_state import steady_decode
+from ..paired import inconclusive, paired_floor
 from ..stage_gate import validate_screen_options
 
 
@@ -64,12 +65,12 @@ class TransformersWorkloadSpec:
     def confirmation(self):
         length = self.confirm_max_new_tokens
         if length is None:
-            length = 512 if self.min_new_tokens < 512 else 0
+            length = max(512, self.max_new_tokens)
         if not length:
             return None
         minimum = self.confirm_min_new_tokens
         if minimum is None:
-            minimum = min(length, 512)
+            minimum = min(length, max(self.min_new_tokens, 512))
         # A stable prefix can determine screening cost, never correctness coverage.
         return replace(self, max_new_tokens=length, min_new_tokens=minimum, num_prompts=self.confirm_num_prompts,
                        early_stop_steady=False, min_steady_prompts=self.confirm_min_steady_prompts,
@@ -272,6 +273,9 @@ def evaluate_transformers_bcb(spec, run_trial_fn, candidate_overlay):
             reasons.append("invalid_throughput")
         if drift > spec.max_baseline_drift:
             reasons.append("baseline_drift")
+        elif inconclusive(speedup, paired_floor(b1.tokens_per_s, candidate.tokens_per_s, b2.tokens_per_s),
+                          spec.min_speedup):
+            reasons.append("inconclusive_speedup")
     invalid = bool(reasons)
     if candidate.token_ids != b1.token_ids:
         reasons.append("token_mismatch")

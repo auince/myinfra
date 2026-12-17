@@ -30,7 +30,7 @@ def main(argv=None):
     parser.add_argument("--max-input-tokens", type=int)
     parser.add_argument("--min-new-tokens", type=int, default=0)
     parser.add_argument("--confirm-max-new-tokens", type=int,
-                        help="default 512 for short decodes, 0 disables confirmation")
+                        help="default max(512, screen length), 0 for screen-only runs")
     parser.add_argument("--confirm-num-prompts", type=int, default=8)
     parser.add_argument("--confirm-min-steady-prompts", type=int, default=4)
     parser.add_argument("--confirm-timeout-s", type=float, default=1200)

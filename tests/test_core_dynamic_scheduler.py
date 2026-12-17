@@ -52,6 +52,7 @@ class ShortTmpdirTests(unittest.TestCase):
 class DynamicSchedulerTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", self.root / "locks"))
         self.enterContext(patch.object(env_snapshot, "_probe", return_value=None))
         self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         self.repo = self.root / "repo"
@@ -214,7 +215,8 @@ class DynamicSchedulerTests(unittest.TestCase):
                 return json.dumps(dict(json.loads(plan("base", "first", "slow")), layer="L4"))
             self.assertEqual([n["node_id"] for n in ctx["inflight_nodes"]], ["A2"])
             stop.set()
-            return json.dumps(dict(action="stop", parent_id="base", branches=[], reason="A1 exhausted L4"))
+            return json.dumps(dict(action="stop", parent_id="base", branches=[], reason="A1 exhausted L4",
+                                   stop_kind="screened", evidence_ids=["A1"]))
 
         def drain(node, gpu):
             if node == "A1":
@@ -224,7 +226,7 @@ class DynamicSchedulerTests(unittest.TestCase):
                 self.assertTrue(stop.wait(5))
 
         result = self.run_coordinator(stopping, drain, width=2)
-        self.assertEqual((result["termination"], result["rejects"]), ("director", 2))
+        self.assertEqual((result["termination"], result["rejects"]), ("screened", 2))
         self.assertFalse(set(threading.enumerate()) - before)
 
     def test_async_live_observe_does_not_block_trial_dispatch(self):

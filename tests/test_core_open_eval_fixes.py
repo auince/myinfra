@@ -136,7 +136,8 @@ class LoopTests(unittest.TestCase):
             ctx = json.loads(prompt.splitlines()[-1])
             self.contexts.append(ctx)
             if stop_at and len(ctx["history"]) >= stop_at and "attempt" not in ctx:
-                return json.dumps(dict(action="stop", parent_id="base", reason="A1 too slow", branches=[]))
+                return json.dumps(dict(action="stop", parent_id="base", reason="too slow", branches=[],
+                                       stop_kind="screened", evidence_ids=[ctx["history"][-1]["node_id"]]))
             branch = dict(focus="ops", hypothesis="faster", instructions="try")
             return json.dumps(dict(action="branch", parent_id="base", reason="test", branches=[branch] * width))
 
@@ -165,7 +166,7 @@ class LoopTests(unittest.TestCase):
     def test_stage1_stop_uses_real_rejections_without_layer_quota(self):
         edit = dict(name="change", file_edits={"custom/ops.py": [dict(old="return x * 1", new="return x")]})
         result = self.simulate([edit] * 6, stop_at=5)
-        self.assertEqual(result["termination"], "director")
+        self.assertEqual(result["termination"], "screened")
         self.assertEqual(result["rounds_run"], 5)
         self.assertTrue(all(r["stage1_screen"] and not r["stage2_realistic"] for r in result["history"]))
         self.assertNotIn("attempt", self.contexts[-1])

@@ -32,6 +32,7 @@ def receipt(times=(2, 4)):
 class WhisperAcceptance(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", self.root / "locks"))
         self.repo = self.root / "repo"
         self.target = "whisper/transcribe.py"
         (self.repo / "whisper").mkdir(parents=True)
@@ -86,7 +87,7 @@ class WhisperAcceptance(unittest.TestCase):
                 if nodes:
                     self.assertIn(name, ctx["loaded_director_skills"])
                     return json.dumps(
-                        {"action": "stop", "reason": "A1 confirmed", "parent_id": "base", "branches": []}
+                        {"action": "stop", "reason": "A1 confirmed", "evidence_ids": ["A1"], "parent_id": "base", "branches": []}
                     )
                 return json.dumps(
                     {

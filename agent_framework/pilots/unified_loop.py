@@ -21,7 +21,7 @@ from threading import Lock, RLock
 
 from agent_framework import task_skills
 from agent_framework.task_contract import assessment, task_context
-from agent_framework.director_chat import ack_guidance, clean_text, peek_guidance, run_populated
+from agent_framework.director_chat import ack_guidance, commit_guidance, clean_text, peek_guidance, run_populated
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
 from agent_framework.live_telemetry import LiveInspector, LiveRunTracker
 from agent_framework.gpu_telemetry import GpuPowerMonitor
@@ -30,14 +30,14 @@ from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.task_registry import get_adapter
 from agent_framework.time_budget import TimeBudgetController, loop_budget
 
-from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit
+from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit, request_patch
 from .qwen3_loop import transport
 from .source_overlay import (
     SourceScope, apply_overlay, is_allowed_package_file, merge_overlays, source_path,
 )
 from .stage_gate import (
     LAYERS, PrematureStop, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
-    validate_stop_evidence, abstention, branch_parents, evaluated, modified_files,
+    validate_stop_evidence, confirmed_pass, abstention, branch_parents, evaluated, modified_files,
     resolve_parent_ids, screen_threshold, validate_director_plan, validate_inspect_action,
     validate_live_observe_decision, _VALID_INSPECT_TOOLS,
 )
@@ -124,7 +124,8 @@ class WavePlanner:
 
     @property
     def stop_outcome(self):
-        return "blocked" if self.plan_data.get("stop_kind") == "blocked" else "director"
+        kind = self.plan_data.get("stop_kind")
+        return kind if kind in ("blocked", "screened") else "director"
 
     @property
     def waves_since_promotion(self):
@@ -424,20 +425,12 @@ def _complete(config, traces, label, prompt, context, controller, api_retries, *
     if controller:
         context["time_budget"] = controller.snapshot_dict()
     with _guidance_lock:
-        ids = peek_guidance(traces.parent, context)
-
-    def acknowledge():
-        with _guidance_lock:
-            ack_guidance(traces.parent, ids, context["round"], context.get("node_id"))
-
+        peek_guidance(traces.parent, context)
     prompt += json.dumps(context, ensure_ascii=False, allow_nan=False)
     answer = complete_with_retry(
         config, prompt, traces / label, controller, api_retries,
     )
-    proposal = parse_json_reply(answer, allow_reads=allow_reads)
-    if proposal.get("name") and (proposal.get("file_edits") or proposal.get("new_files")):
-        acknowledge()
-    return proposal
+    return parse_json_reply(answer, allow_reads=allow_reads)
 
 
 def _optimize(config, traces, source, targets, context, controller, api_retries, *, extra_sources=None,
@@ -695,7 +688,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                        screen_only=counts["SCREEN_ONLY"], termination=termination,
                        best_node_id=best_id, best_speedup=best_speedup,
                        best_overlay=str(parents[best_id].relative_to(work)) if best_id != "base" else None)
-        if termination in ("director", "blocked"):
+        if termination in ("director", "blocked", "screened"):
             summary["stop_evidence"] = planner.plan_data.get("evidence_ids", [])
         if controller:
             summary["time_budget"] = controller.snapshot_dict()
@@ -726,7 +719,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         body = dict(task_id=task_id, round=job["round"], node_id=job["node_id"],
                     parent_id=ids[0], parent_ids=ids, hardware=hardware, workload=task_context(workload),
                     history=wave_history[-8:], **files, **job["metadata"], **prompt)
-        return request_decision(
+        return request_patch(
             lambda ctx: _optimize(config, traces, source, files["target_files"], ctx, controller, api_retries,
                                   extra_sources=extra_sources, allow_package_reads=scope.package_edits),
             body, wave_history,
@@ -775,7 +768,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                    screen_threshold_used=threshold, escalated_reason=None,
                    stage1_screen=None, stage2_realistic=None)
         try:
-            proposal = future.result()
+            proposal, guidance = future.result()
             _admit(controller)
             reason = abstention(proposal)
             if reason:
@@ -785,6 +778,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 return
             apply_proposal(source, proposal, overlay, targets, package, extra_sources=extra_sources,
                            allow_package_edits=scope.package_edits)
+            commit_guidance(work, row, guidance)
             row.update(name=proposal["name"], files=[*proposal.get("file_edits", {}), *proposal.get("new_files", {})])
             row["modified_files"] = modified_files(job["wave_history"], ids, row["files"])
             node["modified_files"] = row["modified_files"]
@@ -826,8 +820,6 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             row.update(result)
             if label == "stage2_realistic" and row["status"] != "PASS":
                 row["reasons"] = ["stage2_confirm_failed", *row["reasons"]]
-            elif not confirmation and row["status"] == "PASS":
-                row.update(status="SCREEN_ONLY", reasons=["confirmation_disabled"])
         except failures as exc:
             return row, label, overlay, trial_wave, exc
         return row, label, overlay, trial_wave, None
@@ -838,7 +830,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         with state_lock:
             if exc is not None:
                 failed(row, label, work / node_id, exc)
-            if exc is None and label == "stage2_realistic" and row["status"] == "PASS":
+            if exc is None and confirmed_pass(row):
                 parents[node_id] = overlay
                 if row["speedup"] > best_speedup:
                     best_id, best_speedup = node_id, row["speedup"]

@@ -18,7 +18,7 @@ from pathlib import Path
 from agent_framework.pilots.worker_launch import isolated
 from tempfile import TemporaryDirectory
 
-from agent_framework.director_chat import ack_guidance, peek_guidance, run_populated
+from agent_framework.director_chat import commit_guidance, guidance_receipt, peek_guidance, run_populated
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload
 from agent_framework.live_telemetry import LiveInspector, LiveRunTracker
 from agent_framework.gpu_telemetry import GpuPowerMonitor
@@ -38,7 +38,7 @@ from ..stage_gate import OptimizerAbstained, abstention, branch_parents, failure
 from ..proposal_api import _Expired, _retryable, complete_with_retry, parse_json_reply, provider_failure_limit
 from ..qwen3_loop import transport
 from ..stage_gate import (
-    SCREEN_FIELDS, escalation_reason, require_evaluation, screen_threshold, validate_screen_options,
+    SCREEN_FIELDS, confirmed_pass, escalation_reason, validate_stop_evidence, screen_threshold, validate_screen_options,
 )
 from .evaluator import (
     GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
@@ -70,6 +70,7 @@ class GrpoProposal:
     new_files: dict[str, str] | None = None
     screen_min_speedup: float | None = None
     escalate_to_stage2: bool = False
+    adopted_guidance_ids: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         validate_screen_options(vars(self), allow_default=True)
@@ -118,12 +119,15 @@ class GrpoLoopConfig:
 
     def confirmation(self, spec: GrpoWorkloadSpec) -> GrpoWorkloadSpec | None:
         length = self.confirm_completion_length
-        if length is None:
-            length = 512 if spec.max_completion_length < 512 else 0
-        if spec.mode != "grpo-trainer" or not length:
+        if length == 0:
             return None
+        if spec.mode != "grpo-trainer":
+            # Standalone benchmarks still need a fresh, independent verification.
+            return spec
+        if length is None:
+            length = max(512, spec.max_completion_length)
         return replace(spec, max_completion_length=length, max_steps=self.confirm_steps,
-                       early_stop_steady=True, min_steady_steps=self.confirm_min_steady_steps,
+                       early_stop_steady=False, min_steady_steps=self.confirm_min_steady_steps,
                        timeout_s=self.confirm_timeout_s)
 
 
@@ -498,7 +502,7 @@ def run_grpo_loop(
         if callable(set_profile):
             set_profile(base_prof)
 
-    counts = dict(PASS=0, REJECT=0, INVALID=0)
+    counts = dict(PASS=0, REJECT=0, INVALID=0, SCREEN_ONLY=0)
     best_name = None
     best_screen = best_result = None
     best_id = "base"
@@ -683,14 +687,14 @@ def run_grpo_loop(
             focus = tuple(dict.fromkeys(name for name in (*requested, *available) if name in package_files))
             editable = tuple(dict.fromkeys((*focus, *package_files)))
             set_node = getattr(propose_fn, "set_node_context", None)
-            guidance_ids = []
+            context = {}
             if callable(set_node):
-                context = dict(node, **wave_inputs, package_files=package_files, package_name="trl",
+                context = dict(node, **wave_inputs, round=idx, package_files=package_files, package_name="trl",
                                workload=task_context(workload), target_files=focus)
                 if not restricted:
                     context["allowed_new_file_prefix"] = "trl/_myinfra_kernels/"
                 if not callable(set_mailbox):
-                    guidance_ids = peek_guidance(work_dir, context)
+                    peek_guidance(work_dir, context)
                 set_node(context)
             set_source_root = getattr(propose_fn, "set_source_root", None)
             if callable(set_source_root):
@@ -709,25 +713,24 @@ def run_grpo_loop(
                     proposal = propose_fn(idx, history, editable)
                     if reason := abstention(proposal):
                         raise OptimizerAbstained(reason)
-                    if guidance_ids:
-                        ack_guidance(work_dir, guidance_ids, idx, node["node_id"])
-                        guidance_ids = []
                     admission()
                     if isinstance(proposal, dict):
                         if proposal.get("action") == "stop":
                             if planner:
                                 raise ValueError("only the Director may stop a wave")
-                            require_evaluation(history)
-                            if (set(proposal) != {"action", "reason"}
-                                    or not isinstance(proposal["reason"], str)
+                            validate_stop_evidence(proposal, history)
+                            if (set(proposal) - {"action", "reason", "stop_kind", "evidence_ids"}
+                                    or not isinstance(proposal.get("reason"), str)
                                     or not proposal["reason"].strip()):
                                 raise ValueError("invalid stop proposal")
-                            termination = "director"
+                            kind = proposal["stop_kind"]
+                            termination = "director" if kind == "converged" else kind
                             break
                         validate_screen_options(proposal)
                         proposal = GrpoProposal(**proposal)
                     if not isinstance(proposal, GrpoProposal) or not isinstance(proposal.name, str):
                         raise ValueError("invalid proposal")
+                    guidance = guidance_receipt(context, proposal.adopted_guidance_ids)
                     touched = list(proposal.normalized_file_edits().keys())
                     if not touched and not (proposal.new_files or {}):
                         raise ValueError("proposal has no edits")
@@ -744,6 +747,7 @@ def run_grpo_loop(
                         trial_spec = bind_kernel_spec(spec, set(changed).intersection(GRPO_TARGET_FILES[:2]))
                         if best_kernel and trial_spec.kernel != best_kernel:
                             raise ValueError(f"parent was measured with {best_kernel}, keep the same benchmark")
+                    commit_guidance(work_dir, row, guidance)
                     break
                 except _Expired:
                     raise _TimeExpired from None
@@ -763,7 +767,7 @@ def run_grpo_loop(
                         set_feedback(f"{type(prop_exc).__name__}{detail}")
                     if attempt == config.director_retries:
                         raise
-            if termination == "director":
+            if termination in ("director", "screened", "blocked"):
                 break
             touched_files = list(proposal.normalized_file_edits().keys()) + list((proposal.new_files or {}).keys())
             row.update(
@@ -790,8 +794,9 @@ def run_grpo_loop(
                 confirming = True
                 record["stage1_screen"] = asdict(verdict)
                 admission()
-                verdict = measure(confirmation, root / "stage2_realistic")
-                result = row["stage2_realistic"] = _stage_result(confirmation, verdict)
+                verify = replace(confirmation, kernel=trial_spec.kernel)
+                verdict = measure(verify, root / "stage2_realistic")
+                result = row["stage2_realistic"] = _stage_result(verify, verdict)
                 improved = beats_best(result, parent_result, best_result, spec.min_speedup)
             record["verdict"] = asdict(verdict)
             row.update(result, kernel=trial_spec.kernel)
@@ -838,11 +843,9 @@ def run_grpo_loop(
             if merged.exists():
                 shutil.rmtree(merged)
 
+        record["promoted"] = row["promoted"] = confirmed_pass(row) and improved
         counts[row["status"]] += 1
         stagnant += 1
-        record["promoted"] = row["promoted"] = (
-            row["status"] == "PASS" and improved and (confirmation is None or confirming)
-        )
         if row["promoted"]:
             best_name = row["name"]
             best_id = node["node_id"]
@@ -881,8 +884,9 @@ def run_grpo_loop(
 
 def _parse_proposal_payload(data: dict, source_root: Path | None = None) -> GrpoProposal:
     if isinstance(data.get("proposal"), dict):
-        data = {**{k: data[k] for k in SCREEN_FIELDS if k in data}, **data["proposal"]}
-    allowed_keys = {"name", "target_file", "edits", "rationale", "diagnosis", "file_edits", "new_files"}
+        data = {**{k: data[k] for k in (*SCREEN_FIELDS, "adopted_guidance_ids") if k in data}, **data["proposal"]}
+    allowed_keys = {"name", "target_file", "edits", "rationale", "diagnosis", "file_edits", "new_files",
+                    "adopted_guidance_ids"}
     validate_screen_options(data)
     filtered = {k: v for k, v in data.items() if k in allowed_keys or k in SCREEN_FIELDS}
     # LLMs frequently emit JSON null for unused single-file fields when returning multi-file `file_edits`.
@@ -1013,7 +1017,8 @@ def astra_proposer(
             for turn in range(1, max_read_turns + 2):
                 must_propose = turn > max_read_turns
                 header = UNIFIED_OPTIMIZER_PROMPT
-                ids = peek_guidance(mailbox, node_context) if mailbox else []
+                if mailbox:
+                    peek_guidance(mailbox, node_context)
                 body = dict(
                     node_context, round=idx,
                     attempt=attempt, read_turns_remaining=max_read_turns + 1 - turn,
@@ -1063,8 +1068,6 @@ def astra_proposer(
                 if parsed.get("action") == "stop" or abstention(parsed):
                     return parsed
                 proposal = _parse_proposal_payload(parsed, source_root)
-                if mailbox:
-                    ack_guidance(mailbox, ids, idx, node_context.get("node_id"))
                 trace["parsed_proposal"] = asdict(proposal)
                 return proposal
 
@@ -1153,7 +1156,7 @@ def main(argv=None):
     parser.add_argument("--num-generations", type=int, default=4)
     parser.add_argument("--max-completion-length", type=int, default=128)
     parser.add_argument("--confirm-completion-length", type=int,
-                        help="default 512 for short trainer runs, 0 disables confirmation")
+                        help="default max(512, screen length) for training, 0 for screen-only runs")
     parser.add_argument("--confirm-steps", type=int, default=8)
     parser.add_argument("--confirm-min-steady-steps", type=int, default=4)
     parser.add_argument("--confirm-timeout-s", type=float, default=1200)

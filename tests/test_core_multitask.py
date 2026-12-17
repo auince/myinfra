@@ -61,6 +61,7 @@ class MultiTaskTests(unittest.TestCase):
                                 return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", self.root / "locks"))
         self.enterContext(patch.object(env_snapshot, "_probe", return_value=None))
 
     def yolo_checkout(self):
@@ -113,7 +114,7 @@ class MultiTaskTests(unittest.TestCase):
                 layers.gate(stage, action, allow_early_stop=True)
 
     def test_dynamic_stage1_threshold_and_no_round1_stop(self):
-        stop = dict(action="stop", reason="A1 measured")
+        stop = dict(action="stop", reason="A1 measured", evidence_ids=["A1"])
         options = dict(screen_min_speedup=1.005, escalate_to_stage2=True)
         repo = self.yolo_checkout()
 
@@ -316,7 +317,7 @@ class MultiTaskTests(unittest.TestCase):
             self.assertEqual((work / "env_snapshot.json").stat().st_mode & 0o777, 0o600)
         events = [json.loads(line) for line in (session / "scheduler_journal.jsonl").read_text().splitlines()]
         done = [e for e in events if e["event"] == "completed"]
-        self.assertEqual(len(done), 5)
+        self.assertEqual(len(done), 6)
         self.assertEqual(hardware, [e["task_id"] for e in done for _ in range(3)])
         switches = 0
         for first, second in zip(done, done[1:]):
@@ -495,7 +496,7 @@ class MultiTaskTests(unittest.TestCase):
             result = transformers.run_transformers_loop(
                 spec, self.root / "decode", self.root, targets=(target,), api_retries=1, max_rounds=6)
         self.assertEqual((result["termination"], api.call_count), ("provider_failed", 11))
-        self.assertEqual([r["status"] for r in result["history"]], ["INVALID", "PASS"] + ["INVALID"] * 3)
+        self.assertEqual([r["status"] for r in result["history"]], ["INVALID", "SCREEN_ONLY"] + ["INVALID"] * 3)
         self.assertEqual(load(self.root / "decode/round_0005/verdict.json")["reasons"], ["provider_failed"])
 
         def train(spec, **kwargs):

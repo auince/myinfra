@@ -71,35 +71,45 @@ def require_evaluation(history):
         raise PrematureStop("cannot stop before evaluating at least one real candidate")
 
 
+def confirmed_pass(row):
+    """One promotion rule for all loops. Keep the original stage receipts untouched."""
+    if row.get("status") != "PASS":
+        return False
+    screen = row.get("stage1_screen")
+    final = row.get("stage2_realistic")
+    if final is None:
+        row.update(status="SCREEN_ONLY", reasons=["confirmation_disabled"])
+        return False
+    if (not evaluated(row, "stage1_screen") or screen.get("correctness_ok") is not True
+            or not isinstance(final, dict) or final.get("status") != "PASS"
+            or final.get("correctness_ok") is not True or final.get("reasons")):
+        row.update(status="INVALID", reasons=["inconsistent_confirmation"])
+        return False
+    return True
+
+
 def validate_stop_evidence(plan, history):
-    """Only completed measurements support convergence. Blockage is a separate outcome."""
+    """A screen may end screening, never establish convergence."""
     kind = plan.get("stop_kind", "converged")
-    if kind not in ("converged", "blocked"):
-        raise PrematureStop("expected stop_kind converged or blocked")
     if kind == "blocked":
-        evidence = [r for r in history if r.get("node_id") and (
+        evidence = [r for r in history if (
             r.get("status") == "INVALID" and r.get("reasons")
             or any(isinstance(r.get(k), dict) and r[k].get("status") == "INVALID"
                    for k in ("stage1_screen", "stage2_realistic")))]
-        if not evidence:
-            raise PrematureStop("blocked requires an observed failure")
-    else:
+    elif kind == "screened":
+        evidence = [r for r in history if evaluated(r, "stage1_screen")
+                    and r.get("stage2_realistic") is None
+                    and (r["stage1_screen"]["status"] == "REJECT" or r.get("status") == "SCREEN_ONLY")]
+    elif kind == "converged":
         require_evaluation(history)
-        evidence = [r for r in history if evaluated(r, "stage2_realistic")]
-        if not evidence:
-            # A failed confirmation supersedes the screen that triggered it.
-            evidence = [r for r in history if r.get("stage2_realistic") is None
-                        and evaluated(r, "stage1_screen")]
-            if not evidence:
-                raise PrematureStop("invalid confirmations cannot support convergence")
+        evidence = [r for r in history if evaluated(r, "stage1_screen") and evaluated(r, "stage2_realistic")]
+    else:
+        raise PrematureStop("expected stop_kind converged, screened or blocked")
     eligible = {r["node_id"] for r in evidence if r.get("node_id")}
     ids = plan.get("evidence_ids")
-    if ids is None:
-        # Existing direct clients can omit the field. Bind the effective receipt explicitly.
-        ids = [evidence[-1].get("node_id")]
     if not isinstance(ids, list) or not ids or not all(isinstance(k, str) and k in eligible for k in ids):
-        raise PrematureStop("evidence_ids must name eligible completed measurements or observed failures")
-    plan.update(stop_kind=kind, evidence_ids=ids)
+        raise PrematureStop(f"{kind} requires explicit evidence_ids from eligible measurements or failures")
+    plan["stop_kind"] = kind
 
 
 def abstention(proposal):

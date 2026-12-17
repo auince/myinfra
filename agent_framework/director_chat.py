@@ -12,6 +12,7 @@ import unicodedata
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 from .redaction import PRIVATE_KEY as _PRIVATE, PRIVATE_VALUE
 
@@ -92,6 +93,13 @@ def _messages(stream):
                                                 "applied_round", "applied_node", "meta")}
                     if (isinstance(item["id"], str) and isinstance(item["text"], str)
                             and isinstance(item["ts"], (float, int)) and isinstance(item["meta"], dict)):
+                        if isinstance(row.get("adoptions"), list):
+                            item["adoptions"] = [
+                                dict(node_id=ref["node_id"], round=ref["round"])
+                                for ref in row["adoptions"] if isinstance(ref, dict)
+                                and isinstance(ref.get("node_id"), str)
+                                and type(ref.get("round")) is int and ref["round"] > 0
+                            ]
                         rows[item["id"]] = public_data(item)
             except (ValueError, KeyError, TypeError, RecursionError):
                 continue
@@ -161,3 +169,53 @@ def peek_guidance(work, context):
 def ack_guidance(work, ids, round_idx, node_id):
     """Acknowledge exactly the messages delivered by a successful request."""
     return mark_guidance_applied(work, ids, round_idx=round_idx, node_id=node_id) if ids else 0
+
+
+class _GuidanceReceipt(NamedTuple):
+    node_id: str
+    round_idx: int
+    sent: tuple
+    adopted: tuple
+
+
+def guidance_receipt(context, adopted_ids):
+    """Freeze only IDs visible in this optimizer request. A later arrival is ineligible."""
+    sent = tuple(item["id"] for item in context.get("user_guidance", ())
+                 if item.get("role") == "user" and item.get("kind") == "guidance")
+    if (not isinstance(adopted_ids, list)
+            or not all(isinstance(key, str) and key in sent for key in adopted_ids)
+            or len(set(adopted_ids)) != len(adopted_ids)):
+        raise ValueError("adopted_guidance_ids must be distinct IDs from this request's user_guidance")
+    if sent:
+        return _GuidanceReceipt(context.get("node_id"), context.get("round"), sent, tuple(adopted_ids))
+
+
+def commit_guidance(work, row, receipt):
+    """After overlay validation, atomically bind an explicit adoption to this candidate."""
+    if not receipt:
+        return
+    node, idx = row["node_id"], row["round"]
+    if (not isinstance(node, str) or not node or type(idx) is not int or idx < 1
+            or receipt.node_id != node or type(receipt.round_idx) is not int or receipt.round_idx != idx):
+        raise ValueError("guidance receipt belongs to a different candidate")
+    binding = dict(node_id=node, round=idx)
+    adopted = []
+    with _locked(work) as stream:
+        for message in _messages(stream):
+            key = message["id"]
+            if (key not in receipt.sent or message["role"] != "user" or message["kind"] != "guidance"
+                    or message["status"] not in ("queued", "applied")):
+                continue
+            changed = _queued(message)
+            if changed:
+                message.update(status="applied", applied_round=idx, applied_node=node)
+            if key in receipt.adopted:
+                adopted.append(key)
+                refs = message.setdefault("adoptions", [])
+                if binding not in refs:
+                    refs.append(binding)
+                    changed = True
+            if changed:
+                _write(stream, message)
+    if adopted:
+        row["adopted_guidance_ids"] = adopted

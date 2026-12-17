@@ -39,6 +39,7 @@ def judge(spec, trial, overlay):
 class ProtocolTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", self.root / "locks"))
         self.repo = self.root / "repo"
         self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         for module in (unified_loop, yolo, transformers, grpo, scheduler):
@@ -112,7 +113,7 @@ class ProtocolTests(unittest.TestCase):
                         self.assertIn(POWER, body["loaded_director_skills"])
                         self.assertEqual(len(body["history"]), 3)
                         return json.dumps(dict(action="stop", parent_id="base", branches=[],
-                                               reason="A1 measured at 1.1x"))
+                                               reason="A1 measured at 1.1x", evidence_ids=["A1"]))
                     self.assertTrue(prompt.startswith(UNIFIED_OPTIMIZER_PROMPT))
                     self.assertIn("every sibling", body["user_guidance"][0]["text"])
                     self.assertFalse(chat.pending_guidance(work))

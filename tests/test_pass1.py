@@ -174,6 +174,7 @@ class DataTests(unittest.TestCase):
 class PilotTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", self.root / "locks"))
         self.enterContext(patch.object(env_snapshot, "_probe", return_value=None))
         self.repo = self.root / "repo"
         self.target = "transformers/cache_utils.py"
@@ -334,7 +335,8 @@ class PilotTests(unittest.TestCase):
         for length in (64, 512, 2048):
             stage = replace(self.spec, max_new_tokens=length, max_input_tokens=4096).confirmation()
             self.assertEqual((stage.min_new_tokens, stage.max_input_tokens), (512, 4096))
-        self.assertIsNone(replace(self.spec, min_new_tokens=512, max_new_tokens=2048).confirmation())
+        long = replace(self.spec, min_new_tokens=512, max_new_tokens=2048).confirmation()
+        self.assertEqual((long.min_new_tokens, long.max_new_tokens), (512, 2048))
         with self.assertRaises(ValueError):
             replace(self.spec, max_input_tokens=0)
         spec = replace(self.spec, model_dir=str(self.root))
@@ -383,7 +385,7 @@ class PilotTests(unittest.TestCase):
     def test_unlimited_grpo_can_pass_six_rounds(self):
         def propose(idx, history, available):
             if idx == 8:
-                return dict(action="stop", reason="A7 measured")
+                return dict(action="stop", reason="A7 measured", stop_kind="screened", evidence_ids=[history[-1]["node_id"]])
             return grpo.GrpoProposal("test", self.gtarget, [dict(old=" * 1", new="")])
 
         with patch.object(gpu_telemetry.GpuPowerMonitor, "_sample"):
@@ -392,5 +394,5 @@ class PilotTests(unittest.TestCase):
                 config=grpo.GrpoLoopConfig(unlimited=True),
                 run_trial_fn=lambda path: training.GrpoMeasurement(100, 10, 0, 1, [1] * 4, 4),
             )
-        self.assertEqual((result.termination, result.rounds_run), ("director", 7))
+        self.assertEqual((result.termination, result.rounds_run), ("screened", 7))
         self.assertIn("gpu_telemetry", result.history[0])

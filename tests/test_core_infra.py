@@ -35,6 +35,7 @@ class InfrastructureTests(unittest.TestCase):
                                 return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         self.root = Path(self.enterContext(TemporaryDirectory(dir=TESTS)))
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", self.root / "locks"))
 
     def test_env_snapshot_atomic_permissions_and_scrub(self):
         path = self.root / "env_snapshot.json"
@@ -153,23 +154,26 @@ class InfrastructureTests(unittest.TestCase):
         (src / "transformers/__init__.py").touch()
         (src / target).write_text("def step(x):\n    return x * 1\n")
         spec = inference.TransformersWorkloadSpec("model", "train", str(repo), num_prompts=1,
-                                                   device_map="auto", confirm_max_new_tokens=0)
+                                                   device_map="auto", confirm_max_new_tokens=2,
+                                                   confirm_min_new_tokens=0, confirm_num_prompts=1,
+                                                   screen_min_speedup=1.02)
         launches = []
 
         def propose(config, prompt, trace):
             if trace.name.startswith("director_"):
                 return director_plan()
-            idx = len(launches) // 3 + 1
+            idx = max(1, len(launches) // 3)
             old = 1 if idx == 1 else 2
             return json.dumps(dict(name=f"p{idx}", file_edits={
                 target: [dict(old=f"x * {old}", new=f"x * {idx + 1}")]}))
 
         def driver(command, *, cwd, env, **kwargs):
             launches.append(cwd.name)
-            idx = int(cwd.parent.name.split("_")[-1])
+            node = cwd.parent.parent if cwd.parent.name == "stage2_realistic" else cwd.parent
+            idx = int(node.name.split("_")[-1])
             candidate = cwd.name == "c"
             roots = env["PYTHONPATH"].split(os.pathsep)
-            expected = cwd.parent / "overlay" if candidate else src
+            expected = node / "overlay" if candidate else src
             self.assertEqual(Path(roots[0]), expected)
             self.assertEqual(Path(roots[int(candidate)]), src)
             self.assertNotIn("--max-input-tokens", command)
@@ -195,7 +199,7 @@ class InfrastructureTests(unittest.TestCase):
                 spec, work, self.root, targets=(target,), chain_best=True, max_rounds=5,
                 duration_s=30, grace_s=3, clock=lambda: 0,
             )
-        self.assertEqual(launches, ["b1", "c", "b2"] * 5)
+        self.assertEqual(launches, ["b1", "c", "b2"] * 6)
         self.assertGreaterEqual(guard.call_count, len(launches))
         self.assertEqual([(r["status"], r["reasons"]) for r in result["history"]], [
             ("PASS", []), ("REJECT", ["token_mismatch"]), ("INVALID", ["baseline_drift"]),

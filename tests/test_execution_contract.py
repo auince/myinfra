@@ -33,6 +33,7 @@ def trial(path):
 class ExecutionTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", self.root / "locks"))
         self.repo = self.root / "sources"
         for mod in (scheduler, grpo, transformers):
             self.enterContext(patch.object(mod, "record_run_snapshot", return_value={}))
@@ -50,7 +51,7 @@ class ExecutionTests(unittest.TestCase):
     def test_stop_requires_receipt_not_heuristic(self):
         for layer in ("L1", "L4", None):
             for reason in ("A1 exhausted", "没有更多收益", "stop"):
-                stop = dict(action="stop", reason=reason)
+                stop = dict(action="stop", reason=reason, stop_kind="screened", evidence_ids=["A1"])
                 row = dict(node_id="A1", layer=layer, gpu_attempted=True, stage1_screen=None)
                 with self.assertRaises(PrematureStop):
                     validate_stop_evidence(stop, [row])
@@ -66,10 +67,9 @@ class ExecutionTests(unittest.TestCase):
             validate_stop_evidence({}, [failed])
         with self.assertRaises(PrematureStop):
             validate_stop_evidence({"evidence_ids": ["A1"]}, [single, failed])
-        stop = {}
-        validate_stop_evidence(stop, [single, failed])
-        self.assertEqual(stop["evidence_ids"], ["A2"])
-        blocked = {"stop_kind": "blocked"}
+        with self.assertRaises(PrematureStop):
+            validate_stop_evidence({"evidence_ids": ["A2"]}, [single, failed])
+        blocked = {"stop_kind": "blocked", "evidence_ids": ["A1"]}
         validate_stop_evidence(blocked, [failed])
         self.assertEqual(blocked["evidence_ids"], ["A1"])
 
@@ -141,7 +141,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual([r["parent_ids"] for r in result.history[2:]], expected)
         ledger = json.loads((work / "lineage.json").read_text())["nodes"]
         self.assertEqual([ledger[r["node_id"]]["parent_ids"] for r in result.history[2:]], expected)
-        self.assertEqual(measured[2:], [list(files), list(files[1:])])
+        self.assertEqual(measured[4:], [list(files), list(files), list(files[1:]), list(files[1:])])
         self.assertEqual(traces[1]["layer_state"]["layers_evaluated"]["L4"], 2)
         self.assertEqual(traces[1]["layer_state"]["layers_passed"]["L4"], 2)
         self.assertEqual(traces[1]["convergence_state"]["waves_since_promotion"], 0)
@@ -153,7 +153,7 @@ class ExecutionTests(unittest.TestCase):
         task = scheduler.MultiTaskScheduler(session, [spec], device_pool=["1"], gpu_idle_checker=lambda _: True)
         result = task.run()["train"]
         journal = [json.loads(s) for s in (session / "scheduler_journal.jsonl").read_text().splitlines()]
-        self.assertEqual([r["devices"] for r in journal if r["event"] == "dispatched"], [["1"]])
+        self.assertEqual([r["devices"] for r in journal if r["event"] == "dispatched"], [["1"], ["1"]])
         self.assertEqual(result.history[0]["leased_devices"], ["1"])
 
     def test_observer_cannot_hold_hardware(self):
@@ -229,7 +229,9 @@ class ExecutionTests(unittest.TestCase):
             if body["wave"] == 1:
                 return json.dumps(plan("fast", "slow"))
             stopping.set()
-            return json.dumps(plan(action="stop"))
+            measured = body["history"][-1]
+            return json.dumps(dict(plan(action="stop"), evidence_ids=[measured["node_id"]],
+                                   stop_kind="converged" if measured.get("stage2_realistic") else "screened"))
 
         def measure(adapter, settings, root, overlay, node, label, *args, **kwargs):
             if node["node_id"] == "A1":

@@ -43,6 +43,7 @@ class GrpoTests(unittest.TestCase):
                                 return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))
         self.root = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", self.root / "locks"))
         self.repo, self.work = self.root / "repo", self.root / "run"
         (self.repo / "trl/kernels").mkdir(parents=True)
         (self.repo / "trl/__init__.py").touch()
@@ -123,7 +124,7 @@ class GrpoTests(unittest.TestCase):
         with patch.object(evaluator.subprocess, "run", side_effect=driver):
             result = loop.run_grpo_loop(spec, self.work, lambda *_: self.edit,
                                         config=loop.GrpoLoopConfig(max_rounds=1))
-        self.assertEqual(launched, ["logprob_entropy"] * 3)
+        self.assertEqual(launched, ["logprob_entropy"] * 6)
         self.assertEqual(result.passes, 1, result.history)
         fallback = replace(base, kernel_used="torch_fallback")
         faster = replace(fallback, tokens_per_s=120)
@@ -154,13 +155,14 @@ class GrpoTests(unittest.TestCase):
             base, rate(180, 160), rate(100, 60),
         ]
         result = loop.run_grpo_loop(
-            self.spec, self.work, propose, run_trial_fn=Mock(side_effect=arms),
-            config=loop.GrpoLoopConfig(max_rounds=6, chain_best=True, confirm_completion_length=0),
+            self.spec, self.work, propose,
+            run_trial_fn=Mock(side_effect=arms[:3] * 2 + arms[3:9] + arms[9:12] * 2 + arms[12:]),
+            config=loop.GrpoLoopConfig(max_rounds=6, chain_best=True, confirm_steps=4),
         )
         parent, slower, drift, winner, missing, unstable = result.history
         self.assertEqual(parent["metric_basis"], "overall")
         self.assertEqual(slower["speedup_vs_parent"], 0.95)
-        self.assertEqual((drift["status"], drift["metric_basis"]), ("PASS", "steady"))
+        self.assertEqual((drift["status"], drift["metric_basis"]), ("REJECT", "steady"))
         self.assertTrue(drift["steady_valid"])
         self.assertFalse(drift["overall_valid"])
         self.assertEqual(drift["promotion_blocked_reason"], "invalid_overall_metric")
@@ -199,15 +201,15 @@ class GrpoTests(unittest.TestCase):
             self.assertEqual(Path(args.train_file), train)
             confirm = length == 512
             self.assertEqual((args.max_steps, args.early_stop_steady, timeout),
-                             (8, True, 1200) if confirm else (4, False, 420))
-            n = 1 + args.min_steady_steps if confirm else args.max_steps
+                             (8, False, 1200) if confirm else (4, False, 420))
+            n = args.max_steps
             source = Path(env["PYTHONPATH"].split(os.pathsep)[0])
             rate = (101 if confirm else 120) if cwd.name == "candidate" else 100
             receipt = dict(peak_mem_mib=500, final_loss=1,
                            loss_curve=[1] * n, steps_completed=n, grad_norm=1, grad_norms=[1] * n,
                            trl_file=str(source / "trl/__init__.py"), mode=args.mode, world_size=1,
                            kernel_used=args.mode, dtype="torch.bfloat16", device="cuda",
-                           early_stopped_steady=confirm, **training_receipt(rate, n))
+                           early_stopped_steady=False, **training_receipt(rate, n))
             args.out.write_text(json.dumps(receipt))
 
         with (patch.object(evaluator.subprocess, "run", driver),
@@ -310,7 +312,7 @@ class GrpoTests(unittest.TestCase):
         devices = [dict(index="0", name="accelerator", compute_cap="9.0", memory_total_mib=81920),
                    dict(index="1", name="other", compute_cap="6.1", memory_total_mib=12288)]
         self.snapshot.return_value = {"gpus": {"devices": devices}}
-        stop = json.dumps(dict(action="stop", reason="done"))
+        stop = json.dumps(dict(action="stop", reason="done", stop_kind="screened", evidence_ids=["A1"]))
         for mode, gpu in (("grpo-trainer", "0"), ("grpo-trainer", "1"),
                           ("kernel-bench", "0"), ("kernel-bench", "1")):
             with (
@@ -322,7 +324,7 @@ class GrpoTests(unittest.TestCase):
                 result = loop.run_grpo_loop(replace(self.spec, mode=mode, devices=(gpu,)), work,
                                             proposer, run_trial_fn=Mock(return_value=self.base))
                 self.assertEqual((result.rounds_run, result.rejects), (1, 1))
-                self.assertEqual(result.termination, "director")
+                self.assertEqual(result.termination, "screened")
                 body = json.loads(api.call_args.args[1].splitlines()[-1])
                 self.assertEqual(body["mode"], mode)
                 self.assertEqual([d["name"] for d in body["hardware"]], [devices[int(gpu)]["name"]])
