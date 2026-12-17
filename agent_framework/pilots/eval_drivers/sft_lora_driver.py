@@ -1,8 +1,9 @@
 import functools
 import operator
+import inspect
 
 from .common import cli, digest, load_pipeline, records, stamp
-from .evidence import observe_updates
+from .evidence import ExternalLossObserver, observe_updates
 from .workloads import SFT_BATCH, sft_size
 
 
@@ -36,11 +37,11 @@ def sample(args, tok, n):
     raise ValueError("insufficient unique UltraChat conversations by length")
 
 
-def capture_batch(args, kwargs):
+def capture_batch(args, kwargs, *, external=False):
     ids = kwargs.get("input_ids", args[0] if args else None)
     labels, mask = kwargs.get("labels"), kwargs.get("attention_mask")
-    if ids is None or labels is None:
-        raise ValueError("expected supervised model inputs")
+    if ids is None or (labels is None and not external):
+        raise ValueError("pass labels to the model or use the observed_loss callback")
     return tuple(t.detach().clone() if t is not None else None for t in (ids, labels, mask))
 
 
@@ -121,10 +122,24 @@ def run(args):
 
     expected = update_fingerprints(train, SFT_BATCH)
     inputs = digest([expected, held])
-    with observe_updates(model, capture_batch) as updates:
-        start = stamp(args.device)
-        result = pipeline.run_training(model, train, args.device)
-        elapsed = stamp(args.device) - start
+    options = {}
+    capture, finalize, handle = capture_batch, None, None
+    if "observed_loss" in inspect.signature(pipeline.run_training).parameters:
+        observer = ExternalLossObserver(
+            lambda args, kwargs: list(capture_batch(args, kwargs, external=True)),
+            lambda output: output.logits,
+        )
+        options["observed_loss"] = observer.loss
+        capture, finalize = observer.begin, observer.finish
+        handle = model.register_forward_hook(observer.end)
+    try:
+        with observe_updates(model, capture, finalize=finalize) as updates:
+            start = stamp(args.device)
+            result = pipeline.run_training(model, train, args.device, **options)
+            elapsed = stamp(args.device) - start
+    finally:
+        if handle is not None:
+            handle.remove()
     evidence = verify_updates(expected, updates)
     del updates
     model = result.pop("model")

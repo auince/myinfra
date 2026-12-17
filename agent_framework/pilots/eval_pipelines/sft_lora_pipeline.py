@@ -1,4 +1,5 @@
-def run_training(model, train_rows, device):
+def run_training(model, train_rows, device, *, observed_loss=None):
+    """For external objectives call observed_loss(loss_fn, output.logits, labels)."""
     import torch
 
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4)

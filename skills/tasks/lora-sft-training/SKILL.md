@@ -21,6 +21,7 @@ Optimize effective **supervised tokens/s** on variable-length conversational dat
 2. **PEFT LoRA Forward & Backward**
    - Eliminate redundant `.to(dtype)` casts, contiguous copies, and dropout overhead in `LoraLayer` / linear wrappers when `lora_dropout == 0`; fuse scaling (`scaling * B(A(x))`) cleanly.
 3. **Cross-Entropy Loss & Gradient Accumulation**
+   - Pass labels to the model. For an external loss, call observed_loss(loss_fn, output.logits, labels) with the original output tensor and unshifted targets. Perform contiguous conversion or causal shifting inside loss_fn. Backpropagate once before the optimizer step. This lets the driver verify actual targets and gradient flow.
    - Avoid materializing unnecessary full float32 copies of `[B, T-1, V]` logits; fuse shift/ignore-index cross-entropy reductions while matching reference supervised NLL and reload equivalence strictly.
 4. **Correctness, Pipeline Co-Optimization & L5/L6 Escalation**
    - Report true non-padding supervised tokens separately from total input tokens; validate held-out supervised NLL, LoRA adapter reload equivalence, and training loss/grad trajectory.
