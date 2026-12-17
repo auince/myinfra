@@ -1,6 +1,6 @@
 from itertools import islice
 
-from .common import cli, records, stamp
+from .common import cli, digest, file_digest, records, stamp
 
 
 def run(args):
@@ -8,10 +8,13 @@ def run(args):
     import soundfile
     import whisper
 
+    checkpoint = file_digest(args.model)
     model = whisper.load_model(str(args.model), device=args.device)
     clips = []
+    inputs = []
     for item in islice(records(args.data), args.num_clips):
         path = args.data.parent / item["path"]
+        inputs.append((item["id"], item["text"], file_digest(path)))
         duration = soundfile.info(str(path)).duration
         start = stamp(args.device)
         text = model.transcribe(
@@ -29,11 +32,11 @@ def run(args):
         clips.append(
             {"id": item["id"], "text": text, "audio_duration_s": duration, "processing_time_s": elapsed}
         )
-    return {"clips": clips}
+    return {"clips": clips, "inputs": digest([checkpoint, inputs])}
 
 
 def main(argv=None):
-    cli(run, argv)
+    cli(run, argv, configure=lambda p: p.add_argument("--num-clips", type=int, required=True))
 
 
 if __name__ == "__main__":

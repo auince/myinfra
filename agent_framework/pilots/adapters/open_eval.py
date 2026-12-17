@@ -1,13 +1,13 @@
 """Fixed two-stage work counts and control/candidate parity checks."""
 
 import math
+from dataclasses import dataclass
 
-from .base import DriverAdapter, mean, number
-
-
-_QUALITY = ("ndcg_at_10", "recall_at_10", "recall_at_100", "mrr", "accuracy", "top1", "top5", "map", "iou")
-_QUALITY_SUFFIXES = tuple("_" + name for name in _QUALITY)
-_LOSSES = ("loss", "train_loss", "eval_loss", "perplexity", "held_out_nll")
+from .base import DriverAdapter, Workload, mean, number
+from ..eval_drivers.workloads import (
+    FOOD_BATCH, FOOD_CLASSES, FOOD_HELD_PER_CLASS, RETRIEVAL_CORPORA, SERVING_EXECUTION,
+    SFT_BATCH, images_per_class, retrieval_size, serving_size, sft_size,
+)
 
 
 class Evaluation(DriverAdapter):
@@ -17,6 +17,19 @@ class Evaluation(DriverAdapter):
     absolute = ()
     latency = ()
     exact = ()
+    close = {}
+    score_margin = 0.001
+    loss_margin = 0.01
+
+    def coverage(self, spec):
+        return self.expected(spec.stage)
+
+    def quality_limits(self, spec):
+        return dict(exact=["inputs", *self.exact], higher_is_better=list(self.absolute),
+                    absolute_margin=self.score_margin, lower_is_better=[
+                        k for k in self.relative if k not in self.close],
+                    relative_margin=self.loss_margin, close_relative=self.close,
+                    tail_latency=list(self.latency), max_p95_ratio=spec.max_p95_ratio)
 
     def metrics(self, spec, row):
         measured = number(self.units(row), True) / number(row[self.elapsed], True)
@@ -34,11 +47,16 @@ class Evaluation(DriverAdapter):
                 raise ValueError("incomplete workload: " + key)
         return row
 
-    def _score_regressed(self, x, y, z, baseline, candidate):
-        # Receipts are bounded by metrics(). Keep the same tolerance at the upper bound
-        # for callers comparing raw measurements directly.
-        tolerance = 0.001
-        return number(y) < baseline - tolerance or y > 1 + tolerance
+    def _rule(self, spec, key):
+        # Each bound is fixed before collecting measurements. Disagreement
+        # between controls never increases the allowable quality regression.
+        if key in self.absolute:
+            return "higher_is_better", self.score_margin, 0.0
+        if key in self.latency:
+            return "lower_is_better", 0.0, spec.max_p95_ratio - 1
+        if key in self.close:
+            return "close_to_baseline", 0.0, self.close[key]
+        return "lower_is_better", 0.0, self.loss_margin
 
     def compare(self, spec, a, c, b):
         reasons, unstable, comparisons = [], [], {}
@@ -50,8 +68,6 @@ class Evaluation(DriverAdapter):
                                     delta=delta, relative_delta=delta / ref if ref else None,
                                     direction="close_to_baseline", passed=a[key] == b[key] == c[key])
             if a[key] != b[key]:
-                if not unstable:
-                    reasons.append("unstable_baseline")
                 unstable.append(key)
             elif c[key] != a[key]:
                 reasons.append(key + "_mismatch")
@@ -59,39 +75,35 @@ class Evaluation(DriverAdapter):
             series = [r[key] if isinstance(r[key], list) else [r[key]] for r in (a, c, b)]
             deltas, ratios = [], []
             passed = True
-            direction = "close_to_baseline"
+            direction, absolute, relative = self._rule(spec, key)
+            stable = True
             for x, y, z in zip(*series, strict=True):
                 baseline = mean(number(x), number(z))
+                bound = absolute + relative * baseline
+                # The midpoint must itself be consistent with both controls.
+                stable &= abs(x - z) <= 2 * bound
                 if key in self.absolute:
-                    direction = "higher_is_better"
-                    ok = not self._score_regressed(x, y, z, baseline, c)
+                    ok = type(y) in (int, float) and max(0., baseline - bound) <= y <= 1
+                elif direction == "close_to_baseline":
+                    ok = number(y) > 0 and baseline - bound <= y <= baseline + bound
                 else:
-                    number(y)
-                    if key in self.latency:
-                        direction = "lower_is_better"
-                        ok = y <= baseline * spec.max_p95_ratio
-                    elif key == "grad_norm":
-                        tolerance = max(0.05 * baseline, abs(x - z))
-                        ok = y > 0 and baseline - tolerance <= y <= baseline + tolerance
-                    elif key in _QUALITY or key.endswith(_QUALITY_SUFFIXES):
-                        direction = "higher_is_better"
-                        ok = y >= baseline * 0.99
-                    elif key in _LOSSES:
-                        direction = "lower_is_better"
-                        ok = y <= baseline * 1.01
-                    else:
-                        ok = abs(y - baseline) <= baseline * 0.01
+                    ok = number(y) <= baseline + bound
                 passed &= ok
                 delta = y - baseline if type(y) in (int, float) and math.isfinite(y) else None
                 deltas.append(delta)
                 ratios.append(delta / baseline if baseline and delta is not None else None)
+            if not stable:
+                unstable.append(key)
             if not passed:
                 reasons.append(key + "_regression")
             vector = isinstance(a[key], list)
             comparisons[key] = dict(baseline_a=a[key], baseline_b=b[key], candidate=c[key],
                                     delta=deltas if vector else deltas[0],
                                     relative_delta=ratios if vector else ratios[0],
-                                    direction=direction, passed=passed)
+                                    direction=direction, passed=passed, controls_stable=stable,
+                                    absolute_margin=absolute, relative_margin=relative)
+        if unstable:
+            reasons.insert(0, "unstable_baseline")
         return dict(c, speedup=c[self.rate] / mean(a[self.rate], b[self.rate]),
                     unstable_fields=unstable, metric_comparisons=comparisons), reasons
 
@@ -102,22 +114,27 @@ class SFT(Evaluation):
     pipeline_file = "sft_lora_pipeline.py"
     default_targets = ("peft/tuners/lora/layer.py",)
     rate = "supervised_tokens_per_s"
+    unit = "supervised tokens/s"
+    close = {"grad_norm": 0.05}
+    execution = dict(global_batch=SFT_BATCH, supervision="active assistant labels per optimizer update",
+                     split="disjoint encoded sequences", padding="masked only")
 
     def units(self, row):
         return row["supervised_tokens"]
 
     vectors = ("loss", "grad_norm")
     relative = (*vectors, "held_out_nll")
-    exact = ("input_tokens", "padding_tokens", "supervised_tokens")
+    exact = ("input_tokens", "supervised_tokens")
 
     def expected(self, stage):
-        n = 256 if stage == 1 else 1024
+        n = sft_size(stage)
         return {
             "conversations": n,
-            "steps": n // 16,
+            "steps": n // SFT_BATCH,
             "held_out": n // 4,
             "reload_ok": True,
-            "padding_tokens": 0,
+            "verified_updates": n // SFT_BATCH,
+            "verified_sequences": n,
         }
 
     def metrics(self, spec, row):
@@ -137,6 +154,10 @@ class Food(Evaluation):
     pipeline_file = "resnet_food101_pipeline.py"
     default_targets = ("torchvision/models/resnet.py",)
     rate = "images_per_s"
+    unit = "images/s"
+    score_margin = 0.015
+    execution = dict(timing="training through validation", global_batch=FOOD_BATCH,
+                     tail="keep partial final batch", order="frozen")
 
     def units(self, row):
         return sum(row["batches"])
@@ -144,18 +165,15 @@ class Food(Evaluation):
     relative = ("loss", "train_loss")
     absolute = ("top1",)
 
-    def _score_regressed(self, x, y, z, baseline, candidate):
-        if type(y) not in (int, float) or not 0 <= y <= 1:
-            return True
-        if y >= min(x, z):
-            return False
-        # Allow the observed control spread plus one validation image.
-        count = max(1, int(candidate.get("validation") or 202))
-        return y < baseline - max(0.015, abs(x - z) + 1.0 / count)
-
     def expected(self, stage):
-        full, tail = divmod(2020 if stage == 1 else 10100, 128)
-        return {"batches": [128] * full + [tail], "validation": 202}
+        full, tail = divmod(images_per_class(stage) * FOOD_CLASSES, FOOD_BATCH)
+        return {"batches": [FOOD_BATCH] * full + ([tail] if tail else []),
+                "validation": FOOD_CLASSES * FOOD_HELD_PER_CLASS}
+
+    def coverage(self, spec):
+        counts = self.expected(spec.stage)
+        return dict(images=sum(counts["batches"]), updates=len(counts["batches"]),
+                    validation=counts["validation"])
 
 
 class Retrieval(Evaluation):
@@ -165,23 +183,39 @@ class Retrieval(Evaluation):
     default_targets = ("transformers/models/qwen3/modeling_qwen3.py",)
     elapsed = "index_s"
     rate = "docs_per_s"
+    unit = "docs/s"
+    execution = dict(timing="corpus encoding only", queries="serial, assessed by latency",
+                     order="preserve document ID and query order")
 
     def units(self, row):
-        return row["scifact_docs"] + row["fiqa_docs"]
+        return sum(row[f"{corpus}_docs"] for corpus in RETRIEVAL_CORPORA)
 
     absolute = tuple(
-        name + "_" + metric for name in ("scifact", "fiqa") for metric in ("ndcg_at_10", "recall_at_100")
+        name + "_" + metric for name in RETRIEVAL_CORPORA for metric in ("ndcg_at_10", "recall_at_100")
     )
     latency = ("query_p95_ms",)
 
     def expected(self, stage):
-        n, q = (1024, 32) if stage == 1 else (4096, 128)
-        return {"scifact_docs": n, "fiqa_docs": n, "scifact_queries": q, "fiqa_queries": q}
+        n, q = retrieval_size(stage)
+        return {f"{name}_{key}": value for name in RETRIEVAL_CORPORA for key, value in (("docs", n), ("queries", q))}
 
     def metrics(self, spec, row):
-        for name in ("scifact", "fiqa"):
+        for name in RETRIEVAL_CORPORA:
             row.update({name + "_" + k: v for k, v in row[name].items()})
         return super().metrics(spec, row)
+
+
+@dataclass(frozen=True)
+class ServingWorkload(Workload):
+    max_tokens: int = SERVING_EXECUTION["max_tokens"]
+    min_mean_output_tokens: float | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if type(self.max_tokens) is not int or self.max_tokens < 2:
+            raise ValueError("TPOT requires output space for at least two tokens")
+        if self.min_mean_output_tokens is not None and not 1 <= self.min_mean_output_tokens <= self.max_tokens:
+            raise ValueError("mean output length must fit the generation budget")
 
 
 class Serving(Evaluation):
@@ -190,20 +224,54 @@ class Serving(Evaluation):
     pipeline_file = "vllm_serve_pipeline.py"
     default_targets = ("vllm/model_executor/models/qwen3.py",)
     rate = "output_tokens_per_s"
+    unit = "tokens/s"
+    execution = SERVING_EXECUTION
+    spec_type = ServingWorkload
+
+    def extra_args(self, spec):
+        return ["--max-tokens", str(getattr(spec, "max_tokens", self.execution["max_tokens"]))]
+
+    def assessment_contract(self, spec):
+        contract = super().assessment_contract(spec)
+        contract["execution"] = dict(self.execution,
+            max_tokens=getattr(spec, "max_tokens", self.execution["max_tokens"]),
+            min_mean_output_tokens=getattr(spec, "min_mean_output_tokens", None),
+            eos="natural, report measured lengths separately for each concurrency")
+        return contract
 
     def units(self, row):
         return row["output_tokens"]
 
-    exact = ("1_exact", "4_exact", "output_tokens")
-    latency = tuple(name + "_" + metric + "_p95_ms" for name in ("1", "4") for metric in ("ttft", "tpot"))
+    exact = tuple(f"{limit}_exact" for limit in SERVING_EXECUTION["concurrency"]) + ("output_tokens",)
+    latency = tuple(f"{limit}_{metric}_p95_ms" for limit in SERVING_EXECUTION["concurrency"]
+                    for metric in ("ttft", "tpot"))
 
     def expected(self, stage):
-        n = 128 if stage == 1 else 512
-        return {"requests": n, "1_completed": n, "4_completed": n}
+        n = serving_size(stage)
+        return {"requests": n, "prefix_caching": self.execution["prefix_caching"],
+                **{f"{limit}_completed": n for limit in self.execution["concurrency"]}}
 
     def metrics(self, spec, row):
-        for name in ("1", "4"):
-            row.update({name + "_" + k: v for k, v in row[name].items()})
-            if not row[name]["exact"]:
+        total = elapsed = 0
+        max_tokens = getattr(spec, "max_tokens", self.execution["max_tokens"])
+        minimum = getattr(spec, "min_mean_output_tokens", None)
+        for limit in self.execution["concurrency"]:
+            result = row[str(limit)]
+            row.update({f"{limit}_{k}": v for k, v in result.items()})
+            if not result["exact"]:
                 raise ValueError("missing responses")
+            if result["tpot_samples"] == 0:
+                raise ValueError("no multi-token generations for required TPOT measurement")
+            if (row["max_tokens"] != max_tokens
+                    or not 0 < result["tpot_samples"] <= result["completed"]
+                    or result["single_token_requests"] + result["tpot_samples"] != result["completed"]
+                    or not result["completed"] + result["tpot_samples"] <= result["output_tokens"]
+                    <= result["completed"] * max_tokens):
+                raise ValueError("inconsistent generated work")
+            if minimum is not None and result["output_tokens"] < minimum * result["completed"]:
+                raise ValueError("insufficient generated tokens for requested workload")
+            total += result["output_tokens"]
+            elapsed += number(result["elapsed_s"], True)
+        if row["output_tokens"] != total or not math.isclose(row["elapsed_s"], elapsed):
+            raise ValueError("replay totals mismatch")
         return super().metrics(spec, row)

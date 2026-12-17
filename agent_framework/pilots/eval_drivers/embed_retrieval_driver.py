@@ -2,6 +2,7 @@ import csv
 import math
 
 from .common import cli, digest, load_pipeline, percentile, records, stamp
+from .workloads import RETRIEVAL_CORPORA, retrieval_size
 
 
 def scores(ranked, positive):
@@ -36,7 +37,7 @@ def run(args):
     """Qwen3-Embedding-0.6B and BEIR root containing scifact/ and fiqa/ with train qrels."""
     from transformers import AutoModel, AutoTokenizer
 
-    n, q = (1024, 32) if args.stage == 1 else (4096, 128)
+    n, q = retrieval_size(args.stage)
     tok = AutoTokenizer.from_pretrained(args.model, padding_side="left")
     pipeline = load_pipeline(args, "embed_retrieval_pipeline")
     model = pipeline.prepare_model(AutoModel.from_pretrained(args.model, torch_dtype="auto"), args.device)
@@ -45,7 +46,7 @@ def run(args):
     latencies = []
     results = {}
     hashes = []
-    for name in ("scifact", "fiqa"):
+    for name in RETRIEVAL_CORPORA:
         docs, queries, rel = dataset(args.data / name, n, q)
         hashes.append(digest([docs, queries, rel]))
         keys = list(docs)
@@ -68,7 +69,7 @@ def run(args):
         }
     return dict(
         inputs=digest(hashes),
-        docs_per_s=2 * n / elapsed,
+        docs_per_s=len(RETRIEVAL_CORPORA) * n / elapsed,
         index_s=elapsed,
         query_p95_ms=percentile(latencies),
         **results,

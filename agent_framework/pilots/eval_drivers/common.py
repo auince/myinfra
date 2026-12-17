@@ -16,7 +16,13 @@ def records(path):
 
 
 def digest(obj):
-    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
+    """Preserve iteration order when hashing work as consumed."""
+    return hashlib.sha256(json.dumps(obj, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def percentile(xs, p=95):
@@ -51,7 +57,7 @@ def load_pipeline(args, default_module_name):
     return module
 
 
-def cli(run, argv=None):
+def cli(run, argv=None, *, configure=None):
     p = argparse.ArgumentParser(description=run.__doc__)
     for key in ("data", "model", "out"):
         p.add_argument("--" + key, type=Path, required=True)
@@ -60,7 +66,8 @@ def cli(run, argv=None):
     p.add_argument("--package")
     p.add_argument("--root", type=Path)
     p.add_argument("--pipeline", type=Path)
-    p.add_argument("--num-clips", type=int)
+    if configure:
+        configure(p)
     args = p.parse_args(argv)
     if args.package:
         module = importlib.import_module(args.package)

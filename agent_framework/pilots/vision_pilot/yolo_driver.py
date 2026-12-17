@@ -9,6 +9,7 @@ import json
 import math
 import statistics
 import time
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
@@ -84,8 +85,13 @@ def benchmark(args):
     pipeline = _load_pipeline(getattr(args, "pipeline", None))
     model = pipeline.load_model(str(args.weights))
     batch_size = args.batch_size
-    batches = [[images[(start + i) % len(images)] for i in range(batch_size)]
-               for start in range(0, len(images), batch_size)]
+    batch_count = math.ceil(len(images) / batch_size)
+
+    def fresh_batch(index):
+        # Input materialization precedes timing, exactly like JPEG decoding.
+        # A pipeline may transform its own copy in-place with no cross-replay state.
+        start = (index % batch_count) * batch_size
+        return [deepcopy(images[(start + i) % len(images)]) for i in range(batch_size)]
 
     def predict(batch):
         return pipeline.predict_batch(model, batch, imgsz=args.imgsz, device=torch.device(device),
@@ -94,11 +100,11 @@ def benchmark(args):
     samples, detections = [], []
     with torch.inference_mode():
         for i in range(args.warmup):
-            predict(batches[i % len(batches)])
+            predict(fresh_batch(i))
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         for i in range(args.repeats):
-            batch = batches[i % len(batches)]
+            batch = fresh_batch(i)
             torch.cuda.synchronize()
             start = time.perf_counter()
             results = predict(batch)
@@ -114,7 +120,7 @@ def benchmark(args):
             if len(results) != batch_size:
                 raise ValueError("wrong number of image results")
             detections.append([_detections(result) for result in results])
-            if (len(samples) >= len(batches) and args.early_stop_steady
+            if (len(samples) >= batch_count and args.early_stop_steady
                     and steady(samples, args.min_steady_batches)):
                 break
     median = statistics.median(samples)
@@ -173,8 +179,51 @@ def _validate_arm(spec, receipt, root):
                     raise _InvalidReceipt("invalid_detection")
 
 
+def _pair_detections(ref, cand, threshold, numeric):
+    """Match same-class boxes once, including the numeric constraint on each edge."""
+    from .pilot import _numeric_check, box_iou
+
+    if not ref and not cand:
+        return True, 0.0, 1.0
+    edges = []
+    for a in ref:
+        choices = []
+        for j, b in enumerate(cand):
+            if a[5] != b[5]:
+                continue
+            overlap = box_iou(a, b)
+            if overlap >= threshold:
+                valid, error = _numeric_check(a, b, numeric)
+                choices.append((valid, overlap, -error, j))
+        edges.append(sorted(choices, reverse=True))
+
+    # A tied score or overlapping boxes may require reassigning an earlier match.
+    matches = {}
+
+    def assign(i, visited, require_numeric):
+        for valid, _, error, j in edges[i]:
+            if j in visited or (require_numeric and not valid):
+                continue
+            visited.add(j)
+            if j not in matches or assign(matches[j][0], visited, require_numeric):
+                matches[j] = (i, -error, valid)
+                return True
+        return False
+
+    for require_numeric in (True, False):
+        matches.clear()
+        for i in range(len(ref)):
+            assign(i, set(), require_numeric)
+        ratio = len(matches) / max(len(ref), len(cand))
+        if ratio == 1.0 or not require_numeric:
+            # Missing or unmatched boxes fail the geometry gate. Only report
+            # numerical errors where a geometrically valid pair exists.
+            return (all(valid for _, _, valid in matches.values()),
+                    max((error for _, error, _ in matches.values()), default=0.0), ratio)
+
+
 def _compare(spec, reference, candidate):
-    from .pilot import VisionWorkloadSpec, _numeric_check, compare_detections
+    from .pilot import VisionWorkloadSpec
 
     numeric = VisionWorkloadSpec("YOLO", min_iou_match=spec.min_iou_match, min_speedup=spec.min_speedup)
     reasons = []
@@ -183,10 +232,10 @@ def _compare(spec, reference, candidate):
     numeric_ok = True
     for a, b in zip(left, right, strict=True):
         for ref, cand in zip(a, b, strict=True):
-            ok, error = _numeric_check(ref, cand, numeric)
+            ok, error, overlap = _pair_detections(ref, cand, spec.min_iou_match, numeric)
             numeric_ok &= ok
             worst = max(worst, error)
-            match = min(match, compare_detections(ref, cand, iou_threshold=spec.min_iou_match))
+            match = min(match, overlap)
     if not numeric_ok:
         reasons.append("numeric_mismatch")
     if match < 1.0:
@@ -237,6 +286,8 @@ def evaluate_yolo_bcb(spec, trial, overlay):
                                          "steady_batches_observed")}
     metrics["early_stopped_steady"] = b1["early_stopped_steady"]
     metrics.update(detections_observed=observed, baseline_p95_ms=p95,
+                   primary_metric="fps", metric_unit="fps", candidate_metric=candidate["fps"],
+                   baseline_metric=b1["fps"], rollback_metric=b2["fps"],
                    unique_images_verified=candidate["unique_images_verified"])
     return _safe_json(dict(**_settings(spec), **metrics, status=status, reasons=reasons, speedup=speedup,
                            baseline_drift=drift, baseline_fps=b1["fps"], rollback_fps=b2["fps"],

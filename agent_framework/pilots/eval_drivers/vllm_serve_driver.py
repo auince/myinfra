@@ -4,6 +4,7 @@ from itertools import chain
 from time import perf_counter
 
 from .common import cli, digest, load_pipeline, percentile, records
+from .workloads import SERVING_EXECUTION as EXECUTION, serving_size
 
 
 def prompts(root, tok, n):
@@ -64,6 +65,22 @@ def replay(engine, params, inputs, limit, clock=perf_counter):
     return outputs, clock() - start, ttft, tpot
 
 
+def build_engine(pipeline, args):
+    from vllm import EngineArgs, LLMEngine
+
+    fixed = dict(model=str(args.model), max_model_len=4096 + getattr(args, "max_tokens", EXECUTION["max_tokens"]),
+                 enable_prefix_caching=EXECUTION["prefix_caching"], seed=EXECUTION["seed"])
+    options = pipeline.engine_options(args.model, args.device)
+    if not isinstance(options, dict) or fixed.keys() & options.keys():
+        raise ValueError("pipeline attempted to override frozen engine settings")
+    engine = LLMEngine.from_engine_args(EngineArgs(**fixed, **options))
+    config = getattr(engine, "vllm_config", None)
+    cache = getattr(config, "cache_config", None)
+    if cache is not None and cache.enable_prefix_caching != fixed["enable_prefix_caching"]:
+        raise ValueError("engine cache policy mismatch")
+    return engine
+
+
 def run(args):
     """Qwen3-4B local engine. Data directory contains gsm8k.jsonl and ultrachat.jsonl."""
     from transformers import AutoTokenizer
@@ -72,29 +89,38 @@ def run(args):
     if args.device != "cuda:0":
         raise ValueError("requires CUDA")
     pipeline = load_pipeline(args, "vllm_serve_pipeline")
-    engine = pipeline.build_engine(args.model, args.device)
-    params = SamplingParams(temperature=0, max_tokens=256)
-    n = 128 if args.stage == 1 else 512
+    engine = build_engine(pipeline, args)
+    policy = dict(EXECUTION, max_tokens=getattr(args, "max_tokens", EXECUTION["max_tokens"]))
+    params = SamplingParams(temperature=policy["temperature"], max_tokens=policy["max_tokens"])
+    n = serving_size(args.stage)
     inputs = prompts(args.data, AutoTokenizer.from_pretrained(args.model), n)
-    result = {"inputs": digest(inputs), "requests": n}
+    result = {"inputs": digest([inputs, policy]), "requests": n, "max_tokens": policy["max_tokens"],
+              "prefix_caching": policy["prefix_caching"]}
     total = elapsed = 0
-    for limit in (1, 4):
+    for limit in EXECUTION["concurrency"]:
         outputs, seconds, ttft, tpot = replay(engine, params, inputs, limit)
-        total += sum(map(len, outputs.values()))
+        lengths = list(map(len, outputs.values()))
+        total += sum(lengths)
         elapsed += seconds
         result[str(limit)] = {
-            "exact": digest(outputs),
+            "exact": digest([outputs[str(index)] for index in range(n)]),
             "completed": len(outputs),
+            "output_tokens": sum(lengths),
+            "generation_p50_tokens": percentile(lengths, 50),
+            "generation_p95_tokens": percentile(lengths),
+            "single_token_requests": lengths.count(1),
+            "tpot_samples": len(tpot),
+            "elapsed_s": seconds,
             "ttft_p50_ms": percentile(ttft, 50),
             "ttft_p95_ms": percentile(ttft),
-            "tpot_p50_ms": percentile(tpot, 50),
-            "tpot_p95_ms": percentile(tpot),
+            "tpot_p50_ms": percentile(tpot, 50) if tpot else None,
+            "tpot_p95_ms": percentile(tpot) if tpot else None,
         }
     return dict(result, output_tokens=total, elapsed_s=elapsed, output_tokens_per_s=total / elapsed)
 
 
 def main(argv=None):
-    cli(run, argv)
+    cli(run, argv, configure=lambda p: p.add_argument("--max-tokens", type=int, default=EXECUTION["max_tokens"]))
 
 
 if __name__ == "__main__":

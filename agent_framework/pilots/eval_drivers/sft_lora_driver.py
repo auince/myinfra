@@ -2,6 +2,8 @@ import functools
 import operator
 
 from .common import cli, digest, load_pipeline, records, stamp
+from .evidence import observe_updates
+from .workloads import SFT_BATCH, sft_size
 
 
 def encode(tokenizer, messages):
@@ -19,11 +21,11 @@ def sample(args, tok, n):
     limits = [n // 2, 3 * n // 8, n // 8]
     seen = set()
     for r in records(args.data):
-        key = digest(r["messages"])
+        entry = encode(tok, r["messages"])
+        key = digest(entry[0])
         if key in seen:
             continue
         seen.add(key)
-        entry = encode(tok, r["messages"])
         size = len(entry[0])
         if 256 <= size <= 4096 and entry[2]:
             i = 0 if size < 1024 else 1 if size < 2048 else 2
@@ -32,6 +34,51 @@ def sample(args, tok, n):
         if sum(map(len, buckets)) == n:
             return functools.reduce(operator.iadd, buckets, [])
     raise ValueError("insufficient unique UltraChat conversations by length")
+
+
+def capture_batch(args, kwargs):
+    ids = kwargs.get("input_ids", args[0] if args else None)
+    labels, mask = kwargs.get("labels"), kwargs.get("attention_mask")
+    if ids is None or labels is None:
+        raise ValueError("expected supervised model inputs")
+    return tuple(t.detach().clone() if t is not None else None for t in (ids, labels, mask))
+
+
+def update_fingerprints(train, batch_size):
+    # Batching and padding may change within one update, membership may not.
+    return [sorted(digest(row[:2]) for row in train[i:i + batch_size])
+            for i in range(0, len(train), batch_size)]
+
+
+def verify_updates(expected, updates):
+    if len(updates) != len(expected):
+        raise ValueError("optimizer update count mismatch")
+    supervised = active = padding = sequences = 0
+    for required, observed in zip(expected, updates, strict=True):
+        actual = []
+        for tokens, labels, mask in observed:
+            rows, targets = tokens.tolist(), labels.tolist()
+            masks = mask.tolist() if mask is not None else [None] * len(rows)
+            for ids, y, m in zip(rows, targets, masks, strict=True):
+                if len(ids) != len(y):
+                    raise ValueError("invalid target shape")
+                if m is not None:
+                    if len(m) != len(ids) or not all(v in (0, 1) for v in m):
+                        raise ValueError("invalid sequence mask")
+                    kept = [i for i, keep in enumerate(m) if keep]
+                    if (not kept or kept[-1] - kept[0] + 1 != len(kept)
+                            or any(t != -100 for t, keep in zip(y, m) if not keep)):
+                        raise ValueError("invalid padding or sequence boundaries")
+                    padding += len(ids) - len(kept)
+                    ids, y = [ids[i] for i in kept], [y[i] for i in kept]
+                actual.append(digest([ids, y]))
+                active += len(ids)
+                supervised += sum(t != -100 for t in y)
+                sequences += 1
+        if sorted(actual) != required:
+            raise ValueError("model inputs or labels differ from the frozen update")
+    return dict(verified_sequences=sequences, verified_updates=len(updates),
+                input_tokens=active, supervised_tokens=supervised, padding_tokens=padding)
 
 
 def run(args):
@@ -44,7 +91,7 @@ def run(args):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     torch.manual_seed(42)
-    n = 256 if args.stage == 1 else 1024
+    n = sft_size(args.stage)
     tok = AutoTokenizer.from_pretrained(args.model)
     rows = sample(args, tok, n + n // 4)
     # Each bucket has a multiple of five entries. Reserve every fifth
@@ -72,12 +119,14 @@ def run(args):
             use_cache=False,
         )
 
-    inputs = digest(rows)
-    tokens = sum(x[2] for x in train)
-    input_tokens = sum(len(x[0]) for x in train)
-    start = stamp(args.device)
-    result = pipeline.run_training(model, train, args.device)
-    elapsed = stamp(args.device) - start
+    expected = update_fingerprints(train, SFT_BATCH)
+    inputs = digest([expected, held])
+    with observe_updates(model, capture_batch) as updates:
+        start = stamp(args.device)
+        result = pipeline.run_training(model, train, args.device)
+        elapsed = stamp(args.device) - start
+    evidence = verify_updates(expected, updates)
+    del updates
     model = result.pop("model")
     losses, grads = result["loss"], result["grad_norm"]
     model.eval()
@@ -97,11 +146,9 @@ def run(args):
         "grad_norm": grads,
         "held_out_nll": nll,
         "reload_ok": reload_ok,
-        "input_tokens": input_tokens,
-        "padding_tokens": 0,
-        "supervised_tokens": tokens,
+        **evidence,
         "elapsed_s": elapsed,
-        "supervised_tokens_per_s": tokens / elapsed,
+        "supervised_tokens_per_s": evidence["supervised_tokens"] / elapsed,
     }
 
 

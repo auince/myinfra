@@ -1,6 +1,8 @@
 import random
 
 from .common import cli, digest, load_pipeline, stamp
+from .evidence import observe_forwards
+from .workloads import FOOD_BATCH, FOOD_CLASSES, FOOD_HELD_PER_CLASS, images_per_class
 
 
 def samples(root, n):
@@ -15,15 +17,15 @@ def samples(root, n):
             groups.setdefault(path.parent.name, []).append(path)
     train, val = [], []
     rng = random.Random(42)
-    if len(groups) != 101:
+    if len(groups) != FOOD_CLASSES:
         raise ValueError("expected 101 classes")
     for label, name in enumerate(sorted(groups)):
         paths = sorted(set(groups[name]))
-        if len(paths) < n + 2:
+        if len(paths) < n + FOOD_HELD_PER_CLASS:
             raise ValueError("insufficient JPEGs")
         rng.shuffle(paths)
-        val.extend((str(p), label) for p in paths[:2])
-        train.extend((str(p), label) for p in paths[2 : n + 2])
+        val.extend((str(p), label) for p in paths[:FOOD_HELD_PER_CLASS])
+        train.extend((str(p), label) for p in paths[FOOD_HELD_PER_CLASS : n + FOOD_HELD_PER_CLASS])
     rng.shuffle(train)
     return train, val
 
@@ -36,35 +38,35 @@ def run(args):
     from torchvision import transforms as T
 
     torch.manual_seed(42)
-    train, val = samples(args.data, 20 if args.stage == 1 else 100)
+    train, val = samples(args.data, images_per_class(args.stage))
     model = models.resnet18()
     model.load_state_dict(torch.load(args.model, map_location="cpu", weights_only=True))
-    model.fc = torch.nn.Linear(model.fc.in_features, 101)
+    model.fc = torch.nn.Linear(model.fc.in_features, FOOD_CLASSES)
     model.to(args.device)
     pipeline = load_pipeline(args, "resnet_food101_pipeline")
     norm = [T.ToTensor(), T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])]
     test = T.Compose([T.Resize(256), T.CenterCrop(224), *norm])
 
     def batches(rows, transform):
-        for i in range(0, len(rows), 128):
+        for i in range(0, len(rows), FOOD_BATCH):
             images, labels = [], []
-            for p, label in rows[i : i + 128]:
+            for p, label in rows[i : i + FOOD_BATCH]:
                 with Image.open(p) as img:
                     images.append(transform(img.convert("RGB")))
                 labels.append(label)
             yield torch.stack(images).to(args.device), torch.tensor(labels, device=args.device)
 
     fc_before = model.fc.weight.detach().clone()
-    expected = [min(128, len(train) - i) for i in range(0, len(train), 128)]
+    expected = [min(FOOD_BATCH, len(train) - i) for i in range(0, len(train), FOOD_BATCH)]
     inputs = digest([train, val])
     start = stamp(args.device)
-    result = pipeline.run_training(model, train, args.device)
-    sizes = result["batches"]
-    if sizes != expected:
-        raise ValueError("incomplete training batches")
+    with observe_forwards(model, lambda args, kwargs: len(args[0] if args else kwargs["x"])) as sizes:
+        result = pipeline.run_training(model, train, args.device)
     model = result["model"]
     if not torch.any(model.fc.weight != fc_before):
         raise ValueError("weights_not_updated")
+    if sizes != expected or sizes != result["batches"]:
+        raise ValueError("incomplete training batches")
     model.eval()
     correct = loss_sum = 0
     with torch.no_grad():

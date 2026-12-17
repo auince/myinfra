@@ -25,6 +25,7 @@ class Workload:
     screen_min_speedup: float | None = None
     timeout_s: float = 7200
     max_p95_ratio: float = 1.05
+    max_baseline_drift: float = 0.10
 
     def __post_init__(self):
         for k in ("source_root", "data", "model"):
@@ -32,6 +33,8 @@ class Workload:
         if (
             self.stage not in (1, 2)
             or len(self.devices) > 1
+            or not 0 <= self.max_baseline_drift < 1
+            or self.max_p95_ratio < 1
             or any(
                 not math.isfinite(x) or x <= 0 for x in (self.min_speedup, self.max_p95_ratio, self.timeout_s)
             )
@@ -77,6 +80,16 @@ def _short_tmpdir(work):
 class DriverAdapter(TaskAdapter):
     spec_type = Workload
     pipeline_file: str | None = None
+    direction = "higher_is_better"
+
+    def assessment_contract(self, spec):
+        confirmation = self.stage2_spec(spec)
+        return dict(primary_metric=self.rate, unit=self.unit, direction=self.direction,
+                    min_speedup=spec.min_speedup, max_baseline_drift=spec.max_baseline_drift,
+                    stages=dict(stage1_screen=self.coverage(spec),
+                                stage2_realistic=self.coverage(confirmation) if confirmation else None),
+                    quality=self.quality_limits(spec), execution=self.execution,
+                    pipeline=f"_pipeline/{self.pipeline_file}" if self.pipeline_file else None)
 
     def extra_sources(self, spec):
         if not self.pipeline_file:
@@ -206,6 +219,15 @@ class DriverAdapter(TaskAdapter):
             rows.append(self.metrics(spec, row))
         a, c, b = rows
         result, reasons = self.compare(spec, a, c, b)
+        controls = [number(r[self.rate], True) for r in (a, b)]
+        drift = abs(controls[0] - controls[1]) / mean(*controls)
+        unstable = result.setdefault("unstable_fields", [])
+        if drift > spec.max_baseline_drift:
+            unstable.append(self.rate)
+        if unstable and "unstable_baseline" not in reasons:
+            reasons.insert(0, "unstable_baseline")
+        result.update(primary_metric=self.rate, metric_unit=self.unit, baseline_drift=drift,
+                      baseline_metric=controls[0], rollback_metric=controls[1], candidate_metric=c[self.rate])
         speed = number(result["speedup"], True)
         ok = not reasons
         if speed < spec.min_speedup:

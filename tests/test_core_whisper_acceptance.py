@@ -21,6 +21,7 @@ from agent_framework.pilots.eval_drivers import vllm_serve_driver as serving
 def receipt(times=(2, 4)):
     return {
         "device": "cuda:0",
+        "inputs": "frozen-audio-and-checkpoint",
         "clips": [
             {"id": str(i), "text": "hello world", "processing_time_s": t, "audio_duration_s": 1 + 9 * i}
             for i, t in enumerate(times)
@@ -199,10 +200,13 @@ class DriverTests(unittest.TestCase):
         if module is food:
             row.update(top1=0.5, loss=1, train_loss=1)
         if module is serving:
-            row.update(output_tokens=500)
+            row.update(output_tokens=4 * row["requests"], max_tokens=spec.max_tokens)
             for k in ("1", "4"):
                 row[k] = {
                     "completed": row.pop(k + "_completed"),
+                    "output_tokens": 2 * row["requests"],
+                    "tpot_samples": row["requests"],
+                    "single_token_requests": 0,
                     "exact": "tokens",
                     "ttft_p95_ms": 2,
                     "tpot_p95_ms": 1,
@@ -231,6 +235,9 @@ class DriverTests(unittest.TestCase):
         def trial(path):
             result = json.loads(out.read_text())
             result[adapter.elapsed] = 10 if path else 12
+            if module is serving:
+                for k in ("1", "4"):
+                    result[k]["elapsed_s"] = result[adapter.elapsed] / 2
             count = (2048 if stage == 1 else 8192) if module is retrieval else adapter.units(result)
             result[adapter.rate] = count / result[adapter.elapsed]
             return result
