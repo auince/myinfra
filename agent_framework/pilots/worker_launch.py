@@ -5,6 +5,9 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import re
+import subprocess
+from xml.etree import ElementTree
 
 from agent_framework.env_snapshot import write_env_snapshot
 
@@ -60,6 +63,48 @@ def _frozen_digest():
     return result.hexdigest()
 
 
+def _gpu_inventory():
+    # NVML indices and device-file minors need not match. CUDA can also renumber
+    # GPUs after the other device files have been hidden by the namespace.
+    xml = subprocess.check_output(["nvidia-smi", "-q", "-x"], stdin=subprocess.DEVNULL,
+                                  timeout=10, env=worker_environment())
+    return [(gpu.findtext("uuid"), gpu.findtext("minor_number"))
+            for gpu in ElementTree.fromstring(xml).findall("gpu")]
+
+
+def _leased_gpus(devices):
+    if not devices:
+        return []
+    inventory = _gpu_inventory()
+    selected = []
+    for device in devices:
+        if not str(device).isdecimal() or int(device) >= len(inventory):
+            raise ValueError("unknown GPU index")
+        uuid, minor = inventory[int(device)]
+        if (not re.fullmatch(r"GPU-[a-fA-F0-9-]+", uuid or "")
+                or not (minor or "").isdecimal()
+                or any(uuid == u or minor == m for u, m in selected)):
+            raise ValueError("invalid GPU inventory or duplicate lease")
+        selected.append((uuid, minor))
+    return selected
+
+
+def _mount_source(path, work, scratch):
+    # Check both sides of symlinks, including broad writable/credential roots.
+    path = Path(path)
+    resolved = path.resolve()
+    home = Path.home().resolve()
+    for candidate in (path, resolved):
+        if (not candidate.is_absolute() or ".." in candidate.parts
+                or candidate == Path("/") or home.is_relative_to(candidate)
+                or work.is_relative_to(candidate) or scratch.is_relative_to(candidate)
+                or any(part in {".ssh", ".aws", ".gnupg", ".config", ".kube"} for part in candidate.parts)
+                or candidate in (Path("/etc"), Path("/var"), Path("/tmp"), Path("/root"))
+                or any(candidate.is_relative_to(root) for root in ("/dev", "/proc", "/sys"))):
+            raise ValueError("unsafe or relative worker mount")
+    return resolved
+
+
 def launch_command(command, work, env, *, devices, readonly=(), restricted, world=1, scratch=None):
     """Build the argv on the host. Never give a child the entire parent environment."""
     work = Path(work).resolve()
@@ -76,7 +121,7 @@ def launch_command(command, work, env, *, devices, readonly=(), restricted, worl
     args = ["bwrap", "--die-with-parent", "--new-session", "--unshare-net", "--unshare-pid",
             "--unshare-ipc", "--dev", "/dev", "--tmpfs", "/dev/shm", "--proc", "/proc",
             "--tmpfs", "/tmp", "--tmpfs", "/var/tmp"]
-    for path in ("/usr", "/bin", "/lib", "/lib64", "/sys", "/etc/ld.so.cache", "/etc/localtime",
+    for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/sys", "/etc/ld.so.cache", "/etc/localtime",
                  "/etc/alternatives", "/etc/nvidia", "/etc/hosts", "/etc/nsswitch.conf"):
         args.extend(("--ro-bind-try", path, path))
     framework = Path(__file__).resolve().parents[1]
@@ -85,14 +130,13 @@ def launch_command(command, work, env, *, devices, readonly=(), restricted, worl
         sources.append(Path(env["CUDA_HOME"]))
     sources.extend(Path(p).absolute() for p in readonly if p)
     for path in dict.fromkeys(sources):
-        if path == Path("/") or not path.is_absolute():
-            raise ValueError("unsafe or relative worker mount")
+        resolved = _mount_source(path, work, scratch)
         if path.exists():
-            args.extend(("--ro-bind", str(path.resolve()), str(path)))
-    for device in devices:
-        if not str(device).isdecimal():
-            raise ValueError("expected numeric GPU device")
-        path = f"/dev/nvidia{device}"
+            args.extend(("--ro-bind", str(resolved), str(path)))
+    assigned = _leased_gpus(devices)
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(uuid for uuid, _ in assigned)
+    for _, minor in assigned:
+        path = f"/dev/nvidia{minor}"
         args.extend(("--dev-bind", path, path))
     if devices:
         for name in ("nvidiactl", "nvidia-uvm", "nvidia-uvm-tools"):

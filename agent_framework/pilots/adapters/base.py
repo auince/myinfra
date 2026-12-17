@@ -7,7 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from agent_framework.pilots.worker_launch import isolated, launch_command, verify_worker, worker_environment
 
@@ -27,10 +27,24 @@ class Workload:
     timeout_s: float = 7200
     max_p95_ratio: float = 1.05
     max_baseline_drift: float = 0.10
+    # Additional boundaries for files referenced by a manifest. These directories
+    # are never themselves passed to the worker as mounts.
+    resource_roots: tuple[Path, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self):
         for k in ("source_root", "data", "model"):
             object.__setattr__(self, k, Path(getattr(self, k)).resolve())
+        if not isinstance(self.resource_roots, (list, tuple)):
+            raise ValueError("resource_roots must be an array of absolute directories")
+        roots = []
+        for value in self.resource_roots:
+            if not isinstance(value, (str, Path)) or not Path(value).is_absolute():
+                raise ValueError("expected an absolute resource root")
+            directory = Path(value).resolve()
+            if not directory.is_dir() or Path.home().resolve().is_relative_to(directory):
+                raise ValueError("invalid or overly broad resource root")
+            roots.append(directory)
+        object.__setattr__(self, "resource_roots", tuple(dict.fromkeys(roots)))
         if (
             self.stage not in (1, 2)
             or len(self.devices) > 1
@@ -44,6 +58,27 @@ class Workload:
 
     def confirmation(self):
         return replace(self, stage=2)
+
+    def resource_file(self, reference):
+        """Authorize a single manifest entry at both its worker path and host target."""
+        if not isinstance(reference, str) or not reference or "\0" in reference:
+            raise ValueError("expected a resource file path")
+        base = self.data.parent
+        path = base / reference
+        if ".." in path.parts:
+            raise ValueError("resource path uses parent traversal")
+        # A manifest stored directly in a home directory must not implicitly
+        # authorize the entire home tree. Explicit narrower roots still work.
+        roots = self.resource_roots if Path.home().resolve().is_relative_to(base) else (base, *self.resource_roots)
+        if not any(path.is_relative_to(root) for root in roots):
+            raise ValueError("resource outside declared roots")
+        target = path.resolve()
+        if not any(target.is_relative_to(root) for root in roots):
+            raise ValueError("resource target outside declared roots")
+        if not target.is_file():
+            raise ValueError("expected an existing regular resource file")
+        # The launcher binds the resolved source to this name, as used by the driver.
+        return path
 
 
 def number(x, positive=False):
@@ -114,19 +149,19 @@ class DriverAdapter(TaskAdapter):
     def snapshot_inputs(self, spec):
         return {"data": str(spec.data), "model": str(spec.model)}
 
+    def readonly_inputs(self, spec):
+        """Only explicit workload inputs. Manifest adapters may append individual files."""
+        return (spec.data, spec.model)
+
     def extra_args(self, spec):
         return []
 
     def run_arm(self, spec, work_dir, overlay, *, bwrap=False):
+        inputs = self.readonly_inputs(spec)
         work = Path(work_dir).resolve()
         work.mkdir(parents=True, mode=0o700)
         root = Path(overlay or spec.source_root).resolve()
-        env = {
-            k: os.environ[k]
-            for k in ("PATH", "LD_LIBRARY_PATH", "CUDA_HOME", "HF_HOME",
-                      "OMP_NUM_THREADS", "VLLM_USE_FLASHINFER_SAMPLER")
-            if k in os.environ
-        }
+        env = worker_environment()
         if "VLLM_USE_FLASHINFER_SAMPLER" not in env and shutil.which("ninja") is None:
             env["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         env.update(
@@ -176,7 +211,7 @@ class DriverAdapter(TaskAdapter):
             tmpdir = (created_tmp or work).resolve()
             env["TMPDIR"] = str(tmpdir)
             cmd, expected_code = launch_command(
-                cmd, work, env, devices=spec.devices, readonly=(root, spec.data, spec.model),
+                cmd, work, env, devices=spec.devices, readonly=(root, *inputs),
                 restricted=bwrap or isolated(), scratch=tmpdir)
             with (work / "driver.log").open("x") as log:
                 subprocess.run(

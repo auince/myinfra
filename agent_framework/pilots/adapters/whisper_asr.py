@@ -52,19 +52,24 @@ def distance(ref, hyp):
     return prev[-1]
 
 
-def references(spec):
+def _clips(spec):
     refs = {}
-    paths = set()
+    paths = {}
     for item in islice(records(spec.data), spec.num_clips):
-        path = (spec.data.parent / item["path"]).resolve()
+        path = spec.resource_file(item["path"])
         ref = words(item["text"])
-        if not path.is_file() or not ref or not item["id"]:
+        if not ref or not item["id"]:
             raise ValueError("invalid clip")
-        paths.add(path)
+        stat = path.stat()
+        paths[stat.st_dev, stat.st_ino] = path
         refs[item["id"]] = ref
     if len(paths) != spec.num_clips or len(refs) != spec.num_clips:
         raise ValueError("incomplete unique clips")
-    return refs
+    return refs, tuple(paths.values())
+
+
+def references(spec):
+    return _clips(spec)[0]
 
 
 class WhisperAdapter(DriverAdapter):
@@ -91,7 +96,13 @@ class WhisperAdapter(DriverAdapter):
 
     def validate(self, spec, targets):
         super().validate(spec, targets)
-        references(spec.confirmation())
+        self.readonly_inputs(spec.confirmation())
+
+    def readonly_inputs(self, spec):
+        if not spec.model.is_file() or not spec.data.is_file():
+            raise ValueError("expected a checkpoint file and clip manifest file")
+        _, files = _clips(spec)
+        return (*super().readonly_inputs(spec), *files)
 
     def extra_args(self, spec):
         return ["--num-clips", str(spec.num_clips)]

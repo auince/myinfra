@@ -31,6 +31,8 @@ class OverlayTests(unittest.TestCase):
     original = "class Model(Base):\n    @staticmethod\n    def step(x: int = 1): return x\n"
 
     def setUp(self):
+        self.enterContext(patch("agent_framework.pilots.worker_launch._gpu_inventory",
+                                return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.source = self.root / "repo"
         (self.source / "pkg").mkdir(parents=True)
@@ -189,7 +191,7 @@ def train():
             self.apply(self.source, "queue_kernel", new_files={self.kernel: "import queue"})
 
     def test_short_arm_tmpdir(self):
-        spec = Workload(self.source, self.root, self.root, stage=2)
+        spec = Workload(self.source, self.source, self.source, stage=2)
         raw_parent = Path(self.enterContext(TemporaryDirectory(dir="/tmp"))) / "short"
         parent = raw_parent.resolve()
         for fail in (False, True):
@@ -270,7 +272,7 @@ def train():
         self.assertEqual(len(select_methods("optimizer", "operator")), 2)
 
     def test_driver_arms_and_loader(self):
-        spec = Workload(self.source, self.root, self.root)
+        spec = Workload(self.source, self.source, self.source)
         commands = []
 
         def run(cmd, *, cwd, **kwargs):

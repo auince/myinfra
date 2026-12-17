@@ -108,7 +108,7 @@ class WhisperAcceptance(unittest.TestCase):
             )
 
         def launch(cmd, **kwargs):
-            self.assertEqual(kwargs["env"]["CUDA_VISIBLE_DEVICES"], "3")
+            self.assertEqual(kwargs["env"]["CUDA_VISIBLE_DEVICES"], "GPU-abc3")
             count = int(cmd[cmd.index("--num-clips") + 1])
             times = (2, 4) if cmd[cmd.index("--root") + 1] == str(self.repo) else (1, 2)
             Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(receipt(times[:count])))
@@ -127,6 +127,8 @@ class WhisperAcceptance(unittest.TestCase):
             patch.object(unified_loop, "record_run_snapshot", return_value={}),
             patch.object(unified_loop.GpuPowerMonitor, "_sample"),
             patch("agent_framework.multi_task_scheduler.record_run_snapshot"),
+            patch("agent_framework.pilots.worker_launch._gpu_inventory",
+                  return_value=[(f"GPU-abc{i}", str(i)) for i in range(4)]),
             patch("subprocess.run", launch),
         ):
             result = MultiTaskScheduler(session, [config]).run()["audio"]

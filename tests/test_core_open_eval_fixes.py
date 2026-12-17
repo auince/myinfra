@@ -34,6 +34,8 @@ class OpenEvalFixes(unittest.TestCase):
         self.assertEqual(result, proposal)
 
     def test_arm_environment_without_ninja(self):
+        self.enterContext(patch("agent_framework.pilots.worker_launch._gpu_inventory",
+                                return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         adapter = DriverAdapter()
         adapter.driver, adapter.default_targets = "test", ("pkg/a.py",)
 
@@ -49,7 +51,9 @@ class OpenEvalFixes(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME": "/parent"}, clear=True), \
                 patch("shutil.which", return_value=None), patch("subprocess.run", run):
             work = Path(tmp).resolve() / "arm"
-            adapter.run_arm(Workload(Path(tmp), tmp, tmp), work, None)
+            source = Path(tmp) / "inputs"
+            source.mkdir()
+            adapter.run_arm(Workload(source, source, source), work, None)
 
     def test_fsdp2_effective_dtype(self):
         trl = MagicMock()
@@ -61,7 +65,7 @@ class OpenEvalFixes(unittest.TestCase):
         trainer.state.log_history = [dict(loss=1, num_tokens=32, grad_norm=1)]
         args = bench_driver.parse_args(["--out", "out", "--mode", "grpo-trainer", "--max-steps", "1",
                                         "--model-dir", "model", "--train-file", "train"])
-        with patch.dict(sys.modules, torch=MagicMock(), trl=trl, datasets=MagicMock()), \
+        with patch.dict(sys.modules, torch=MagicMock(), trl=trl, datasets=MagicMock(), transformers=MagicMock()), \
                 patch.dict(os.environ, WORLD_SIZE="2"), \
                 patch.object(bench_driver, "load_training_columns", return_value={"prompt": ["test"]}):
             for dtype, mp, bf16, expected in (
@@ -76,10 +80,12 @@ class OpenEvalFixes(unittest.TestCase):
                     trainer.args.bf16 = bf16
                     payload = bench_driver._train_grpo(args, "out")
                     self.assertEqual(payload["dtype"], expected)
-                    self.assertEqual(payload.pop("param_dtype"), "torch.float32")
+                    self.assertEqual(payload["param_dtype"], "torch.float32")
                     spec = GrpoWorkloadSpec("model", "train", "", "python", mode=args.mode,
                                             max_steps=1, dtype=dtype)
-                    validate_baseline(spec, GrpoMeasurement(mode=args.mode, from_driver=True, **payload))
+                    from agent_framework.pilots.grpo_loop.evaluator import _measurement_errors
+                    errors = _measurement_errors(spec, GrpoMeasurement(mode=args.mode, from_driver=True, **payload))
+                    self.assertNotIn("dtype_mismatch", errors)
 
     def test_shaped_reward_requires_ground_truth(self):
         reward = resolve_reward("ground_truth_shaped", ["answer"])

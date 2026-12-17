@@ -15,6 +15,8 @@ from agent_framework.task_registry import YoloAdapter
 
 class SandboxTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("agent_framework.pilots.worker_launch._gpu_inventory",
+                                return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         self.root = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
         self.repo = self.root / "checkout"
         self.overlay = self.root / "overlay"

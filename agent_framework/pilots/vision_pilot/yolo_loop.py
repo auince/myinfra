@@ -120,7 +120,7 @@ def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
     roots = [spec.source_root]
     if overlay_dir is not None:
         roots.insert(0, overlay_dir.resolve())
-    env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "CUDA_HOME") if k in os.environ}
+    env = worker_environment()
     env.update(PYTHONPATH=os.pathsep.join(map(str, roots)), CUDA_VISIBLE_DEVICES=",".join(spec.devices),
                PYTHONDONTWRITEBYTECODE="1", YOLO_CONFIG_DIR=str(work), HOME=str(work),
                YOLO_AUTOINSTALL="false", YOLO_OFFLINE="true", TMPDIR=str(work))
