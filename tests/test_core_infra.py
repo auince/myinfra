@@ -30,6 +30,7 @@ def director_plan():
 
 class InfrastructureTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("agent_framework.env_snapshot.platform.processor", return_value="test-cpu"))
         self.enterContext(patch("agent_framework.pilots.worker_launch._gpu_inventory",
                                 return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         self.enterContext(patch("agent_framework.gpu_telemetry.GpuPowerMonitor._sample"))

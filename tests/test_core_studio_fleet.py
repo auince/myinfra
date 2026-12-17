@@ -198,6 +198,8 @@ class TestFleet(unittest.TestCase):
             self.assertFalse(kwargs["shell"])
             return run([sys.executable, "-B", "-"], input=kwargs["input"], capture_output=True,
                        text=True, check=True, timeout=3)
+        # Keep a concurrent controller telemetry poll outside the SSH stub.
+        self.enterContext(patch.object(fleet.shutil, "which", return_value=None))
         mock = patch.object(fleet.subprocess, "run", side_effect=local)
         mock.start()
         self.addCleanup(mock.stop)
