@@ -41,6 +41,17 @@ class DriverReceipts(unittest.TestCase):
         arms = Mock(side_effect=[base, candidate, base])
         return grpo.evaluate_grpo_bcb(self.spec, arms, self.overlay)
 
+    def test_redistributing_work_after_warmup_cannot_create_speedup(self):
+        base, other = self.sample(), self.sample(True)
+        for counts in ([70, 180, 290, 400], [100, 180, 300, 400]):
+            candidate = replace(other, steady_tokens_per_s=(400-counts[0]) / 3,
+                                token_accounting=dict(other.token_accounting, cumulative_tokens=counts,
+                                                      steady_tokens=400-counts[0]))
+            verdict = self.judge(base, candidate)
+            self.assertIn("token_trajectory_mismatch", verdict.reasons)
+            self.assertNotEqual(verdict.status, "PASS")
+            self.assertEqual(verdict.overall_speedup, 1.)
+
     def test_no_legacy_fallback_for_partial_driver_receipts(self):
         b, c = self.sample(), self.sample(True, seconds=.8)
         self.assertEqual(self.judge(b, c).status, "PASS")

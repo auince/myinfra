@@ -48,6 +48,10 @@ class EvidenceTests(unittest.TestCase):
         valid = judge([100, 110, 101], [.8, .9, .8])
         self.assertEqual((valid["status"], valid["candidate_metric"], valid["metric_unit"]),
                          ("PASS", 110, "runs/s"))
+        for rates in ([100, 109, 109], [109, 109, 100], [100, 110, 109]):
+            inconclusive = judge(rates)
+            self.assertEqual(inconclusive["status"], "INVALID")
+            self.assertIn("inconclusive_speedup", inconclusive["reasons"])
         self.assertEqual(judge([100, 130, 140])["unstable_fields"], ["runs"])
         self.assertEqual(judge([100, 130, 140])["status"], "INVALID")
         self.assertEqual(judge([100, 130, 100], [.8, .7, .8])["status"], "REJECT")

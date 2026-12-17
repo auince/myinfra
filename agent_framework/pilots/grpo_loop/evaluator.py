@@ -17,6 +17,7 @@ from typing import Callable, Literal
 from agent_framework.redaction import PRIVATE_VALUE as _SECRET_RE
 from agent_framework.pilots.training_evidence import compare_updates, rate_after_warmup
 
+from ..paired import inconclusive, paired_floor
 from .steady_state import steady_training
 
 
@@ -566,6 +567,15 @@ def evaluate_grpo_bcb(
         if any((m.token_accounting or {}).get(key) != (b1.token_accounting or {}).get(key)
                for key in account_fields for m in (candidate, b2)):
             reasons.append("token_accounting_mismatch")
+        # A change in warmup allocation can create a fictitious steady gain.
+        # Compare only the shared prefix so a longer run remains comparable.
+        if not reasons:
+            profiles = [(m.token_accounting or {}).get("cumulative_tokens", [])[:compared_steps]
+                        for m in arms]
+            if profiles[0] != profiles[2]:
+                reasons.append("unstable_control_tokens")
+            elif profiles[1] != profiles[0]:
+                reasons.append("token_trajectory_mismatch")
     if any(m.mode is not None and m.mode != spec.mode for m in arms):
         reasons.append("mode_mismatch")
     if spec.mode == "grpo-trainer" and any(
@@ -597,6 +607,9 @@ def evaluate_grpo_bcb(
             or min(b1.tokens_per_s, b2.tokens_per_s) <= 0
             or not math.isfinite(total_speedup) or not math.isfinite(speedup)):
         reasons.append("invalid_throughput")
+    rates = steady if use_steady else [m.tokens_per_s for m in arms]
+    if not reasons and inconclusive(speedup, paired_floor(*rates), spec.min_speedup):
+        reasons.append("inconclusive_speedup")
     invalid = bool(reasons)
 
     loss_ok = all(_finite_loss(m) for m in arms) and loss_rel_diff <= spec.max_loss_rel_diff

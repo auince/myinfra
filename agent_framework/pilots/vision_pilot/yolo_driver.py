@@ -245,6 +245,7 @@ def _compare(spec, reference, candidate):
 
 def evaluate_yolo_bcb(spec, trial, overlay):
     """Judge paired receipts in the controller, outside the candidate interpreter."""
+    from ..paired import inconclusive, paired_floor
     from ..unified_loop import InvalidReceipt as _InvalidReceipt, _safe_json
 
     b1 = trial(None)
@@ -281,7 +282,11 @@ def evaluate_yolo_bcb(spec, trial, overlay):
         reasons.append("baseline_drift")
     if speedup < spec.min_speedup:
         reasons.append("insufficient_speedup")
-    status = "INVALID" if unstable or drift > 0.15 else "REJECT" if reasons else "PASS"
+    floor = paired_floor(b1["fps"], candidate["fps"], b2["fps"])
+    uncertain = not reasons and inconclusive(speedup, floor, spec.min_speedup)
+    if uncertain:
+        reasons.append("inconclusive_speedup")
+    status = "INVALID" if unstable or drift > 0.15 or uncertain else "REJECT" if reasons else "PASS"
     metrics = {k: candidate[k] for k in ("fps", "p50_ms", "p95_ms", "peak_mem_mib", "device", "dtype",
                                          "steady_batches_observed")}
     metrics["early_stopped_steady"] = b1["early_stopped_steady"]
@@ -290,7 +295,7 @@ def evaluate_yolo_bcb(spec, trial, overlay):
                    baseline_metric=b1["fps"], rollback_metric=b2["fps"],
                    unique_images_verified=candidate["unique_images_verified"])
     return _safe_json(dict(**_settings(spec), **metrics, status=status, reasons=reasons, speedup=speedup,
-                           baseline_drift=drift, baseline_fps=b1["fps"], rollback_fps=b2["fps"],
+                           baseline_drift=drift, paired_speedup_floor=floor, baseline_fps=b1["fps"], rollback_fps=b2["fps"],
                            correctness_ok=correct and not unstable, iou_match=match, max_abs_err=worst))
 
 

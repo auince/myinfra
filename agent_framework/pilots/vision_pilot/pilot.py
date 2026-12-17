@@ -185,7 +185,12 @@ def evaluate_bcb(
     speedup = paired_ms / max(candidate.p50_ms, 1e-9)
     if speedup < spec.min_speedup:
         reasons.append("insufficient_speedup")
-    status = "INVALID" if drift > 0.15 else ("REJECT" if reasons else "PASS")
+    from ..paired import inconclusive, paired_floor
+    floor = paired_floor(baseline.p50_ms, candidate.p50_ms, rollback.p50_ms, lower_is_better=True)
+    uncertain = not reasons and inconclusive(speedup, floor, spec.min_speedup)
+    if uncertain:
+        reasons.append("inconclusive_speedup")
+    status = "INVALID" if drift > 0.15 or uncertain else ("REJECT" if reasons else "PASS")
     return VisionVerdict(
         status=status,
         speedup=speedup,

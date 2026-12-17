@@ -12,6 +12,7 @@ from pathlib import Path
 from agent_framework.pilots.worker_launch import isolated, launch_command, verify_worker, worker_environment
 
 from ...task_registry import TaskAdapter
+from ..paired import inconclusive, paired_floor
 
 
 @dataclass(frozen=True)
@@ -248,12 +249,18 @@ class DriverAdapter(TaskAdapter):
         result.update(primary_metric=self.rate, metric_unit=self.unit, baseline_drift=drift,
                       baseline_metric=controls[0], rollback_metric=controls[1], candidate_metric=c[self.rate])
         speed = number(result["speedup"], True)
+        floor = paired_floor(controls[0], c[self.rate], controls[1],
+                             lower_is_better=self.direction == "lower_is_better")
+        result["paired_speedup_floor"] = floor
         ok = not reasons
+        uncertain = ok and inconclusive(speed, floor, spec.min_speedup)
+        if uncertain:
+            reasons.append("inconclusive_speedup")
         if speed < spec.min_speedup:
             reasons.append("insufficient_speedup")
         return dict(
             result,
-            status="INVALID" if "unstable_baseline" in reasons else "REJECT" if reasons else "PASS",
+            status="INVALID" if uncertain or "unstable_baseline" in reasons else "REJECT" if reasons else "PASS",
             correctness_ok=ok,
             reasons=reasons,
             device=row["device"],
