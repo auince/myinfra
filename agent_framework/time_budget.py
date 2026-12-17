@@ -43,19 +43,20 @@ def parse_round_limit(value):
 
 
 def loop_budget(duration_s=None, max_rounds=None, unlimited=False):
-    """Resolve raw manifest or CLI limits before applying the untimed six-round default."""
+    """Resolve each cap independently. Only an omitted budget defaults to six rounds."""
     if type(unlimited) is not bool:
         raise ValueError("expected a boolean unlimited option")
-    if unlimited or any(isinstance(x, str) and x.strip().lower() == "unlimited"
-                        for x in (duration_s, max_rounds)):
+    if unlimited:
         return None, None, True
+    if duration_s is None and max_rounds is None:
+        return None, 6, False
     if duration_s is not None:
         duration_s = parse_duration_s(duration_s)
+    if isinstance(max_rounds, str) and max_rounds.strip().lower() == "unlimited":
+        max_rounds = None
     if max_rounds is not None and (type(max_rounds) is not int or max_rounds < 1):
         raise ValueError("expected positive max_rounds")
-    if max_rounds is None and duration_s is None:
-        max_rounds = 6
-    return duration_s, max_rounds, False
+    return duration_s, max_rounds, duration_s is None and max_rounds is None
 
 
 class TimeBudgetController:

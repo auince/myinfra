@@ -466,11 +466,13 @@ def main(argv=None):
         if args.device_pool is not None:
             spec.kwargs["device_pool"] = args.device_pool
         if args.duration is not None:
-            spec.kwargs.update(duration_s=args.duration, unlimited=False)
+            spec.kwargs["duration_s"] = args.duration
         if args.max_rounds is not None:
             spec.kwargs["max_rounds"] = args.max_rounds
-        if args.unlimited:
-            spec.kwargs["unlimited"] = True
+        # CLI budget options take precedence over an inherited global switch.
+        # Keep both per-axis values raw until loop_budget resolves them together.
+        if args.unlimited or args.duration is not None or args.max_rounds is not None:
+            spec.kwargs["unlimited"] = args.unlimited
     results = MultiTaskScheduler(directory, specs).run()
     print(json.dumps({task: asdict(r) if is_dataclass(r) else r for task, r in results.items()},
                      allow_nan=False))
