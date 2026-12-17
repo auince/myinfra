@@ -11,8 +11,8 @@ _ROOT = Path(__file__).resolve().parents[3] / "skills"
 # The loader verifies the catalog, card bytes and declared scripts. These line
 # ranges also require review whenever their source card changes.
 _REVIEWED_SHA256 = {
-    "action-ladder": "1396e271991dfa86cff4073bcc8ed6eccdf9d5494ef6f0a471b05a89f508c6d1",
-    "fusion-patterns": "e5f5d013c636c376e7303145411fbfd96ef5d12e16cbcbe1da876217ed09b848",
+    "action-ladder": "a9f2940d43108eca60c0e978b48323c4ba9e8a562c3c914418b94a76d4a6bae2",
+    "fusion-patterns": "fc8a829a613fd003b920953546c3ac3c6324fb76ecc215d2b269f0f25d5ad3e8",
     "kernel-utilization-analysis": "44a1d56631a09c1eac5f6e2a7aa3b0c9b41cc02593c69a3a5f87fa29b28b3038",
     "measurement-and-fingerprints": "3b77030d2dc52134573e8ffbd1d751e198c302b2ac20cfd708b10018ef0bbdc4",
     "numerics-validation": "9383f5501af9fd6467e4e4d68d5022d662470de4b166ecd79b72f13773ecf620",
@@ -30,12 +30,12 @@ _DIRECTOR = {
     "hardware": ("kernel-utilization-analysis", 47, 49),
 }
 _OPTIMIZER = {
-    "flat": (("action-ladder", 23, 24), ("fusion-patterns", 27, 28)),
+    "flat": (("action-ladder", 12, 13), ("fusion-patterns", 27, 28)),
     "logic": (("tiered-profiling", 21, 21), ("measurement-and-fingerprints", 15, 16)),
     "semantics": (("numerics-validation", 27, 27), ("fusion-patterns", 28, 28)),
     "graph": (("tiered-profiling", 15, 15), ("measurement-and-fingerprints", 28, 30)),
     "subgraph": (("fusion-patterns", 13, 15), ("kernel-utilization-analysis", 37, 39)),
-    "operator": (("action-ladder", 24, 24), ("fusion-patterns", 27, 28)),
+    "operator": (("action-ladder", 13, 13), ("fusion-patterns", 27, 28)),
     "hardware": (("kernel-utilization-analysis", 27, 31), ("fusion-patterns", 14, 14)),
 }
 
