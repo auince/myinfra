@@ -181,13 +181,7 @@ class TaskAdapter:
             raise ValueError("missing generic judge function")
 
     def run_arm(self, spec, work_dir, overlay, *, bwrap=False):
-        if spec.devices:
-            try:
-                import torch
-            except ImportError:
-                raise ValueError("cuda_unavailable") from None
-            if not torch.cuda.is_available():
-                raise ValueError("cuda_unavailable")
+        # The callback may use a separate interpreter. The loop checks its device receipt.
         return spec.run_arm_fn(spec, work_dir, overlay)
 
     def judge_bcb(self, spec, trial, overlay):

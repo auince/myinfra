@@ -160,7 +160,8 @@ class WavePlanner:
                         raise ValueError("skill selection budget exhausted")
                     context.update(loaded_director_skills=cards, skill_issues=issues,
                                    unknown_skills=list(issues), skill_turn=skill_turn + 1)
-                    continue
+                    if plan.get("action") != "inspect":
+                        continue
             if plan.get("action") != "inspect":
                 plan.setdefault("director_skills", [*context["loaded_director_skills"],
                                                    *context.get("skill_issues", {})])
@@ -333,25 +334,31 @@ def _safe_json(value):
 
 
 def _device_context(snapshot, devices):
-    # Pass only relevant, non-identifying properties to the model.
-    rows = (snapshot or {}).get("gpus", {}).get("devices", [])
+    """Describe the candidate pool without probing the controller or claiming a lease."""
+    snapshot = snapshot or {}
+    rows = (snapshot.get("gpus") or {}).get("devices") or []
+    target = (snapshot.get("runtime") or {}).get("target_python") or {}
+    # Importing a package in the target interpreter does not establish driver support.
+    version = target.get("triton.__version__")
     result = []
     for device in devices:
         for row in rows:
             if str(row.get("index")) != str(device):
                 continue
             info = {k: row.get(k) for k in ("name", "compute_cap", "memory_total_mib")}
-            match = re.fullmatch(r"(?:sm_)?(\d+)\.?(\d)", str(info["compute_cap"]))
-            sm = tuple(map(int, match.groups())) if match else (0, 0)
-            supported = False
-            if sm >= (7, 0):
-                try:
-                    from triton.runtime import driver
-                    supported = driver.active.get_current_target().backend == "cuda"
-                except Exception:
-                    # The planning interpreter may have no working GPU runtime.
-                    pass
-            result.append(dict(info, triton_supported=supported, bf16_tensor_cores=sm >= (8, 0)))
+            sources = {}
+            for key in ("triton_supported", "bf16_tensor_cores"):
+                value = row.get(key)
+                info[key] = value if isinstance(value, bool) else None
+                sources[key] = "device_snapshot" if info[key] is not None else "unknown"
+            if info["bf16_tensor_cores"] is None:
+                match = re.fullmatch(r"(?:sm_)?([1-9]\d?)\.?(\d)", str(info["compute_cap"]))
+                if match:
+                    info["bf16_tensor_cores"] = int(match[1]) >= 8
+                    sources["bf16_tensor_cores"] = "compute_cap_estimate"
+            result.append(dict(info, index=str(device), target_triton_version=version,
+                               capability_sources=sources))
+            break
     return result
 
 
@@ -606,7 +613,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             for device in pool_devices:
                 local_devices.put((device,))
         else:
-            local_devices.put(spec.devices)
+            local_devices.put(pool_devices[:len(spec.devices)])
     controller = (TimeBudgetController(duration_s, grace_s=grace_s, clock=clock, devices=parallel_trials)
                   if duration_s is not None else None)
     allocator = NodeIdAllocator(task_id)

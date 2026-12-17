@@ -232,6 +232,11 @@ def validate_inspect_action(plan):
             or not isinstance(plan.get("reason"), str) or not plan["reason"].strip()
             or not isinstance(plan.get("queries"), list) or not 1 <= len(plan["queries"]) <= 4):
         raise ValueError("expected inspect reason and 1-4 queries")
+    if set(plan) - {"action", "reason", "queries", "director_skills"}:
+        raise ValueError("inspect supports director_skills only; assign optimizer skills in a branch plan")
+    names = plan.get("director_skills", [])
+    if not isinstance(names, list) or not all(isinstance(k, str) and k.strip() and len(k) <= 128 for k in names):
+        raise ValueError("expected a list of director skill names")
     for query in plan["queries"]:
         if not isinstance(query, dict) or query.get("tool") not in _VALID_INSPECT_TOOLS:
             raise ValueError("invalid inspection tool")

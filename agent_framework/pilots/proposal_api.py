@@ -87,6 +87,7 @@ def parse_json_reply(answer, *, allow_reads=False, allow_inspects=False):
         remaining = re.sub(r"^\s*json\b", "", remaining[3:-3], flags=re.I).strip()
     decoder = json.JSONDecoder()
     queries = []
+    selections = {}
     reasons = []
     requests = []
     while True:
@@ -96,6 +97,10 @@ def parse_json_reply(answer, *, allow_reads=False, allow_inspects=False):
             raise ValueError("expected a JSON object")
         if allow_inspects and data.get("action") == "inspect" and not requests:
             validate_inspect_action(data)
+            if "director_skills" in data:
+                if selections and selections["director_skills"] != data["director_skills"]:
+                    raise ValueError("conflicting director_skills in inspection batch")
+                selections["director_skills"] = data["director_skills"]
             queries.extend(data["queries"])
             if len(queries) > 4:
                 raise ValueError("expected at most four inspection queries")
@@ -103,7 +108,7 @@ def parse_json_reply(answer, *, allow_reads=False, allow_inspects=False):
             if reason not in reasons:
                 reasons.append(reason)
             if not remaining:
-                return dict(action="inspect", queries=queries, reason="；".join(reasons))
+                return dict(action="inspect", queries=queries, reason="；".join(reasons), **selections)
             continue
         if queries:
             raise ValueError("cannot mix inspection and other actions")
