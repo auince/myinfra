@@ -269,9 +269,15 @@ class _Scope(ast.NodeVisitor):
                 self.visit(node.returns)
         self.visit(node.args)  # Defaults and annotations run in the outer scope.
         child = self.child()
-        for arg in ast.iter_child_nodes(node.args):
+        # Distinguish a required parameter from every other binding. A second
+        # assignment adds None and makes its origin ambiguous, even across branches.
+        args = node.args
+        positional = args.posonlyargs + args.args
+        required = set(positional[:len(positional) - len(args.defaults)])
+        required.update(a for a, default in zip(args.kwonlyargs, args.kw_defaults) if default is None)
+        for arg in ast.iter_child_nodes(args):
             if isinstance(arg, ast.arg):
-                child.bind(arg.arg)
+                child.bind(arg.arg, arg if arg in required else None)
         for stmt in [node.body] if isinstance(node, ast.Lambda) else node.body:
             child.visit(stmt)
 
@@ -327,7 +333,7 @@ def _language_path(name, origins):
     return None
 
 
-def _triton_paths(tree, *, references=None, local_names=None):
+def _triton_paths(tree, *, references=None, local_names=None, parameters=None):
     """Resolve uses by AST identity so unrelated scopes can reuse the same spelling."""
     scope = _Scope()
     scope.visit(tree)
@@ -336,6 +342,8 @@ def _triton_paths(tree, *, references=None, local_names=None):
     for ref, origins in scope.uses():
         if origins and local_names is not None and ref.id in _BUILTIN_CALLS:
             local_names.add(ref)
+        if parameters is not None and len(origins) == 1 and isinstance(next(iter(origins)), ast.arg):
+            parameters.add(ref)
         if origins and (path := _language_path(ref.id, origins)):
             paths.add(path)
             if references is not None:
@@ -360,6 +368,26 @@ def _load_key(node, parents):
         elif isinstance(node, (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.DictComp, ast.SetComp)):
             parts.append(type(node).__name__)
     return "/".join(parts)
+
+
+# Only ordinary tensor operations can rely on a parameter's lexical binding.
+# Method names confer no authority on an import, an alias or a standalone call.
+_TENSOR_METHODS = frozenset("""
+reshape flatten unflatten view transpose permute movedim squeeze unsqueeze contiguous
+expand expand_as reshape_as view_as clone sum mean norm amax amin matmul mm bmm
+""".split())
+
+
+def _tensor_receiver(call):
+    """Return the exact Name used as the receiver of a tensor method chain."""
+    while isinstance(call.func, ast.Attribute) and call.func.attr in _TENSOR_METHODS:
+        base = call.func.value
+        if isinstance(base, ast.Name):
+            return base
+        if not isinstance(base, ast.Call):
+            break
+        call = base
+    return None
 
 
 def _baseline_loads(tree):
@@ -495,8 +523,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
     bindings = {k: v for k, v in bindings.items() if assigned[k] == 1}
     # A dynamic alias must never route around literal source and compiler-option checks.
     parents = {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
-    references, local_names = {}, set()
-    _triton_paths(tree, references=references, local_names=local_names)
+    references, local_names, parameters = {}, set(), set()
+    _triton_paths(tree, references=references, local_names=local_names, parameters=parameters)
 
     imports = set(extra_imports)
     if allow_runtime_tuning:
@@ -504,6 +532,23 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
     trusted_attributes = None
     forbidden = _FORBIDDEN | {"ProcessPoolExecutor"} if allow_runtime_tuning else _FORBIDDEN
     runtime = _runtime_attributes(tree, parents, is_pipeline=is_pipeline) if allow_runtime_tuning else set()
+
+    restricted_names = forbidden | blocked_aliases
+
+    def restricted_load(ref):
+        return isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load) and ref.id in restricted_names
+
+    def parameter_receivers(nodes, params):
+        return {ref for node in nodes if isinstance(node, ast.Call)
+                and (ref := _tensor_receiver(node)) in params and restricted_load(ref)}
+
+    def reference_key(ref, ancestry):
+        # Match uses, not just spelling. A method receiver cannot justify a
+        # subsequent use as an argument, a bare attribute or a callable.
+        return _load_key(ref, ancestry), ast.dump(ancestry[ref])
+
+    tensor_receivers = parameter_receivers(parents, parameters)
+    trusted_names = None
 
     def method_eval(ref):
         parent = parents.get(ref)
@@ -535,6 +580,18 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             continue
         key = ast.dump(n)
         # Recheck authority even if only the binding changed in a child wave.
+        if seen[key] and restricted_load(n) and n not in tensor_receivers:
+            if trusted_names is None:
+                original = ast.parse(before)
+                ancestry = {c: p for p in ast.walk(original) for c in ast.iter_child_nodes(p)}
+                previous = set()
+                _triton_paths(original, parameters=previous)
+                receivers = parameter_receivers(ancestry, previous)
+                trusted_names = Counter(reference_key(ref, ancestry) for ref in ancestry
+                                        if restricted_load(ref) and ref not in receivers)
+            origin = reference_key(n, parents)
+            _require(trusted_names[origin] > 0, "unsupported symbol", token=n.id)
+            trusted_names[origin] -= 1
         if (allow_runtime_tuning and isinstance(n, ast.Attribute) and n not in runtime
                 and n.attr in _CONTEXT_ATTRIBUTES and seen[key]):
             if trusted_attributes is None:
@@ -603,11 +660,11 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 )
             _require(
                 (not name.startswith("__") or n in runtime)
-                and (name not in forbidden or is_tl_load(n) or n in runtime)
+                and (name not in forbidden or is_tl_load(n) or n in runtime or n in tensor_receivers)
                 and (name not in _BUILTIN_CALLS or method_eval(n) or n in runtime
                      or n in local_names and name != "eval"
                      or isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
-                and name not in blocked_aliases,
+                and (name not in blocked_aliases or n in tensor_receivers),
                 "unsupported symbol",
                 token=name,
             )
@@ -615,15 +672,17 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             _require(isinstance(n.func, (ast.Name, ast.Attribute, ast.Subscript)), "indirect call")
             # An unchanged call target can gain new arguments. Recheck its authority
             # even when the function subtree already occurred in the baseline.
+            receiver = _tensor_receiver(n)
             for ref in ast.walk(n.func):
                 if isinstance(ref, (ast.Name, ast.Attribute)):
                     ident = ref.id if isinstance(ref, ast.Name) else ref.attr
+                    parameter_receiver = ref is receiver and ref in tensor_receivers
                     _require(
                         (not ident.startswith("__") or ref in runtime)
-                        and ident not in blocked_aliases
+                        and (ident not in blocked_aliases or parameter_receiver)
                         and (ident not in _BUILTIN_CALLS or method_eval(ref) or ref in runtime
                              or ref is not n.func and ref in local_names and ident != "eval")
-                        and (ident not in forbidden or is_tl_load(ref) or ref in runtime),
+                        and (ident not in forbidden or is_tl_load(ref) or ref in runtime or parameter_receiver),
                         "unsafe call target",
                         token=ident,
                     )
