@@ -276,7 +276,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
                 best, best_speedup = overlay, verdict.speedup
                 row["promoted"] = True
         except transport.TransportError as exc:
-            if str(exc) in transport.PERMANENT_ERRORS:
+            if transport.is_permanent_error(exc):
                 termination = "provider_failed"
             row["reasons"] = ["provider_failed"]
         except OptimizerAbstained as exc:

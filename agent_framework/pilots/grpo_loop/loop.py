@@ -563,7 +563,7 @@ def run_grpo_loop(
         merged = root / "merged"
 
         def observe(stop):
-            nonlocal checks, dispatched
+            nonlocal checks, dispatched, termination
             delay = live_observe_delay_s
             while checks < max_live_consults_per_wave and not stop.wait(delay):
                 delay = live_observe_interval_s
@@ -594,6 +594,9 @@ def run_grpo_loop(
                                              dispatch_index=dispatched)
                 except Exception as exc:
                     tracker.record_event("director_live_error", wave=planner.wave, error=type(exc).__name__)
+                    if isinstance(exc, transport.TransportError) and transport.is_permanent_error(exc):
+                        termination = "provider_failed"
+                        return
 
         def measure(settings, directory):
             observer = None
@@ -631,7 +634,7 @@ def run_grpo_loop(
                     root=directory, overlay=overlay, layer=node.get("layer"), modified_files=touched_files)
                 verdict = None
                 try:
-                    if live_observe and planner and checks < max_live_consults_per_wave:
+                    if live_observe and planner and checks < max_live_consults_per_wave and termination == "max_rounds":
                         observer = threading.Thread(target=observe, args=(stop,), name="grpo-live")
                         observer.start()
                     verdict = evaluate_grpo_bcb(workload, measured, overlay)
@@ -816,7 +819,7 @@ def run_grpo_loop(
                     break
             if isinstance(exc, transport.TransportError):
                 row["reasons"] = ["provider_failed"]
-                if str(exc) in transport.PERMANENT_ERRORS:
+                if transport.is_permanent_error(exc):
                     termination = "provider_failed"
             if not row["reasons"]:
                 row["reasons"] = [failure_reason(exc)]

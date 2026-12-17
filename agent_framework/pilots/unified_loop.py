@@ -55,7 +55,7 @@ def planning_failure(task_id, history, wave, exc):
                status="INVALID", promoted=False, reasons=[reason], speedup=0.0,
                stage1_screen=None, stage2_realistic=None)
     if provider:
-        fatal = str(exc) in transport.PERMANENT_ERRORS or provider_failure_limit([*history, row])
+        fatal = transport.is_permanent_error(exc) or provider_failure_limit([*history, row])
     else:
         row["diagnostic"] = clean_text(str(exc))[:600]
         recent = [*history[-2:], row]
@@ -738,7 +738,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     def failed(row, label, root, exc):
         nonlocal termination
         if isinstance(exc, transport.TransportError):
-            if str(exc) in transport.PERMANENT_ERRORS:
+            if transport.is_permanent_error(exc):
                 termination = "provider_failed"
             row["reasons"] = ["provider_failed"]
         else:
@@ -946,7 +946,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                             future = submit_branch(planner.plan_data, *planner.take(), current)
                             if planner.pending and wait([future], timeout=.01).done:
                                 error = future.exception()
-                                if isinstance(error, transport.TransportError) and str(error) in transport.PERMANENT_ERRORS:
+                                if isinstance(error, transport.TransportError) and transport.is_permanent_error(error):
                                     break
                 plan_future = None
 
@@ -955,6 +955,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     decision, items = live_future.result()
                 except failures as exc:
                     live_tracker.record_event("director_live_error", wave=live_snap["wave"], error=type(exc).__name__)
+                    if isinstance(exc, transport.TransportError) and transport.is_permanent_error(exc):
+                        termination, stop_new_waves = "provider_failed", True
                 else:
                     if termination == "max_rounds" and live_tracker.active_snapshots():
                         for meta, prompt in items:

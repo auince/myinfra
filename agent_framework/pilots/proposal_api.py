@@ -18,17 +18,7 @@ def _admit(controller):
 
 
 def _retryable(error):
-    # An identical request cannot fix a refusal, invalid credentials or a bad model pin.
-    reason = str(error)
-    if reason in transport.PERMANENT_ERRORS:
-        return False
-    if reason.startswith("http_"):
-        return reason.startswith("http_5") or reason in {"http_408", "http_429", "http_400_upstream_error"}
-    return reason not in {
-        "model_mismatch", "unsafe_output", "over_size", "provider_failed_context_length_exceeded",
-        "provider_failed_usage_limit_reached",
-        "provider_failed_content_filter", "provider_failed_max_output_tokens",
-    }
+    return not transport.is_quota_error(error) and not transport.is_permanent_error(error)
 
 
 def complete_with_retry(config, prompt, trace, controller, api_retries, *, on_success=None):

@@ -75,8 +75,21 @@ def _classify(code, raw):
 PERMANENT_ERRORS = frozenset({
     "http_401", "http_403", "provider_failed_invalid_api_key",
     "provider_failed_model_not_found", "provider_failed_invalid_request_error",
-    "http_400_invalid_request",
+    "http_400_invalid_request", "http_400_upstream_rejected",
+    "model_mismatch", "unsafe_output", "over_size", "provider_failed_refusal",
+    "provider_failed_context_length_exceeded", "provider_failed_content_filter",
+    "provider_failed_max_output_tokens",
 })
+
+
+def is_permanent_error(error) -> bool:
+    """Use the same decision for transport retries, live observations and subsequent rounds."""
+    reason = str(error)
+    if reason in QUOTA_ERRORS:
+        return False
+    if reason.startswith("http_"):
+        return not (reason.startswith("http_5") or reason in {"http_408", "http_429", "http_400_upstream_error"})
+    return reason in PERMANENT_ERRORS
 
 
 def _read(stream, trace=None):
@@ -118,6 +131,8 @@ def _read(stream, trace=None):
                 trace.frame(event,len(data))
             if event["type"] == "response.completed":
                 return event["response"]
+            if event["type"] == "response.refusal.done":
+                raise TransportError("provider_failed_refusal")
             if event["type"] in ("error", "response.failed", "response.incomplete"):
                 raise TransportError(_terminal_failure(event))
 
@@ -131,7 +146,7 @@ def _terminal_failure(event):
         "stream_disconnected", "response_failed", "request_timeout", "upstream_timeout",
         "stream_error", "connection_error", "invalid_api_key", "usage_limit_reached",
         "insufficient_balance", "billing_hard_limit_reached", "payment_required",
-        "quota", "max_output_tokens", "content_filter", "model_overloaded", "internal_server_error",
+        "quota", "max_output_tokens", "content_filter", "refusal", "model_overloaded", "internal_server_error",
     )
     response = event.get("response")
     frames = [event, event.get("error"), event.get("incomplete_details")]
@@ -172,6 +187,8 @@ def _text(response, model, *, web_search=False, allowed_models=None, strict_mode
         if item["type"] != "message" or item.get("role") != "assistant":
             raise TransportError("unexpected_output")
         for part in item["content"]:
+            if part["type"] == "refusal":
+                raise TransportError("provider_failed_refusal")
             if part["type"] != "output_text" or not isinstance(part["text"], str):
                 raise TransportError("non_text_output")
             parts.append(part["text"])
