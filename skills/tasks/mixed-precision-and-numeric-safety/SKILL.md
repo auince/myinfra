@@ -14,11 +14,12 @@ tags:
 
 # Mixed Precision & Numeric Safety Skill (`L2`)
 
-Extract precision-safe hardware throughput gains without tripping MyInfra's Stage-1/Stage-2 divergence gates (`loss_regression`, `grad_norm_regression`, `top1_regression`, `nDCG` drop, greedy token-ID mismatch).
+Use the numerical contract to decide which changes are admissible.
 
-## 1. Know Each Hardware Capability Before Changing Precision
-- **Pascal (`sm_61`, e.g., TITAN Xp)**: Only FP32 has full-rate native throughput; **no native BF16/TF32 Tensor Cores**, and FP16 arithmetic is low-rate (except `dp4a` INT8). Do NOT blindly enable `bfloat16` autocast on `sm_61`! Even FP16 autocast on `ResNet-18` requires strict `loss`/`top1` parity verification (keep softmax, cross-entropy, BatchNorm, and weight master copy/optimizer update in FP32; consider whether `GradScaler` or FP32 loss prevents divergence).
-- **Ampere/Ada (`sm_80`/`sm_86`/`sm_89`, e.g., 4070 Ti SUPER / 4090 / L40)**: Full native BF16 & TF32 Tensor Cores. If a model already runs in `bfloat16` (e.g. LoRA SFT / Qwen3), keep compute in `bfloat16` end-to-end and avoid redundant `.float()` upcasts on entire `[B, T, hidden]` activations unless needed for final loss/softmax/RMSNorm variance. If an FP32 model runs on Ada/Ampere, test `torch.set_float32_matmul_precision("high")` carefully against accuracy/drift tolerances.
+## 1. Precision policy
+- Identify the storage, compute, optimizer and reduction dtypes. Distinguish a parameter’s dtype from the effective compute dtype under autocast or sharding.
+- Check each target worker for support. An unknown flag or an installed package alone is insufficient evidence. Preserve the current precision if changes are outside the task scope.
+- Where permitted, benchmark one change at a time against the same inputs, updates and quality criteria. Include the cost of conversions and any extra memory.
 
 ## 2. Numerical Stability Checklist
 - **Preserve FP32 reductions**:

@@ -1,6 +1,6 @@
 ---
 name: cuda-launch-occupancy-and-memory
-description: Hardware-aware GPU kernel launch, SM occupancy, memory coalescing, shared-memory tuning, and heterogeneous NVIDIA architecture guidance (sm_61 Pascal, sm_80/86 Ampere, sm_89 Ada, sm_90 Hopper) adapted from tensormux/kernel-skills and NVIDIA/TensorRT-LLM.
+description: Hardware-aware GPU kernel launch, SM occupancy, memory coalescing, shared-memory tuning, and heterogeneous NVIDIA architecture guidance adapted from tensormux/kernel-skills and NVIDIA/TensorRT-LLM.
 roles:
   - director
   - optimizer
@@ -14,15 +14,13 @@ tags:
 
 # CUDA Launch, Occupancy & Memory-Hierarchy Tuning (`L6`)
 
-Adapt kernel schedules, launch geometries, and precision paths dynamically to the **measured `hardware` context** rather than assuming a fixed GPU architecture.
+Base scheduling and precision choices on the measurements and permissions for this run.
 
-## 1. Architecture-Aware Profiling (`hardware` Context)
-- **Pascal (`sm_61`, e.g., TITAN Xp, GTX 1080 Ti)**:
-  - Check `hardware.triton_supported` and `hardware.bf16_tensor_cores` first: when `triton_supported == false` (`sm_61` lacks hardware BF16/Tensor Cores and modern Triton SM support), do **not** emit `@triton.jit` kernels or `bfloat16` matmuls (software fallbacks regress throughput dramatically); use coalesced FP32 PyTorch / `torch.utils.cpp_extension.load_inline` CUDA C++ kernels instead. Favor compute/memory fusion (`Residual+BN/ReLU`, `Conv+Bias+Act`), eliminating CPU/DataLoader stalls (`_pipeline/*.py`), and reducing kernel-launch gaps (`channels_last` benchmarked — revert if slower in depthwise/small spatial regimes).
-  - Smaller L2 cache & 48 KiB default shared memory/SM: keep Triton `num_stages` at `1–2` and moderate tile sizes so registers do not spill to local memory.
-- **Ampere (`sm_80`/`sm_86`, e.g., A100/A10/RTX 3090) & Ada Lovelace (`sm_89`, e.g., RTX 4070 Ti SUPER / RTX 4090 / L40)**:
-  - Large L2 (`48–96 MiB` on Ada) and fast BF16/FP16 Tensor Cores (`sm_89` also has FP8); use BF16/FP16 autocast & TF32 where allowed, vectorize global memory accesses (128-bit `float4`/4×bf16 loads via aligned `BLOCK_SIZE`), and fuse memory-bound epilogues between GEMMs so hot activations stay resident in SRAM/L2 rather than spilling to GDDR6/GDDR6X.
-  - Watch Ada `16–24 GiB` VRAM capacity: avoid full-sequence FP32 temporary tensors (`[B, T, V]`); chunk vocabulary/sequence reductions and use `num_warps=4` or `8` depending on row width.
+## 1. Per-device capabilities
+- Read each assigned device separately. A null capability is unverified. A package version describes the target interpreter and does not establish that a kernel can run on a particular GPU.
+- Treat Triton support, native precision and available memory as independent facts. Verify required features on the leased worker. Preserve a compatible fallback when the deployment can vary.
+- For repeated launch overhead, profile a fused implementation against the original, including synchronization and layout conversions. For memory pressure, size tiles from measured live allocations, shared memory and register use.
+- Preserve the requested dtype and numerical checks. A faster precision mode needs explicit permission and a comparison on the same inputs.
 
 ## 2. Memory Coalescing, Occupancy & Launch Latency Checklist
 - **Coalesced 128-byte transactions**: Ensure contiguous threads/lanes (`tl.arange(0, BLOCK_SIZE)`) index the fastest-varying (`stride == 1`) dimension. Transpose layout once if strided inner loads dominate runtime.

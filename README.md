@@ -47,11 +47,11 @@
   <tr>
     <td width="50%">
       <strong>四角色分离与冻结裁判</strong><br>
-      Formulator、Frozen Judge、Optimizer、Supervisor 权限严格隔离。评估裁判与参考基线通过 <code>judge.sha256</code> 锁定并在沙箱外复核，支持独立三进程 B-C-B 计时与外部终审。
+      A0 探针校验固定的 <code>judge.sha256</code>。训推试点在宿主端检查驱动源码摘要，分别记录前基线、候选与后基线的实际工作量和测量结果。
     </td>
     <td width="50%">
-      <strong>无根 <code>bwrap</code> 硬件级沙箱</strong><br>
-      优化 Agent 运行在断网的 <code>bwrap</code> 沙箱内，仅挂载授权的 <code>/dev/nvidiaN</code> 设备与临时 Git 工作树，从物理设备层隔离线上服务与其他 GPU。
+      <strong>GPU 工作进程隔离</strong><br>
+      内置 GPU 驱动默认使用断外网的 <code>bwrap</code>，只读挂载运行库、源码和输入，只映射所选 GPU 与必要控制设备。自定义回调由部署方负责隔离。
     </td>
   </tr>
   <tr>
@@ -136,6 +136,8 @@ flowchart LR
 ## 快速开始
 
 ### 1. 环境准备与本地回归测试
+
+内置 GPU 试点默认需要 Linux、可用的 `bwrap` 和宿主机 `nvidia-smi`。隔离失败时该次测量会停止。只有在可信主机执行已审查代码时，才可显式设置 `MYINFRA_EXECUTION_MODE=trusted`。详见[执行边界和证据限制](SECURITY.md)。
 
 控制器需要 **Python 3.11+**；Web 监控台需要 **Node.js 22+**；`@myinfra/api-optimizer` CLI 需要 **Node.js 24+**。
 

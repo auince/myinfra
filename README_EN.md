@@ -47,11 +47,11 @@
   <tr>
     <td width="50%">
       <strong>Four-Role Separation &amp; Frozen Judge</strong><br>
-      Strict privilege boundaries between Formulator, Frozen Judge, Optimizer, and Supervisor. Evaluation harnesses are SHA-256 locked (<code>judge.sha256</code>) and verified outside the sandbox with independent 3-process B-C-B timing.
+      A0 checks the pinned <code>judge.sha256</code> manifest. Pilot runs verify a host-side digest and compare workload evidence from two baselines and the candidate.
     </td>
     <td width="50%">
-      <strong>Rootless <code>bwrap</code> Hardware Sandbox</strong><br>
-      Optimization agents run inside network-disabled <code>bwrap</code> containers with only authorized <code>/dev/nvidiaN</code> nodes and isolated Git worktrees mounted, isolating production GPU services at the device layer.
+      <strong>GPU worker isolation</strong><br>
+      Built-in GPU drivers default to <code>bwrap</code> with private networking, read-only runtime and inputs, and the leased GPUs and control nodes. Operators control isolation for custom callbacks.
     </td>
   </tr>
   <tr>
@@ -136,6 +136,8 @@ flowchart LR
 ## Quick Start
 
 ### 1. Setup & Local Verification
+
+Built-in GPU pilots require Linux, working `bwrap` namespaces and host `nvidia-smi` by default. Isolation failures stop the arm. Set `MYINFRA_EXECUTION_MODE=trusted` only for reviewed code on trusted hosts. See [execution boundaries and evidence limits](SECURITY.md).
 
 Requires **Python 3.11+** for the controller, **Node.js 22+** for `web/monitor`, and **Node.js 24+** for `@myinfra/api-optimizer`.
 
