@@ -45,7 +45,7 @@ class OverlayTests(unittest.TestCase):
     def apply(self, source, dest, **patches):
         output = self.root / dest
         apply_overlay(source, dict(name="test", **patches), output, [self.target, self.pipeline],
-                      package_name="pkg", extra_sources=self.extras)
+                      package_name="pkg", extra_sources=self.extras, allow_package_edits=True)
         return output
 
     def test_scope_and_signatures(self):
@@ -159,7 +159,7 @@ def train():
                    dict(status="REJECT", speedup=1.05, correctness_ok=False, reasons=["quality_regression"])]
         with patch.object(unified_loop, "complete_with_retry", side_effect=replies):
             summary = unified_loop.run_unified_loop(
-                GenericWorkloadSpec(self.source, "pkg"), self.root / "depth", self.root, targets=[self.target],
+                GenericWorkloadSpec(self.source, "pkg"), self.root / "depth", self.root,
                 max_rounds=3, branches_per_wave=3, measure_fn=MagicMock(side_effect=results),
                 snapshot_fn=lambda *a, **kw: {})
         self.assertEqual([r["status"] for r in summary["history"]], ["INVALID", "REJECT", "REJECT"])
@@ -243,7 +243,7 @@ def train():
 
         with patch.object(unified_loop, "complete_with_retry", reply):
             summary = unified_loop.run_unified_loop(
-                GenericWorkloadSpec(self.source, "pkg"), work, self.root, targets=[self.target],
+                GenericWorkloadSpec(self.source, "pkg"), work, self.root,
                 max_rounds=6, branches_per_wave=1, measure_fn=measure, snapshot_fn=lambda *a, **kw: {})
         self.assertEqual([r["layer"] for r in summary["history"]], list(LAYERS))
         self.assertEqual(contexts[-1]["unexplored_layers"], ["L6"])

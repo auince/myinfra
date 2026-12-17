@@ -106,7 +106,6 @@ class GenericWorkloadSpec:
     devices: tuple[str, ...] = ()
     min_speedup: float = 1.02
     screen_min_speedup: float | None = None
-    num_images: int | None = None
     python_bin: str = sys.executable
     assessment: dict | None = None
 
@@ -114,8 +113,6 @@ class GenericWorkloadSpec:
         object.__setattr__(self, "source_root", Path(self.source_root).resolve())
         if not self.package_name.isidentifier():
             raise ValueError("expected a Python package name")
-        if self.num_images is not None and (type(self.num_images) is not int or self.num_images < 1):
-            raise ValueError("invalid image count")
 
     def confirmation(self):
         return self
@@ -138,8 +135,10 @@ class TaskAdapter:
         spec = _options(self.spec_type, kwargs, "spec")
         kwargs["duration_s"], kwargs["max_rounds"], kwargs["unlimited"] = loop_budget(
             kwargs.get("duration_s"), kwargs.get("max_rounds"), kwargs.get("unlimited", False))
-        kwargs["targets"] = self.targets(spec, kwargs.get("targets"))
-        self.validate(spec, kwargs["targets"])
+        # Keep implicit focus files distinct from an explicit allowlist at the loop boundary.
+        if kwargs.get("targets") is not None:
+            kwargs["targets"] = tuple(kwargs["targets"])
+        self.validate(spec, self.targets(spec, kwargs.get("targets")))
         self._preflight(spec, work, kwargs)
         return spec, kwargs
 
@@ -167,7 +166,9 @@ class TaskAdapter:
         return spec.package_name
 
     def targets(self, spec, requested):
-        return tuple(requested) if requested is not None else self.default_targets
+        if requested is not None:
+            return tuple(requested)
+        return self.default_targets or (f"{self.package(spec)}/__init__.py",)
 
     def extra_sources(self, spec) -> dict[str, Path]:
         return {}

@@ -155,7 +155,7 @@ class OverlayTests(unittest.TestCase):
             request = dict(action="read", requests=[dict(file=name, start_line=1, end_line=2)])
             with patch.object(loop, "_complete", side_effect=[request, dict(action="skip")]):
                 if name == self.other:
-                    loop._optimize(None, None, self.source, [self.target], context, None, 0)
+                    loop._optimize(None, None, self.source, [self.target], context, None, 0, allow_package_reads=True)
                     self.assertIn("b = 2", context["windows"][0]["lines"])
                 else:
                     with self.assertRaisesRegex(ValueError, "unapproved"):
@@ -210,7 +210,7 @@ class OverlayTests(unittest.TestCase):
         with patch.object(loop, "complete_with_retry", reply):
             summary = loop.run_unified_loop(
                 GenericWorkloadSpec(self.source, "pkg", devices=("0",)), self.root / "work", self.root,
-                targets=[self.target], branches_per_wave=2, max_rounds=3,
+                targets=[self.target, self.other], branches_per_wave=2, max_rounds=3,
                 snapshot_fn=lambda *a, **kw: {}, measure_fn=measure)
         self.assertEqual(trials, ["A1", "A1", "A2", "A2", "B1"])
         self.assertEqual(len(contexts[1]["mergeable_pass_parents"]), 2)

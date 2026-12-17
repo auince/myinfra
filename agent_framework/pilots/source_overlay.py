@@ -78,7 +78,7 @@ def validate_targets(source, targets, package_name="transformers", extra_sources
                 or (source / "_pipeline").is_symlink()):
             raise ValueError("invalid pipeline source")
     for name in (*targets, *extras):
-        if not isinstance(name, str) or not (name.startswith(package_name + "/") or name in extras):
+        if not is_allowed_package_file(name, package_name, extras):
             raise ValueError(f"invalid source target: {name}")
         path = source_path(source, name, extras)
         if path.suffix != ".py" or path.resolve() != path or not path.is_file():
@@ -121,6 +121,43 @@ def list_package_files(source: Path, *, package_name: str,
     names.update(name for name in extra_sources or {} if name.startswith("_pipeline/"))
     files = sorted(n for n in names if is_allowed_package_file(n, package_name, extra_sources))
     return files if limit is None else files[:max(0, limit)]
+
+
+class SourceScope:
+    """Resolve authority once. Plans can focus on files but cannot widen the caller's scope."""
+
+    def __init__(self, source, package, targets, *, restricted, extra_sources=None):
+        self.package = package
+        self.extras = extra_sources or {}
+        validate_targets(source, targets, package, self.extras)
+        self.targets = tuple(dict.fromkeys(targets))
+        self.allowed_files = frozenset(self.targets) if restricted else None
+        if restricted:
+            self.package_files = list(self.targets)
+        else:
+            catalog = list_package_files(source, package_name=package, extra_sources=self.extras)
+            directories = {Path(n).parent for n in self.targets}
+            catalog.sort(key=lambda name: Path(name).parent not in directories)
+            self.package_files = list(dict.fromkeys([*self.targets, *self.extras, *catalog]))[:160]
+
+    @property
+    def package_edits(self):
+        return self.allowed_files is None
+
+    def optimizer_inputs(self, source, plan, branch):
+        fields = dict(package_name=self.package, package_files=self.package_files)
+        if self.package_edits:
+            fields["allowed_new_file_prefix"] = f"{self.package}/_myinfra_kernels/"
+            references = re.findall(r"[\w./-]+\.py\b", " ".join(
+                branch[k] for k in ("focus", "instructions", "hypothesis")))
+            requested = [*branch.get("target_files", []), *plan.get("target_files", []), *references]
+            selected = [name for name in requested if is_allowed_package_file(name, self.package, self.extras)
+                        and source_path(source, name, self.extras).is_file()]
+        else:
+            # Do not probe guessed paths outside the explicit set, even for existence.
+            selected = []
+        fields["target_files"] = list(dict.fromkeys([*selected, *self.targets]))
+        return fields
 
 
 def _merge_text(name, original, left, right):
@@ -195,6 +232,8 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
     validate_screen_options(proposal)
     changes = proposal.get("file_edits", {})
     additions = proposal.get("new_files", {})
+    if additions and not allow_package_edits:
+        raise ValueError("new files outside explicit targets")
     if (set(proposal) - SCREEN_FIELDS - {"name", "file_edits", "new_files"}
             or not isinstance(proposal.get("name"), str) or not proposal["name"].strip()
             or not isinstance(changes, dict) or not isinstance(additions, dict)

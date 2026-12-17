@@ -33,7 +33,7 @@ from agent_framework.time_budget import TimeBudgetController, loop_budget
 from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit
 from .qwen3_loop import transport
 from .source_overlay import (
-    apply_overlay, is_allowed_package_file, list_package_files, merge_overlays, source_path, validate_targets,
+    SourceScope, apply_overlay, is_allowed_package_file, merge_overlays, source_path,
 )
 from .stage_gate import (
     LAYERS, PrematureStop, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
@@ -311,7 +311,7 @@ class WavePlanner:
         return meta, prompt
 
 
-def apply_proposal(source, proposal, overlay, targets, package, *, extra_sources=None):
+def apply_proposal(source, proposal, overlay, targets, package, *, extra_sources=None, allow_package_edits=False):
     if not isinstance(proposal, dict):
         raise ValueError("invalid proposal")
     patch = dict(proposal)
@@ -319,7 +319,7 @@ def apply_proposal(source, proposal, overlay, targets, package, *, extra_sources
         if not isinstance(patch.pop(key, ""), str):
             raise ValueError("invalid proposal text")
     apply_overlay(source, patch, overlay, targets, package_name=package, extra_sources=extra_sources,
-                  allow_package_edits=True)
+                  allow_package_edits=allow_package_edits)
 
 
 def _safe_json(value):
@@ -441,14 +441,14 @@ def _complete(config, traces, label, prompt, context, controller, api_retries, *
 
 
 def _optimize(config, traces, source, targets, context, controller, api_retries, *, extra_sources=None,
-              trace_prefix=None):
+              trace_prefix=None, allow_package_reads=False):
     source = source.resolve()
 
     def read(name):
         package = context.get("package_name")
         if package and not is_allowed_package_file(name, package, extra_sources):
             raise ValueError("unapproved source window")
-        if not package and name not in targets:
+        if (not package or not allow_package_reads) and name not in targets:
             raise ValueError("unapproved source window")
         path = source_path(source, name, extra_sources or {})
         if path.resolve() != path.absolute() or not path.is_file():
@@ -573,7 +573,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     if isinstance(adapter, str):
         adapter = get_adapter(adapter)
     task_id = task_id or adapter.name
-    targets = adapter.targets(spec, targets)
+    restricted = targets is not None
+    targets = tuple(targets) if restricted else adapter.targets(spec, None)
     package = adapter.package(spec)
     snapshot_fn = snapshot_fn or record_run_snapshot
     measure_fn = measure_fn or _measure
@@ -594,7 +595,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         raise ValueError("expected bool or None for rolling_replenish")
     duration_s, max_rounds, unlimited = loop_budget(duration_s, max_rounds, unlimited)
     extra_sources = adapter.extra_sources(spec) if hasattr(adapter, "extra_sources") else {}
-    validate_targets(spec.source_root, targets, package, extra_sources=extra_sources)
+    scope = SourceScope(spec.source_root, package, targets, restricted=restricted, extra_sources=extra_sources)
     pool_devices = tuple(spec.devices)
     if device_pool is not None:
         pool_devices = tuple(dict.fromkeys(str(int(d)) for d in device_pool))
@@ -629,7 +630,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                   stage2_realistic=adapter.summary_fields(confirmation) if confirmation else None)
     workload = dict(adapter.summary_fields(spec), assessment=assessment(adapter, spec), max_rounds=max_rounds, unlimited=unlimited,
                     task_id=task_id, branches_per_wave=branches_per_wave, workload_ref=workload_ref,
-                    target_files=targets, chain_best=chain_best, staged_verification=staged,
+                    target_files=targets, source_scope="targets" if restricted else "package",
+                    chain_best=chain_best, staged_verification=staged,
                     rolling_replenish=rolling)
     if device_pool is not None:
         workload["device_pool"] = pool_devices
@@ -659,12 +661,6 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             if leased is not None:
                 local_devices.put(leased)
 
-    catalog = list_package_files(spec.source_root, package_name=package, extra_sources=extra_sources)
-    directories = {Path(n).parent for n in targets}
-    catalog.sort(key=lambda name: Path(name).parent not in directories)
-    package_files = list(dict.fromkeys(
-        name for name in [*targets, *extra_sources, *catalog]
-        if is_allowed_package_file(name, package, extra_sources)))[:160]
     inputs = adapter.snapshot_inputs(spec)
     snapshot = snapshot_fn(
         work, track=adapter.name, python_bin=spec.python_bin, devices=pool_devices if spec.devices else (),
@@ -687,7 +683,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
 
     live_tracker = LiveRunTracker(work)
     inspector = LiveInspector(spec.source_root, package, extra_sources=extra_sources, work_dir=work,
-                              live_tracker=live_tracker, target_files=targets, history_provider=history_snapshot)
+                              live_tracker=live_tracker, target_files=targets, history_provider=history_snapshot,
+                              allowed_files=scope.allowed_files)
 
     def monitor(termination=None):
         summary = dict(**planner.layer_state(), rolling_replenish=rolling, task_id=task_id,
@@ -725,23 +722,13 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         if len(ids) == 2:
             merge_overlays(spec.source_root, *(wave_parents[p] for p in ids), source,
                            package_name=package, extra_sources=extra_sources)
-        branch = job["metadata"]["branch"]
-        references = re.findall(r"[\w./-]+\.py\b", " ".join(
-            branch[k] for k in ("focus", "instructions", "hypothesis")))
-        selected = [*branch.get("target_files", []), *plan.get("target_files", [])]
-        for name in references:
-            if (is_allowed_package_file(name, package, extra_sources)
-                    and source_path(source, name, extra_sources).is_file()):
-                selected.append(name)
-        names = list(dict.fromkeys([*selected, *targets]))
+        files = scope.optimizer_inputs(source, plan, job["metadata"]["branch"])
         body = dict(task_id=task_id, round=job["round"], node_id=job["node_id"],
                     parent_id=ids[0], parent_ids=ids, hardware=hardware, workload=task_context(workload),
-                    package_name=package, package_files=package_files, target_files=names,
-                    allowed_new_file_prefix=f"{package}/_myinfra_kernels/",
-                    history=wave_history[-8:], **job["metadata"], **prompt)
+                    history=wave_history[-8:], **files, **job["metadata"], **prompt)
         return request_decision(
-            lambda ctx: _optimize(config, traces, source, names, ctx, controller, api_retries,
-                                  extra_sources=extra_sources),
+            lambda ctx: _optimize(config, traces, source, files["target_files"], ctx, controller, api_retries,
+                                  extra_sources=extra_sources, allow_package_reads=scope.package_edits),
             body, wave_history,
         )
 
@@ -796,7 +783,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 counts["optimizer_abstained"] += 1
                 record(row)
                 return
-            apply_proposal(source, proposal, overlay, targets, package, extra_sources=extra_sources)
+            apply_proposal(source, proposal, overlay, targets, package, extra_sources=extra_sources,
+                           allow_package_edits=scope.package_edits)
             row.update(name=proposal["name"], files=[*proposal.get("file_edits", {}), *proposal.get("new_files", {})])
             row["modified_files"] = modified_files(job["wave_history"], ids, row["files"])
             node["modified_files"] = row["modified_files"]
@@ -901,7 +889,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 for group, state in ((jobs, "proposing"), (trials, "running")) for job in group.values()]
 
     director_args = dict(task_id=task_id, hardware=hardware, workload=workload, chain_best=chain_best,
-                         package_files=package_files, inspector=inspector)
+                         package_files=scope.package_files, inspector=inspector)
     proposal_workers = min(6, max(3, branches_per_wave + parallel_trials)) if rolling else 3
     trial_workers = parallel_trials + 2 if rolling else parallel_trials
     executor = (ThreadPoolExecutor(max_workers=trial_workers, thread_name_prefix=f"trial-{task_id}")

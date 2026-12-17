@@ -100,9 +100,13 @@ class YoloWorkloadSpec:
                        min_steady_batches=self.confirm_min_steady_batches, confirm_repeats=0)
 
 
-def apply_overlay(source, proposal, overlay, targets=DEFAULT_TARGETS):
+def apply_overlay(source, proposal, overlay, targets=None):
+    implicit = targets is None
+    if implicit:
+        targets = DEFAULT_TARGETS
     validate_scope(targets)
-    apply_proposal(source, proposal, overlay, targets, "ultralytics", extra_sources=EXTRA_SOURCES)
+    apply_proposal(source, proposal, overlay, targets, "ultralytics", extra_sources=EXTRA_SOURCES,
+                   allow_package_edits=implicit)
 
 
 def validate_scope(targets, source=None):
@@ -161,11 +165,11 @@ def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
 _parse_reply = parse_json_reply
 
 
-def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAULT_TARGETS,
+def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=None,
                   branches_per_wave=3, max_rounds=None, duration_s=None, grace_s=None, unlimited=False,
                   chain_best=False, api_retries=2, scheduler_queue=None, task_id="yolo",
                   clock=time.monotonic, workload_ref=None, adapter="yolo", device_pool: tuple[str, ...] | None = None):
-    validate_scope(targets, spec.source_root)
+    validate_scope(DEFAULT_TARGETS if targets is None else targets, spec.source_root)
     return run_unified_loop(
         spec, work_dir, config_dir, adapter=adapter, task_id=task_id, targets=targets,
         branches_per_wave=branches_per_wave, max_rounds=max_rounds, duration_s=duration_s,
@@ -193,7 +197,7 @@ def main(argv=None):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(YoloWorkloadSpec, name))
     for name in ("timeout_s", "confirm_timeout_s", "min_speedup", "screen_min_speedup", "min_iou_match"):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(YoloWorkloadSpec, name))
-    parser.add_argument("--targets", default=",".join(DEFAULT_TARGETS))
+    parser.add_argument("--targets")
     parser.add_argument("--branches-per-wave", type=int, default=3)
     parser.add_argument("--chain-best", action="store_true")
     parser.add_argument("--max-rounds", type=parse_round_limit)
@@ -202,7 +206,8 @@ def main(argv=None):
     parser.add_argument("--grace-s", type=int)
     args = vars(parser.parse_args(argv))
     work, config = args.pop("run"), args.pop("config")
-    targets = tuple(t.strip() for t in args.pop("targets").split(","))
+    requested = args.pop("targets")
+    targets = tuple(t.strip() for t in requested.split(",")) if requested is not None else None
     args["devices"] = tuple(d.strip() for d in args["devices"].split(","))
     duration = args.pop("duration")
     options = {name: args.pop(name) for name in ("branches_per_wave", "max_rounds", "grace_s", "chain_best", "unlimited")}

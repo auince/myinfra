@@ -34,7 +34,7 @@ class SandboxTests(unittest.TestCase):
         if name.startswith("trl/"):
             grpo.apply_overlay(self.repo, grpo.GrpoProposal(**proposal), self.overlay)
         else:
-            yolo.apply_overlay(self.repo, proposal, self.overlay, ("ultralytics/__init__.py",))
+            yolo.apply_overlay(self.repo, proposal, self.overlay, (name,))
 
     def test_mounts_match_driver_paths_across_storage_aliases(self):
         from dataclasses import replace

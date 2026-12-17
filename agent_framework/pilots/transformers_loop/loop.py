@@ -9,6 +9,7 @@ import subprocess
 import time
 from collections import Counter
 from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
 from agent_framework.pilots.worker_launch import isolated
 
@@ -16,6 +17,7 @@ from agent_framework.director_chat import clean_text, run_populated
 from agent_framework.task_contract import task_context
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
 from agent_framework.gpu_telemetry import GpuPowerMonitor
+from agent_framework.live_telemetry import LiveInspector
 from agent_framework.multi_task_scheduler import run_on_devices
 from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, loop_budget
@@ -26,7 +28,7 @@ from ..unified_loop import (
 from ..stage_gate import OptimizerAbstained, abstention, failure_reason, modified_files
 from ..proposal_api import _Expired, _admit, provider_failure_limit
 from ..qwen3_loop import transport
-from ..source_overlay import apply_overlay, merge_overlays, validate_targets
+from ..source_overlay import SourceScope, apply_overlay, merge_overlays
 from ..stage_gate import PrematureStop, escalation_reason, request_decision, screen_threshold
 from .evaluator import GpuBusy, evaluate_transformers_bcb, require_free, run_transformers_subprocess
 
@@ -53,9 +55,9 @@ def resolve_targets(spec, targets=None):
     return DEFAULT_TARGETS
 
 
-def _propose(config_dir, traces, source, targets, context, controller, api_retries):
+def _propose(config_dir, traces, source, targets, context, controller, api_retries, *, allow_package_reads=False):
     return _optimize(config_dir, traces, source, targets, context, controller, api_retries,
-                     trace_prefix=f"round_{context['round']:04d}")
+                     trace_prefix=f"round_{context['round']:04d}", allow_package_reads=allow_package_reads)
 
 
 def _stage_settings(spec):
@@ -98,7 +100,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
     if len(devices) < len(spec.devices):
         raise ValueError("device_pool too small for task")
     targets = resolve_targets(spec, targets)
-    validate_targets(spec.source_root, targets)
+    scope = SourceScope(spec.source_root, "transformers", targets, restricted=restricted_targets)
     duration_s, max_rounds, unlimited = loop_budget(duration_s, max_rounds, unlimited)
     controller = (TimeBudgetController(duration_s, grace_s=grace_s, clock=clock)
                   if duration_s is not None else None)
@@ -115,6 +117,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
     staged = dict(stage1_screen=dict(**_stage_settings(spec), screen_min_speedup=threshold),
                   stage2_realistic=_stage_settings(confirmation) if confirmation else None)
     workload.update(workload_ref=workload_ref, target_files=targets, staged_verification=staged, device_pool=devices)
+    workload.update(package_files=scope.package_files, source_scope="targets" if restricted_targets else "package")
     workload["assessment"] = spec.assessment_contract()
     snapshot = record_run_snapshot(
         work, track="transformers", python_bin=spec.python_bin, devices=devices,
@@ -132,7 +135,9 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
     parents = {"base": (spec.source_root, 1.0)}
     best_speedup = 0.0
     planner = WavePlanner(config_dir, traces, controller, api_retries, require_confirmation=bool(confirmation))
-    propose = propose_fn or _propose
+    inspector = LiveInspector(spec.source_root, "transformers", work_dir=work, target_files=targets,
+                              history_provider=history.copy, allowed_files=scope.allowed_files)
+    propose = propose_fn or partial(_propose, allow_package_reads=scope.package_edits)
 
     def monitor(termination=None):
         summary = dict(**planner.layer_state(), rounds_run=len(history), passes=counts["PASS"], rejects=counts["REJECT"],
@@ -157,7 +162,8 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
                 require_free(spec)
             choice = planner.next_branch(
                 allocator, lineage_path, history=history, hardware=hardware, workload=workload, parents=parents,
-                best_id=best_id, width=branches_per_wave, limit=max_rounds, chain_best=chain_best)
+                best_id=best_id, width=branches_per_wave, limit=max_rounds, chain_best=chain_best,
+                inspector=inspector)
         except (_Expired, GpuBusy) as exc:
             termination = "time_budget" if isinstance(exc, _Expired) else f"gpu_busy: {exc}"
             break
@@ -181,7 +187,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
         ids = node["parent_ids"]
         source, parent_speedup = parents[ids[0]]
         merged = root / "merged"
-        row = dict(**node, round=idx, status="INVALID", promoted=False, reasons=[], speedup=0.0,
+        row = dict(**node, round=idx, artifact_root=root.name, status="INVALID", promoted=False, reasons=[], speedup=0.0,
                    screen_threshold_used=threshold, escalated_reason=None,
                    stage1_screen=None, stage2_realistic=None)
         confirming = False
@@ -222,24 +228,23 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
                                package_name="transformers")
                 source = merged
                 parent_speedup = max(parents[k][1] for k in ids)
-            context = dict(**node, **inputs, round=idx, history=history[-8:], hardware=hardware,
-                           workload=task_context(workload), target_files=targets,
+            files = scope.optimizer_inputs(source, plan, node["branch"])
+            context = dict(**node, **inputs, **files, round=idx, history=history[-8:], hardware=hardware,
+                           workload=task_context(workload),
                            staged_verification=staged, parent_speedup=parent_speedup)
             proposal = request_decision(
-                lambda ctx: propose(config_dir, traces, source, targets, ctx, controller, api_retries),
+                lambda ctx: propose(config_dir, traces, source, files["target_files"], ctx, controller, api_retries),
                 context, history,
             )
             if proposal.get("action") == "stop":
                 raise ValueError("only the Director may stop a wave")
             if reason := abstention(proposal):
                 raise OptimizerAbstained(reason)
-            if restricted_targets and proposal.get("new_files"):
-                raise ValueError("new files outside explicit targets")
             proposal = proposal.copy()
             for field in ("rationale", "diagnosis"):
                 if not isinstance(proposal.pop(field, ""), str):
                     raise ValueError("invalid proposal text")
-            apply_overlay(source, proposal, overlay, targets)
+            apply_overlay(source, proposal, overlay, targets, allow_package_edits=scope.package_edits)
             row.update(name=proposal["name"], files=[*proposal.get("file_edits", {}), *proposal.get("new_files", {})])
             row["modified_files"] = modified_files(history, ids, row["files"])
             write_env_snapshot(root / "proposal.json", proposal)
