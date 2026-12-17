@@ -65,6 +65,7 @@ class DeviceEvidenceTests(unittest.TestCase):
 
     def test_local_rolling_uses_pool_and_validates_callback_receipts(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", root / "locks"))
         repo = root / "source"
         (repo / "pkg").mkdir(parents=True)
         (repo / "pkg/__init__.py").touch()

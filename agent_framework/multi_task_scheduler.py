@@ -13,6 +13,7 @@ import heapq
 import inspect
 import json
 import math
+import os
 import re
 import subprocess
 import threading
@@ -24,8 +25,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .env_snapshot import record_run_snapshot, write_env_snapshot
+from .gpu_leases import DeviceLocks, POLL_S, lease_timeout
 from .task_registry import get_adapter, list_adapters
 from .time_budget import parse_round_limit
+
+_lease_thread = threading.local()
 
 
 @dataclass
@@ -68,6 +72,9 @@ def _invoke_run_fn(run_fn, leased_devices):
 
 
 def _lease_candidates(devices, count):
+    devices = tuple(devices)
+    if any(not re.fullmatch(r"[0-9]+", str(d)) for d in devices):
+        raise ValueError("expected numeric GPU indices")
     candidates = tuple(dict.fromkeys(str(int(d)) for d in devices))
     if count is not None and (type(count) is not int or not 1 <= count <= len(candidates)):
         raise ValueError("invalid gpu_count for candidate devices")
@@ -75,11 +82,22 @@ def _lease_candidates(devices, count):
 
 
 def run_experiment(queue, task_id, node_id, parent_ids, label, devices, run_fn, *,
-                   gpu_count=None, priority=0):
+                   gpu_count=None, priority=0, lease_timeout_s=None):
     """Keep a complete B-C-B together, including rollback and admission checks."""
     if queue is None:
-        leased = _lease_candidates(devices, gpu_count)[:gpu_count]
-        return _invoke_run_fn(run_fn, leased)
+        candidates = _lease_candidates(devices, gpu_count)
+        if not candidates:
+            return _invoke_run_fn(run_fn, ())
+        if getattr(_lease_thread, "owner", None) == os.getpid():
+            raise RuntimeError("nested hardware lease")
+        locks = DeviceLocks(candidates)
+        lease = locks.acquire(candidates, gpu_count or len(candidates), lease_timeout(lease_timeout_s))
+        try:
+            _lease_thread.owner = os.getpid()
+            return _invoke_run_fn(run_fn, lease.devices)
+        finally:
+            _lease_thread.owner = None
+            lease.close()
     outcome = queue.submit(ScheduledExperiment(
         task_id, node_id, tuple(parent_ids), label, run_fn, tuple(devices),
         priority=priority, gpu_count=gpu_count,
@@ -125,19 +143,25 @@ def _gpu_idle(devices):
         return False
 
 
+@dataclass
+class _Request:
+    queued: float
+    experiment: ScheduledExperiment
+    future: Future
+    locks: DeviceLocks
+    waiting_since: float | None = None
+
+
 class HardwareLeaseQueue:
     """Round-robin among ready tasks, then priority and FIFO within each task."""
 
-    # All sessions in this controller share device ownership. Queue policy and
-    # journals remain session-local. Release wakes dispatchers in every session.
-    _condition = threading.Condition()
-    _busy = set()
-    _running = set()
-
     def __init__(self, session_dir, *, gpu_idle_checker=None, min_free_cooldown_s=0.0,
-                 cooldown_timeout_s=60.0):
+                 cooldown_timeout_s=60.0, lease_timeout_s=None):
         if not all(math.isfinite(s) and s >= 0 for s in (min_free_cooldown_s, cooldown_timeout_s)):
             raise ValueError("invalid cooldown settings")
+        self._lease_timeout = lease_timeout(lease_timeout_s)
+        self._condition = threading.Condition()
+        self._busy = set()
         self.session_dir = Path(session_dir).resolve()
         self.session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._checker = gpu_idle_checker or _gpu_idle
@@ -148,11 +172,12 @@ class HardwareLeaseQueue:
         self._workers = set()
         self._previous = {}
         self._sequence = 0
-        self._stats = dict(queued=0, completed=0, failed=0, cooldowns=0, tasks={})
+        self._stats = dict(queued=0, completed=0, failed=0, cooldowns=0, tasks={},
+                           lease_waits=0, lease_timeouts=0, lease_timeout_s=self._lease_timeout)
         self._journal = self.session_dir / "scheduler_journal.jsonl"
         self._journal.touch(mode=0o600, exist_ok=False)
         record_run_snapshot(self.session_dir, track="multi_task_scheduler",
-                            workload={"hardware_leases": "per_device"})
+                            workload={"hardware_leases": "host", "lease_timeout_s": self._lease_timeout})
         self._summary()
         self._worker = threading.Thread(target=self._dispatch, name="hardware-lease", daemon=True)
         self._worker.start()
@@ -176,6 +201,10 @@ class HardwareLeaseQueue:
             details.update(candidate_devices=devices, gpu_count=count)
         experiment = replace(experiment, devices=devices)
         future = Future()
+        # Resolve physical identity before taking the dispatcher lock. GPU
+        # inventory commands must not delay other tasks releasing their leases.
+        locks = DeviceLocks(devices)
+        details["lease_scope"] = locks.scope
         with self._condition:
             if self._closed:
                 raise RuntimeError("scheduler is shut down")
@@ -183,39 +212,66 @@ class HardwareLeaseQueue:
             self._sequence += 1
             self._stats["queued"] += 1
             pending = self._pending.setdefault(experiment.task_id, [])
-            heapq.heappush(pending, (-experiment.priority, self._sequence, time.monotonic(),
-                                     experiment, future))
+            request = _Request(time.monotonic(), experiment, future, locks)
+            heapq.heappush(pending, (-experiment.priority, self._sequence, request))
             self._condition.notify_all()
         return future
 
     def submit(self, experiment: ScheduledExperiment) -> ExperimentResult:
-        with self._condition:
-            if threading.current_thread() in self._running:
-                raise RuntimeError("nested hardware lease")
+        if getattr(_lease_thread, "owner", None) == os.getpid():
+            raise RuntimeError("nested hardware lease")
         return self.submit_async(experiment).result()
 
     def _pick_next(self):
         reserved: set[str] = set()
+        self._poll_after = None
         for task, pending in self._pending.items():
-            _, _, queued, exp, future = pending[0]
+            _, _, request = pending[0]
+            exp = request.experiment
             needed = len(exp.devices) if exp.gpu_count is None else exp.gpu_count
             free = [d for d in exp.devices if d not in self._busy and d not in reserved]
-            if len(free) < needed:
-                # Keep later tasks from continually taking the first GPU to drain.
-                if needed > 1:
-                    reserved.update(exp.devices)
-                continue
             # Fixed leases must retain their device order (including the primary GPU).
             if exp.gpu_count is not None:
                 free.sort(key=lambda d: 0 if self._previous.get(d) == task else
                           1 if d not in self._previous else 2)
-            leased = tuple(free[:needed])
+            lease = error = None
+            if not request.future.cancelled():
+                if (request.waiting_since is not None
+                        and time.monotonic() - request.waiting_since >= self._lease_timeout):
+                    error = TimeoutError("GPU lease timed out")
+                elif len(free) < needed:
+                    # Preserve local gang reservations while a running trial drains.
+                    if needed > 1:
+                        reserved.update(exp.devices)
+                else:
+                    try:
+                        lease = request.locks.try_acquire(free, needed)
+                    except OSError as exc:
+                        error = exc
+                    if lease is None and error is None and request.waiting_since is None:
+                        request.waiting_since = time.monotonic()
+                        self._stats["lease_waits"] += 1
+                        self._log("lease_wait", exp, timeout_s=self._lease_timeout)
+                if lease is None and error is None:
+                    if request.waiting_since is None:
+                        continue
+                    # A different process owns at least one card. It cannot
+                    # signal our condition. Do not pin the rest of the pool.
+                    remaining = self._lease_timeout - (time.monotonic() - request.waiting_since)
+                    if remaining > 0:
+                        self._poll_after = min(remaining, self._poll_after or POLL_S)
+                        continue
+                    error = TimeoutError("GPU lease timed out")
+                if isinstance(error, TimeoutError) and request.waiting_since is not None:
+                    self._stats["lease_timeouts"] += 1
+                    self._log("lease_timeout", exp, wait_s=time.monotonic() - request.waiting_since)
             heapq.heappop(pending)
             if pending:
                 self._pending.move_to_end(task)
             else:
                 del self._pending[task]
-            return queued, replace(exp, devices=leased, gpu_count=needed), future
+            devices = lease.devices if lease is not None else ()
+            return request, replace(exp, devices=devices, gpu_count=needed), lease, error
         return None
 
     def _cooldown(self, exp, devices, previous):
@@ -238,17 +294,20 @@ class HardwareLeaseQueue:
                 raise TimeoutError("GPU cooldown timed out")
             time.sleep(min(0.25, deadline - now))
 
-    def _execute(self, queued, exp):
-        result = error = None
+    def _execute(self, request, exp, error):
+        result = None
         start = None
+        wait = 0.0 if request.waiting_since is None else time.monotonic() - request.waiting_since
         try:
+            if error is not None:
+                raise error
             with self._condition:
                 switched = tuple(d for d in exp.devices if self._previous.get(d, exp.task_id) != exp.task_id)
                 owners = tuple(dict.fromkeys(self._previous[d] for d in switched))
             if switched:
                 self._cooldown(exp, switched, owners[0] if len(owners) == 1 else owners)
             with self._condition:
-                self._log("dispatched", exp)
+                self._log("dispatched", exp, lease_scope=request.locks.scope, lease_wait_s=wait)
                 self._previous.update(dict.fromkeys(exp.devices, exp.task_id))
             started_at, start = time.time(), time.monotonic()
             result = _invoke_run_fn(exp.run_fn, exp.devices)
@@ -257,7 +316,7 @@ class HardwareLeaseQueue:
         finished_at, finish = time.time(), time.monotonic()
         if start is None:
             started_at, start = finished_at, finish
-        outcome = ExperimentResult(exp.task_id, exp.node_id, result, error, start - queued,
+        outcome = ExperimentResult(exp.task_id, exp.node_id, result, error, start - request.queued,
                                    finish - start, started_at, finished_at, devices=exp.devices)
         with self._condition:
             self._stats["completed"] += 1
@@ -266,20 +325,26 @@ class HardwareLeaseQueue:
             task["completed"] += 1
             task["failed"] += int(error is not None)
             self._log("completed", exp, duration_s=outcome.duration_s, queue_wait_s=outcome.queue_wait_s,
-                      started_at=started_at, finished_at=finished_at,
+                      started_at=started_at, finished_at=finished_at, lease_wait_s=wait,
                       error=type(error).__name__ if error else None)
             self._summary()
         return outcome
 
-    def _run_lease(self, queued, exp, future):
+    def _run_lease(self, request, exp, lease, error):
+        _lease_thread.owner = os.getpid()
         try:
-            future.set_result(self._execute(queued, exp))
+            try:
+                outcome = self._execute(request, exp, error)
+            finally:
+                if lease is not None:
+                    lease.close()
+            request.future.set_result(outcome)
         except BaseException as exc:
-            future.set_exception(exc)
+            request.future.set_exception(exc)
         finally:
+            _lease_thread.owner = None
             with self._condition:
                 self._busy.difference_update(exp.devices)
-                self._running.remove(threading.current_thread())
                 self._workers.remove(threading.current_thread())
                 if exp.task_id in self._pending:
                     self._pending.move_to_end(exp.task_id)
@@ -292,23 +357,25 @@ class HardwareLeaseQueue:
                 if item is None:
                     if self._closed and not self._pending and not self._workers:
                         return
-                    self._condition.wait()
+                    self._condition.wait(self._poll_after)
                     continue
-                _, exp, future = item
-                if not future.set_running_or_notify_cancel():
+                request, exp, lease, _ = item
+                if not request.future.set_running_or_notify_cancel():
+                    if lease is not None:
+                        lease.close()
                     continue
                 worker = threading.Thread(target=self._run_lease, args=item, name=f"lease-{exp.task_id}")
                 self._busy.update(exp.devices)
-                self._running.add(worker)
                 self._workers.add(worker)
                 try:
                     worker.start()
                 except RuntimeError as exc:
+                    if lease is not None:
+                        lease.close()
                     self._busy.difference_update(exp.devices)
-                    self._running.remove(worker)
                     self._workers.remove(worker)
                     self._condition.notify_all()
-                    future.set_exception(exc)
+                    request.future.set_exception(exc)
 
     def shutdown(self):
         """Stop admission and drain all previously accepted submissions."""

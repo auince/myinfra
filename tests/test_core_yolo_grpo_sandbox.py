@@ -18,6 +18,7 @@ class SandboxTests(unittest.TestCase):
         self.enterContext(patch("agent_framework.pilots.worker_launch._gpu_inventory",
                                 return_value=[(f"GPU-abc{i}", str(i)) for i in range(8)]))
         self.root = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", self.root / "locks"))
         self.repo = self.root / "checkout"
         self.overlay = self.root / "overlay"
         for package in ("trl", "ultralytics"):

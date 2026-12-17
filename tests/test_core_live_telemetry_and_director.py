@@ -31,6 +31,7 @@ def events(work):
 class LiveTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch("agent_framework.gpu_leases._SIMULATION_DIR", self.root / "locks"))
         self.work = self.root / "work"
         self.repo = self.root / "repo"
         (self.repo / "custom").mkdir(parents=True)
