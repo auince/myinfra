@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import statistics
 import time
+from dataclasses import replace
 from pathlib import Path
 
 
@@ -50,6 +52,19 @@ def _detections(result):
     return sorted(rows, key=lambda row: (row[5], -row[4], *row[:4]))
 
 
+def _load_pipeline(path: Path | None = None):
+    # The standalone driver runs without the framework on PYTHONPATH.
+    if path is None:
+        path = Path(__file__).resolve().parents[1] / "eval_pipelines/yolo_pipeline.py"
+    elif (path.name != "yolo_pipeline.py" or path.parent.name != "_pipeline"
+          or path.resolve(strict=True) != path.absolute() or not path.is_file()):
+        raise ValueError("invalid YOLO pipeline")
+    spec = importlib.util.spec_from_file_location("_pipeline.yolo_pipeline", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def benchmark(args):
     import torch
     if not torch.cuda.is_available():
@@ -66,14 +81,15 @@ def benchmark(args):
     for image in images:
         digest.update(str(image.shape).encode())
         digest.update(image.tobytes())
-    model = ultralytics.YOLO(str(args.weights))
+    pipeline = _load_pipeline(getattr(args, "pipeline", None))
+    model = pipeline.load_model(str(args.weights))
     batch_size = args.batch_size
     batches = [[images[(start + i) % len(images)] for i in range(batch_size)]
                for start in range(0, len(images), batch_size)]
 
     def predict(batch):
-        return model.predict(source=batch, imgsz=args.imgsz, batch=batch_size, device=torch.device(device),
-                             half=dtype == "fp16", verbose=False, save=False, stream=False)
+        return pipeline.predict_batch(model, batch, imgsz=args.imgsz, device=torch.device(device),
+                                      half=dtype == "fp16")
 
     samples, detections = [], []
     with torch.inference_mode():
@@ -113,8 +129,123 @@ def benchmark(args):
     )
 
 
+def _settings(spec):
+    return dict(repeats=spec.repeats, batch_size=spec.batch_size, timeout_s=spec.timeout_s,
+                early_stop_steady=spec.early_stop_steady, min_steady_batches=spec.min_steady_batches)
+
+
+def _validate_arm(spec, receipt, root):
+    from ..unified_loop import InvalidReceipt as _InvalidReceipt
+
+    if Path(receipt["ultralytics_file"]).resolve() != root / "ultralytics/__init__.py":
+        raise _InvalidReceipt("source_mismatch")
+    if spec.devices and receipt.get("device") != "cuda:0":
+        raise _InvalidReceipt("cuda_unavailable")
+    expected = "fp16" if spec.dtype == "auto" else spec.dtype
+    if (receipt["dtype"] != expected or len(receipt["input_sha256"]) != 64
+            or receipt["num_images"] != spec.num_images):
+        raise _InvalidReceipt("execution_identity")
+    samples = receipt["sample_ms"]
+    n = len(samples)
+    if (not 0 < n <= spec.repeats or receipt["steady_batches_observed"] != n
+            or receipt["early_stopped_steady"] is not (n < spec.repeats)
+            or not all(math.isfinite(v) and v > 0 for v in samples)
+            or n < spec.repeats and not (spec.early_stop_steady and steady(samples, spec.min_steady_batches))):
+        raise _InvalidReceipt("invalid_sampling")
+    verified = min(spec.num_images, n * spec.batch_size)
+    if (type(receipt.get("unique_images_verified")) is not int or receipt["unique_images_verified"] != verified
+            or (not spec.confirm_repeats or n < spec.repeats) and verified < spec.num_images):
+        raise _InvalidReceipt("incomplete_image_coverage")
+    median = statistics.median(samples)
+    if (not math.isclose(receipt["p50_ms"], median)
+            or not math.isclose(receipt["p95_ms"], sorted(samples)[math.ceil(n * 0.95) - 1])
+            or not math.isclose(receipt["fps"], spec.batch_size * n * 1000 / sum(samples))
+            or not 0 <= receipt["peak_mem_mib"] < math.inf):
+        raise _InvalidReceipt("invalid_measurement")
+    batches = receipt["detections"]
+    if len(batches) != n or any(len(batch) != spec.batch_size for batch in batches):
+        raise _InvalidReceipt("incomplete_detections")
+    for batch in batches:
+        for rows in batch:
+            for row in rows:
+                if (len(row) != 6 or not all(math.isfinite(v) for v in row)
+                        or not 0 <= row[4] <= 1 or int(row[5]) != row[5] or row[5] < 0):
+                    raise _InvalidReceipt("invalid_detection")
+
+
+def _compare(spec, reference, candidate):
+    from .pilot import VisionWorkloadSpec, _numeric_check, compare_detections
+
+    numeric = VisionWorkloadSpec("YOLO", min_iou_match=spec.min_iou_match, min_speedup=spec.min_speedup)
+    reasons = []
+    worst, match = 0.0, 1.0
+    left, right = reference["detections"], candidate["detections"]
+    numeric_ok = True
+    for a, b in zip(left, right, strict=True):
+        for ref, cand in zip(a, b, strict=True):
+            ok, error = _numeric_check(ref, cand, numeric)
+            numeric_ok &= ok
+            worst = max(worst, error)
+            match = min(match, compare_detections(ref, cand, iou_threshold=spec.min_iou_match))
+    if not numeric_ok:
+        reasons.append("numeric_mismatch")
+    if match < 1.0:
+        reasons.append("detection_iou_mismatch")
+    return reasons, match, worst
+
+
+def evaluate_yolo_bcb(spec, trial, overlay):
+    """Judge paired receipts in the controller, outside the candidate interpreter."""
+    from ..unified_loop import InvalidReceipt as _InvalidReceipt, _safe_json
+
+    b1 = trial(None)
+    _validate_arm(spec, b1, spec.source_root)
+    fixed = (replace(spec, repeats=len(b1["sample_ms"]), early_stop_steady=False)
+             if spec.early_stop_steady else spec)
+
+    def replay(path):
+        return trial(path, fixed) if fixed is not spec else trial(path)
+
+    try:
+        candidate = replay(overlay)
+    finally:
+        b2 = replay(None)
+    _validate_arm(fixed, candidate, overlay)
+    _validate_arm(fixed, b2, spec.source_root)
+    for field in ("dtype", "device", "input_sha256", "num_images"):
+        if not b1[field] == candidate[field] == b2[field]:
+            raise _InvalidReceipt(f"{field}_mismatch")
+    drift = abs(b1["fps"] - b2["fps"]) / b1["fps"]
+    speedup = candidate["fps"] / ((b1["fps"] + b2["fps"]) / 2)
+    reasons, match, worst = _compare(spec, b1, candidate)
+    observed = sum(len(rows) for batch in candidate["detections"] for rows in batch)
+    if not observed and not spec.allow_empty_detections:
+        reasons.append("empty_detections")
+    correct = not reasons
+    p95 = (b1["p95_ms"] + b2["p95_ms"]) / 2
+    if candidate["p95_ms"] > p95 * (1 + spec.max_p95_regression):
+        reasons.append("p95_regression")
+    unstable = bool(_compare(spec, b1, b2)[0])
+    if unstable:
+        reasons.append("unstable_baseline")
+    if drift > 0.15:
+        reasons.append("baseline_drift")
+    if speedup < spec.min_speedup:
+        reasons.append("insufficient_speedup")
+    status = "INVALID" if unstable or drift > 0.15 else "REJECT" if reasons else "PASS"
+    metrics = {k: candidate[k] for k in ("fps", "p50_ms", "p95_ms", "peak_mem_mib", "device", "dtype",
+                                         "steady_batches_observed")}
+    metrics["early_stopped_steady"] = b1["early_stopped_steady"]
+    metrics.update(detections_observed=observed, baseline_p95_ms=p95,
+                   unique_images_verified=candidate["unique_images_verified"])
+    return _safe_json(dict(**_settings(spec), **metrics, status=status, reasons=reasons, speedup=speedup,
+                           baseline_drift=drift, baseline_fps=b1["fps"], rollback_fps=b2["fps"],
+                           correctness_ok=correct and not unstable, iou_match=match, max_abs_err=worst))
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pipeline", type=Path)
     parser.add_argument("--weights", required=True, type=Path)
     parser.add_argument("--images-dir", type=Path)
     parser.add_argument("--num-images", type=int, default=8)

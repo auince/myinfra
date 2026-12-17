@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
+from threading import Lock
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,10 +26,12 @@ from agent_framework.time_budget import TimeBudgetController, loop_budget
 
 from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit
 from .qwen3_loop import transport
-from .source_overlay import apply_overlay, source_path, validate_targets
+from .source_overlay import (
+    apply_overlay, is_allowed_package_file, list_package_files, merge_overlays, source_path, validate_targets,
+)
 from .stage_gate import (
     LAYERS, PrematureStop, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
-    screen_threshold, validate_director_plan,
+    resolve_parent_ids, screen_threshold, validate_director_plan,
 )
 from .unified_prompts import UNIFIED_DIRECTOR_PROMPT, UNIFIED_OPTIMIZER_PROMPT
 
@@ -52,7 +56,7 @@ def planning_failure(task_id, history, wave, exc):
 
 
 class WavePlanner:
-    """Keep one immutable parent and one mailbox snapshot for a wave of siblings."""
+    """Keep immutable parents and one mailbox snapshot for a wave of siblings."""
 
     def __init__(self, config, traces, controller, retries, *, require_confirmation=True):
         self.config = config
@@ -68,13 +72,14 @@ class WavePlanner:
         self.same_parent_waves = 0
         self.last_promotion_wave = 0
         self.active_layer = None
+        self.gpu_attempted_nodes = 0
         self.layers_tried = Counter()
         self.layers_passed = Counter()
         self.layers_evaluated = Counter()
         self.layers_near_miss = Counter()
 
     def layer_state(self):
-        return dict(active_layer=self.active_layer,
+        return dict(gpu_attempted_nodes=self.gpu_attempted_nodes, active_layer=self.active_layer,
                     layers_tried={layer: self.layers_tried[layer] for layer in LAYERS},
                     layers_passed={layer: self.layers_passed[layer] for layer in LAYERS},
                     layers_evaluated={layer: self.layers_evaluated[layer] for layer in LAYERS},
@@ -86,7 +91,11 @@ class WavePlanner:
     def waves_since_promotion(self):
         return self.wave - self.last_promotion_wave
 
-    def plan(self, *, task_id, history, hardware, workload, best_id, parents, slots, chain_best=False):
+    def plan(self, *, task_id, history, hardware, workload, best_id, parents, slots, chain_best=False,
+             package_files=None):
+        attempts = [r for r in history if r.get("node_id") and (
+            r.get("gpu_attempted") or r.get("stage1_screen") is not None)]
+        self.gpu_attempted_nodes = sum(r.get("gpu_attempted", True) for r in attempts)
         recent = history[-12:]
         convergence = dict(waves_since_promotion=self.waves_since_promotion,
                            same_parent_waves=self.same_parent_waves,
@@ -96,6 +105,11 @@ class WavePlanner:
         context = dict(task_id=task_id, round=len(history) + 1, wave=self.wave, branches_per_wave=slots,
                        hardware=hardware, workload=workload, history=recent, best_node_id=best_id,
                        convergence_state=convergence, layer_state=self.layer_state(),
+                       package_files=package_files or workload.get("package_files", []),
+                       mergeable_pass_parents=[
+                           dict(node_id=r["node_id"], files=r.get("modified_files", r.get("files", [])))
+                           for r in history if r.get("status") == "PASS" and r.get("node_id") in parents
+                           and not chain_best],
                        eligible_parents=[best_id] if chain_best else list(parents),
                        available_skills=task_skills.list_skill_catalog(), loaded_director_skills=self.loaded,
                        unknown_skills=self.unknown, user_guidance=[])
@@ -114,13 +128,20 @@ class WavePlanner:
             if not self.require_confirmation:
                 return
             reason = plan.get("reason")
-            if isinstance(reason, str) and _cites_confirmation(history, reason):
+            layers = {r.get("layer") for r in attempts}
+            cited = _cites_node(attempts, reason)
+            exhausted = re.search(r"exhaust|inapplicable|not applicable|unsupported|耗尽|不适用|不支持", reason, re.I)
+            if layers - {None} == {"L1"} and not (len(attempts) >= 6 and cited and exhausted):
+                raise PrematureStop("explore beyond L1 before stopping")
+            if _cites_confirmation(history, reason):
                 return
-            screens = [r for r in history if _evaluated(r, "stage1_screen")]
-            if (any(_evaluated(r, "stage2_realistic") for r in history) or len(screens) < 6
-                    or not isinstance(reason, str) or not _cites_node(screens, reason)):
-                raise PrematureStop("stop requires a completed Stage-2 node ID or, without Stage-2, "
-                                    "six evaluated Stage-1 trials and a cited Stage-1 node ID")
+            if cited and exhausted and layers.intersection({"L4", "L5", "L6"}):
+                return
+            if (cited and len(attempts) >= 6
+                    and not any(_evaluated(r, "stage2_realistic") for r in history)):
+                return
+            raise PrematureStop("cite a completed Stage-2 node ID or, without Stage-2, "
+                                "cite a Stage-1 node after six attempts or explain higher-layer exhaustion")
 
         plan = request_decision(consult, context, history,
                                 validate_stop=validate_stop,
@@ -129,7 +150,8 @@ class WavePlanner:
         self.loaded, self.unknown = task_skills.load_skills(plan.get("director_skills", list(self.loaded)))
         ack_guidance(self.traces.parent, ids, context["round"], None)
         self.guidance = context["user_guidance"]
-        parent = best_id if chain_best else plan["parent_id"]
+        self.parent_ids = [best_id] if chain_best else resolve_parent_ids(plan, parents)
+        parent = self.parent_ids[0]
         self.same_parent_waves = self.same_parent_waves + 1 if parent == self.parent else 1
         self.parent = parent
         self.pending = plan["branches"][:slots]
@@ -177,7 +199,8 @@ def apply_proposal(source, proposal, overlay, targets, package, *, extra_sources
     for key in ("diagnosis", "rationale"):
         if not isinstance(patch.pop(key, ""), str):
             raise ValueError("invalid proposal text")
-    apply_overlay(source, patch, overlay, targets, package_name=package, extra_sources=extra_sources)
+    apply_overlay(source, patch, overlay, targets, package_name=package, extra_sources=extra_sources,
+                  allow_package_edits=True)
 
 
 def _safe_json(value):
@@ -194,10 +217,49 @@ def _safe_json(value):
 def _device_context(snapshot, devices):
     # Pass only relevant, non-identifying properties to the model.
     rows = (snapshot or {}).get("gpus", {}).get("devices", [])
-    return [
-        {k: row.get(k) for k in ("name", "compute_cap", "memory_total_mib")}
-        for device in devices for row in rows if row.get("index") == str(device)
-    ]
+    result = []
+    for device in devices:
+        for row in rows:
+            if str(row.get("index")) != str(device):
+                continue
+            info = {k: row.get(k) for k in ("name", "compute_cap", "memory_total_mib")}
+            match = re.fullmatch(r"(?:sm_)?(\d+)\.?(\d)", str(info["compute_cap"]))
+            sm = tuple(map(int, match.groups())) if match else (0, 0)
+            supported = False
+            if sm >= (7, 0):
+                try:
+                    from triton.runtime import driver
+                    supported = driver.active.get_current_target().backend == "cuda"
+                except Exception:
+                    # The planning interpreter may have no working GPU runtime.
+                    pass
+            result.append(dict(info, triton_supported=supported, bf16_tensor_cores=sm >= (8, 0)))
+    return result
+
+
+def _traceback_excerpt(root, exc):
+    candidates = [exc.stderr, exc.output]
+    for arm in ("b2", "c", "b1", ""):
+        for filename in ("driver.log", "stderr.log", "stderr", "run.log"):
+            path = root / arm / filename
+            try:
+                if not path.is_file() or path.resolve() != path.absolute():
+                    continue
+                with path.open("rb") as stream:
+                    stream.seek(max(0, path.stat().st_size - 16384))
+                    candidates.append(stream.read())
+            except OSError:
+                continue
+    fallback = ""
+    for data in candidates:
+        if not data:
+            continue
+        text = data.decode(errors="replace") if isinstance(data, bytes) else data
+        start = text.rfind("Traceback (most recent call last):")
+        if start >= 0:
+            return clean_text(text[start:].strip()[-2000:])
+        fallback = fallback or clean_text(text.strip()[-2000:])
+    return fallback
 
 
 def _outline_source(text: str) -> list[str]:
@@ -229,25 +291,48 @@ def _window(text: str, start_line: int, end_line: int, max_lines: int = 260) -> 
     return "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1))
 
 
+_guidance_lock = Lock()
+
+
 def _complete(config, traces, label, prompt, context, controller, api_retries, *, allow_reads=False):
     if controller:
         context["time_budget"] = controller.snapshot_dict()
-    ids = peek_guidance(traces.parent, context)
+    with _guidance_lock:
+        ids = peek_guidance(traces.parent, context)
+
+    def acknowledge():
+        with _guidance_lock:
+            ack_guidance(traces.parent, ids, context["round"], context.get("node_id"))
+
     prompt += json.dumps(context, ensure_ascii=False, allow_nan=False)
     answer = complete_with_retry(
         config, prompt, traces / label, controller, api_retries,
-        on_success=lambda: ack_guidance(traces.parent, ids, context["round"], context.get("node_id")),
+        on_success=acknowledge,
     )
     return parse_json_reply(answer, allow_reads=allow_reads)
 
 
 def _optimize(config, traces, source, targets, context, controller, api_retries, *, extra_sources=None):
-    files = {name: source_path(source, name, extra_sources or {}).read_text(encoding="utf-8")
-             for name in targets}
+    source = source.resolve()
+
+    def read(name):
+        package = context.get("package_name")
+        if package and not is_allowed_package_file(name, package, extra_sources):
+            raise ValueError("unapproved source window")
+        if not package and name not in targets:
+            raise ValueError("unapproved source window")
+        path = source_path(source, name, extra_sources or {})
+        if path.resolve() != path.absolute() or not path.is_file():
+            raise ValueError("unapproved source window")
+        return path.read_text(encoding="utf-8")
+
+    files = {name: read(name) for name in targets}
     if sum(map(len, files.values())) <= 45_000:
         context["sources"] = files
     else:
-        context["outlines"] = {name: _outline_source(text) for name, text in files.items()}
+        context["sources"] = {name: text[:45000 // len(files)] for name, text in files.items()}
+        context["outlines"] = {name: _outline_source(text)[:max(1, 300 // len(files))]
+                               for name, text in files.items()}
     context["windows"] = []
     max_read_turns = 4
     for turn in range(1, max_read_turns + 2):
@@ -261,7 +346,7 @@ def _optimize(config, traces, source, targets, context, controller, api_retries,
         for window in data["requests"]:
             name = window["file"]
             if name not in files:
-                raise ValueError("unapproved source window")
+                files[name] = read(name)
             lines = _window(files[name], window["start_line"], window["end_line"])
             context["windows"].append(dict(file=name, lines=lines))
     raise ValueError("too many source requests")
@@ -371,6 +456,12 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     workload = dict(adapter.summary_fields(spec), max_rounds=max_rounds, unlimited=unlimited,
                     task_id=task_id, branches_per_wave=branches_per_wave, workload_ref=workload_ref,
                     target_files=targets, chain_best=chain_best, staged_verification=staged)
+    catalog = list_package_files(spec.source_root, package_name=package, extra_sources=extra_sources)
+    directories = {Path(n).parent for n in targets}
+    catalog.sort(key=lambda name: Path(name).parent not in directories)
+    package_files = list(dict.fromkeys(
+        name for name in [*targets, *extra_sources, *catalog]
+        if is_allowed_package_file(name, package, extra_sources)))[:160]
     inputs = adapter.snapshot_inputs(spec)
     snapshot = snapshot_fn(
         work, track=adapter.name, python_bin=spec.python_bin, devices=spec.devices,
@@ -399,6 +490,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
 
     def record(row):
         nonlocal termination
+        if row.get("gpu_attempted"):
+            planner.gpu_attempted_nodes += 1
         layer = row.get("layer")
         if layer:
             if row["status"] == "PASS":
@@ -427,7 +520,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         wave = planner.wave + 1
         slots = branches_per_wave if max_rounds is None else min(branches_per_wave, max_rounds - len(history))
         try:
-            if not planner.plan(task_id=task_id, history=history, hardware=hardware, workload=workload,
+            if not planner.plan(task_id=task_id, history=history, hardware=hardware,
+                                workload=workload, package_files=package_files,
                                 best_id=best_id, parents=parents, slots=slots, chain_best=chain_best):
                 termination = "director"
                 break
@@ -441,34 +535,76 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 termination = fatal
             continue
 
-        plan, parent_id = planner.plan_data, planner.parent
-        source = parents[parent_id]
-        while planner.pending:
-            if controller and controller.should_stop_before_epoch():
-                termination = "time_budget"
-                break
-            meta, prompt = planner.take()
-            node_id, = allocator.allocate([parent_id], metadata=meta)
+        plan = planner.plan_data
+        wave_history = history.copy()
+        wave_parents = parents.copy()
+
+        def propose(job, prompt, source):
+            ids = job["parent_ids"]
+            if len(ids) == 2:
+                merge_overlays(spec.source_root, *(wave_parents[p] for p in ids), source,
+                               package_name=package, extra_sources=extra_sources)
+            branch = job["metadata"]["branch"]
+            references = re.findall(r"[\w./-]+\.py\b", " ".join(
+                branch[k] for k in ("focus", "instructions", "hypothesis")))
+            selected = [*branch.get("target_files", []), *plan.get("target_files", [])]
+            for name in references:
+                if (is_allowed_package_file(name, package, extra_sources)
+                        and source_path(source, name, extra_sources).is_file()):
+                    selected.append(name)
+            names = list(dict.fromkeys([*selected, *targets]))
+            body = dict(task_id=task_id, round=job["round"], node_id=job["node_id"],
+                        parent_id=ids[0], parent_ids=ids, hardware=hardware, workload=workload,
+                        package_name=package, package_files=package_files, target_files=names,
+                        allowed_new_file_prefix=f"{package}/_myinfra_kernels/",
+                        history=wave_history[-8:], **job["metadata"], **prompt)
+            return request_decision(
+                lambda ctx: _optimize(config, traces, source, names, ctx, controller, api_retries,
+                                      extra_sources=extra_sources),
+                body, wave_history,
+            )
+
+        jobs = []
+        with ThreadPoolExecutor(max_workers=min(3, len(planner.pending))) as pool:
+            while planner.pending:
+                if controller and controller.should_stop_before_epoch():
+                    termination = "time_budget"
+                    break
+                meta, prompt = planner.take()
+                ids = planner.parent_ids if chain_best else resolve_parent_ids(
+                    meta["branch"], wave_parents, planner.parent_ids)
+                node_id, = allocator.allocate(ids, metadata=meta)
+                source = wave_parents[ids[0]] if len(ids) == 1 else work / node_id / "merged"
+                job = dict(node_id=node_id, parent_ids=ids, round=len(history) + len(jobs) + 1, metadata=meta)
+                future = pool.submit(propose, job, prompt, source)
+                jobs.append((job, source, future))
+                # Give immediate provider failures a chance to stop further admissions.
+                if planner.pending and wait([future], timeout=0.01).done:
+                    error = future.exception()
+                    if isinstance(error, transport.TransportError) and str(error) in transport.PERMANENT_ERRORS:
+                        break
             allocator.write_lineage(work / "lineage.json")
+
+        # Only the coordinator mutates lineage, verdicts and budgets or runs a GPU trial.
+        for job, source, future in jobs:
+            node_id, ids, meta = job["node_id"], job["parent_ids"], job["metadata"]
+            if termination != "max_rounds":
+                if len(ids) == 2 and source.exists():
+                    shutil.rmtree(source)
+                continue
+            planner.active_layer = meta["layer"]
             node = allocator.lineage(node_id)
             root = work / node_id
             overlay = root / "overlay"
-            row = dict(task_id=task_id, node_id=node_id, parent_id=parent_id, parent_ids=[parent_id],
-                       round=len(history) + 1, **meta,
+            row = dict(task_id=task_id, node_id=node_id, parent_id=ids[0], parent_ids=ids,
+                       round=job["round"], **meta,
                        status="INVALID", promoted=False, reasons=[], speedup=0.0,
                        screen_threshold_used=threshold, escalated_reason=None,
                        stage1_screen=None, stage2_realistic=None)
             label = "stage1_screen"
             try:
-                body = dict(task_id=task_id, round=row["round"], node_id=node_id,
-                            parent_id=parent_id, parent_ids=[parent_id], hardware=hardware, workload=workload,
-                            allowed_new_file_prefix=f"{package}/_myinfra_kernels/",
-                            history=history[-8:], **meta, **prompt)
-                proposal = request_decision(
-                    lambda ctx: _optimize(config, traces, source, targets, ctx, controller, api_retries,
-                                          extra_sources=extra_sources),
-                    body, history,
-                )
+                proposal = future.result()
+                _admit(controller)
                 if isinstance(proposal, dict) and (
                         proposal.get("action") == "skip" or
                         (any(k in proposal for k in ("file_edits", "new_files"))
@@ -480,6 +616,9 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     continue
                 apply_proposal(source, proposal, overlay, targets, package, extra_sources=extra_sources)
                 row.update(name=proposal["name"], files=[*proposal.get("file_edits", {}), *proposal.get("new_files", {})])
+                inherited = [f for r in wave_history if r.get("node_id") in ids
+                             for f in r.get("modified_files", [])]
+                row["modified_files"] = sorted(set(inherited + row["files"]))
                 write_env_snapshot(root / "proposal.json", proposal)
                 requested = proposal.get("screen_min_speedup", plan.get("screen_min_speedup", threshold))
                 row["screen_threshold_used"] = screen_threshold(spec.min_speedup, confirmation, requested)
@@ -487,6 +626,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 if meta["layer"]:
                     planner.layers_tried[meta["layer"]] += 1
                     monitor()
+                row["gpu_attempted"] = bool(spec.devices)
                 result = measure_fn(adapter, screen, root, overlay, node, label, scheduler_queue,
                                     bwrap, controller, clock)
                 row[label] = _checked(result, screen, False)
@@ -515,6 +655,12 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 row["reasons"] = ["provider_failed"]
             except (_Expired, KeyError, TypeError, ValueError, SyntaxError,
                     OSError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, subprocess.CalledProcessError):
+                    excerpt = _traceback_excerpt(root if label == "stage1_screen" else root / label, exc)
+                    if not excerpt and label == "stage2_realistic":
+                        excerpt = _traceback_excerpt(root, exc)
+                    if excerpt:
+                        row["traceback_excerpt"] = excerpt
                 if isinstance(exc, (ValueError, SyntaxError)) and row["stage1_screen"] is None:
                     row["diagnostic"] = clean_text(str(exc))[:600]
                 if isinstance(exc, _Expired):
@@ -525,11 +671,11 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     row[label] = dict(**staged[label], status="INVALID", reasons=[reason])
                     row["reasons"] = ["stage2_confirm_failed", reason]
             finally:
+                if len(ids) == 2 and source.exists():
+                    shutil.rmtree(source)
                 if node_id not in parents and overlay.exists():
                     shutil.rmtree(overlay)
             record(row)
-            if termination != "max_rounds":
-                break
 
     summary = monitor(termination)
     if controller:

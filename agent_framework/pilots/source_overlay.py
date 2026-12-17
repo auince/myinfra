@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import re
 import shutil
 import tokenize
+from collections.abc import Mapping
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 from .kernel_loop.materialize import _SAFE_CLASS_DUNDERS, _apply, _guard, explain_preflight
 from .stage_gate import SCREEN_FIELDS, validate_screen_options
@@ -92,10 +95,100 @@ def _compile_source(name, text):
         raise ValueError(f"invalid Python syntax in {name} at line {exc.lineno}") from exc
 
 
+def is_allowed_package_file(rel_path: str, package_name: str,
+                            extra_sources: Mapping[str, Path] | None = None) -> bool:
+    if (not isinstance(rel_path, str) or not isinstance(package_name, str) or not package_name.isidentifier()
+            or not rel_path.endswith(".py") or "\\" in rel_path or "\x00" in rel_path):
+        return False
+    parts = rel_path.split("/")
+    if any(not p or p.startswith(".") or p.casefold() in {"tests", "__pycache__", "agent_framework", "agent_framework.py"}
+           or p.casefold().startswith(("_myinfra_judge", "judge")) for p in parts):
+        return False
+    if parts[0] == "_pipeline":
+        return bool(re.fullmatch(r"_pipeline/[A-Za-z_][A-Za-z0-9_]*\.py", rel_path)
+                    and rel_path in (extra_sources or {}))
+    return len(parts) >= 2 and parts[0] == package_name
+
+
+def list_package_files(source: Path, *, package_name: str,
+                       extra_sources: Mapping[str, Path] | None = None,
+                       limit: int | None = None) -> list[str]:
+    root = source / package_name
+    if not package_name.isidentifier() or root.is_symlink():
+        return []
+    names = {p.relative_to(source).as_posix() for p in root.rglob("*.py")
+             if p.is_file() and not p.is_symlink()}
+    names.update(name for name in extra_sources or {} if name.startswith("_pipeline/"))
+    files = sorted(n for n in names if is_allowed_package_file(n, package_name, extra_sources))
+    return files if limit is None else files[:max(0, limit)]
+
+
+def _merge_text(name, original, left, right):
+    lines = original.splitlines(True)
+    hunks = set()
+    for text in (left, right):
+        changed = text.splitlines(True)
+        matcher = difflib.SequenceMatcher(None, lines, changed, autojunk=False)
+        for tag, start, end, i, j in matcher.get_opcodes():
+            if tag != "equal":
+                hunks.add((start, end, "".join(changed[i:j])))
+    result, cursor, insertion = [], 0, None
+    for start, end, replacement in sorted(hunks):
+        if start < cursor or start == end == insertion:
+            raise ValueError(f"merge conflict in {name}")
+        result.extend(lines[cursor:start])
+        result.append(replacement)
+        cursor = end
+        insertion = start if start == end else None
+    return "".join([*result, *lines[cursor:]])
+
+
+def merge_overlays(base_source: Path, parent_a: Path, parent_b: Path, out_dir: Path, *,
+                   package_name: str, extra_sources: Mapping[str, Path] | None = None) -> dict[str, Any]:
+    base_source, parent_a, parent_b = (p.resolve() for p in (base_source, parent_a, parent_b))
+    extras = extra_sources or {}
+    options = dict(package_name=package_name, extra_sources=extras)
+    validate_targets(base_source, [package_name + "/__init__.py"], **options)
+    if (out_dir.is_symlink() or out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))
+            or any(out_dir.resolve().is_relative_to(p.resolve()) for p in (base_source, parent_a, parent_b))):
+        raise ValueError("expected a separate empty merge directory")
+    names = set(list_package_files(parent_a, **options)) | set(list_package_files(parent_b, **options))
+    edits, from_a, from_b = {}, [], []
+    for name in sorted(names):
+        paths = [source_path(root, name, extras) for root in (base_source, parent_a, parent_b)]
+        if any(p.resolve() != p.absolute() for p in paths):
+            raise ValueError(f"unsafe merge path: {name}")
+        base, left, right = [p.read_bytes() if p.is_file() else None for p in paths]
+        if base is None and name == package_name + "/_myinfra_kernels/__init__.py" and not (left or right):
+            continue
+        a = left is not None and left != base
+        b = right is not None and right != base
+        if not (a or b):
+            continue
+        if a:
+            from_a.append(name)
+        if b:
+            from_b.append(name)
+        before = (base or b"").decode()
+        text = (left if a else right).decode()
+        if a and b and left != right:
+            text = _merge_text(name, before, text, right.decode())
+        _compile_source(name, text)
+        if base is not None and not _interface_preserved(before, text, allow_new_public=name in extras):
+            raise ValueError(f"changed public interface in {name}")
+        _guard(before, text, allowed_package=package_name, source_rel_path=name,
+               allow_runtime_tuning=True, is_pipeline=name in extras)
+        edits[name] = text
+    _write_overlay(base_source, out_dir, package_name, extras, edits)
+    return dict(merged_files=list(edits), from_a=from_a, from_b=from_b)
+
+
 def apply_overlay(source, proposal, overlay, targets, *, package_name="transformers",
-                  extra_sources: dict[str, Path] | None = None):
+                  extra_sources: dict[str, Path] | None = None, allow_package_edits: bool = False,
+                  max_files: int = 6):
     """Validate before copying. Never edit a checkout, symlink or shared inode."""
     extras = extra_sources or {}
+    source = source.resolve()
     validate_targets(source, targets, package_name, extras)
     if not isinstance(proposal, dict):
         raise ValueError("invalid proposal")
@@ -105,10 +198,16 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
     if (set(proposal) - SCREEN_FIELDS - {"name", "file_edits", "new_files"}
             or not isinstance(proposal.get("name"), str) or not proposal["name"].strip()
             or not isinstance(changes, dict) or not isinstance(additions, dict)
-            or not (changes or additions) or not changes.keys() <= set(targets)
+            or not (changes or additions) or (not allow_package_edits and not changes.keys() <= set(targets))
             or overlay.resolve().is_relative_to(source.resolve()) or overlay.is_symlink()
             or extras and ((overlay / "_pipeline").exists() or (overlay / "_pipeline").is_symlink())):
         raise ValueError("expected in-place edits to approved files")
+    if len(changes) + len(additions) > max_files:
+        raise ValueError(f"proposal exceeds max_files={max_files}")
+    if allow_package_edits and changes:
+        if not all(is_allowed_package_file(n, package_name, extras) for n in changes):
+            raise ValueError("invalid package file")
+        validate_targets(source, changes, package_name, extras)
     edits = {}
     for name, replacements in changes.items():
         options = dict(allow_runtime_tuning=True, allowed_package=package_name,
@@ -132,7 +231,7 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
     pattern = rf"{re.escape(package_name)}/_myinfra_kernels/[A-Za-z_][A-Za-z0-9_]*\.py"
     occupied = {name.casefold() for name in changes}
     for name, text in additions.items():
-        if (not isinstance(name, str) or not re.fullmatch(pattern, name)
+        if (not is_allowed_package_file(name, package_name, extras) or not re.fullmatch(pattern, name)
                 or name.casefold().endswith("/__init__.py") or name.casefold() in occupied
                 or (source / name).resolve() != source / name
                 or any((root / name).exists() or (root / name).is_symlink() for root in (source, overlay))):
@@ -151,17 +250,26 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
             raise ValueError(f"{name}: {exc}{hint} - use only approved kernel imports and operations") from exc
         edits[name] = text
 
-    shutil.copytree(source / package_name, overlay / package_name,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    _write_overlay(source, overlay, package_name, extras, edits)
+
+
+def _write_overlay(source, overlay, package_name, extras, edits):
+    def ignore(directory, names):
+        # Dereferencing a link would make its target readable in later waves.
+        return [n for n in names if n == "__pycache__" or n.endswith(".pyc")
+                or (Path(directory) / n).is_symlink()]
+
+    shutil.copytree(source / package_name, overlay / package_name, ignore=ignore)
     if extras:
         (overlay / "_pipeline").mkdir()
         for name in extras:
             shutil.copyfile(source_path(source, name, extras), overlay / name)
-    if additions:
+    if any(n.startswith(package_name + "/_myinfra_kernels/") for n in edits):
         kernels = overlay / package_name / "_myinfra_kernels"
         kernels.mkdir(exist_ok=True)
         init = kernels / "__init__.py"
         if not init.exists():
             init.touch()
     for name, text in edits.items():
+        (overlay / name).parent.mkdir(parents=True, exist_ok=True)
         (overlay / name).write_text(text, encoding="utf-8")

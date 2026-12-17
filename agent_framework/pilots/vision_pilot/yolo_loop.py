@@ -6,7 +6,6 @@ import argparse
 import json
 import math
 import os
-import statistics
 import subprocess
 import sys
 import time
@@ -18,18 +17,21 @@ from agent_framework.time_budget import parse_round_limit
 
 from ..proposal_api import parse_json_reply
 from ..qwen3_loop import transport
+from ..source_overlay import is_allowed_package_file
 from ..stage_gate import validate_screen_options
 from ..unified_loop import (
-    InvalidReceipt as _InvalidReceipt, _cites_confirmation, _measure, _optimize, _safe_json,
+    _cites_confirmation, _measure, _optimize, _traceback_excerpt,
     apply_proposal, run_unified_loop,
 )
-from .pilot import VisionWorkloadSpec, _numeric_check, compare_detections
-from .yolo_driver import steady
+from .yolo_driver import evaluate_yolo_bcb
 
+
+PIPELINE = "_pipeline/yolo_pipeline.py"
+EXTRA_SOURCES = {PIPELINE: Path(__file__).resolve().parents[1] / "eval_pipelines/yolo_pipeline.py"}
 
 DEFAULT_TARGETS = (
     "ultralytics/nn/modules/block.py", "ultralytics/nn/modules/conv.py",
-    "ultralytics/nn/modules/head.py", "ultralytics/utils/ops.py",
+    "ultralytics/nn/modules/head.py", "ultralytics/utils/ops.py", PIPELINE,
 )
 
 
@@ -86,12 +88,15 @@ class YoloWorkloadSpec:
 
 
 def apply_overlay(source, proposal, overlay, targets=DEFAULT_TARGETS):
-    apply_proposal(source, proposal, overlay, targets, "ultralytics")
+    validate_scope(targets)
+    apply_proposal(source, proposal, overlay, targets, "ultralytics", extra_sources=EXTRA_SOURCES)
 
 
-def _settings(spec):
-    return dict(repeats=spec.repeats, batch_size=spec.batch_size, timeout_s=spec.timeout_s,
-                early_stop_steady=spec.early_stop_steady, min_steady_batches=spec.min_steady_batches)
+def validate_scope(targets, source=None):
+    if source is not None and (source / PIPELINE).exists():
+        raise ValueError("checkout shadows the frozen YOLO pipeline source")
+    if not all(is_allowed_package_file(name, "ultralytics", EXTRA_SOURCES) for name in targets):
+        raise ValueError("invalid YOLO target")
 
 
 def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
@@ -115,6 +120,10 @@ def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
         "--repeats", str(spec.repeats), "--batch-size", str(spec.batch_size),
         "--min-steady-batches", str(spec.min_steady_batches), "--out", str(out),
     ]
+    if overlay_dir is not None:
+        pipeline = roots[0] / PIPELINE
+        if pipeline.is_file():
+            cmd.extend(["--pipeline", str(pipeline)])
     if spec.images_dir:
         cmd.extend(["--images-dir", str(Path(spec.images_dir).resolve())])
     if spec.early_stop_steady:
@@ -124,111 +133,13 @@ def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
                "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind", str(work), str(work),
                "--", *cmd]
     with (work / "driver.log").open("x") as log:
-        subprocess.run(cmd, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
-                       stdin=subprocess.DEVNULL, check=True, timeout=spec.timeout_s)
+        try:
+            subprocess.run(cmd, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, check=True, timeout=spec.timeout_s)
+        except subprocess.CalledProcessError as exc:
+            exc.stderr = _traceback_excerpt(work, exc)
+            raise
     return json.loads(out.read_bytes())
-
-
-def _validate_arm(spec, receipt, root):
-    if Path(receipt["ultralytics_file"]).resolve() != root / "ultralytics/__init__.py":
-        raise _InvalidReceipt("source_mismatch")
-    if spec.devices and receipt.get("device") != "cuda:0":
-        raise _InvalidReceipt("cuda_unavailable")
-    expected = "fp16" if spec.dtype == "auto" else spec.dtype
-    if (receipt["dtype"] != expected or len(receipt["input_sha256"]) != 64
-            or receipt["num_images"] != spec.num_images):
-        raise _InvalidReceipt("execution_identity")
-    samples = receipt["sample_ms"]
-    n = len(samples)
-    if (not 0 < n <= spec.repeats or receipt["steady_batches_observed"] != n
-            or receipt["early_stopped_steady"] is not (n < spec.repeats)
-            or not all(math.isfinite(v) and v > 0 for v in samples)
-            or n < spec.repeats and not (spec.early_stop_steady and steady(samples, spec.min_steady_batches))):
-        raise _InvalidReceipt("invalid_sampling")
-    verified = min(spec.num_images, n * spec.batch_size)
-    if (type(receipt.get("unique_images_verified")) is not int or receipt["unique_images_verified"] != verified
-            or (not spec.confirm_repeats or n < spec.repeats) and verified < spec.num_images):
-        raise _InvalidReceipt("incomplete_image_coverage")
-    median = statistics.median(samples)
-    if (not math.isclose(receipt["p50_ms"], median)
-            or not math.isclose(receipt["p95_ms"], sorted(samples)[math.ceil(n * 0.95) - 1])
-            or not math.isclose(receipt["fps"], spec.batch_size * n * 1000 / sum(samples))
-            or not 0 <= receipt["peak_mem_mib"] < math.inf):
-        raise _InvalidReceipt("invalid_measurement")
-    batches = receipt["detections"]
-    if len(batches) != n or any(len(batch) != spec.batch_size for batch in batches):
-        raise _InvalidReceipt("incomplete_detections")
-    for batch in batches:
-        for rows in batch:
-            for row in rows:
-                if (len(row) != 6 or not all(math.isfinite(v) for v in row)
-                        or not 0 <= row[4] <= 1 or int(row[5]) != row[5] or row[5] < 0):
-                    raise _InvalidReceipt("invalid_detection")
-
-
-def _compare(spec, reference, candidate):
-    numeric = VisionWorkloadSpec("YOLO", min_iou_match=spec.min_iou_match, min_speedup=spec.min_speedup)
-    reasons = []
-    worst, match = 0.0, 1.0
-    left, right = reference["detections"], candidate["detections"]
-    numeric_ok = True
-    for a, b in zip(left, right, strict=True):
-        for ref, cand in zip(a, b, strict=True):
-            ok, error = _numeric_check(ref, cand, numeric)
-            numeric_ok &= ok
-            worst = max(worst, error)
-            match = min(match, compare_detections(ref, cand, iou_threshold=spec.min_iou_match))
-    if not numeric_ok:
-        reasons.append("numeric_mismatch")
-    if match < 1.0:
-        reasons.append("detection_iou_mismatch")
-    return reasons, match, worst
-
-
-def evaluate_yolo_bcb(spec, trial, overlay):
-    b1 = trial(None)
-    _validate_arm(spec, b1, spec.source_root)
-    fixed = (replace(spec, repeats=len(b1["sample_ms"]), early_stop_steady=False)
-             if spec.early_stop_steady else spec)
-
-    def replay(path):
-        return trial(path, fixed) if fixed is not spec else trial(path)
-
-    try:
-        candidate = replay(overlay)
-    finally:
-        b2 = replay(None)
-    _validate_arm(fixed, candidate, overlay)
-    _validate_arm(fixed, b2, spec.source_root)
-    for field in ("dtype", "device", "input_sha256", "num_images"):
-        if not b1[field] == candidate[field] == b2[field]:
-            raise _InvalidReceipt(f"{field}_mismatch")
-    drift = abs(b1["fps"] - b2["fps"]) / b1["fps"]
-    speedup = candidate["fps"] / ((b1["fps"] + b2["fps"]) / 2)
-    reasons, match, worst = _compare(spec, b1, candidate)
-    observed = sum(len(rows) for batch in candidate["detections"] for rows in batch)
-    if not observed and not spec.allow_empty_detections:
-        reasons.append("empty_detections")
-    correct = not reasons
-    p95 = (b1["p95_ms"] + b2["p95_ms"]) / 2
-    if candidate["p95_ms"] > p95 * (1 + spec.max_p95_regression):
-        reasons.append("p95_regression")
-    unstable = bool(_compare(spec, b1, b2)[0])
-    if unstable:
-        reasons.append("unstable_baseline")
-    if drift > 0.15:
-        reasons.append("baseline_drift")
-    if speedup < spec.min_speedup:
-        reasons.append("insufficient_speedup")
-    status = "INVALID" if unstable or drift > 0.15 else "REJECT" if reasons else "PASS"
-    metrics = {k: candidate[k] for k in ("fps", "p50_ms", "p95_ms", "peak_mem_mib", "device", "dtype",
-                                         "steady_batches_observed")}
-    metrics["early_stopped_steady"] = b1["early_stopped_steady"]
-    metrics.update(detections_observed=observed, baseline_p95_ms=p95,
-                   unique_images_verified=candidate["unique_images_verified"])
-    return _safe_json(dict(**_settings(spec), **metrics, status=status, reasons=reasons, speedup=speedup,
-                           baseline_drift=drift, baseline_fps=b1["fps"], rollback_fps=b2["fps"],
-                           correctness_ok=correct and not unstable, iou_match=match, max_abs_err=worst))
 
 
 _parse_reply = parse_json_reply
@@ -238,6 +149,7 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAU
                   branches_per_wave=3, max_rounds=None, duration_s=None, grace_s=None, unlimited=False,
                   chain_best=False, api_retries=2, scheduler_queue=None, task_id="yolo",
                   clock=time.monotonic, workload_ref=None, adapter="yolo"):
+    validate_scope(targets, spec.source_root)
     return run_unified_loop(
         spec, work_dir, config_dir, adapter=adapter, task_id=task_id, targets=targets,
         branches_per_wave=branches_per_wave, max_rounds=max_rounds, duration_s=duration_s,

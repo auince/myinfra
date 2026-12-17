@@ -383,15 +383,20 @@ PIL PIL.Image itertools collections contextlib dataclasses random peft transform
 """.split())
 
 
+def _judge_name(name):
+    return name.casefold().startswith(("_myinfra_judge", "judge"))
+
+
 def _allowed_import(module, imports, package):
     if module in _IMPORTS or (module in imports and module in _RUNTIME_IMPORTS):
         return True
     if not module or not all(part.isidentifier() and not part.startswith("__")
-                             and part not in _FORBIDDEN | _BUILTIN_CALLS for part in module.split(".")):
+                             and not _judge_name(part) and part not in _FORBIDDEN | _BUILTIN_CALLS
+                             for part in module.split(".")):
         return False
     return module in imports or (
         isinstance(package, str) and package.isidentifier()
-        and module.split(".")[:2] == [package, "_myinfra_kernels"]
+        and module.split(".")[0] == package
     )
 
 
@@ -405,16 +410,25 @@ _PIPELINE_FUTURES = frozenset({
 })
 
 
-def _relative_kernel_import(node, source_rel_path, package, imports):
+def _relative_import(node, source_rel_path, package, imports, runtime):
     if not package or not source_rel_path:
         return False
-    parts = Path(source_rel_path).parts[:-1]
-    if len(parts) < node.level or parts[0] != package or not all(p.isidentifier() for p in parts):
+    path = Path(source_rel_path)
+    parts = path.parts[:-1]
+    if (path.is_absolute() or path.suffix != ".py" or parts[:1] == ("_pipeline",)
+            or not all(p.isidentifier() for p in parts)):
+        return False
+    if parts[:1] != (package,):
+        parts = (package, *parts)
+    if node.level > len(parts):
         return False
     parent = parts[:len(parts) - node.level + 1]
-    resolved = ".".join((*parent, node.module)) if node.module else ".".join(parent)
-    return (resolved.split(".")[:2] == [package, "_myinfra_kernels"]
-            and _allowed_import(resolved, imports, package))
+    resolved = (*parent, *node.module.split(".")) if node.module else parent
+    for index, part in enumerate(resolved):
+        if part.startswith("_myinfra_kernels") and (
+                not runtime or index != 1 or part != "_myinfra_kernels"):
+            return False
+    return _allowed_import(".".join(resolved), imports, package)
 
 
 def _runtime_attributes(tree, parents, *, is_pipeline=False):
@@ -456,6 +470,7 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
            source_rel_path=None, is_pipeline=False):
     # Validate all new/changed nodes, including calls altered via partial-token edits.
     # Preserve existing unrelated imports and idioms from the trusted baseline.
+    allow_runtime_tuning = allow_runtime_tuning or (is_pipeline and str(source_rel_path).startswith("_pipeline/"))
     seen, function_names, baseline_loads = _baseline(before)
     tree = ast.parse(edited)
     bindings, assigned = {}, Counter()
@@ -489,6 +504,13 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
     trusted_attributes = None
     forbidden = _FORBIDDEN | {"ProcessPoolExecutor"} if allow_runtime_tuning else _FORBIDDEN
     runtime = _runtime_attributes(tree, parents, is_pipeline=is_pipeline) if allow_runtime_tuning else set()
+
+    def method_eval(ref):
+        parent = parents.get(ref)
+        return (isinstance(ref, ast.Attribute) and ref.attr == "eval"
+                and isinstance(parent, ast.Call) and parent.func is ref
+                and not any(isinstance(part, ast.Name) and part.id in blocked_aliases | {"builtins", "__builtins__"}
+                            for part in ast.walk(ref.value)))
 
     def is_tl_load(ref):
         parent = parents.get(ref)
@@ -537,14 +559,17 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                     and n.name in _SAFE_CLASS_DUNDERS),
                 "unsafe special method", token=n.name,
             )
-        if isinstance(n, (ast.Global, ast.Nonlocal, ast.Delete)):
+        if isinstance(n, ast.Delete):
+            _require(all(isinstance(t, ast.Name) and not t.id.startswith("__") for t in n.targets),
+                     "unsafe state change")
+        if isinstance(n, (ast.Global, ast.Nonlocal)):
             raise ValueError("unsafe state change")
         if isinstance(n, (ast.ImportFrom, ast.Import)):
             for a in n.names:
                 module = n.module if isinstance(n, ast.ImportFrom) else a.name
                 if isinstance(n, ast.ImportFrom) and n.level:
-                    supported = allow_runtime_tuning and _relative_kernel_import(
-                        n, source_rel_path, allowed_package, imports
+                    supported = _relative_import(
+                        n, source_rel_path, allowed_package, imports, allow_runtime_tuning
                     )
                     token = "." * n.level + (module or "")
                 elif module == "queue":
@@ -559,7 +584,7 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 else:
                     supported = _allowed_import(module, imports, allowed_package)
                     token = module if not supported else a.name
-                if allow_runtime_tuning and a.asname:
+                if (allow_runtime_tuning or allowed_package) and a.asname:
                     _require(a.asname not in forbidden | _BUILTIN_CALLS
                              and not a.asname.startswith("__"), "unsafe imported name", token=a.asname)
                 _require(supported and a.name != "*" and not a.name.startswith("__"),
@@ -567,7 +592,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 if module == "torch.utils.cpp_extension" and isinstance(n, ast.ImportFrom):
                     _require(a.name == "load_inline", "unsupported native loader")
                 if isinstance(n, ast.ImportFrom):
-                    _require(a.name not in forbidden | _BUILTIN_CALLS, "unsafe imported name", token=a.name)
+                    _require(not _judge_name(a.name) and a.name not in forbidden | _BUILTIN_CALLS,
+                             "unsafe imported name", token=a.name)
         if isinstance(n, (ast.Name, ast.Attribute)):
             name = n.id if isinstance(n, ast.Name) else n.attr
             if name in inline_names:
@@ -578,7 +604,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             _require(
                 (not name.startswith("__") or n in runtime)
                 and (name not in forbidden or is_tl_load(n) or n in runtime)
-                and (name not in _BUILTIN_CALLS or n in runtime or n in local_names
+                and (name not in _BUILTIN_CALLS or method_eval(n) or n in runtime
+                     or n in local_names and name != "eval"
                      or isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
                 and name not in blocked_aliases,
                 "unsupported symbol",
@@ -594,7 +621,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                     _require(
                         (not ident.startswith("__") or ref in runtime)
                         and ident not in blocked_aliases
-                        and (ident not in _BUILTIN_CALLS or ref in runtime or ref is not n.func and ref in local_names)
+                        and (ident not in _BUILTIN_CALLS or method_eval(ref) or ref in runtime
+                             or ref is not n.func and ref in local_names and ident != "eval")
                         and (ident not in forbidden or is_tl_load(ref) or ref in runtime),
                         "unsafe call target",
                         token=ident,

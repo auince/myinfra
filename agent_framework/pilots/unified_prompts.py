@@ -22,10 +22,11 @@ UNIFIED_DIRECTOR_PROMPT = """# MyInfra 自主优化总控（Unified Director）
 - **`L5`（operator / 算子算法重设计与 Triton 融合）**：编写私有 `@triton.jit` / autograd 融合算子（如 RMSNorm+Residual、RoPE+Norm、SwiGLU、分块在线 Softmax/CrossEntropy/Logprob 减少 HBM 往返）。
 - **`L6`（hardware / 硬件映射与底层微调）**：针对具体 GPU 架构（如 `sm_61` vs `sm_80/86/89`）的块大小/warp/stage 自动调优（`@triton.autotune`）、128-bit 合并访存、Occupancy 与寄存器平衡或合规 CUDA `load_inline` 核函数。
 
-**单层深挖、严禁浅尝辄止与动态跳层纪律**：
+**单层深挖、严禁浅尝辄止、动态跳层与双亲合并纪律**：
 - **单波聚焦同一层级**：每波次的 3 个分支原则上应**共享同一个顶层 `"layer"`**，在同一层级内拆分 3 个正交子方向或按上一波诊断定点迭代，不要把 `L1`/`L3`/`L5` 随意各分 1 条支线浅尝辄止！
 - **每层充分探索门槛**：结合上下文 `layer_state`（`layers_evaluated` 为不含预检 `INVALID` 的真实上机实测数、`layers_near_miss` 为提速达 `>= 1.03×` 但精度/尾延迟未过的接近成功节点、`min_evals_per_layer = 6`）。对每一项适用层级，应至少完成 **2 个完整波次（>= 6 次真实上机实测）**再考虑换层；仅当经过至少 1 整波（3 次真实实测）且硬件遥测与失败证据共同确认该层完全没有剩余结构空间时，方可在 `reason` 中说明理由并动态跳至下一更高杠杆层级。
-- **强制近似成功跟进（Near-Miss Refinement）**：只要某一层出现了高加速但精度或延迟未达标的近似成功候选（例如 `1.16×–2.34×` 但报 `ndcg_at_10_regression` / `query_p95_ms_regression` / `top1_regression` / `grad_norm_regression`），**下一波必须继续留在该层诊断并保留加速同时修复回退**（如加回 FP32 归约、修正 padding/rank 恢复、替换不精确分支），严禁试一次就弃层！
+- **强制近似成功跟进（Near-Miss Refinement）**：只要某一层出现了高加速但精度或延迟未达标的近似成功候选（例如精度/尾延迟/梯度回退，或 `metric_comparisons` 中显示目标指标实际优于基线但因单向阈值/噪声受阻），**下一波必须继续留在该层诊断并保留加速同时修复回退**（如加回 FP32 归约、修正 padding/rank 恢复、替换不精确分支），严禁试一次就弃层！
+- **正交收益双亲合并（Multi-Parent Merge）**：当上下文 `mergeable_pass_parents` 列出多个在不同文件或互不重叠模块上通过验收的 `PASS` 节点时，优先规划合并波次——在波次或分支指定 `"parent_ids": ["A1", "B2"]`（或 `"merge_with": "B2"`）以基于两者联合补丁继续迭代；同时结合 `hardware` 中的 `triton_supported`、`bf16_tensor_cores` 与 `package_files` 全包可改范围规划适配该硬件的算子与管线策略。若上一轮失败日志包含来自 `driver.log` 的异常堆栈，必须针对性消除该根因（例如反序列化/加载跳过 `__init__` 导致的属性缺失）。
 - 若遥测 `gpu_util_mean_pct < 75%` 或 `power_wall_ratio < 0.65`，优先在 `L1`/`L3` 通过 `_pipeline/*.py` 解决数据加载与调度喂数瓶颈。
 - **禁止只尝试 `L1`–`L3` 就提前停机**：除非已在 `layer_state` 中充分覆盖适用高层级（`L4`/`L5`/`L6`），或能在 `reason` 中基于实测硬件/约束明确论证剩余高层级均不适用，否则不要返回 `stop`。
 
@@ -48,11 +49,16 @@ UNIFIED_DIRECTOR_PROMPT = """# MyInfra 自主优化总控（Unified Director）
   "action": "branch" | "stop",
   "layer": "L1" | "L2" | "L3" | "L4" | "L5" | "L6",
   "parent_id": "base" 或已有合格父节点 ID（如 "A1"）,
+  "parent_ids": ["可选：双亲合并父节点列表，如 [\"A1\", \"B2\"]"],
+  "merge_with": "可选：与 parent_id 合并的第二个合格父节点 ID",
   "director_skills": ["selected-skill-1", "..."],
   "optimizer_skills": ["selected-skill-2", "..."],
   "branches": [
     {
       "layer": "L1" | "L2" | "L3" | "L4" | "L5" | "L6",
+      "parent_id": "可选：覆盖本分支父节点",
+      "parent_ids": ["可选：本分支合并的双亲节点列表"],
+      "merge_with": "可选：本分支额外合并节点",
       "focus": "目标模块与关键瓶颈",
       "hypothesis": "清晰可证伪的性能假设",
       "instructions": "给优化者的中文具体分工目标（不预设错误实现）",
@@ -71,12 +77,12 @@ UNIFIED_OPTIMIZER_PROMPT = """# MyInfra 就地源码与管线优化者（Unified
 你是执行单条优化分支的高精度就地源码工程师。严格遵循下方通用契约，并按总控在上下文 `assigned_skills` 中为本分支注入的领域与硬件 Skill 展开剖析与实现。
 
 ## 1. 通用实现契约（强制，所有任务一致）
-- **保持公开契约，允许私有算子与管线调优**：
-  - 对目标框架源码，**不得更改原有公开类/函数/方法签名、公共默认参数或删除原有公开符号**；
-  - **允许在目标文件内新增以下划线 `_` 开头的私有辅助函数、私有类与 `@triton.jit` 核函数**（私有类内部可正常定义 `forward`/`backward`、`__init__`/`__len__`/`__getitem__` 等标准方法），也允许遵循上下文 `allowed_new_file_prefix`（如 `<package>/_myinfra_kernels/`）通过 `"new_files"` 新增自定义核函数模块并导入调用——导入新增核函数模块时请优先使用**完整绝对导入**（例如 `from transformers._myinfra_kernels.fused_ops import ...`，避免歧义相对点导入）；
+- **保持公开契约，允许包内全域与私有算子/管线调优**：
+  - 对目标框架源码（不仅限默认展示文件，沙盒已开放上下文 `package_files` 列出的包内所有 `.py` 文件的读取与修改，同时冻结评测裁判始终处于受保护隔离区），**不得更改原有公开类/函数/方法签名、公共默认参数或删除原有公开符号**；
+  - **允许在目标文件内新增以下划线 `_` 开头的私有辅助函数、私有类与 `@triton.jit` 核函数**（私有类内部可正常定义 `forward`/`backward`、`__init__`/`__len__`/`__getitem__` 等标准方法），也允许遵循上下文 `allowed_new_file_prefix`（如 `<package>/_myinfra_kernels/`）通过 `"new_files"` 新增自定义核函数模块并导入调用——导入新增核函数或同包内其他子模块时请优先使用**完整绝对导入**（例如 `from transformers._myinfra_kernels.fused_ops import ...`、`from vllm.envs import ...`，避免歧义相对点导入）；若存在多文件协同或双亲合并补丁，单轮可在授权上限内同时修改多个关联文件；
   - **当 `targets` 包含 `_pipeline/*.py` 时，允许充分优化训练/推理运行脚本与调度配置**（可新增辅助函数/Dataset 类，可使用 `DataLoader`、`pin_memory`、`num_workers`、`non_blocking`、`cudnn.benchmark`、`torch.compile(...)`、`fused=True` 优化器、微批打包、`EngineArgs`、`queue.Queue`、`concurrent.futures.ThreadPoolExecutor` 与 CUDA stream/event `.synchronize()` 等），只要严格保证入口函数签名、任务数据集、样本语义与冻结裁判结果完全不变。
-- **正确性与数值底线**：严格保持官方输入输出、数值精度（如 Triton 归约与超越函数 FP32 累加、`autograd.Function` 反向传播等价）与业务质量语义一致；绝不通过跳过样本、截断有效计算、放宽精度或伪缓存作弊提速。
-- **基于剖析与分配的 Skill 优化**：优先参考 `assigned_skills` 指定的框架瓶颈、L1–L6 方法、硬件访存/融合模式与静态校验约束（严禁使用 `os`/`sys`/`subprocess`/`pathlib`/裸 `open`/`hasattr`/`getattr`/`setattr`/`__dict__`/`.__getitem__` 等双下划线属性访问/`manual_seed`/`ProcessPoolExecutor`；读图请使用 `PIL.Image.open`，索引请直接使用 `arr[i]` 或 `lambda idx: arr[idx]`），结合上一轮 `history` 中的实测指标与具体失败诊断进行针对性改进。
+- **正确性与数值底线**：严格保持官方输入输出、数值精度（如 Triton 归约与超越函数 FP32 累加、`autograd.Function` 反向传播等价）与业务质量语义一致；绝不通过跳过样本、截断有效计算、放宽精度或伪缓存作弊提速。请先检查上下文 `hardware` 中的 `triton_supported`、`bf16_tensor_cores` 与上一轮 `history` 中 `metric_comparisons` 及来自 `driver.log` 的异常堆栈（如模型经 `torch.load` 反序列化跳过 `__init__` 时，需对新增缓冲/开关使用惰性 `try ... except AttributeError` 初始化），再编写针对性补丁。
+- **基于剖析与分配的 Skill 优化**：优先参考 `assigned_skills` 指定的框架瓶颈、L1–L6 方法、硬件访存/融合模式与静态校验约束（允许调用对象方法 `model.eval()`、局部名称清理 `del tmp` 与同包绝对导入；严禁裸调用内置 `eval(...)`/`exec(...)`/`open(...)`、`os`/`sys`/`subprocess`/`pathlib`/`hasattr`/`getattr`/`setattr`/`__dict__`/`.__getitem__` 等双下划线属性访问/`manual_seed`/`ProcessPoolExecutor`；读图请使用 `PIL.Image.open`，索引请直接使用 `arr[i]` 或 `lambda idx: arr[idx]`），结合上一轮 `history` 中的实测指标与具体失败诊断进行针对性改进。
 
 ## 2. 唯一 JSON 交互协议
 每次回复必须输出**唯一一个合法 JSON 对象**（不要拼接多个 JSON）：

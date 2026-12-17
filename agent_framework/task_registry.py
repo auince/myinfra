@@ -57,6 +57,7 @@ def _options(cls, kwargs, key, **defaults):
 
 def _validate_grpo(spec, config, custom_trial):
     from .pilots.grpo_loop.loop import GRPO_TARGET_FILES
+    from .pilots.source_overlay import list_package_files
 
     if (spec.mode not in ("synthetic", "kernel-bench", "grpo-trainer")
             or spec.mode == "kernel-bench" and spec.kernel not in ("auto", "both", "chunked_logprob", "logprob_entropy")
@@ -69,7 +70,7 @@ def _validate_grpo(spec, config, custom_trial):
                 spec.min_free_mem_mib, spec.max_loss_rel_diff, spec.max_grad_rel_diff, spec.max_baseline_drift))):
         raise ValueError("invalid GRPO workload")
     repo = Path(spec.trl_repo).resolve()
-    targets = config.target_files if config.target_files is not None else GRPO_TARGET_FILES
+    targets = config.target_files if config.target_files is not None else list_package_files(repo, package_name="trl")
     available = {t for t in targets if (repo / t).is_file() and (repo / t).resolve() == repo / t}
     if not available or config.target_files is not None and available != set(targets):
         raise ValueError("missing or unsafe GRPO target")
@@ -270,7 +271,13 @@ class YoloAdapter(TaskAdapter):
     def package(self, spec):
         return "ultralytics"
 
+    def extra_sources(self, spec):
+        from .pilots.vision_pilot.yolo_loop import EXTRA_SOURCES
+        return EXTRA_SOURCES.copy()
+
     def validate(self, spec, targets):
+        from .pilots.vision_pilot.yolo_loop import validate_scope
+        validate_scope(targets, spec.source_root)
         super().validate(spec, targets)
         if not Path(spec.weights).is_file() or spec.images_dir and not Path(spec.images_dir).is_dir():
             raise ValueError("invalid weights or images directory")

@@ -8,6 +8,7 @@ import json
 import math
 import re
 import shutil
+import subprocess
 import sys
 import time
 from contextlib import suppress
@@ -23,7 +24,12 @@ from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, loop_budget, parse_round_limit
 
 from ..kernel_loop.materialize import _apply, _guard, explain_preflight
-from ..unified_loop import WavePlanner, _device_context, _outline_source, _read_window, _safe_json, planning_failure
+from ..source_overlay import (
+    _compile_source, _interface_preserved, _write_overlay, is_allowed_package_file, list_package_files,
+)
+from ..unified_loop import (
+    WavePlanner, _device_context, _outline_source, _read_window, _safe_json, _traceback_excerpt, planning_failure,
+)
 from ..stage_gate import failure_reason
 from ..proposal_api import _Expired, _retryable, complete_with_retry, parse_json_reply, provider_failure_limit
 from ..qwen3_loop import transport
@@ -46,7 +52,7 @@ GRPO_TARGET_FILES = (
     "trl/models/utils.py",
 )
 
-_NEW_KERNEL_FILE_RE = re.compile(r"^trl/kernels/[a-z][a-z0-9_]*\.py$")
+_NEW_KERNEL_FILE_RE = re.compile(r"^trl/(?:kernels/[a-z][a-z0-9_]*|_myinfra_kernels/[A-Za-z_][A-Za-z0-9_]*)\.py$")
 
 
 @dataclass
@@ -103,7 +109,7 @@ class GrpoLoopConfig:
                 or not math.isfinite(self.confirm_timeout_s) or self.confirm_timeout_s <= 0):
             raise ValueError("invalid GRPO confirmation settings")
         for path in self.target_files or ():
-            if path not in GRPO_TARGET_FILES:
+            if not is_allowed_package_file(path, "trl"):
                 raise ValueError(f"unknown GRPO target: {path}")
 
     def confirmation(self, spec: GrpoWorkloadSpec) -> GrpoWorkloadSpec | None:
@@ -152,15 +158,19 @@ def _validate_new_files(
 ) -> None:
     if not isinstance(new_files, dict):
         raise ValueError("invalid new_files")
+    occupied = {name.casefold() for name in file_edits}
     for rel_path, content in new_files.items():
-        if not isinstance(rel_path, str) or not _NEW_KERNEL_FILE_RE.fullmatch(rel_path):
-            raise ValueError(f"new file must match trl/kernels/<name>.py: {rel_path}")
-        if rel_path in file_edits:
+        if (not is_allowed_package_file(rel_path, "trl") or not _NEW_KERNEL_FILE_RE.fullmatch(rel_path)
+                or rel_path.casefold().endswith("/__init__.py")):
+            raise ValueError(f"expected a new TRL kernel module: {rel_path}")
+        if rel_path.casefold() in occupied:
             raise ValueError(f"new file conflicts with edits: {rel_path}")
-        if trl_repo is not None and (trl_repo / rel_path).exists():
+        occupied.add(rel_path.casefold())
+        if trl_repo is not None and ((trl_repo / rel_path).exists()
+                                     or (trl_repo / rel_path).resolve() != trl_repo.resolve() / rel_path):
             raise ValueError(f"new file already exists: {rel_path}")
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError(f"empty new file content: {rel_path}")
+        if not isinstance(content, str) or not content.strip() or len(content.encode()) > 256 * 1024:
+            raise ValueError(f"empty or oversized new file content: {rel_path}")
 
 
 def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> Path:
@@ -169,7 +179,7 @@ def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> 
     new_files = proposal.new_files or {}
     if not file_edits and not new_files:
         raise ValueError("expected an allowed target and nonempty edits")
-    if proposal.target_file and proposal.target_file not in GRPO_TARGET_FILES:
+    if proposal.target_file and not is_allowed_package_file(proposal.target_file, "trl"):
         raise ValueError("expected an allowed target and nonempty edits")
     _validate_new_files(new_files, file_edits, trl_repo)
 
@@ -177,45 +187,46 @@ def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> 
     edited_contents: dict[str, str] = {}
 
     for target, edits in file_edits.items():
-        if target not in GRPO_TARGET_FILES:
+        if not is_allowed_package_file(target, "trl"):
             raise ValueError(f"disallowed target file: {target}")
         _validate_edit_list(edits)
         source = trl_repo / target
-        if not source.resolve().is_relative_to(resolved_repo):
+        if source.resolve() != resolved_repo / target or not source.is_file():
             raise ValueError("target outside repository")
         original = source.read_text(encoding="utf-8")
+        options = dict(allowed_package="trl", source_rel_path=target)
         try:
             edited = _apply(original, edits)
-            _guard(original, edited)
+            _guard(original, edited, **options)
         except (ValueError, SyntaxError) as exc:
-            feedback = explain_preflight(original, edits)
+            feedback = explain_preflight(original, edits, **options)
             if feedback:
                 raise ValueError(feedback[1]) from exc
             raise
-        compile(edited, target, "exec")
+        _compile_source(target, edited)
+        if not _interface_preserved(original, edited):
+            raise ValueError("changed public interface or module structure")
         edited_contents[target] = edited
 
     for rel_path, content in new_files.items():
         try:
-            _guard("", content)
+            _guard("", content, allowed_package="trl", source_rel_path=rel_path)
         except ValueError as exc:
             token = getattr(exc, "token", None)
             hint = f" ({token!r})" if token and len(token) <= 128 else ""
             raise ValueError(f"{rel_path}: {exc}{hint} - use only approved kernel imports and operations") from exc
-        compile(content, rel_path, "exec")
+        _compile_source(rel_path, content)
         edited_contents[rel_path] = content
 
-    # A partial namespace tree would be shadowed by the baseline's __init__.py.
-    package = trl_repo / "trl"
-    if overlay_dir.resolve().is_relative_to(package.resolve()):
-        raise ValueError("overlay inside source package")
-    if overlay_dir.exists():
-        shutil.rmtree(overlay_dir)
-    shutil.copytree(package, overlay_dir / "trl", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    for rel_path, content in edited_contents.items():
-        out_path = overlay_dir / rel_path
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(content, encoding="utf-8")
+    if (overlay_dir.resolve().is_relative_to(resolved_repo / "trl") or overlay_dir.is_symlink()
+            or (trl_repo / "trl").is_symlink()):
+        raise ValueError("unsafe TRL overlay")
+    destination = overlay_dir / "trl"
+    if destination.is_symlink() or (resolved_repo / "trl").is_relative_to(destination.resolve()):
+        raise ValueError("unsafe TRL destination")
+    if destination.exists():
+        shutil.rmtree(destination)
+    _write_overlay(resolved_repo, overlay_dir, "trl", {}, edited_contents)
 
     primary = proposal.target_file if proposal.target_file in edited_contents else next(iter(edited_contents))
     return overlay_dir / primary
@@ -227,9 +238,19 @@ def _save(path, data, *, exclusive=False):
         stream.write(content)
 
 
+def _run_driver(spec, directory, overlay):
+    try:
+        return run_trl_subprocess(spec, directory, overlay)
+    except subprocess.CalledProcessError as exc:
+        exc.diagnostic = _traceback_excerpt(directory.resolve(), exc)
+        raise
+
+
 def _exception_diagnostic(exc: Exception) -> str | None:
     # Transport exceptions may contain credentials. Only relay driver diagnostics and validation errors.
-    raw = getattr(exc, "diagnostic", None) or getattr(exc, "output", None)
+    raw = getattr(exc, "diagnostic", None)
+    if isinstance(exc, subprocess.CalledProcessError):
+        raw = raw or exc.stderr or exc.output
     if not raw and isinstance(exc, (ValueError, SyntaxError)):
         raw = str(exc)
     if isinstance(raw, bytes):
@@ -336,9 +357,12 @@ def run_grpo_loop(
         _save(work_dir / "summary.json", asdict(summary))
         return summary
 
-    repo = Path(spec.trl_repo)
+    repo = Path(spec.trl_repo).resolve()
+    catalog = list_package_files(repo, package_name="trl")
     targets = GRPO_TARGET_FILES if config.target_files is None else config.target_files
-    available = tuple(f for f in targets if (repo / f).is_file())
+    available = tuple(f for f in targets if f in catalog)
+    if not available and config.target_files is None:
+        available = tuple(catalog[:len(GRPO_TARGET_FILES)])
     if spec.mode == "kernel-bench" and run_trial_fn is None:
         if spec.kernel in ("auto", "both"):
             allowed = GRPO_TARGET_FILES[:2]
@@ -353,7 +377,7 @@ def run_grpo_loop(
         dtype=spec.dtype, reward_fn=spec.reward_fn, max_loss_rel_diff=spec.max_loss_rel_diff,
         max_grad_rel_diff=spec.max_grad_rel_diff, min_speedup=spec.min_speedup, workload_ref=workload_ref,
         chain_best=config.chain_best, target_files=available, task_id=task_id, branches_per_wave=branches_per_wave,
-        staged_verification=staged,
+        staged_verification=staged, package_files=catalog,
         **({"kernel": spec.kernel, "available_targets": available} if spec.mode == "kernel-bench" else {}),
     )
     snapshot = record_run_snapshot(
@@ -403,7 +427,7 @@ def run_grpo_loop(
             admission()
             require_free()
             with baseline_power:
-                return run_trl_subprocess(spec, work_dir / "baseline_profile", None)
+                return _run_driver(spec, work_dir / "baseline_profile", None)
 
         try:
             base_m = run_experiment(scheduler_queue, task_id, "base", (), "baseline_profile",
@@ -496,10 +520,15 @@ def run_grpo_loop(
                 wave_inputs = dict(assigned_skills={}, user_guidance=[])
                 peek_guidance(work_dir, wave_inputs)
             node = allocator.branch_context(parent_id, slot, branches_per_wave, lineage_path)
+        package_files = catalog if base_repo == repo else list_package_files(base_repo, package_name="trl")
+        requested = [*node.get("branch", {}).get("target_files", []), *plan.get("target_files", [])]
+        focus = tuple(dict.fromkeys(name for name in (*requested, *available) if name in package_files))
+        editable = tuple(dict.fromkeys((*focus, *package_files)))
         set_node = getattr(propose_fn, "set_node_context", None)
         guidance_ids = []
         if callable(set_node):
-            context = dict(node, **wave_inputs)
+            context = dict(node, **wave_inputs, package_files=package_files, package_name="trl",
+                           allowed_new_file_prefix="trl/_myinfra_kernels/", target_files=focus)
             if not callable(set_mailbox):
                 guidance_ids = peek_guidance(work_dir, context)
             set_node(context)
@@ -510,7 +539,7 @@ def run_grpo_loop(
             arms = iter(("baseline", "candidate", "rollback"))
 
             def trial(path):
-                return run_trl_subprocess(workload, directory / next(arms), path)
+                return _run_driver(workload, directory / next(arms), path)
 
             def evaluate():
                 admission()
@@ -566,7 +595,7 @@ def run_grpo_loop(
                         if callable(set_budget):
                             set_budget(controller.snapshot_dict())
                     admission()
-                    proposal = propose_fn(idx, history, available)
+                    proposal = propose_fn(idx, history, editable)
                     if guidance_ids:
                         ack_guidance(work_dir, guidance_ids, idx, node["node_id"])
                         guidance_ids = []
@@ -590,14 +619,14 @@ def run_grpo_loop(
                     if not touched and not (proposal.new_files or {}):
                         raise ValueError("proposal has no edits")
                     for tf in touched:
-                        if tf not in available:
+                        if tf not in editable:
                             raise ValueError(f"proposal outside available targets: {tf}")
                     record["proposal"] = asdict(proposal)
                     json.dumps(record["proposal"])
                     overlay_path = apply_overlay(base_repo, proposal, overlay)
                     if spec.mode == "kernel-bench" and run_trial_fn is None:
                         changed = [f for f in touched if (base_repo / f).read_bytes() != (overlay / f).read_bytes()]
-                        trial_spec = bind_kernel_spec(spec, changed)
+                        trial_spec = bind_kernel_spec(spec, set(changed).intersection(GRPO_TARGET_FILES[:2]))
                         if best_kernel and trial_spec.kernel != best_kernel:
                             raise ValueError(f"parent was measured with {best_kernel}, keep the same benchmark")
                     break
@@ -678,6 +707,8 @@ def run_grpo_loop(
                 row["reasons"] = [failure_reason(exc)]
             record["error"] = row["error"] = failure_reason(exc)
             record["diagnostic"] = row["diagnostic"] = _exception_diagnostic(exc)
+            if isinstance(exc, subprocess.CalledProcessError) and row["diagnostic"]:
+                row["traceback_excerpt"] = record["traceback_excerpt"] = row["diagnostic"]
             row["status"] = "INVALID"
             if confirming:
                 reason = termination if termination != "max_rounds" else failure_reason(exc)
@@ -836,15 +867,20 @@ def astra_proposer(
             trace_dir.mkdir(parents=True, exist_ok=True)
         trace = dict(round=idx, attempt=attempt, target_files=available_files, turns=[], raw_response_len=0)
         try:
-            raw_sizes = {f: (source_root / f).stat().st_size for f in available_files}
-            inline_mode = sum(raw_sizes.values()) <= inline_source_limit_bytes
+            root = source_root.resolve()
+            for name in available_files:
+                path = root / name
+                if not path.is_relative_to(root) or path.resolve() != path:
+                    raise ValueError(f"disallowed read file: {name}")
+            focus = node_context.get("target_files") or available_files[:len(GRPO_TARGET_FILES)]
+            inline_mode = sum((root / f).stat().st_size for f in available_files) <= inline_source_limit_bytes
             opened_windows: dict[str, list[dict]] = round_windows.setdefault(idx, {})
             outlines = None if inline_mode else {
                 f: {
                     "lines": len((source_root / f).read_text(encoding="utf-8").splitlines()),
                     "symbols": _outline_source((source_root / f).read_text(encoding="utf-8")),
                 }
-                for f in available_files
+                for f in focus if f in available_files
             }
             sources = {f: (source_root / f).read_text(encoding="utf-8") for f in available_files} if inline_mode else None
 
@@ -878,6 +914,7 @@ def astra_proposer(
                     if opened_windows:
                         body["opened_windows"] = opened_windows
 
+                body.setdefault("package_files", list(available_files))
                 prompt = header + json.dumps(_safe_json(body))
                 if controller is not None and controller.should_stop_before_epoch():
                     raise _TimeExpired

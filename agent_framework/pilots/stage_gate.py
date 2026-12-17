@@ -76,7 +76,8 @@ def request_decision(request, context, history, *, validate_stop=None, validate_
         try:
             proposal = request(context)
             if proposal.get("action") == "stop":
-                require_evaluation(history)
+                if validate_stop is None or not any(r.get("gpu_attempted") for r in history):
+                    require_evaluation(history)
                 if validate_stop is not None:
                     validate_stop(proposal)
             elif validate_plan is not None:
@@ -96,6 +97,25 @@ def failure_reason(exc):
     return type(exc).__name__
 
 
+def resolve_parent_ids(obj, parents, default=()):
+    """Branches inherit the plan unless they explicitly choose a parent."""
+    ids = obj.get("parent_ids")
+    if "parent_ids" in obj and (not isinstance(ids, list) or not 1 <= len(ids) <= 2):
+        raise ValueError("expected one or two parent_ids")
+    for key in ("parent_id", "merge_with"):
+        if key in obj and (not isinstance(obj[key], str) or obj[key] not in parents):
+            raise ValueError("invalid director parent")
+    if ids is None:
+        ids = [obj["parent_id"]] if "parent_id" in obj else list(default)
+    if not ids or any(not isinstance(p, str) or p not in parents for p in ids):
+        raise ValueError("invalid director parent")
+    if "merge_with" in obj:
+        ids = [*ids, obj["merge_with"]]
+    if len(ids) > 2 or len(set(ids)) != len(ids):
+        raise ValueError("expected distinct parents")
+    return [p for p in ids if p != "base"] or ["base"]
+
+
 def validate_director_plan(plan, parents):
     """Validate selections separately from the immutable optimizer edit schema."""
     validate_screen_options(plan)
@@ -103,6 +123,9 @@ def validate_director_plan(plan, parents):
     def selections(obj, keys):
         if obj.get("layer") is not None and normalize_layer(obj["layer"]) is None:
             raise ValueError("invalid optimization layer")
+        files = obj.get("target_files", [])
+        if not isinstance(files, list) or not all(isinstance(n, str) and n for n in files):
+            raise ValueError("invalid target_files")
         for key in keys:
             names = obj.get(key, [])
             if not isinstance(names, list) or not all(
@@ -111,7 +134,8 @@ def validate_director_plan(plan, parents):
 
     selections(plan, ("director_skills", "optimizer_skills", "skill_ids"))
     branches = plan.get("branches")
-    if (plan.get("parent_id") not in parents or not isinstance(branches, list)
+    selected = resolve_parent_ids(plan, parents)
+    if (not isinstance(branches, list)
             or not isinstance(plan.get("reason"), str) or not plan["reason"].strip()):
         raise ValueError("invalid director plan")
     if plan.get("action") == "stop" and not branches:
@@ -119,8 +143,10 @@ def validate_director_plan(plan, parents):
     if plan.get("action") != "branch" or not branches:
         raise ValueError("invalid director action")
     required = {"focus", "hypothesis", "instructions"}
+    optional = {"skills", "skill_ids", "layer", "parent_id", "parent_ids", "merge_with", "target_files"}
     for branch in branches:
-        if (not isinstance(branch, dict) or set(branch) - {"skills", "skill_ids", "layer"} != required
+        if (not isinstance(branch, dict) or set(branch) - optional != required
                 or not all(isinstance(branch[k], str) and branch[k].strip() for k in required)):
             raise ValueError("invalid director branch")
+        resolve_parent_ids(branch, parents, selected)
         selections(branch, ("skills", "skill_ids"))

@@ -367,8 +367,10 @@ def train(): return public_helper()
                     source_rel_path="transformers/models/qwen3/modeling_qwen3.py")
         good = "from ..._myinfra_kernels.fused_ops import _op"
         self.assertIsNone(explain_preflight("pass", [dict(old="pass", new=good)], **opts))
-        for module in (".torch", "._myinfra_kernels", ".._myinfra_kernels", "...._myinfra_kernels",
-                       "...other", "..._myinfra_kernels.os", "..._myinfra_kernels_extra"):
+        for module in (".torch", "...other"):
+            _guard("", f"from {module} import x", **opts)
+        for module in (".os", "._myinfra_kernels", ".._myinfra_kernels", "...._myinfra_kernels",
+                       "...agent_framework", "..._myinfra_kernels.os", "..._myinfra_kernels_extra"):
             with self.subTest(module=module), self.assertRaises(ValueError):
                 _guard("", f"from {module} import x", **opts)
         for change in (dict(allow_runtime_tuning=False), dict(source_rel_path=None),

@@ -5,6 +5,11 @@ import math
 from .base import DriverAdapter, mean, number
 
 
+_QUALITY = ("ndcg_at_10", "recall_at_10", "recall_at_100", "mrr", "accuracy", "top1", "top5", "map", "iou")
+_QUALITY_SUFFIXES = tuple("_" + name for name in _QUALITY)
+_LOSSES = ("loss", "train_loss", "eval_loss", "perplexity", "held_out_nll")
+
+
 class Evaluation(DriverAdapter):
     elapsed = "elapsed_s"
     vectors = ()
@@ -30,31 +35,65 @@ class Evaluation(DriverAdapter):
         return row
 
     def _score_regressed(self, x, y, z, baseline, candidate):
-        return abs(number(y) - baseline) > 0.001
+        # Receipts are bounded by metrics(). Keep the same tolerance at the upper bound
+        # for callers comparing raw measurements directly.
+        tolerance = 0.001
+        return number(y) < baseline - tolerance or y > 1 + tolerance
 
     def compare(self, spec, a, c, b):
-        reasons = []
+        reasons, unstable, comparisons = [], [], {}
         for key in ("inputs", *self.exact):
+            numeric = all(type(r[key]) in (float, int) for r in (a, b, c))
+            ref = mean(a[key], b[key]) if numeric else None
+            delta = c[key] - ref if numeric else None
+            comparisons[key] = dict(baseline_a=a[key], baseline_b=b[key], candidate=c[key],
+                                    delta=delta, relative_delta=delta / ref if ref else None,
+                                    direction="close_to_baseline", passed=a[key] == b[key] == c[key])
             if a[key] != b[key]:
-                reasons.append("unstable_baseline")
+                if not unstable:
+                    reasons.append("unstable_baseline")
+                unstable.append(key)
             elif c[key] != a[key]:
                 reasons.append(key + "_mismatch")
         for key in (*self.relative, *self.absolute, *self.latency):
             series = [r[key] if isinstance(r[key], list) else [r[key]] for r in (a, c, b)]
+            deltas, ratios = [], []
+            passed = True
+            direction = "close_to_baseline"
             for x, y, z in zip(*series, strict=True):
                 baseline = mean(number(x), number(z))
                 if key in self.absolute:
-                    if self._score_regressed(x, y, z, baseline, c):
-                        reasons.append(key + "_regression")
-                        break
-                    continue
-                diff = number(y) - baseline
-                relative = 0.05 if key == "grad_norm" else 0.01
-                tolerance = relative * baseline
-                if y > baseline * spec.max_p95_ratio if key in self.latency else abs(diff) > tolerance:
-                    reasons.append(key + "_regression")
-                    break
-        return dict(c, speedup=c[self.rate] / mean(a[self.rate], b[self.rate])), reasons
+                    direction = "higher_is_better"
+                    ok = not self._score_regressed(x, y, z, baseline, c)
+                else:
+                    number(y)
+                    if key in self.latency:
+                        direction = "lower_is_better"
+                        ok = y <= baseline * spec.max_p95_ratio
+                    elif key == "grad_norm":
+                        tolerance = max(0.05 * baseline, abs(x - z))
+                        ok = y > 0 and baseline - tolerance <= y <= baseline + tolerance
+                    elif key in _QUALITY or key.endswith(_QUALITY_SUFFIXES):
+                        direction = "higher_is_better"
+                        ok = y >= baseline * 0.99
+                    elif key in _LOSSES:
+                        direction = "lower_is_better"
+                        ok = y <= baseline * 1.01
+                    else:
+                        ok = abs(y - baseline) <= baseline * 0.01
+                passed &= ok
+                delta = y - baseline if type(y) in (int, float) and math.isfinite(y) else None
+                deltas.append(delta)
+                ratios.append(delta / baseline if baseline and delta is not None else None)
+            if not passed:
+                reasons.append(key + "_regression")
+            vector = isinstance(a[key], list)
+            comparisons[key] = dict(baseline_a=a[key], baseline_b=b[key], candidate=c[key],
+                                    delta=deltas if vector else deltas[0],
+                                    relative_delta=ratios if vector else ratios[0],
+                                    direction=direction, passed=passed)
+        return dict(c, speedup=c[self.rate] / mean(a[self.rate], b[self.rate]),
+                    unstable_fields=unstable, metric_comparisons=comparisons), reasons
 
 
 class SFT(Evaluation):
