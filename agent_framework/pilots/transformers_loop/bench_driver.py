@@ -48,12 +48,22 @@ def benchmark(args):
     model = AutoModelForCausalLM.from_pretrained(
         args.model_dir, torch_dtype=dtype, device_map=args.device_map, local_files_only=True,
     ).eval()
-    placements = (getattr(model, "hf_device_map", None) or {}).values()
+    placements = getattr(model, "hf_device_map", None) or {"": model.device}
     if not str(model.device).startswith("cuda") or any(
-            not (isinstance(d, int) or str(d).startswith("cuda")) for d in placements):
+            not (isinstance(d, int) or str(d).startswith("cuda")) for d in placements.values()):
         raise ValueError("cuda_unavailable")
     if model.dtype != dtype:
         raise ValueError("unexpected model placement or dtype")
+    placement = {
+        key: f"cuda:{d}" if isinstance(d, int) else
+        (f"cuda:{torch.cuda.current_device()}" if str(d) == "cuda" else str(d))
+        for key, d in placements.items()
+    }
+    devices = sorted(set(placement.values()))
+
+    def synchronize():
+        for device in devices:
+            torch.cuda.synchronize(device)
     # A maximum alone permits EOS to turn a long-decode trial into a short one.
     limits = {"min_new_tokens": args.min_new_tokens} if args.min_new_tokens else {}
 
@@ -70,19 +80,19 @@ def benchmark(args):
         def mark_first(input_ids, scores, **kwargs):
             nonlocal first
             if first is None:
-                torch.cuda.synchronize()
+                synchronize()
                 first = time.perf_counter()
             return False
 
         criteria = StoppingCriteriaList([mark_first])
-        torch.cuda.synchronize()
+        synchronize()
         start = time.perf_counter()
         output = model.generate(
             **batch, do_sample=False, num_beams=1, num_return_sequences=1,
             max_new_tokens=args.max_new_tokens, stopping_criteria=criteria,
             return_dict_in_generate=False, use_cache=True, **limits,
         )
-        torch.cuda.synchronize()
+        synchronize()
         end = time.perf_counter()
         if (output.ndim != 2 or output.shape[0] != 1 or first is None
                 or output.dtype != batch.input_ids.dtype or output.device != batch.input_ids.device):
@@ -94,19 +104,22 @@ def benchmark(args):
 
     with torch.inference_mode():
         generate(prompts[0])  # Exclude lazy initialization from all arms.
-        torch.cuda.reset_peak_memory_stats()
+        synchronize()
+        for device in devices:
+            torch.cuda.reset_peak_memory_stats(device)
         rows, steady = measure_prompts(prompts, generate, early_stop_steady=args.early_stop_steady,
                                        min_steady_prompts=args.min_steady_prompts)
     inputs, outputs, first, elapsed = zip(*rows)
     tokens = sum(map(len, outputs))
     decode_steps = tokens - len(rows)
     decode_s = sum(total - ttft for _, ids, ttft, total in rows if len(ids) > 1)
+    peaks = {device: torch.cuda.max_memory_allocated(device) / 2**20 for device in devices}
     return dict(
         tokens_per_s=tokens / sum(elapsed), token_ids=outputs, device=str(model.device),
         input_sha256=hashlib.sha256(json.dumps(inputs).encode()).hexdigest(),
         ttft_ms=1000 * sum(first) / len(rows),
         tpot_ms=1000 * decode_s / decode_steps if decode_steps else 0,
-        peak_mem_mib=torch.cuda.max_memory_allocated() / 2**20, dtype=str(model.dtype),
+        peak_mem_mib=max(peaks.values()), peak_by_device_mib=peaks, placement=placement, dtype=str(model.dtype),
         transformers_file=str(Path(transformers.__file__).resolve()),
         **steady,
     )

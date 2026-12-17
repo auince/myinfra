@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, Literal
 
 from agent_framework.redaction import PRIVATE_VALUE as _SECRET_RE
+from agent_framework.pilots.training_evidence import compare_updates, rate_after_warmup
 
 from .steady_state import steady_training
 
@@ -75,13 +76,43 @@ class GrpoWorkloadSpec:
     beta: float = 0.0
     gradient_accumulation_steps: int = 1
     dtype: str = "auto"
+    max_reward_drop: float = 0.0
+    hidden_size: int | None = None
+    vocab_size: int | None = None
 
     def __post_init__(self):
+        from .bench_driver import DEFAULT_KERNEL_SHAPE
+
+        if self.hidden_size is None:
+            self.hidden_size = DEFAULT_KERNEL_SHAPE[0]
+        if self.vocab_size is None:
+            self.vocab_size = DEFAULT_KERNEL_SHAPE[1]
         if (type(self.gradient_accumulation_steps) is not int or self.gradient_accumulation_steps < 1
                 or self.dtype not in ("auto", "bf16", "fp16", "fp32")
                 or not all(isinstance(v, str) and v.strip() for v in (self.reward_fn, self.optim))
-                or not all(0 <= v < math.inf for v in (self.beta, self.max_loss_rel_diff, self.max_grad_rel_diff))):
+                or not all(type(v) is int and v > 0 for v in (self.hidden_size, self.vocab_size))
+                or not all(0 <= v < math.inf for v in (self.beta, self.max_loss_rel_diff,
+                                                     self.max_grad_rel_diff, self.max_reward_drop))):
             raise ValueError("invalid GRPO training options")
+
+    def assessment_contract(self) -> dict:
+        coverage = dict(mode=self.mode, max_steps=self.max_steps, devices=len(self.devices),
+                        per_device_batch_size=self.per_device_batch_size, dtype=self.dtype,
+                        num_generations=self.num_generations, max_completion_length=self.max_completion_length)
+        quality = dict(max_loss_rel_diff=self.max_loss_rel_diff, max_grad_rel_diff=self.max_grad_rel_diff,
+                       max_mem_overhead_ratio=self.max_mem_overhead_ratio,
+                       max_baseline_drift=self.max_baseline_drift)
+        if self.mode == "grpo-trainer":
+            coverage.update(gradient_accumulation_steps=self.gradient_accumulation_steps,
+                            reward_fn=self.reward_fn, optim=self.optim, beta=self.beta,
+                            early_stop_steady=self.early_stop_steady, min_steady_steps=self.min_steady_steps)
+            quality.update(max_reward_drop=self.max_reward_drop, require_gradient_signal=True)
+        elif self.mode == "kernel-bench":
+            coverage.update(kernel=self.kernel, hidden_size=self.hidden_size, vocab_size=self.vocab_size)
+        return dict(primary_metric="tokens_per_s", unit="tokens/s", direction="maximize",
+                    min_speedup=self.min_speedup, coverage=coverage, quality=quality,
+                    timing=("Complete updates after warmup when all arms have aligned counters, otherwise wall time"
+                            if self.mode == "grpo-trainer" else "Measured wall time"))
 
 
 _KERNEL_IDS = {
@@ -178,6 +209,10 @@ class GrpoMeasurement:
     steady_step_times_s: list[float] | None = None
     step_wall_times_s: list[float] | None = None
     wall_time_s: float | None = None
+    param_dtype: str | None = None
+    rank_evidence: list[dict] | None = None
+    input_sha256: str | None = None
+    reward_curve: list[float] | None = None
 
 
 @dataclass
@@ -201,6 +236,8 @@ class GrpoVerdict:
     overall_valid: bool = False
     steady_valid: bool = False
     gpu_telemetry: dict = field(default_factory=dict)
+    compared_steps: int = 0
+    max_reward_drop: float | None = None
 
 
 GrpoTrialResult = GrpoVerdict
@@ -219,9 +256,10 @@ def _finite_loss(measurement: GrpoMeasurement) -> bool:
 
 
 def _has_positive_gradient(m: GrpoMeasurement) -> bool:
+    if m.grad_norms:
+        return any(math.isfinite(g) and g > 0 for g in m.grad_norms)
     return (
         (m.nonzero_grad_steps or 0) > 0
-        or any(math.isfinite(g) and g > 0 for g in m.grad_norms or ())
         or (m.grad_norm is not None and math.isfinite(m.grad_norm) and m.grad_norm > 0)
     )
 
@@ -230,9 +268,7 @@ def _zero_grad_collapse(b1: GrpoMeasurement, candidate: GrpoMeasurement, b2: Grp
     if candidate.steps_completed < 2 or not all(_has_positive_gradient(m) for m in (b1, b2)):
         return False
     # A zero final step alone says nothing about earlier updates.
-    if candidate.nonzero_grad_steps is not None:
-        return candidate.nonzero_grad_steps == 0
-    return bool(candidate.grad_norms) and all(g <= 0 for g in candidate.grad_norms)
+    return not _has_positive_gradient(candidate)
 
 
 def _source_inside(source: str, root: Path) -> bool:
@@ -282,11 +318,29 @@ def _receipt_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement, source_root: Pat
             errors.append("missing_token_accounting")
         if len(m.grad_norms or ()) != m.steps_completed:
             errors.append("incomplete_gradient_evidence")
+        if len(m.loss_curve) != m.steps_completed:
+            errors.append("incomplete_loss_evidence")
+        if m.wall_time_s is not None:
+            if (not math.isfinite(m.wall_time_s) or m.wall_time_s <= 0 or
+                    not math.isclose(m.tokens_per_s, accounting.get("tokens", 0) / m.wall_time_s)):
+                errors.append("invalid_wall_rate")
+        if m.input_sha256 is not None:
+            if len(m.reward_curve or ()) != m.steps_completed:
+                errors.append("incomplete_reward_evidence")
+            rows = m.rank_evidence or []
+            if (len(rows) != len(spec.devices)
+                    or any(row.get("rank") != idx or row.get("steps") != m.steps_completed
+                           or row.get("device") != f"cuda:{idx}" or row.get("param_dtype") != m.param_dtype
+                           or not all(type(row.get(k)) in (int, float) and math.isfinite(row[k]) and row[k] > 0
+                                      for k in ("peak_mem_mib", "elapsed_s"))
+                           for idx, row in enumerate(rows))
+                    or not rows or max(row["peak_mem_mib"] for row in rows) != m.peak_mem_mib
+                    or max(row["elapsed_s"] for row in rows) != m.wall_time_s):
+                errors.append("invalid_rank_evidence")
         return errors
 
-    cuda = (m.device or "").split(":")[0] == "cuda"
-    dims = [2560, 151936] if cuda else [64, 512]
-    expected = [spec.per_device_batch_size * spec.num_generations, spec.max_completion_length, *dims]
+    expected = [spec.per_device_batch_size * spec.num_generations, spec.max_completion_length,
+                spec.hidden_size, spec.vocab_size]
     if m.shape != expected or m.dtype not in ("torch.bfloat16", "torch.float16", "torch.float32"):
         errors.append("invalid_kernel_geometry")
     names = {name for name, symbol in _KERNEL_IDS.items() if m.kernel_used in (symbol, "both")}
@@ -328,6 +382,10 @@ def _measurement_errors(spec: GrpoWorkloadSpec, m: GrpoMeasurement) -> list[str]
             errors.append("nonfinite_gradient")
         if m.missing_grad_steps:
             errors.append("missing_gradient")
+        if m.reward_curve is not None and (
+                len(m.reward_curve) != m.steps_completed
+                or not all(type(value) in (float, int) and math.isfinite(value) for value in m.reward_curve)):
+            errors.append("incomplete_reward_evidence")
     if spec.mode == "kernel-bench" and m.kernel_used is not None:
         expected = "torch_fallback" if spec.kernel in _TORCH_ALIASES else _KERNEL_IDS.get(spec.kernel, spec.kernel)
         if "torch_fallback" in m.kernel_used and expected != "torch_fallback":
@@ -357,6 +415,14 @@ def validate_baseline(spec: GrpoWorkloadSpec, measurement: GrpoMeasurement) -> N
         raise ValueError(", ".join(dict.fromkeys(errors)))
 
 
+def _rank_windows(measurement: GrpoMeasurement):
+    if measurement.rank_evidence:
+        for worker in measurement.rank_evidence:
+            yield (worker.get("step_wall_times_s") or [])[1:]
+    else:
+        yield measurement.steady_step_times_s or []
+
+
 def evaluate_grpo_bcb(
     spec: GrpoWorkloadSpec,
     run_trial_fn: Callable[[Path | None], GrpoMeasurement],
@@ -370,6 +436,8 @@ def evaluate_grpo_bcb(
         b2 = run_trial_fn(None)
     arms = (b1, candidate, b2)
     same_steps = b1.steps_completed == candidate.steps_completed == b2.steps_completed
+    compared_steps = min(m.steps_completed for m in arms)
+    reasons = list(dict.fromkeys(reason for m in arms for reason in _measurement_errors(spec, m)))
 
     overall_drift = abs(b1.tokens_per_s - b2.tokens_per_s) / max(b1.tokens_per_s, 1e-9)
     use_steady = (
@@ -381,31 +449,59 @@ def evaluate_grpo_bcb(
             for m in arms
         )
     )
-    steady_drift = (
-        abs(b1.steady_tokens_per_s - b2.steady_tokens_per_s) / b1.steady_tokens_per_s
-        if use_steady else None
-    )
+    steady = [m.steady_tokens_per_s for m in arms]
+    if use_steady and (not same_steps or any((m.token_accounting or {}).get("cumulative_tokens") for m in arms)):
+        try:
+            # Distributed throughput is limited by completion of the slowest worker.
+            steady = [min(rate_after_warmup((m.token_accounting or {}).get("cumulative_tokens") or [],
+                                            window, compared_steps)
+                          for window in _rank_windows(m)) for m in arms]
+        except ValueError:
+            reasons.append("incomplete_steady_evidence")
+            use_steady = False
+    steady_drift = abs(steady[0] - steady[2]) / steady[0] if use_steady else None
     drift = steady_drift if use_steady else overall_drift
 
     paired_total_tps = (b1.tokens_per_s + b2.tokens_per_s) / 2
     total_speedup = candidate.tokens_per_s / max(paired_total_tps, 1e-9)
     steady_speedup = None
     if use_steady:
-        paired_steady_tps = (b1.steady_tokens_per_s + b2.steady_tokens_per_s) / 2
-        steady_speedup = candidate.steady_tokens_per_s / max(paired_steady_tps, 1e-9)
+        paired_steady_tps = (steady[0] + steady[2]) / 2
+        steady_speedup = steady[1] / max(paired_steady_tps, 1e-9)
         speedup = steady_speedup
     else:
         speedup = total_speedup
 
     loss_rel_diff = _relative_diff(candidate.final_loss, b1.final_loss)
-
-    reasons = list(dict.fromkeys(reason for m in arms for reason in _measurement_errors(spec, m)))
+    grad_rel_diff = reward_drop = None
     if spec.mode != "synthetic":
-        for key in ("device", "dtype", "shape", "kernel_used"):
+        for key in ("device", "dtype", "param_dtype", "input_sha256", "shape", "kernel_used"):
             values = [getattr(m, key) for m in arms if m.from_driver or getattr(m, key) is not None]
             if any(value != values[0] for value in values[1:]):
                 reasons.append(key + "_mismatch")
     if spec.mode == "grpo-trainer":
+        # Align all evidence at a common optimizer step. An early-stopped arm's
+        # last update need not be the final comparable update in another arm.
+        if any(m.grad_norms and not any(g > 0 for g in m.grad_norms[:compared_steps]) for m in (b1, b2)):
+            reasons.append("no_training_signal")
+        try:
+            losses = compare_updates(*(m.loss_curve for m in arms), compared_steps)
+            if losses.control > spec.max_loss_rel_diff:
+                reasons.append("unstable_control_loss")
+            loss_rel_diff = max(losses.candidate, loss_rel_diff if same_steps else 0.)
+            if any(m.grad_norms for m in arms):
+                gradients = compare_updates(*(m.grad_norms or [] for m in arms), compared_steps)
+                if gradients.control > spec.max_grad_rel_diff:
+                    reasons.append("unstable_control_gradient")
+                grad_rel_diff = gradients.candidate
+            if any(m.reward_curve is not None for m in arms):
+                rewards = compare_updates(*(m.reward_curve or [] for m in arms), compared_steps,
+                                          higher_is_better=True)
+                if rewards.control > spec.max_reward_drop:
+                    reasons.append("unstable_control_reward")
+                reward_drop = rewards.candidate
+        except ValueError:
+            reasons.append("incomplete_update_evidence")
         account_fields = ("source", "steady_source") if use_steady else ("source",)
         # Early stops may differ by arm. Each receipt still accounts for every
         # completed step. Never compare warmup-inclusive rates across unequal runs.
@@ -456,20 +552,22 @@ def evaluate_grpo_bcb(
         reasons.append("loss_mismatch")
     if not steps_ok:
         reasons.append("incomplete_steps")
+    reward_ok = reward_drop is None or reward_drop <= spec.max_reward_drop
+    if not reward_ok:
+        reasons.append("reward_regression")
 
-    grad_ok = True
-    grad_rel_diff = None
+    grad_ok = grad_rel_diff is None or grad_rel_diff <= spec.max_grad_rel_diff
     base_grad, candidate_grad = b1.grad_norm, candidate.grad_norm
-    if base_grad is not None or candidate_grad is not None:
+    if same_steps and (base_grad is not None or candidate_grad is not None):
         if (base_grad is None or candidate_grad is None
                 or not math.isfinite(base_grad) or not math.isfinite(candidate_grad)):
             grad_rel_diff = math.inf
             grad_ok = False
         else:
-            grad_rel_diff = _relative_diff(candidate_grad, base_grad)
+            grad_rel_diff = max(grad_rel_diff or 0., _relative_diff(candidate_grad, base_grad))
             grad_ok = candidate_grad >= 0 and grad_rel_diff <= spec.max_grad_rel_diff
-        if not grad_ok:
-            reasons.append("grad_mismatch")
+    if not grad_ok:
+        reasons.append("grad_mismatch")
 
     mem_ratio = None
     if b1.peak_mem_mib > 0 and candidate.peak_mem_mib > 0:
@@ -478,7 +576,7 @@ def evaluate_grpo_bcb(
             reasons.append("memory_regression")
 
     # Guard against pathological compile times that never amortize even if steady-state is fast
-    if use_steady and total_speedup < 0.45:
+    if use_steady and same_steps and total_speedup < 0.45:
         reasons.append("compile_overhead_regression")
 
     if speedup < spec.min_speedup:
@@ -487,7 +585,9 @@ def evaluate_grpo_bcb(
     return GrpoVerdict(
         status="INVALID" if invalid else "REJECT" if reasons else "PASS",
         speedup=speedup,
-        correctness_ok=measurements_ok and loss_ok and steps_ok and grad_ok,
+        correctness_ok=measurements_ok and loss_ok and steps_ok and grad_ok and reward_ok,
+        compared_steps=compared_steps,
+        max_reward_drop=reward_drop,
         grad_rel_diff=grad_rel_diff,
         mem_ratio=mem_ratio,
         loss_rel_diff=loss_rel_diff,
@@ -518,6 +618,7 @@ def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
         "--max-steps", str(spec.max_steps),
         "--reward-fn", spec.reward_fn, "--optim", spec.optim, "--beta", str(spec.beta),
         "--gradient-accumulation-steps", str(spec.gradient_accumulation_steps), "--dtype", spec.dtype,
+        "--hidden-size", str(spec.hidden_size), "--vocab-size", str(spec.vocab_size),
         "--per-device-batch-size", str(spec.per_device_batch_size),
         "--num-generations", str(spec.num_generations),
         "--max-completion-length", str(spec.max_completion_length),

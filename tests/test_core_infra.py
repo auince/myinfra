@@ -233,9 +233,8 @@ class InfrastructureTests(unittest.TestCase):
             count = int(command[command.index("--num-prompts") + 1])
             steady = "--early-stop-steady" in command
             launches.append((length, cwd.name))
-            first_long = length == 512 and cwd.name == "b1"
             self.assertEqual((count, steady, timeout),
-                             (8 if first_long else 4, first_long, 1200 if length == 512 else 420))
+                             (8 if length == 512 else 4, False, 1200 if length == 512 else 420))
             prompts = bench_driver.load_deterministic_prompts(
                 Path(command[command.index("--train-file") + 1]), count)
             candidate = cwd.name == "c"
@@ -243,16 +242,15 @@ class InfrastructureTests(unittest.TestCase):
 
             def generate(prompt):
                 ids = [int(prompt)] * length
-                if candidate and length == 512:
+                if candidate and length == 512 and int(prompt) == 4:
                     ids[-1] += 1  # Fast, but the final long-decode ID differs.
                 return [1], ids, 0.01, length / rate
 
-            if steady:
-                self.assertEqual(command[command.index("--min-steady-prompts") + 1], "4")
+            if length == 512:
                 self.assertEqual(command[command.index("--min-new-tokens") + 1], "512")
             rows, metrics = bench_driver.measure_prompts(prompts, generate, early_stop_steady=steady)
             self.assertEqual((metrics["early_stopped_steady"], metrics["steady_prompts_observed"]),
-                             (steady, 4))
+                             (False, count))
             source = Path(env["PYTHONPATH"].split(os.pathsep)[0])
             receipt = dict(tokens_per_s=rate, ttft_ms=10, tpot_ms=metrics["prompt_tpot_ms"][0],
                            token_ids=[r[1] for r in rows], peak_mem_mib=500, dtype="torch.float16", device="cuda:0",

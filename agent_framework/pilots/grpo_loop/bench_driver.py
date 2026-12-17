@@ -11,12 +11,18 @@ import random
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
+from contextlib import contextmanager, nullcontext
+from functools import wraps
 from pathlib import Path
 
 if __package__:
     from .steady_state import steady_training
 else:  # Standalone script and torchrun
     from steady_state import steady_training
+
+
+DEFAULT_KERNEL_SHAPE = (2560, 151936)
 
 
 class SteadyStateEarlyStopCallback:
@@ -31,6 +37,9 @@ class SteadyStateEarlyStopCallback:
         self.step_wall_times_s = []
         self.gradients = []
         self.early_stopped_steady = False
+        self.early_stop = True
+        self.phase_timings = {}
+        self.updates = []
         self._start = None
 
     @property
@@ -38,6 +47,7 @@ class SteadyStateEarlyStopCallback:
         return max(0, len(self.step_wall_times_s) - 1)
 
     def on_step_begin(self, args, state, control, **kwargs):
+        self._offsets = {key: len(values) for key, values in self.phase_timings.items()}
         self._start = self.clock()
 
     def on_log(self, args, state, control, logs=None, **kwargs):
@@ -46,8 +56,10 @@ class SteadyStateEarlyStopCallback:
             return control
         self.step_wall_times_s.append(self.clock() - self._start)
         self._start = None
+        self.updates.append({k: sum(self.phase_timings[k][offset:]) for k, offset in self._offsets.items()})
         self.gradients.append((logs or {}).get("grad_norm"))
-        if state.global_step >= state.max_steps or self.steady_steps_observed < self.min_steady_steps:
+        if (not self.early_stop or state.global_step >= state.max_steps
+                or self.steady_steps_observed < self.min_steady_steps):
             return control
         stop = steady_training(self.step_wall_times_s[1:], self.gradients[1:], self.min_steady_steps)
         if self.sync_stop is not None:
@@ -197,12 +209,8 @@ def kernel_bench(args):
     import trl
 
     device = "cuda"
-    try:
-        bf16_ok = torch.cuda.is_bf16_supported(including_emulation=False)
-    except TypeError:
-        bf16_ok = torch.cuda.get_device_capability()[0] >= 8
-    dtype = _dtype(torch, args.dtype, "bf16" if bf16_ok else "fp16")
-    hidden, vocab = 2560, 151936
+    dtype = _dtype(torch, args.dtype, _auto_precision(torch))
+    hidden, vocab = args.hidden_size, args.vocab_size
     batch = args.batch_size * args.num_generations
     seq = args.max_completion_length
     torch.manual_seed(args.seed)
@@ -269,6 +277,15 @@ def kernel_bench(args):
                                   calls=count)
     payload.update(dtype=str(dtype), shape=[batch, seq, hidden, vocab], kernel_calls=evidence)
     return payload
+
+
+def _auto_precision(torch):
+    try:
+        native = torch.cuda.is_bf16_supported(including_emulation=False)
+    except (TypeError, AttributeError):
+        capability = getattr(torch.cuda, "get_device_capability", None)
+        native = capability()[0] >= 8 if capability else not hasattr(torch, "float16")
+    return "bf16" if native else "fp16"
 
 
 def _dtype(torch, requested, default):
@@ -344,7 +361,65 @@ def _count_embed_hooks(model) -> int | None:
         return None
 
 
-def _build_grpo_profile(timings, history, optimizer_cls, embed_hooks):
+@contextmanager
+def _observe_generation_inputs(trainer, records):
+    """Observe prepared forward kwargs during this rollout without retaining tensors.
+
+    A cache object may be empty. Its presence does not prove cache reuse.
+    Engines without this optional interface still run, with explicit availability.
+    """
+    model = getattr(trainer, "model", None)
+    model = getattr(model, "module", model)
+    step = getattr(getattr(trainer, "state", None), "global_step", None)
+    row = dict(update=step + 1 if type(step) is int else None, status="unavailable",
+               calls=0, cache_enabled=0, cache_disabled=0, cache_unspecified=0, past_supplied=0)
+    records.append(row)
+    name = "prepare_inputs_for_generation"
+    prepare = getattr(model, name, None)
+    if not callable(prepare) or not hasattr(model, "__dict__"):
+        yield
+        return
+
+    def config_cache():
+        value = getattr(getattr(model, "config", None), "use_cache", None)
+        return value if type(value) is bool else None
+
+    @wraps(prepare)
+    def observed(*args, **kwargs):
+        inputs = prepare(*args, **kwargs)
+        row["calls"] += 1
+        row["status"] = "observed"
+        values = inputs if isinstance(inputs, Mapping) else {}
+        flag = values.get("use_cache")
+        row["cache_enabled" if flag is True else "cache_disabled" if flag is False else "cache_unspecified"] += 1
+        row["past_supplied"] += int(values.get("past_key_values") is not None)
+        return inputs
+
+    absent = object()
+    prior = vars(model).get(name, absent)
+    try:
+        setattr(model, name, observed)
+    except (AttributeError, TypeError):
+        yield
+        return
+    row.update(status="unobserved", config_before=config_cache())
+    try:
+        yield
+    finally:
+        if vars(model).get(name) is observed:
+            if prior is absent:
+                delattr(model, name)
+            else:
+                setattr(model, name, prior)
+        row["config_after"] = config_cache()
+
+
+def _build_grpo_profile(timings, history, optimizer_cls, embed_hooks, updates=()):
+    # A single update can have many microsteps and any number of rollouts.
+    # Aggregate phase events within the corresponding optimizer update only.
+    phase_counts = {key: len(values) for key, values in timings.items()}
+    if updates:
+        timings = {key: [row[key] for row in updates] if values else [] for key, values in timings.items()}
     rollout = timings["rollout"]
     train_step = timings["train_step"]
     optim = timings["optim"]
@@ -356,7 +431,7 @@ def _build_grpo_profile(timings, history, optimizer_cls, embed_hooks):
         rollout[i] + fwd_bwd[i] + (optim[i] if i < len(optim) else 0.0)
         for i in range(n_all)
     ]
-    sl = slice(1, None) if n_all >= 3 else slice(0, None)
+    sl = slice(1, None) if n_all >= 2 else slice(0, None)
     steady_roll = rollout[sl] if rollout[sl] else rollout
     steady_fb = fwd_bwd[sl] if fwd_bwd[sl] else fwd_bwd
     steady_opt = optim[sl] if optim and optim[sl] else optim
@@ -391,6 +466,8 @@ def _build_grpo_profile(timings, history, optimizer_cls, embed_hooks):
         "fwd_bwd_pct": round(100.0 * avg_fb / avg_tot, 1),
         "optim_pct": round(100.0 * avg_o / avg_tot, 1),
         "optimizer_cls": optimizer_cls,
+        "phase_calls": phase_counts,
+        "phase_basis": "update" if updates else "event",
         "embed_hooks_per_step": embed_hooks,
         "reward_mean": round(sum(rewards) / len(rewards), 4) if rewards else None,
         "entropy_mean": round(sum(entropies) / len(entropies), 4) if entropies else None,
@@ -401,7 +478,7 @@ def _build_grpo_profile(timings, history, optimizer_cls, embed_hooks):
         avg_generate = _avg(generation[sl] or generation)
         profile["steady_generate_s"] = avg_generate
         profile["steady_post_rollout_s"] = max(0.0, avg_r - avg_generate)
-    return profile, steady_tot
+    return profile
 
 
 def grpo_trainer(args):
@@ -423,7 +500,8 @@ def _train_grpo(args, output_dir):
     columns = load_training_columns(
         Path(args.train_file), args.max_steps * args.batch_size * world * args.gradient_accumulation_steps
     )
-    dtype = "bf16" if args.dtype == "auto" else args.dtype
+    input_sha256 = hashlib.sha256(json.dumps(columns, sort_keys=True).encode()).hexdigest()
+    dtype = _auto_precision(torch) if args.dtype == "auto" else args.dtype
     config = trl.GRPOConfig(
         output_dir=output_dir, bf16=dtype == "bf16", fp16=dtype == "fp16",
         model_init_kwargs={"dtype": _dtype(torch, dtype, "bf16")},
@@ -436,6 +514,7 @@ def _train_grpo(args, output_dir):
 
     timings = {"rollout": [], "generate": [], "generate_single_turn": [], "turn_totals": [],
                "logps": [], "train_step": [], "optim": []}
+    generation_inputs = []
     embed_hooks: list[int] = []
     cls = trl.GRPOTrainer
     can_wrap = (
@@ -461,12 +540,14 @@ def _train_grpo(args, output_dir):
                 saved_methods[attr] = orig
 
                 def _make_wrap(fn, bucket, record_hooks=False):
+                    @wraps(fn)
                     def _wrapped(self, *a, **kw):
                         _sync()
                         turns = timings["generate_single_turn"]
                         first_turn = len(turns)
                         t0 = time.perf_counter()
-                        res = fn(self, *a, **kw)
+                        with (_observe_generation_inputs(self, generation_inputs) if record_hooks else nullcontext()):
+                            res = fn(self, *a, **kw)
                         _sync()
                         timings[bucket].append(time.perf_counter() - t0)
                         if record_hooks:
@@ -512,8 +593,10 @@ def _train_grpo(args, output_dir):
         if not torch.cuda.is_available() or not str(device).startswith("cuda"):
             raise ValueError("cuda_unavailable")
         callback = None
-        if args.early_stop_steady:
+        if callable(getattr(trainer, "add_callback", None)):
             callback = _steady_callback(args, torch, device, world)
+            callback.early_stop = args.early_stop_steady
+            callback.phase_timings = timings
             trainer.add_callback(callback)
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
@@ -523,9 +606,22 @@ def _train_grpo(args, output_dir):
         torch.cuda.synchronize(device)
         trainer.accelerator.wait_for_everyone()
         elapsed = time.perf_counter() - start
+        model = getattr(trainer.model, "module", trainer.model)
+        param_dtype = str(getattr(model, "dtype", ""))
         memory = torch.cuda.max_memory_allocated(device) / 2**20
+        rank = dict(rank=int(os.environ.get("RANK", "0")), device=str(device),
+                    peak_mem_mib=memory, param_dtype=param_dtype if param_dtype.startswith("torch.") else None,
+                    elapsed_s=elapsed, steps=trainer.state.global_step,
+                    generation_inputs=generation_inputs,
+                    step_wall_times_s=callback.step_wall_times_s if callback else [])
+        ranks = [rank]
+        if world > 1 and torch.distributed.is_initialized() is True:
+            ranks = [None] * world
+            torch.distributed.all_gather_object(ranks, rank)
         if not trainer.is_world_process_zero():
             return None
+        memory = max(row["peak_mem_mib"] for row in ranks)
+        elapsed = max(row["elapsed_s"] for row in ranks)
         history = trainer.state.log_history
         grad_norm = None
         grad_norms = []
@@ -560,12 +656,14 @@ def _train_grpo(args, output_dir):
         opt_obj = getattr(trainer, "optimizer", None)
         inner_opt = getattr(opt_obj, "optimizer", opt_obj)
         opt_cls_name = type(inner_opt).__name__ if inner_opt is not None else "unknown"
-        profile, steady_tot = (
-            _build_grpo_profile(timings, history, opt_cls_name, embed_hooks)
+        profile = (
+            _build_grpo_profile(timings, history, opt_cls_name, embed_hooks,
+                                callback.updates if callback else ())
             if timings["rollout"] and timings["train_step"]
-            else (None, [])
+            else None
         )
         if profile is not None:
+            profile["generation_inputs"] = generation_inputs
             model_config = getattr(getattr(trainer, "model", None), "config", None)
             settings = dict(
                 world_size=world,
@@ -579,22 +677,22 @@ def _train_grpo(args, output_dir):
             profile["distributed_config"] = {
                 key: value if type(value) in (bool, int, str) else None for key, value in settings.items()
             }
-        if callback is not None:
-            steady_tot = callback.step_wall_times_s[1:]
+        # Only complete optimizer intervals may be used for promotion. Phase
+        # samples can overlap and are diagnostics, never a timing denominator.
+        steady_tot = callback.step_wall_times_s[1:] if callback is not None else []
+        cumulative = [row.get("num_tokens") for row in train_rows]
+        if (len(cumulative) != trainer.state.global_step or
+                not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in cumulative) or
+                any(x > y for x, y in zip(cumulative, cumulative[1:]))):
+            cumulative = []
         steady_tps = steady_step_ms = steady_source = steady_toks = None
         # A partial profile is not a steady-state measurement. Never compare a
         # subset of an incomplete run against the full post-warmup window.
         if (steady_tot and len(steady_tot) == trainer.state.global_step - 1
-                and sum(steady_tot) > 0):
+                and cumulative and sum(steady_tot) > 0):
             steady_step_ms = 1000.0 * sum(steady_tot) / len(steady_tot)
-            # Estimate steady-state tokens proportionally from history or step share
-            step_rows = [r for r in history if "num_tokens" in r]
-            if token_source == "num_tokens" and len(steady_tot) == len(step_rows) - 1:
-                steady_source = "num_tokens_delta"
-                steady_toks = float(step_rows[-1]["num_tokens"]) - float(step_rows[0]["num_tokens"])
-            else:
-                steady_source = token_source + "_prorated"
-                steady_toks = tokens * (len(steady_tot) / max(trainer.state.global_step, 1))
+            steady_source = "num_tokens_delta"
+            steady_toks = cumulative[-1] - cumulative[0]
             if steady_toks > 0:
                 steady_tps = steady_toks / sum(steady_tot)
 
@@ -605,6 +703,10 @@ def _train_grpo(args, output_dir):
             steady_step_time_ms=steady_step_ms, profile=profile,
         )
         payload["grad_norms"] = grad_norms
+        payload["rank_evidence"] = ranks
+        payload["input_sha256"] = input_sha256
+        rewards = [row["reward"] for row in train_rows if type(row.get("reward")) in (float, int)]
+        payload["reward_curve"] = rewards or None
         payload.update(
             early_stopped_steady=bool(callback and callback.early_stopped_steady),
             steady_steps_observed=max(0, trainer.state.global_step - 1),
@@ -618,10 +720,9 @@ def _train_grpo(args, output_dir):
         payload["token_accounting"] = dict(
             source=token_source, tokens=tokens, steady_source=steady_source,
             steady_tokens=steady_toks, steady_steps=len(steady_tot) if steady_tps else 0,
+            cumulative_tokens=cumulative,
         )
-        model = getattr(trainer.model, "module", trainer.model)
         # FSDP2 can keep FP32 parameters while computing in lower precision.
-        param_dtype = str(getattr(model, "dtype", ""))
         mp = getattr(getattr(trainer, "accelerator", None), "mixed_precision", None)
         mp_dtype = None
         if isinstance(mp, str):
@@ -666,11 +767,13 @@ def parse_args(argv=None):
     parser.add_argument("--num-generations", type=int, default=4)
     parser.add_argument("--max-completion-length", type=int, default=128)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--hidden-size", type=int, default=DEFAULT_KERNEL_SHAPE[0])
+    parser.add_argument("--vocab-size", type=int, default=DEFAULT_KERNEL_SHAPE[1])
     args = parser.parse_args(argv)
     if not 0 <= args.beta < math.inf:
         parser.error("beta must be finite and nonnegative")
     if min(args.max_steps, args.gradient_accumulation_steps, args.min_steady_steps, args.batch_size,
-           args.num_generations, args.max_completion_length) < 1:
+           args.num_generations, args.max_completion_length, args.hidden_size, args.vocab_size) < 1:
         parser.error("step, batch, generation and length arguments must be positive")
     if args.mode == "grpo-trainer" and not (args.model_dir and args.train_file):
         parser.error("grpo-trainer requires --model-dir and --train-file")

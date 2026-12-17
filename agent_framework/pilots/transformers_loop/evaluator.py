@@ -38,6 +38,8 @@ class TransformersWorkloadSpec:
     confirm_min_steady_prompts: int = 4
     confirm_timeout_s: float = 1200
     screen_min_speedup: float | None = None
+    confirm_min_new_tokens: int | None = None
+    max_baseline_drift: float = 0.15
 
     def __post_init__(self):
         validate_screen_options(vars(self), allow_default=True)
@@ -52,8 +54,11 @@ class TransformersWorkloadSpec:
             raise ValueError("invalid Transformers workload")
         if self.max_input_tokens is not None and (type(self.max_input_tokens) is not int or self.max_input_tokens < 1):
             raise ValueError("max_input_tokens must be positive")
-        if self.confirm_max_new_tokens and self.confirm_max_new_tokens < 512:
-            raise ValueError("confirm_max_new_tokens must be zero or at least 512")
+        if not 0 <= self.max_baseline_drift < math.inf:
+            raise ValueError("invalid control drift limit")
+        if any(x is not None and (type(x) is not int or x < 0)
+               for x in (self.confirm_min_new_tokens, self.confirm_max_new_tokens)):
+            raise ValueError("invalid confirmation lengths")
 
     def confirmation(self):
         length = self.confirm_max_new_tokens
@@ -61,9 +66,29 @@ class TransformersWorkloadSpec:
             length = 512 if self.min_new_tokens < 512 else 0
         if not length:
             return None
-        return replace(self, max_new_tokens=length, min_new_tokens=512, num_prompts=self.confirm_num_prompts,
-                       early_stop_steady=True, min_steady_prompts=self.confirm_min_steady_prompts,
-                       timeout_s=self.confirm_timeout_s, confirm_max_new_tokens=0)
+        minimum = self.confirm_min_new_tokens
+        if minimum is None:
+            minimum = min(length, 512)
+        # A stable prefix can determine screening cost, never correctness coverage.
+        return replace(self, max_new_tokens=length, min_new_tokens=minimum, num_prompts=self.confirm_num_prompts,
+                       early_stop_steady=False, min_steady_prompts=self.confirm_min_steady_prompts,
+                       timeout_s=self.confirm_timeout_s, confirm_max_new_tokens=0, confirm_min_new_tokens=None)
+
+    def assessment_contract(self) -> dict:
+        verification = self.confirmation()
+        return dict(
+            primary_metric="tokens_per_s", unit="tokens/s", direction="maximize",
+            min_speedup=self.min_speedup,
+            timing="Greedy generation after warmup, including prefill and decode",
+            quality=dict(exact_output_tokens=True, same_input_order=True, same_dtype=True,
+                         max_baseline_drift=self.max_baseline_drift),
+            coverage=dict(num_prompts=self.num_prompts, max_input_tokens=self.max_input_tokens,
+                          min_new_tokens=self.min_new_tokens, max_new_tokens=self.max_new_tokens,
+                          screen_early_stop=self.early_stop_steady,
+                          full_confirmation_prompts=verification.num_prompts if verification else None,
+                          confirmation_min_tokens=verification.min_new_tokens if verification else None,
+                          confirmation_max_tokens=verification.max_new_tokens if verification else None),
+        )
 
     @property
     def checkout(self):
@@ -92,6 +117,8 @@ class TransformersMeasurement:
     prompt_tpot_ms: list[float] | None = None
     prompt_tokens_per_s: list[float] | None = None
     device: str | None = None
+    peak_by_device_mib: dict[str, float] | None = None
+    placement: dict[str, str] | None = None
 
 
 @dataclass
@@ -189,6 +216,15 @@ def _errors(spec, m, root):
     if not all(type(x) in (int, float) and math.isfinite(x) and x > 0
                for x in (m.tokens_per_s, m.ttft_ms, m.peak_mem_mib)):
         yield "invalid_measurement"
+    if m.placement is not None or m.peak_by_device_mib is not None:
+        peaks = m.peak_by_device_mib or {}
+        devices = {f"cuda:{i}" for i in range(len(spec.devices))}
+        if (not isinstance(peaks, dict) or not peaks or not isinstance(m.placement, dict) or
+                not all(isinstance(v, str) for v in m.placement.values()) or
+                set(peaks) != set(m.placement.values()) or not set(peaks) <= devices or
+                not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in peaks.values()) or
+                max(peaks.values()) != m.peak_mem_mib):
+            yield "invalid_device_evidence"
     if (not isinstance(m.token_ids, list) or not _complete_prompts(spec, m)
             or not all(isinstance(row, list) and max(1, spec.min_new_tokens) <= len(row) <= spec.max_new_tokens
                        and all(type(i) is int and i >= 0 for i in row) for row in m.token_ids)):
@@ -222,7 +258,8 @@ def evaluate_transformers_bcb(spec, run_trial_fn, candidate_overlay):
     roots = (spec.source_root, candidate_overlay.resolve(), spec.source_root)
     reasons = list(dict.fromkeys(error for arm, root, settings in zip(arms, roots, (spec, fixed, fixed))
                                  for error in _errors(settings, arm, root)))
-    if not b1.device == candidate.device == b2.device:
+    if (not b1.device == candidate.device == b2.device
+            or not b1.placement == candidate.placement == b2.placement):
         reasons.append("device_mismatch")
     if not b1.dtype == candidate.dtype == b2.dtype:
         reasons.append("dtype_mismatch")
@@ -236,7 +273,7 @@ def evaluate_transformers_bcb(spec, run_trial_fn, candidate_overlay):
         speedup = candidate.tokens_per_s / ((b1.tokens_per_s + b2.tokens_per_s) / 2)
         if not math.isfinite(speedup):
             reasons.append("invalid_throughput")
-        if drift > 0.15:
+        if drift > spec.max_baseline_drift:
             reasons.append("baseline_drift")
     invalid = bool(reasons)
     if candidate.token_ids != b1.token_ids:
