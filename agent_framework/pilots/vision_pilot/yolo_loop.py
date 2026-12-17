@@ -148,13 +148,13 @@ _parse_reply = parse_json_reply
 def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=DEFAULT_TARGETS,
                   branches_per_wave=3, max_rounds=None, duration_s=None, grace_s=None, unlimited=False,
                   chain_best=False, api_retries=2, scheduler_queue=None, task_id="yolo",
-                  clock=time.monotonic, workload_ref=None, adapter="yolo"):
+                  clock=time.monotonic, workload_ref=None, adapter="yolo", device_pool: tuple[str, ...] | None = None):
     validate_scope(targets, spec.source_root)
     return run_unified_loop(
         spec, work_dir, config_dir, adapter=adapter, task_id=task_id, targets=targets,
         branches_per_wave=branches_per_wave, max_rounds=max_rounds, duration_s=duration_s,
         grace_s=grace_s, unlimited=unlimited, chain_best=chain_best, api_retries=api_retries,
-        scheduler_queue=scheduler_queue, clock=clock, workload_ref=workload_ref,
+        scheduler_queue=scheduler_queue, device_pool=device_pool, clock=clock, workload_ref=workload_ref,
         snapshot_fn=record_run_snapshot, measure_fn=_measure,
     )
 

@@ -203,9 +203,9 @@ class PilotTests(unittest.TestCase):
         try:
             a = submit("a", ("0",), zero)
             self.assertTrue(zero.wait(2))
-            c = submit("c", ("0", "1"), both)
             b = submit("b", ("1",), one)
             self.assertTrue(one.wait(2))
+            c = submit("c", ("0", "1"), both)
             self.assertFalse(both.is_set())
         finally:
             release.set()

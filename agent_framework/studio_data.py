@@ -179,7 +179,8 @@ def leases(session, tasks):
             active.pop(key, None)
             if start is None and end:
                 start = end - (number(row.get("duration_s")) or 0)
-            timeline[:] = [t for t in timeline if not (t["active"] and t["task_id"] == task)]
+            timeline[:] = [t for t in timeline if not t["active"]
+                           or (t["task_id"], t["node_id"], t["label"]) != key]
         if start is not None:
             live = row["event"] == "dispatched"
             timeline.append(dict(task_id=task, node_id=key[1], label=key[2],
@@ -469,7 +470,8 @@ def detail(key, path, session, timeline, *, summary_only=False):
                                     last_probe_result=safe_result(freeze.get("last_probe_result")))
     if summary_only:
         return task
-    lease = next((t for t in timeline if t["task_id"] == key and t["active"]), None)
+    active_leases = [t for t in timeline if t["task_id"] == key and t["active"]]
+    lease = active_leases[0] if active_leases else None
     staged = obj(work.get("staged_verification"))
     gate = dict(stage1=number(measured["threshold"], obj(staged.get("stage1_screen")).get("screen_min_speedup")),
                 stage2=number(work.get("min_speedup"), info.get("min_speedup")),
@@ -477,7 +479,8 @@ def detail(key, path, session, timeline, *, summary_only=False):
                 stage2_status=obj(measured["stage2"]).get("status"),
                 escalated_reason=history[-1].get("escalated_reason") if history else None)
     route_state = dict(steps=items(info.get("steps")) or ["基线", "分支规划", "候选优化", "初筛", "复验", "晋升"],
-                       active_layer=active, gate=gate, active_lease=lease, best_parent=task["best_node"],
+                       active_layer=active, gate=gate, active_lease=lease, active_leases=active_leases,
+                       best_parent=task["best_node"],
                        current_step=5 if state == "completed" else 4 if lease and "stage2" in lease["label"]
                        else 3 if lease else 2 if last["status"] == "RUNNING" else 1)
     return dict(task=task, route_state=route_state, tree=tree,

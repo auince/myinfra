@@ -190,7 +190,8 @@ def train():
 
     def test_short_arm_tmpdir(self):
         spec = Workload(self.source, self.root, self.root, stage=2)
-        parent = Path(self.enterContext(TemporaryDirectory(dir="/tmp"))) / "short"
+        raw_parent = Path(self.enterContext(TemporaryDirectory(dir="/tmp"))) / "short"
+        parent = raw_parent.resolve()
         for fail in (False, True):
             work = self.root / ("w" * 70) / str(fail)
             expected = parent / f"myi_{hashlib.sha256(os.fsencode(work)).hexdigest()[:10]}"
@@ -208,7 +209,7 @@ def train():
                     raise subprocess.CalledProcessError(1, cmd)
                 (cwd / "metrics.json").write_text("{}")
 
-            with patch.dict(os.environ, TMPDIR=str(parent)), patch("subprocess.run", run):
+            with patch.dict(os.environ, TMPDIR=str(raw_parent)), patch("subprocess.run", run):
                 if fail:
                     with self.assertRaises(subprocess.CalledProcessError):
                         Food().run_arm(spec, work, None, bwrap=True)

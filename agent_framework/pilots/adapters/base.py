@@ -60,17 +60,17 @@ def _short_tmpdir(work):
     for parent in (os.environ.get("TMPDIR"), "/tmp"):
         if not parent:
             continue
-        base = Path(parent).absolute()
-        candidate = base / name
-        if len(str(candidate)) > 64:
-            continue
         try:
+            base = Path(parent).resolve()
+            candidate = base / name
+            if len(str(candidate)) > 64:
+                continue
             base.mkdir(parents=True, exist_ok=True)
             candidate.mkdir(mode=0o700)
         except OSError:
             # Never reuse or remove a directory owned by another run.
             continue
-        return candidate
+        return candidate.resolve()
     return None
 
 
@@ -159,7 +159,7 @@ class DriverAdapter(TaskAdapter):
                 cmd.extend(["--pipeline", str(candidate_pipe)])
         created_tmp = _short_tmpdir(work)
         try:
-            tmpdir = created_tmp or work
+            tmpdir = (created_tmp or work).resolve()
             env["TMPDIR"] = str(tmpdir)
             if bwrap:
                 cmd = [

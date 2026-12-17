@@ -34,10 +34,11 @@ class ScheduledExperiment:
     node_id: str
     parent_ids: tuple[str, ...]
     label: str
-    run_fn: Callable[[], Any]
+    run_fn: Callable[..., Any]
     devices: tuple[str, ...]
     priority: int = 0
     meta: dict = field(default_factory=dict)
+    gpu_count: int | None = None
 
 
 @dataclass
@@ -50,14 +51,38 @@ class ExperimentResult:
     duration_s: float
     started_at: float
     finished_at: float
+    devices: tuple[str, ...] = ()
 
 
-def run_experiment(queue, task_id, node_id, parent_ids, label, devices, run_fn):
+def _invoke_run_fn(run_fn, leased_devices):
+    positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                  inspect.Parameter.VAR_POSITIONAL)
+    try:
+        parameters = inspect.signature(run_fn).parameters
+    except (TypeError, ValueError):
+        # Some builtins expose no signature. Preserve the original no-argument API.
+        return run_fn()
+    if any(p.kind in positional for p in parameters.values()):
+        return run_fn(leased_devices)
+    return run_fn()
+
+
+def _lease_candidates(devices, count):
+    candidates = tuple(dict.fromkeys(str(int(d)) for d in devices))
+    if count is not None and (type(count) is not int or not 1 <= count <= len(candidates)):
+        raise ValueError("invalid gpu_count for candidate devices")
+    return candidates
+
+
+def run_experiment(queue, task_id, node_id, parent_ids, label, devices, run_fn, *,
+                   gpu_count=None, priority=0):
     """Keep a complete B-C-B together, including rollback and admission checks."""
     if queue is None:
-        return run_fn()
+        leased = _lease_candidates(devices, gpu_count)[:gpu_count]
+        return _invoke_run_fn(run_fn, leased)
     outcome = queue.submit(ScheduledExperiment(
         task_id, node_id, tuple(parent_ids), label, run_fn, tuple(devices),
+        priority=priority, gpu_count=gpu_count,
     ))
     if (outcome.task_id, outcome.node_id) != (task_id, node_id):
         raise RuntimeError("mismatched hardware result")
@@ -131,13 +156,17 @@ class HardwareLeaseQueue:
 
     def submit_async(self, experiment: ScheduledExperiment) -> Future:
         # Normalize equivalent indices and freeze the lease before queueing.
-        devices = tuple(dict.fromkeys(str(int(d)) for d in experiment.devices))
+        devices = _lease_candidates(experiment.devices, experiment.gpu_count)
+        count = experiment.gpu_count
+        details = {}
+        if count is not None:
+            details.update(candidate_devices=devices, gpu_count=count)
         experiment = replace(experiment, devices=devices)
         future = Future()
         with self._condition:
             if self._closed:
                 raise RuntimeError("scheduler is shut down")
-            self._log("queued", experiment, priority=experiment.priority)
+            self._log("queued", experiment, priority=experiment.priority, **details)
             self._sequence += 1
             self._stats["queued"] += 1
             pending = self._pending.setdefault(experiment.task_id, [])
@@ -153,17 +182,27 @@ class HardwareLeaseQueue:
         return self.submit_async(experiment).result()
 
     def _pick_next(self):
-        # A waiting multi-device lease owns nothing until all its indices are free.
+        reserved: set[str] = set()
         for task, pending in self._pending.items():
             _, _, queued, exp, future = pending[0]
-            if not self._busy.isdisjoint(exp.devices):
+            needed = len(exp.devices) if exp.gpu_count is None else exp.gpu_count
+            free = [d for d in exp.devices if d not in self._busy and d not in reserved]
+            if len(free) < needed:
+                # Keep later tasks from continually taking the first GPU to drain.
+                if needed > 1:
+                    reserved.update(exp.devices)
                 continue
+            # Fixed leases must retain their device order (including the primary GPU).
+            if exp.gpu_count is not None:
+                free.sort(key=lambda d: 0 if self._previous.get(d) == task else
+                          1 if d not in self._previous else 2)
+            leased = tuple(free[:needed])
             heapq.heappop(pending)
             if pending:
                 self._pending.move_to_end(task)
             else:
                 del self._pending[task]
-            return queued, exp, future
+            return queued, replace(exp, devices=leased, gpu_count=needed), future
         return None
 
     def _cooldown(self, exp, devices, previous):
@@ -199,14 +238,14 @@ class HardwareLeaseQueue:
                 self._log("dispatched", exp)
                 self._previous.update(dict.fromkeys(exp.devices, exp.task_id))
             started_at, start = time.time(), time.monotonic()
-            result = exp.run_fn()
+            result = _invoke_run_fn(exp.run_fn, exp.devices)
         except Exception as exc:
             error = exc
         finished_at, finish = time.time(), time.monotonic()
         if start is None:
             started_at, start = finished_at, finish
         outcome = ExperimentResult(exp.task_id, exp.node_id, result, error, start - queued,
-                                   finish - start, started_at, finished_at)
+                                   finish - start, started_at, finished_at, devices=exp.devices)
         with self._condition:
             self._stats["completed"] += 1
             self._stats["failed"] += int(error is not None)
@@ -276,7 +315,7 @@ class TaskSpec:
     adapter: str | None = None
 
     def __post_init__(self):
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", self.task_id):
+        if not isinstance(self.task_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", self.task_id):
             raise ValueError("expected a task ID usable as one directory name")
         if self.pilot is None:
             self.pilot = self.adapter
@@ -303,21 +342,35 @@ def _task_spec(entry, defaults=None):
     for key in ("config", "spec"):
         if isinstance(options.get(key), dict):
             nested = options[key] = options[key].copy()
-            for name in (*_LIMITS, "targets", "config_dir"):
+            for name in (*_LIMITS, "targets", "config_dir", "device_pool"):
                 if name in nested:
                     options.setdefault(name, nested.pop(name))
             if not nested:
                 del options[key]
-    for name in _LIMITS:
+    for name in (*_LIMITS, "device_pool"):
         if defaults and name in defaults:
             options.setdefault(name, defaults[name])
     return TaskSpec(task_id, pilot, options, ref, adapter)
 
 
+def _device_pool(value):
+    if value is None or value == "auto":
+        return value
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("expected GPU indices or auto")
+    pool = tuple(str(d).strip() for d in value)
+    if (any(not d.isascii() or not d.isdecimal() or str(int(d)) != d for d in pool)
+            or len(set(pool)) != len(pool)):
+        raise ValueError("invalid device_pool indices")
+    return pool
+
+
 class MultiTaskScheduler:
-    def __init__(self, session_dir, specs, *, gpu_idle_checker=None):
+    def __init__(self, session_dir, specs, *, gpu_idle_checker=None, device_pool=None):
         self.session_dir = Path(session_dir).resolve()
-        self.specs = [_task_spec(s) for s in specs]
+        self.specs = [_task_spec(s, {"device_pool": device_pool}) for s in specs]
         if not self.specs or len({s.task_id.casefold() for s in self.specs}) != len(self.specs):
             raise ValueError("expected nonempty tasks with distinct IDs")
         # Resolve every pilot before creating a journal, starting workers or spending API budget.
@@ -327,6 +380,14 @@ class MultiTaskScheduler:
                 self._prepared[task.task_id] = self._prepare(task)
             except (TypeError, ValueError, AttributeError, KeyError, OSError) as exc:
                 raise ValueError(f"invalid task {task.task_id}: {exc}") from None
+        # Resolve auto only after adapters have parsed devices and applied defaults.
+        if any(kwargs.get("device_pool") == "auto" for _, _, kwargs in self._prepared.values()):
+            pool = _device_pool(list(dict.fromkeys(
+                str(d) for _, spec, _ in self._prepared.values() for d in getattr(spec, "devices", ())
+            )))
+            for _, _, kwargs in self._prepared.values():
+                if kwargs.get("device_pool") == "auto":
+                    kwargs["device_pool"] = pool
         self.queue = HardwareLeaseQueue(self.session_dir, gpu_idle_checker=gpu_idle_checker)
 
     def _prepare(self, task):
@@ -347,7 +408,12 @@ class MultiTaskScheduler:
         adapter = get_adapter(task.adapter or task.pilot)
         if task.workload_ref is not None:
             kwargs["workload_ref"] = task.workload_ref
+        pool = _device_pool(kwargs.pop("device_pool", None))
         spec, kwargs = adapter.prepare(kwargs, work)
+        if pool is not None and "device_pool" in inspect.signature(getattr(adapter, "loop", adapter.run_loop)).parameters:
+            if pool != "auto" and len(pool) < len(spec.devices):
+                raise ValueError("device_pool too small for task")
+            kwargs["device_pool"] = pool
         kwargs.update(work_dir=work, task_id=task.task_id)
         inspect.signature(adapter.run_loop).bind(spec, scheduler_queue=None, **kwargs)
         return adapter.run_loop, spec, kwargs
@@ -369,6 +435,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--session-dir", type=Path)
+    parser.add_argument("--device-pool", help="comma-separated GPU indices or auto")
     parser.add_argument("--duration")
     parser.add_argument("--max-rounds", type=parse_round_limit)
     parser.add_argument("--unlimited", action="store_true")
@@ -379,6 +446,8 @@ def main(argv=None):
     directory = args.session_dir or data.get("session_dir") or time.strftime("session-%Y%m%d-%H%M%S")
     specs = [_task_spec(entry, data) for entry in data["tasks"]]
     for spec in specs:
+        if args.device_pool is not None:
+            spec.kwargs["device_pool"] = args.device_pool
         if args.duration is not None:
             spec.kwargs.update(duration_s=args.duration, unlimited=False)
         if args.max_rounds is not None:
