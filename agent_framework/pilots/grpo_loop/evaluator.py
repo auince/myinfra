@@ -81,6 +81,11 @@ class GrpoWorkloadSpec:
     max_reward_drop: float = 0.0
     hidden_size: int | None = None
     vocab_size: int | None = None
+    screen_min_speedup: float | None = field(default=None, kw_only=True)
+
+    @property
+    def source_root(self):
+        return Path(self.trl_repo).resolve()
 
     def __post_init__(self):
         from .bench_driver import DEFAULT_KERNEL_SHAPE

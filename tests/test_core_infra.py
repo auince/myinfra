@@ -200,6 +200,9 @@ class InfrastructureTests(unittest.TestCase):
                 duration_s=30, grace_s=3, clock=lambda: 0,
             )
         self.assertEqual(launches, ["b1", "c", "b2"] * 6)
+        self.assertTrue((work / "round_0001/raw_verdict.json").is_file())
+        self.assertTrue((work / "round_0001/stage2_realistic/raw_verdict.json").is_file())
+        self.assertNotIn("token_ids", json.dumps(result["history"]))
         self.assertGreaterEqual(guard.call_count, len(launches))
         self.assertEqual([(r["status"], r["reasons"]) for r in result["history"]], [
             ("PASS", []), ("REJECT", ["token_mismatch"]), ("INVALID", ["baseline_drift"]),

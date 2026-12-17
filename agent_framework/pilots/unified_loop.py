@@ -36,12 +36,16 @@ from .source_overlay import (
     SourceScope, apply_overlay, is_allowed_package_file, merge_overlays, source_path,
 )
 from .stage_gate import (
-    LAYERS, PrematureStop, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
+    LAYERS, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
     validate_stop_evidence, confirmed_pass, abstention, branch_parents, evaluated, modified_files,
     resolve_parent_ids, screen_threshold, validate_director_plan, validate_inspect_action,
     validate_live_observe_decision, _VALID_INSPECT_TOOLS,
 )
 from .unified_prompts import UNIFIED_DIRECTOR_PROMPT, UNIFIED_OPTIMIZER_PROMPT
+
+
+class HardwareBusy(RuntimeError):
+    """A lease was acquired, but the device check barred an actual trial."""
 
 
 class InvalidReceipt(ValueError):
@@ -66,19 +70,17 @@ def planning_failure(task_id, history, wave, exc):
 class WavePlanner:
     """Keep immutable parents and one mailbox snapshot for a wave of siblings."""
 
-    def __init__(self, config, traces, controller, retries, *, require_confirmation=True):
+    def __init__(self, config, traces, controller, retries):
         self.state_lock = RLock()
         self.config = config
         self.traces = traces
         self.controller = controller
         self.retries = retries
-        self.require_confirmation = require_confirmation
         self.catalog = task_skills.SkillCatalog()
         self.loaded = {}
         self.unknown = []
         self.pending = []
         self.guidance = []
-        self.dispatched = []
         self.wave = 0
         self.parent = None
         self.same_parent_waves = 0
@@ -234,6 +236,11 @@ class WavePlanner:
             ids = peek_guidance(self.traces.parent, context)
 
         def consult(ctx):
+            if self.config is None:
+                # A local proposal callback can operate without an LLM director.
+                branch = dict(focus="source", hypothesis="caller proposal", instructions="evaluate")
+                return dict(action="branch", parent_id=best_id if chain_best else "base",
+                            reason="local proposal callback", branches=[branch.copy() for _ in range(slots)])
             return self._consult(ctx, inspector, max_inspect_turns)
 
         def validate_stop(plan):
@@ -244,14 +251,13 @@ class WavePlanner:
                                 validate_stop=validate_stop,
                                 validate_plan=lambda p: validate_director_plan(p, parents))
         loaded, issues = self.catalog.select(plan.get("director_skills", list(self.loaded)), "director")
-        with _guidance_lock:
-            ack_guidance(self.traces.parent, ids, context["round"], None)
+        if self.config is not None:
+            with _guidance_lock:
+                ack_guidance(self.traces.parent, ids, context["round"], None)
         with self.state_lock:
             self.active_layer = normalize_layer(plan.get("layer"))
             self.loaded, self.unknown = loaded, list(issues)
             self.guidance = context["user_guidance"]
-            self.wave_best = best_id
-            self.wave_parents = tuple(parents)
             self.parent_ids = ([best_id] if chain_best or plan["action"] == "stop"
                                else resolve_parent_ids(plan, parents))
             parent = self.parent_ids[0]
@@ -260,31 +266,6 @@ class WavePlanner:
             self.pending = plan["branches"][:slots]
             self.plan_data = plan
             return bool(self.pending)
-
-    def next_branch(self, allocator, lineage, *, history, hardware, workload, parents,
-                    best_id, width, limit, chain_best, inspector=None):
-        if not (self.pending or self.dispatched):
-            slots = width if limit is None else min(width, limit - len(history))
-            if not self.plan(task_id=allocator.task_id, history=history, hardware=hardware,
-                             workload=workload, best_id=best_id, parents=parents, slots=slots,
-                             chain_best=chain_best, inspector=inspector):
-                return None
-            self.slot = 0
-        self.slot += 1
-        if self.dispatched:
-            self.current_plan, ids, meta, prompt = self.dispatched.pop(0)
-        else:
-            self.current_plan = self.plan_data
-            meta, prompt = self.take()
-            ids = branch_parents(self.current_plan, meta["branch"], self.wave_parents,
-                                 chain_best=chain_best, best_id=self.wave_best)
-        metadata = dict(meta, slot=self.slot, branches_per_wave=max(width, self.slot))
-        node_id, = allocator.allocate(ids, metadata=metadata)
-        allocator.write_lineage(lineage)
-        node = dict(task_id=allocator.task_id, node_id=node_id, parent_ids=ids,
-                    parent_id=ids[0], branch_index=allocator.lineage(node_id)["branch_index"])
-        node.update(meta, branch_focus=meta["branch"]["focus"])
-        return node, prompt
 
     def take(self):
         """Return persistable metadata separately from private, transient prompt inputs."""
@@ -312,14 +293,15 @@ class WavePlanner:
         return meta, prompt
 
 
-def apply_proposal(source, proposal, overlay, targets, package, *, extra_sources=None, allow_package_edits=False):
+def apply_proposal(source, proposal, overlay, targets, package, *, extra_sources=None, allow_package_edits=False,
+                   apply_fn=None):
     if not isinstance(proposal, dict):
         raise ValueError("invalid proposal")
     patch = dict(proposal)
     for key in ("diagnosis", "rationale"):
         if not isinstance(patch.pop(key, ""), str):
             raise ValueError("invalid proposal text")
-    apply_overlay(source, patch, overlay, targets, package_name=package, extra_sources=extra_sources,
+    (apply_fn or apply_overlay)(source, patch, overlay, targets, package_name=package, extra_sources=extra_sources,
                   allow_package_edits=allow_package_edits)
 
 
@@ -485,7 +467,10 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
         active_devices = tuple(leased_devices) if leased_devices is not None else tuple(spec.devices)
         leased_spec = replace(spec, devices=active_devices) if active_devices != tuple(spec.devices) else spec
         _admit(controller)
-        arms = iter(("b1", "c", "b2"))
+        if check := getattr(adapter, "require_free", None):
+            check(leased_spec)
+        labels = ("b1", "c", "b2")
+        arms = iter(zip(labels, getattr(adapter, "arm_names", labels), strict=True))
 
         node_id = node["node_id"]
         node["gpu_attempted"] = bool(active_devices)
@@ -496,17 +481,21 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
                 layer=node.get("metadata", {}).get("layer"), modified_files=node.get("modified_files", ()))
 
         def trial(path, settings=leased_spec):
-            name = next(arms)
-            arm = root / name
+            name, folder = next(arms)
+            arm = root / folder
             power = GpuPowerMonitor(active_devices)
             callback = live_tracker and live_tracker.update_arm(node_id, name, arm_dir=arm, monitor=power)
-            with power:
-                receipt = adapter.run_arm(settings, arm, path, bwrap=bwrap)
+            try:
+                with power:
+                    receipt = adapter.run_arm(settings, arm, path, bwrap=bwrap)
+            finally:
+                if path is not None:
+                    candidate.update(power.summary())
+                    node["gpu_telemetry"] = candidate
             if callback:
                 callback(power.live_snapshot(tail_samples=20))
-            if path is not None:
-                candidate.update(power.summary())
-            if spec.devices and not str(receipt.get("device", "")).startswith("cuda"):
+            device = receipt.get("device") if isinstance(receipt, dict) else getattr(receipt, "device", None)
+            if _requires_cuda(adapter, spec) and not str(device).startswith("cuda"):
                 raise InvalidReceipt("cuda_unavailable")
             return receipt
 
@@ -518,6 +507,10 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
             if live_tracker:
                 live_tracker.register_trial_end(node_id, status=result.get("status", "INVALID"),
                                                 speedup=_safe_json(result.get("speedup")))
+        raw = result.pop("_raw_verdict", None)
+        if raw is not None:
+            raw.update(gpu_telemetry=candidate)
+            write_env_snapshot(root / "raw_verdict.json", _safe_json(raw))
         result["leased_devices"] = list(active_devices)
         result["gpu_telemetry"] = candidate or GpuPowerMonitor(()).summary()
         if controller:
@@ -529,21 +522,15 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
                           label, candidates, evaluate, gpu_count=gpu_count, priority=priority)
 
 
-def _cites_confirmation(history, reason):
-    return _cites_node((r for r in history if evaluated(r, "stage2_realistic")), reason)
+def _requires_cuda(adapter, spec):
+    check = getattr(adapter, "requires_cuda", None)
+    return bool(spec.devices) if check is None else check(spec)
 
 
-def _cites_node(history, reason):
-    return any(
-        r.get("node_id")
-        and re.search(rf"(?<![A-Za-z0-9_]){re.escape(r['node_id'])}(?![A-Za-z0-9_])", reason)
-        for r in history
-    )
-
-
-def _checked(result, spec, confirmation):
+def _checked(result, spec, confirmation, adapter=None):
     """Enforce execution and coverage evidence before admitting any promotion."""
-    if spec.devices and not str(result.get("device", "")).startswith("cuda"):
+    if (result.get("status") != "INVALID" and _requires_cuda(adapter, spec)
+            and not str(result.get("device", "")).startswith("cuda")):
         raise InvalidReceipt("cuda_unavailable")
     if confirmation and callable(getattr(spec, "validate_confirmation", None)):
         spec.validate_confirmation(result)
@@ -565,6 +552,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     """Plan waves from qualified parents. Each round consumes one branch slot."""
     if isinstance(adapter, str):
         adapter = get_adapter(adapter)
+    if bind := getattr(adapter, "for_execution", None):
+        adapter = bind(spec, Path(work_dir), config_dir, scheduler_queue, device_pool)
     task_id = task_id or adapter.name
     restricted = targets is not None
     targets = tuple(targets) if restricted else adapter.targets(spec, None)
@@ -573,8 +562,10 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     measure_fn = measure_fn or _measure
     if live_observe is None:
         live_observe = measure_fn is _measure
-    work, config = Path(work_dir).resolve(), Path(config_dir)
-    if work.is_relative_to(spec.source_root) or spec.source_root.is_relative_to(work):
+    work = Path(work_dir).resolve()
+    config = Path(config_dir) if config_dir is not None else None
+    checkout = adapter.checkout(spec) if hasattr(adapter, "checkout") else spec.source_root
+    if work.is_relative_to(checkout) or checkout.is_relative_to(work):
         raise ValueError("keep run and checkout directories separate")
     if run_populated(work):
         raise FileExistsError("run directory already populated")
@@ -588,7 +579,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         raise ValueError("expected bool or None for rolling_replenish")
     duration_s, max_rounds, unlimited = loop_budget(duration_s, max_rounds, unlimited)
     extra_sources = adapter.extra_sources(spec) if hasattr(adapter, "extra_sources") else {}
-    scope = SourceScope(spec.source_root, package, targets, restricted=restricted, extra_sources=extra_sources)
+    scope = SourceScope(spec.source_root, package, targets, restricted=restricted, extra_sources=extra_sources,
+                        allow_namespace_package=getattr(adapter, "allow_namespace_package", False))
     pool_devices = tuple(spec.devices)
     if device_pool is not None:
         pool_devices = tuple(dict.fromkeys(str(int(d)) for d in device_pool))
@@ -657,7 +649,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     inputs = adapter.snapshot_inputs(spec)
     snapshot = snapshot_fn(
         work, track=adapter.name, python_bin=spec.python_bin, devices=pool_devices if spec.devices else (),
-        repo_dirs={package: spec.source_root}, source_root=spec.source_root,
+        repo_dirs={package: checkout}, source_root=spec.source_root,
         sandbox={"requested_mode": "isolated" if isolated() else "trusted"},
         workload=dict(workload, **inputs, **(controller.scheduling() if controller else {})),
     ) or {}
@@ -695,13 +687,24 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         write_env_snapshot(work / "monitor.json", summary)
         return summary
 
+    def artifact(row):
+        return work / (row.get("artifact_root") or row["node_id"])
+
     def record(row):
         nonlocal termination
+        root = artifact(row) if row["node_id"] is not None or row.get("artifact_root") else None
+        if root is not None:
+            root.mkdir(exist_ok=True)
+            final = root / "stage2_realistic" if row.get("stage2_realistic") else root
+            raw = final / "raw_verdict.json"
+            details = json.loads(raw.read_bytes()) if raw.is_file() else {}
+            if capture := getattr(adapter, "record", None):
+                capture(root, row, details)
         planner.record_result(row, spec.min_speedup)
         history.append(_safe_json(row))
         counts[row["status"]] += 1
-        if row["node_id"] is not None:
-            write_env_snapshot(work / row["node_id"] / "verdict.json", history[-1])
+        if root is not None:
+            write_env_snapshot(root / "verdict.json", {**details, **history[-1]})
         with journal.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(history[-1], allow_nan=False) + "\n")
         if provider_failure_limit(history):
@@ -716,27 +719,37 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             merge_overlays(spec.source_root, *(wave_parents[p] for p in ids), source,
                            package_name=package, extra_sources=extra_sources)
         files = scope.optimizer_inputs(source, plan, job["metadata"]["branch"])
+        parent_rate = max((r["speedup"] for r in wave_history
+                           if r.get("node_id") in ids and r["status"] == "PASS"), default=1.0)
         body = dict(task_id=task_id, round=job["round"], node_id=job["node_id"],
+                    staged_verification=staged, parent_speedup=parent_rate,
                     parent_id=ids[0], parent_ids=ids, hardware=hardware, workload=task_context(workload),
                     history=wave_history[-8:], **files, **job["metadata"], **prompt)
-        return request_patch(
-            lambda ctx: _optimize(config, traces, source, files["target_files"], ctx, controller, api_retries,
-                                  extra_sources=extra_sources, allow_package_reads=scope.package_edits),
-            body, wave_history,
-        )
+        def request(ctx):
+            args = (config, traces, source, files["target_files"], ctx, controller, api_retries)
+            if custom := getattr(adapter, "propose", None):
+                return custom(*args, allow_package_reads=scope.package_edits)
+            return _optimize(*args, extra_sources=extra_sources, allow_package_reads=scope.package_edits)
 
-    failures = (transport.TransportError, _Expired, KeyError, TypeError, ValueError,
+        return request_patch(request, body, wave_history, allow_stop=config is None,
+                             max_attempts=getattr(adapter, "proposal_attempts", 3))
+
+    failures = (transport.TransportError, _Expired, HardwareBusy, KeyError, TypeError, ValueError,
                 SyntaxError, OSError, subprocess.SubprocessError)
 
     def failed(row, label, root, exc):
         nonlocal termination
-        if isinstance(exc, transport.TransportError):
+        if isinstance(exc, HardwareBusy):
+            termination = clean_text(str(exc)) or "gpu_busy_external"
+            row["reasons"] = ["gpu_busy_external"]
+        elif isinstance(exc, transport.TransportError):
             if transport.is_permanent_error(exc):
                 termination = "provider_failed"
             row["reasons"] = ["provider_failed"]
         else:
             if isinstance(exc, subprocess.CalledProcessError):
-                excerpt = _traceback_excerpt(root if label == "stage1_screen" else root / label, exc)
+                excerpt = getattr(exc, "diagnostic", None) or _traceback_excerpt(
+                    root if label == "stage1_screen" else root / label, exc)
                 if not excerpt and label == "stage2_realistic":
                     excerpt = _traceback_excerpt(root, exc)
                 if excerpt:
@@ -752,6 +765,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 row["reasons"] = ["stage2_confirm_failed", reason]
 
     def prepare_trial(job, source, future):
+        nonlocal termination
         plan = job["plan"]
         node_id, ids, meta = job["node_id"], job["parent_ids"], job["metadata"]
         if termination != "max_rounds":
@@ -760,7 +774,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             return
         planner.active_layer = meta["layer"]
         node = allocator.lineage(node_id)
-        root = work / node_id
+        root = artifact(job)
         overlay = root / "overlay"
         row = dict(task_id=task_id, node_id=node_id, parent_id=ids[0], parent_ids=ids,
                    round=job["round"], **meta,
@@ -768,7 +782,13 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                    screen_threshold_used=threshold, escalated_reason=None,
                    stage1_screen=None, stage2_realistic=None)
         try:
+            if job.get("artifact_root"):
+                row["artifact_root"] = job["artifact_root"]
             proposal, guidance = future.result()
+            if proposal.get("action") == "stop":
+                planner.plan_data = proposal
+                termination = planner.stop_outcome
+                return
             _admit(controller)
             reason = abstention(proposal)
             if reason:
@@ -776,8 +796,11 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 counts["optimizer_abstained"] += 1
                 record(row)
                 return
-            apply_proposal(source, proposal, overlay, targets, package, extra_sources=extra_sources,
-                           allow_package_edits=scope.package_edits)
+            if custom := getattr(adapter, "apply_proposal", None):
+                custom(source, proposal, overlay, targets, allow_package_edits=scope.package_edits)
+            else:
+                apply_proposal(source, proposal, overlay, targets, package, extra_sources=extra_sources,
+                               allow_package_edits=scope.package_edits)
             commit_guidance(work, row, guidance)
             row.update(name=proposal["name"], files=[*proposal.get("file_edits", {}), *proposal.get("new_files", {})])
             row["modified_files"] = modified_files(job["wave_history"], ids, row["files"])
@@ -787,7 +810,13 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             row["screen_threshold_used"] = screen_threshold(spec.min_speedup, confirmation, requested)
             screen = replace(spec, min_speedup=row["screen_threshold_used"]) if confirmation else spec
             row["gpu_attempted"] = False
-            return row, screen, node, proposal, plan
+            parent_rows = [r for r in job["wave_history"] if r.get("node_id") in ids]
+            verify = confirmation
+            if bind := getattr(adapter, "bind_trial", None):
+                screen = bind(screen, source, overlay, proposal, parent_rows)
+                if verify:
+                    verify = bind(verify, source, overlay, proposal, parent_rows)
+            return row, screen, verify, parent_rows, node, proposal, plan
         except failures as exc:
             failed(row, "stage1_screen", root, exc)
             if overlay.exists():
@@ -797,9 +826,15 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             if len(ids) == 2 and source.exists():
                 shutil.rmtree(source)
 
-    def run_trial(row, screen, node, proposal, plan, trial_wave):
+    def improves(result, rows, label, minimum):
+        if not hasattr(adapter, "better"):
+            return True
+        previous = max((r[label] for r in rows if r.get(label)), key=lambda x: x["speedup"], default=None)
+        return adapter.better(result, previous, chain_best, minimum)
+
+    def run_trial(row, screen, verify, parent_rows, node, proposal, plan, trial_wave):
         node_id = node["node_id"]
-        root = work / node_id
+        root = artifact(row)
         overlay = root / "overlay"
         label = "stage1_screen"
         try:
@@ -807,19 +842,25 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 result = _invoke_measure(screen, root, overlay, node, label, priority=0)
             finally:
                 row["gpu_attempted"] = node.get("gpu_attempted", False)
+                if "gpu_telemetry" in node:
+                    row["gpu_telemetry"] = node["gpu_telemetry"]
             if measure_fn is not _measure:
                 row["gpu_attempted"] = bool(screen.devices)
-            row[label] = _checked(result, screen, False)
-            if confirmation:
+            row[label] = _checked(result, screen, False, adapter)
+            better = improves(result, parent_rows, label, screen.min_speedup)
+            if verify:
                 force = plan.get("escalate_to_stage2") or proposal.get("escalate_to_stage2")
-                row["escalated_reason"] = escalation_reason(result, force)
+                row["escalated_reason"] = escalation_reason(result, force, improved=better)
             if row["escalated_reason"]:
                 label = "stage2_realistic"
-                result = _invoke_measure(confirmation, root / label, overlay, node, label, priority=1)
-                row[label] = _checked(result, spec, True)
+                result = _invoke_measure(verify, root / label, overlay, node, label, priority=1)
+                row[label] = _checked(result, spec, True, adapter)
+                better = improves(result, parent_rows, label, spec.min_speedup)
             row.update(result)
             if label == "stage2_realistic" and row["status"] != "PASS":
                 row["reasons"] = ["stage2_confirm_failed", *row["reasons"]]
+            elif row["status"] == "PASS" and not better:
+                row.update(status="REJECT", reasons=[row.get("promotion_blocked_reason", "no_gain_over_parent")])
         except failures as exc:
             return row, label, overlay, trial_wave, exc
         return row, label, overlay, trial_wave, None
@@ -829,16 +870,36 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         node_id = row["node_id"]
         with state_lock:
             if exc is not None:
-                failed(row, label, work / node_id, exc)
+                failed(row, label, artifact(row), exc)
             if exc is None and confirmed_pass(row):
                 parents[node_id] = overlay
-                if row["speedup"] > best_speedup:
+                incumbent = next((r for r in reversed(history) if r.get("node_id") == best_id), None)
+                if hasattr(adapter, "better") and incumbent:
+                    gain = adapter.better(row, incumbent["stage2_realistic"], False, spec.min_speedup)
+                else:
+                    gain = row["speedup"] > best_speedup
+                if gain:
                     best_id, best_speedup = node_id, row["speedup"]
                     row["promoted"] = True
-            elif overlay.exists():
+            elif overlay.exists() and not (exc and getattr(adapter, "keep_failed_overlay", False)):
                 shutil.rmtree(overlay)
             record(row)
             resolved_since_plan += 1
+
+    if profile := getattr(adapter, "baseline", None):
+        try:
+            baseline = profile(spec, work, controller, live_tracker, scheduler_queue, task_id, device_pool)
+            if baseline is not None:
+                workload["baseline_profile"] = baseline
+                write_env_snapshot(work / "baseline_profile.json", _safe_json(baseline))
+        except (HardwareBusy, _Expired, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            reason = ("time_budget" if isinstance(exc, _Expired) else clean_text(str(exc))
+                      if isinstance(exc, HardwareBusy) else "baseline_failed")
+            summary = monitor(reason)
+            detail = str(exc) if isinstance(exc, ValueError) else getattr(exc, "diagnostic", None)
+            summary.update(history=[], diagnostic=clean_text(detail or failure_reason(exc))[:600])
+            write_env_snapshot(work / "summary.json", summary)
+            return summary
 
     monitor()
     termination = "max_rounds"
@@ -863,14 +924,16 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         ids = branch_parents(plan, meta["branch"], sources, chain_best=chain_best, best_id=snap["wave_best"])
         node_id, = allocator.allocate(ids, metadata=meta)
         round_seq += 1
-        source = sources[ids[0]] if len(ids) == 1 else work / node_id / "merged"
+        folder = adapter.artifact_root(node_id, round_seq) if hasattr(adapter, "artifact_root") else node_id
+        source = sources[ids[0]] if len(ids) == 1 else work / folder / "merged"
         job = dict(**snap, node_id=node_id, parent_ids=ids, round=round_seq, metadata=meta,
-                   plan=plan, source=source)
+                   plan=plan, source=source, artifact_root=folder)
         allocator.write_lineage(work / "lineage.json")
         if plan["action"] == "dispatch":
             counts["midflight_dispatches"] += 1
             live_tracker.record_event("director_midflight_dispatch", wave=snap["wave"], node_id=node_id,
-                                      reason=plan["reason"], parent_ids=ids)
+                                      reason=plan["reason"], parent_ids=ids, layer=meta["layer"],
+                                      branch_focus=meta["branch"]["focus"], dispatch_index=wave_dispatched + 1)
         future = proposal_pool.submit(propose, job, prompt, source)
         jobs[future] = job
         return future
@@ -917,6 +980,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     row, fatal = planning_failure(task_id, history, expected_wave, exc)
                     round_seq += 1
                     row["round"] = round_seq
+                    if hasattr(adapter, "artifact_root"):
+                        row["artifact_root"] = adapter.artifact_root(None, round_seq)
                     with state_lock:
                         record(row)
                     if fatal:
@@ -962,7 +1027,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
 
             inflight = len(jobs) + len(trials)
             remaining = room_left()
-            stagnant = (planner.waves_since_promotion >= max_stagnant_waves
+            stagnant = (not unlimited and planner.waves_since_promotion >= max_stagnant_waves
                         and any(r.get("node_id") for r in history))
             budget_ok = not (controller and controller.should_stop_before_epoch())
             director_idle = plan_future is None and live_future is None

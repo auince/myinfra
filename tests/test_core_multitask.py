@@ -317,7 +317,8 @@ class MultiTaskTests(unittest.TestCase):
             self.assertEqual((work / "env_snapshot.json").stat().st_mode & 0o777, 0o600)
         events = [json.loads(line) for line in (session / "scheduler_journal.jsonl").read_text().splitlines()]
         done = [e for e in events if e["event"] == "completed"]
-        self.assertEqual(len(done), 6)
+        # Independent siblings can both qualify for confirmation against their selected parent.
+        self.assertEqual(len(done), 7)
         self.assertEqual(hardware, [e["task_id"] for e in done for _ in range(3)])
         switches = 0
         for first, second in zip(done, done[1:]):

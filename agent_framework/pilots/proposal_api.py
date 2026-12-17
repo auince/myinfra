@@ -6,7 +6,7 @@ import re
 from ..api_quota_freeze import wait_for_quota_recovery, wait_if_frozen
 from ..director_chat import guidance_receipt
 from .qwen3_loop import transport
-from .stage_gate import request_decision, validate_inspect_action
+from .stage_gate import request_decision, validate_inspect_action, validate_stop_evidence
 
 
 class _Expired(Exception):
@@ -116,7 +116,7 @@ def parse_json_reply(answer, *, allow_reads=False, allow_inspects=False):
             return dict(action="read", requests=requests)
 
 
-def request_patch(request, context, history):
+def request_patch(request, context, history, *, max_attempts=3, allow_stop=False):
     """Keep the mailbox evidence of the successful attempt out of the edit schema."""
     receipt = None
 
@@ -129,7 +129,12 @@ def request_patch(request, context, history):
         receipt = guidance_receipt(ctx, patch.pop("adopted_guidance_ids", []))
         return patch
 
-    proposal = request_decision(propose, context, history)
+    def stop(plan):
+        if not allow_stop:
+            raise ValueError("only the Director may stop a wave")
+        validate_stop_evidence(plan, history)
+
+    proposal = request_decision(propose, context, history, validate_stop=stop, max_attempts=max_attempts)
     return proposal, receipt
 
 

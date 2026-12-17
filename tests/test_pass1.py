@@ -163,12 +163,19 @@ class DataTests(unittest.TestCase):
             self.assertIsNone(monitor.summary()["power_wall_ratio"])
 
     def test_stop_requires_a_complete_stage_and_exact_id(self):
+        from agent_framework.pilots.stage_gate import PrematureStop, validate_stop_evidence
+
         for status in ("PASS", "REJECT", "INVALID"):
-            history = [dict(node_id="A1", stage2_realistic=dict(status=status))]
-            self.assertEqual(yolo._cites_confirmation(history, "节点 A1."), status != "INVALID")
-            for reason in ("A10", "AA1", "A1_test", "abA1"):
-                self.assertFalse(yolo._cites_confirmation(history, reason))
-        self.assertFalse(yolo._cites_confirmation([dict(stage2_realistic="PASS")], "A1"))
+            history = [dict(node_id="A1", stage1_screen=dict(status="PASS"), stage2_realistic=dict(status=status))]
+            for node in ("A1", "A10", "AA1", "A1_test", "abA1"):
+                decision = dict(reason="节点 A1.", evidence_ids=[node])
+                if node == "A1" and status != "INVALID":
+                    validate_stop_evidence(decision, history)
+                else:
+                    with self.assertRaises(PrematureStop):
+                        validate_stop_evidence(decision, history)
+        with self.assertRaises(PrematureStop):
+            validate_stop_evidence({"evidence_ids": ["A1"]}, [dict(stage2_realistic="PASS")])
 
 
 class PilotTests(unittest.TestCase):

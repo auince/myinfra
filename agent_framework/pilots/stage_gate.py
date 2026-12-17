@@ -132,9 +132,9 @@ def retry_suffix(context):
     return f"_attempt_{context['attempt']}" if "attempt" in context else ""
 
 
-def request_decision(request, context, history, *, validate_stop=None, validate_plan=None):
+def request_decision(request, context, history, *, validate_stop=None, validate_plan=None, max_attempts=3):
     """Retry malformed replies and premature stops within the same round."""
-    for attempt in range(1, 4):
+    for attempt in range(1, max_attempts + 1):
         try:
             proposal = request(context)
             if proposal.get("action") == "stop":
@@ -146,7 +146,7 @@ def request_decision(request, context, history, *, validate_stop=None, validate_
                 validate_plan(proposal)
             return proposal
         except (ValueError, TypeError, KeyError) as exc:
-            if attempt == 3:
+            if attempt == max_attempts:
                 raise
             context = dict(context, retry_feedback=clean_text(str(exc))[:600], attempt=attempt + 1)
 

@@ -64,11 +64,13 @@ def source_path(source, name, extra_sources):
     return path
 
 
-def validate_targets(source, targets, package_name="transformers", extra_sources: dict[str, Path] | None = None):
+def validate_targets(source, targets, package_name="transformers", extra_sources: dict[str, Path] | None = None,
+                     *, allow_namespace_package=False):
     package = source / package_name
     init = package / "__init__.py"
     if (not package_name.isidentifier() or package.is_symlink() or init.is_symlink()
-            or not init.is_file() or not targets):
+            or not package.is_dir() or not targets
+            or (not init.is_file() and (not allow_namespace_package or init.exists()))):
         raise ValueError(f"expected {package_name} source checkout and at least one target")
     extras = extra_sources or {}
     for name, path in extras.items():
@@ -126,10 +128,10 @@ def list_package_files(source: Path, *, package_name: str,
 class SourceScope:
     """Resolve authority once. Plans can focus on files but cannot widen the caller's scope."""
 
-    def __init__(self, source, package, targets, *, restricted, extra_sources=None):
+    def __init__(self, source, package, targets, *, restricted, extra_sources=None, allow_namespace_package=False):
         self.package = package
         self.extras = extra_sources or {}
-        validate_targets(source, targets, package, self.extras)
+        validate_targets(source, targets, package, self.extras, allow_namespace_package=allow_namespace_package)
         self.targets = tuple(dict.fromkeys(targets))
         self.allowed_files = frozenset(self.targets) if restricted else None
         if restricted:

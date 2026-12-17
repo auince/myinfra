@@ -393,7 +393,7 @@ class LiveTests(unittest.TestCase):
             return grpo.GrpoProposal("tile", files[0], [dict(old="1", new="2")])
 
         def run(spec, arm, path):
-            return grpo.GrpoMeasurement(100, 10, 0, 1, [1]*4, 4)
+            return grpo.GrpoMeasurement(100, 10, 0, 1, [1]*4, 4, device="cuda:0", dtype="torch.bfloat16")
 
         with (patch.object(grpo, "_run_driver", run), patch.object(grpo, "validate_baseline"),
               patch.object(grpo, "record_run_snapshot", return_value={}), patch.object(GpuPowerMonitor, "_sample")):
