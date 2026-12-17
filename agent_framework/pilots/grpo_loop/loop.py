@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import threading
 from contextlib import suppress
 from dataclasses import KW_ONLY, asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -18,6 +19,7 @@ from tempfile import TemporaryDirectory
 
 from agent_framework.director_chat import ack_guidance, peek_guidance, run_populated
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload
+from agent_framework.live_telemetry import LiveInspector, LiveRunTracker
 from agent_framework.gpu_telemetry import GpuPowerMonitor
 from agent_framework.multi_task_scheduler import run_experiment
 from agent_framework.node_naming import NodeIdAllocator
@@ -30,7 +32,7 @@ from ..source_overlay import (
 from ..unified_loop import (
     WavePlanner, _device_context, _outline_source, _read_window, _safe_json, _traceback_excerpt, planning_failure,
 )
-from ..stage_gate import failure_reason
+from ..stage_gate import failure_reason, resolve_parent_ids
 from ..proposal_api import _Expired, _retryable, complete_with_retry, parse_json_reply, provider_failure_limit
 from ..qwen3_loop import transport
 from ..stage_gate import (
@@ -310,6 +312,8 @@ def run_grpo_loop(
     config_dir=None, workload_ref=None, api_retries=2,
     config: GrpoLoopConfig | None = None, clock=time.monotonic,
     scheduler_queue=None, task_id="grpo", branches_per_wave=None,
+    live_observe=None, live_observe_delay_s=25.0, live_observe_interval_s=60.0,
+    max_live_consults_per_wave=2, max_midflight_branches_per_wave=2,
 ) -> GrpoLoopSummary:
     if branches_per_wave is None:
         branches_per_wave = 3 if config_dir is not None else 1
@@ -397,6 +401,14 @@ def run_grpo_loop(
         planner = WavePlanner(Path(config_dir), traces, controller, api_retries,
                               require_confirmation=bool(confirmation))
 
+    if live_observe is None:
+        live_observe = run_trial_fn is None and planner is not None
+    tracker = LiveRunTracker(work_dir)
+    history = []
+    inspector = LiveInspector(repo, "trl", work_dir=work_dir, live_tracker=tracker,
+                              target_files=available, history_provider=history.copy)
+    observed_wave = checks = dispatched = 0
+
     def admission():
         if controller is not None and controller.should_stop_before_epoch():
             raise _TimeExpired
@@ -426,13 +438,24 @@ def run_grpo_loop(
         def profile():
             admission()
             require_free()
-            with baseline_power:
-                return _run_driver(spec, work_dir / "baseline_profile", None)
+            directory = work_dir / "baseline_profile"
+            tracker.register_trial_start("base", task_id=task_id, label="baseline_profile", parent_ids=[],
+                                         devices=spec.devices, root=directory, overlay=None)
+            status = "INVALID"
+            try:
+                publish = tracker.update_arm("base", "baseline_profile", arm_dir=directory, monitor=baseline_power)
+                with baseline_power:
+                    measurement = _run_driver(spec, directory, None)
+                publish(baseline_power.live_snapshot(20))
+                validate_baseline(spec, measurement)
+                status = "PASS"
+                return measurement
+            finally:
+                tracker.register_trial_end("base", status=status)
 
         try:
             base_m = run_experiment(scheduler_queue, task_id, "base", (), "baseline_profile",
                                     spec.devices, profile)
-            validate_baseline(spec, base_m)
         except (_GpuBusy, _TimeExpired) as exc:
             reason = "time_budget" if isinstance(exc, _TimeExpired) else str(exc)
             return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, reason, []))
@@ -463,7 +486,6 @@ def run_grpo_loop(
         if callable(set_profile):
             set_profile(base_prof)
 
-    history = []
     counts = dict(PASS=0, REJECT=0, INVALID=0)
     best_name = None
     best_screen = best_result = None
@@ -489,7 +511,8 @@ def run_grpo_loop(
             try:
                 choice = planner.next_branch(
                     allocator, lineage_path, history=history, hardware=hardware, workload=workload, parents=parents,
-                    best_id=best_id, width=branches_per_wave, limit=config.max_rounds, chain_best=config.chain_best)
+                    best_id=best_id, width=branches_per_wave, limit=config.max_rounds, chain_best=config.chain_best,
+                    inspector=inspector)
             except _Expired:
                 termination = "time_budget"
                 break
@@ -509,8 +532,10 @@ def run_grpo_loop(
                 termination = "director"
                 break
             node, wave_inputs = choice
-            plan = planner.plan_data
-            parent_id = planner.parent
+            plan = planner.current_plan
+            parent_id = node["parent_id"]
+            if observed_wave != planner.wave:
+                observed_wave, checks, dispatched = planner.wave, 0, 0
             base_repo, parent_screen, parent_result = parents[parent_id]
         else:
             slot = (idx - 1) % branches_per_wave + 1
@@ -535,30 +560,79 @@ def run_grpo_loop(
         root = work_dir / f"round_{idx:02d}"
         overlay = root / "overlay"
 
-        def measure(workload, directory):
-            arms = iter(("baseline", "candidate", "rollback"))
+        def observe(stop):
+            nonlocal checks, dispatched
+            delay = live_observe_delay_s
+            while checks < max_live_consults_per_wave and not stop.wait(delay):
+                delay = live_observe_interval_s
+                checks += 1
+                room = max_midflight_branches_per_wave - dispatched
+                if config.max_rounds is not None:
+                    room = min(room, config.max_rounds - idx - len(planner.dispatched))
+                tracker.record_event("director_live_check", wave=planner.wave, check_index=checks,
+                                     node_id=node["node_id"])
+                try:
+                    decision, items = planner.observe_inflight(
+                        task_id=task_id, check_index=checks, inflight_runs=tracker.active_snapshots(),
+                        history=history, hardware=hardware, workload=workload, best_id=best_id,
+                        parents=parents, slots=max(0, room), chain_best=config.chain_best,
+                        package_files=package_files, inspector=inspector)
+                    if stop.is_set() or not items:
+                        continue
+                    default = resolve_parent_ids(decision, parents)
+                    for meta, prompt in items:
+                        ids = [best_id] if config.chain_best else resolve_parent_ids(meta["branch"], parents, default)
+                        if len(ids) != 1:
+                            raise ValueError("GRPO requires one parent")
+                        planner.dispatched.append((decision, ids[0], meta, prompt))
+                        dispatched += 1
+                        tracker.record_event("director_midflight_dispatch", wave=planner.wave,
+                                             parent_id=ids[0], reason=decision["reason"])
+                except Exception as exc:
+                    tracker.record_event("director_live_error", wave=planner.wave, error=type(exc).__name__)
 
-            def trial(path):
-                return _run_driver(workload, directory / next(arms), path)
+        def measure(workload, directory):
+            arms = iter((("b1", "baseline"), ("c", "candidate"), ("b2", "rollback")))
+            node_id = node["node_id"]
+            candidate = {}
+
+            def measured(path):
+                name, folder = next(arms)
+                arm = directory / folder
+                power = GpuPowerMonitor(workload.devices)
+                publish = tracker.update_arm(node_id, name, arm_dir=arm, monitor=power)
+                with power:
+                    result = run_trial_fn(path) if run_trial_fn else _run_driver(workload, arm, path)
+                publish(power.live_snapshot(20))
+                if path is not None:
+                    candidate.update(power.summary())
+                return result
 
             def evaluate():
                 admission()
                 require_free()
                 start = clock() if controller else None
-                power = GpuPowerMonitor(workload.devices)
-
-                def measured(path):
-                    run = run_trial_fn or trial
-                    if path is None:
-                        return run(path)
-                    with power:
-                        return run(path)
-
-                verdict = evaluate_grpo_bcb(workload, measured, overlay)
-                verdict.gpu_telemetry = power.summary()
-                if controller:
-                    controller.record_trial(clock() - start)
-                return verdict
+                tracker.register_trial_start(node_id, task_id=task_id, parent_ids=node["parent_ids"],
+                    label="stage2_realistic" if confirming else "stage1_screen", devices=workload.devices,
+                    root=directory, overlay=overlay, layer=node.get("layer"), modified_files=touched_files)
+                observer = None
+                stop = threading.Event()
+                verdict = None
+                try:
+                    if live_observe and planner and checks < max_live_consults_per_wave:
+                        observer = threading.Thread(target=observe, args=(stop,), name="grpo-live")
+                        observer.start()
+                    verdict = evaluate_grpo_bcb(workload, measured, overlay)
+                    verdict.gpu_telemetry = candidate or GpuPowerMonitor(()).summary()
+                    if controller:
+                        controller.record_trial(clock() - start)
+                    return verdict
+                finally:
+                    stop.set()
+                    if observer:
+                        observer.join()
+                    tracker.register_trial_end(node_id, status=getattr(verdict, "status", "INVALID"),
+                                               speedup=_safe_json(getattr(verdict, "speedup", None)))
 
             return run_experiment(scheduler_queue, task_id, node["node_id"], node["parent_ids"],
                                   "stage2_realistic" if confirming else "stage1_screen",
@@ -745,7 +819,7 @@ def run_grpo_loop(
         if termination != "max_rounds":
             break
         if (not config.unlimited and stagnant >= config.max_stagnant_rounds
-                and not (planner and planner.pending)):
+                and not (planner and (planner.pending or planner.dispatched))):
             termination = "max_stagnant_rounds"
             break
 

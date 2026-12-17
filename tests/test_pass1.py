@@ -151,9 +151,11 @@ class DataTests(unittest.TestCase):
             monitor._sample()
             command = smi.call_args.args[0]
             self.assertEqual(command[command.index("-i") + 1], "0")
-            self.assertEqual(monitor.summary(), dict(
+            expected = dict(
                 power_draw_w_mean=150, power_draw_w_p95=200, power_limit_w=200, power_wall_ratio=0.75,
-                gpu_util_mean_pct=85, gpu_util_p95_pct=95, mem_util_mean_pct=30, samples=3))
+                gpu_util_mean_pct=85, gpu_util_p95_pct=95, mem_util_mean_pct=30, samples=3)
+            summary = monitor.summary()
+            self.assertEqual({k: summary[k] for k in expected}, expected)
         with patch("subprocess.check_output", side_effect=FileNotFoundError):
             with gpu_telemetry.GpuPowerMonitor(("1",)) as monitor:
                 pass

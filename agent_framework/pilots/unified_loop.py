@@ -11,15 +11,17 @@ import shutil
 import subprocess
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from queue import Queue
 from threading import Lock
 
 from agent_framework import task_skills
 from agent_framework.director_chat import ack_guidance, clean_text, peek_guidance, run_populated
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
+from agent_framework.live_telemetry import LiveInspector, LiveRunTracker
 from agent_framework.gpu_telemetry import GpuPowerMonitor
 from agent_framework.multi_task_scheduler import run_experiment
 from agent_framework.node_naming import NodeIdAllocator
@@ -33,7 +35,8 @@ from .source_overlay import (
 )
 from .stage_gate import (
     LAYERS, PrematureStop, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
-    resolve_parent_ids, screen_threshold, validate_director_plan,
+    resolve_parent_ids, screen_threshold, validate_director_plan, validate_inspect_action,
+    validate_live_observe_decision, _VALID_INSPECT_TOOLS,
 )
 from .unified_prompts import UNIFIED_DIRECTOR_PROMPT, UNIFIED_OPTIMIZER_PROMPT
 
@@ -69,6 +72,8 @@ class WavePlanner:
         self.loaded = {}
         self.unknown = []
         self.pending = []
+        self.guidance = []
+        self.dispatched = []
         self.wave = 0
         self.parent = None
         self.same_parent_waves = 0
@@ -93,8 +98,53 @@ class WavePlanner:
     def waves_since_promotion(self):
         return self.wave - self.last_promotion_wave
 
+    def _consult(self, context, inspector, limit, check=None):
+        live = check is not None
+        prefix = f"director_{self.wave:04d}"
+        if live:
+            prefix += f"_live_{check:02d}"
+        results = context.setdefault("inspect_results", [])
+        context.update(mode="live_observe" if live else "wave_plan",
+                       available_inspect_tools=list(_VALID_INSPECT_TOOLS) if inspector else [])
+        turn = context.get("inspect_turns_used", 0)
+        while True:
+            context["inspect_turns_remaining"] = max(0, limit - turn) if inspector else 0
+            suffix = f"_turn_{turn + 1:02d}" if live else (f"_turn_{turn:02d}" if turn else "")
+            path = self.traces / (prefix + suffix + retry_suffix(context))
+            prompt = UNIFIED_DIRECTOR_PROMPT + json.dumps(context, ensure_ascii=False, allow_nan=False)
+            plan = parse_json_reply(complete_with_retry(self.config, prompt, path, self.controller, self.retries))
+            if plan.get("action") != "inspect":
+                return plan
+            if not context["inspect_turns_remaining"]:
+                raise ValueError("inspection budget exhausted")
+            validate_inspect_action(plan)
+            tracker = getattr(inspector, "live_tracker", None)
+            if tracker:
+                tracker.record_event("director_inspect", wave=self.wave, check_index=check,
+                                     queries=plan["queries"], reason=plan["reason"])
+            results.extend(inspector.execute_queries(plan["queries"]))
+            turn += 1
+            context["inspect_turns_used"] = turn
+
+    def observe_inflight(self, *, task_id, check_index, inflight_runs, history, hardware, workload,
+                         best_id, parents, slots, chain_best=False, package_files=None,
+                         inspector=None, max_inspect_turns=3):
+        context = dict(task_id=task_id, wave=self.wave, check_index=check_index, inflight_runs=inflight_runs,
+                       history=history[-8:], hardware=hardware, workload=workload, best_node_id=best_id,
+                       eligible_parents=[best_id] if chain_best else list(parents), branches_per_wave=slots,
+                       layer_state=self.layer_state(), package_files=package_files or workload.get("package_files", []),
+                       available_skills=task_skills.list_skill_catalog(), loaded_director_skills=self.loaded)
+        if self.controller:
+            context["time_budget"] = self.controller.snapshot_dict()
+        plan = self._consult(context, inspector, max_inspect_turns, check_index)
+        validate_live_observe_decision(plan, parents)
+        items = []
+        if plan["action"] == "dispatch":
+            items = [self._build_branch_meta_prompt(plan, branch) for branch in plan["branches"][:slots]]
+        return plan, items
+
     def plan(self, *, task_id, history, hardware, workload, best_id, parents, slots, chain_best=False,
-             package_files=None):
+             package_files=None, inspector=None, max_inspect_turns=3):
         attempts = [r for r in history if r.get("node_id") and (
             r.get("gpu_attempted") or r.get("stage1_screen") is not None)]
         self.gpu_attempted_nodes = sum(r.get("gpu_attempted", True) for r in attempts)
@@ -120,10 +170,7 @@ class WavePlanner:
         ids = peek_guidance(self.traces.parent, context)
 
         def consult(ctx):
-            path = self.traces / f"director_{self.wave:04d}{retry_suffix(ctx)}"
-            prompt = UNIFIED_DIRECTOR_PROMPT + json.dumps(ctx, ensure_ascii=False, allow_nan=False)
-            reply = complete_with_retry(self.config, prompt, path, self.controller, self.retries)
-            return parse_json_reply(reply)
+            return self._consult(ctx, inspector, max_inspect_turns)
 
         def validate_stop(plan):
             validate_director_plan(plan, parents)
@@ -161,29 +208,36 @@ class WavePlanner:
         return bool(self.pending)
 
     def next_branch(self, allocator, lineage, *, history, hardware, workload, parents,
-                    best_id, width, limit, chain_best):
-        if not self.pending:
+                    best_id, width, limit, chain_best, inspector=None):
+        if not (self.pending or self.dispatched):
             slots = width if limit is None else min(width, limit - len(history))
             if not self.plan(task_id=allocator.task_id, history=history, hardware=hardware,
                              workload=workload, best_id=best_id, parents=parents, slots=slots,
-                             chain_best=chain_best):
+                             chain_best=chain_best, inspector=inspector):
                 return None
             self.slot = 0
         self.slot += 1
-        meta, prompt = self.take()
-        node = allocator.branch_context(self.parent, self.slot, width, lineage, metadata=meta)
+        if self.dispatched:
+            self.current_plan, parent, meta, prompt = self.dispatched.pop(0)
+        else:
+            self.current_plan, parent = self.plan_data, self.parent
+            meta, prompt = self.take()
+        node = allocator.branch_context(parent, self.slot, max(width, self.slot), lineage, metadata=meta)
         node.update(meta, branch_focus=meta["branch"]["focus"])
         return node, prompt
 
     def take(self):
         """Return persistable metadata separately from private, transient prompt inputs."""
-        branch = self.pending.pop(0)
-        plan = self.plan_data
+        return self._build_branch_meta_prompt(self.plan_data, self.pending.pop(0))
+
+    def _build_branch_meta_prompt(self, plan, branch):
+        loaded, missing = (task_skills.load_skills(plan["director_skills"]) if "director_skills" in plan
+                           else (self.loaded, self.unknown))
         names = [*branch.get("skills", []), *branch.get("skill_ids", []),
-                 *plan.get("optimizer_skills", []), *plan.get("skill_ids", []), *self.loaded]
+                 *plan.get("optimizer_skills", []), *plan.get("skill_ids", []), *loaded]
         bodies, unknown = task_skills.load_skills(names)
-        selected = dict(director_skills=list(self.loaded), optimizer_skills=list(bodies),
-                        unknown_skills=list(dict.fromkeys(self.unknown + unknown)))
+        selected = dict(director_skills=list(loaded), optimizer_skills=list(bodies),
+                        unknown_skills=list(dict.fromkeys(missing + unknown)))
         layer = normalize_layer(branch.get("layer")) or normalize_layer(plan.get("layer"))
         self.active_layer = layer
         meta = dict(wave=self.wave, branch=branch, layer=layer, director_reason=plan["reason"], selected_skills=selected)
@@ -355,7 +409,7 @@ def _optimize(config, traces, source, targets, context, controller, api_retries,
 
 
 def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller, clock,
-             *, device_pool=None, priority=0):
+             *, device_pool=None, priority=0, live_tracker=None):
     candidates, gpu_count = tuple(spec.devices), None
     if device_pool is not None and spec.devices:
         candidates, gpu_count = tuple(device_pool), len(spec.devices)
@@ -366,23 +420,38 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
         _admit(controller)
         arms = iter(("b1", "c", "b2"))
 
-        power = GpuPowerMonitor(active_devices)
+        node_id = node["node_id"]
+        candidate = {}
+        if live_tracker:
+            live_tracker.register_trial_start(node_id, task_id=node["task_id"], label=label,
+                parent_ids=node["parent_ids"], devices=active_devices, root=root, overlay=overlay,
+                layer=node.get("metadata", {}).get("layer"), modified_files=node.get("modified_files", ()))
 
         def trial(path, settings=leased_spec):
-            arm = root / next(arms)
-            if path is None:
+            name = next(arms)
+            arm = root / name
+            power = GpuPowerMonitor(active_devices)
+            callback = live_tracker and live_tracker.update_arm(node_id, name, arm_dir=arm, monitor=power)
+            with power:
                 receipt = adapter.run_arm(settings, arm, path, bwrap=bwrap)
-            else:
-                with power:
-                    receipt = adapter.run_arm(settings, arm, path, bwrap=bwrap)
+            if callback:
+                callback(power.live_snapshot(tail_samples=20))
+            if path is not None:
+                candidate.update(power.summary())
             if spec.devices and not str(receipt.get("device", "")).startswith("cuda"):
                 raise InvalidReceipt("cuda_unavailable")
             return receipt
 
         start = clock()
-        result = adapter.judge_bcb(leased_spec, trial, overlay)
+        result = {}
+        try:
+            result = adapter.judge_bcb(leased_spec, trial, overlay)
+        finally:
+            if live_tracker:
+                live_tracker.register_trial_end(node_id, status=result.get("status", "INVALID"),
+                                                speedup=_safe_json(result.get("speedup")))
         result["leased_devices"] = list(active_devices)
-        result["gpu_telemetry"] = power.summary()
+        result["gpu_telemetry"] = candidate or GpuPowerMonitor(()).summary()
         if controller:
             controller.record_trial(clock() - start)
         return result
@@ -428,7 +497,10 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                      branches_per_wave=3, max_rounds=None, duration_s=None, grace_s=None, unlimited=False,
                      max_stagnant_waves: int = 12, chain_best=False, api_retries=2, scheduler_queue=None, task_id=None,
                      clock=time.monotonic, workload_ref=None, snapshot_fn=None, measure_fn=None,
-                     device_pool: tuple[str, ...] | None = None):
+                     device_pool: tuple[str, ...] | None = None,
+                     live_observe: bool | None = None, live_observe_delay_s: float = 25.0,
+                     live_observe_interval_s: float = 60.0, max_live_consults_per_wave: int = 2,
+                     max_midflight_branches_per_wave: int = 2):
     """Plan waves from qualified parents. Each round consumes one branch slot."""
     if isinstance(adapter, str):
         adapter = get_adapter(adapter)
@@ -437,6 +509,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     package = adapter.package(spec)
     snapshot_fn = snapshot_fn or record_run_snapshot
     measure_fn = measure_fn or _measure
+    if live_observe is None:
+        live_observe = measure_fn is _measure
     work, config = Path(work_dir).resolve(), Path(config_dir)
     if work.is_relative_to(spec.source_root) or spec.source_root.is_relative_to(work):
         raise ValueError("keep run and checkout directories separate")
@@ -457,8 +531,12 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         if len(pool_devices) < len(spec.devices):
             raise ValueError("device_pool too small for task")
     parallel_trials = 1
-    if scheduler_queue is not None and len(spec.devices) == 1 and len(pool_devices) > 1:
-        parallel_trials = min(len(pool_devices), branches_per_wave)
+    local_devices = Queue()
+    if (scheduler_queue is not None or live_observe) and len(spec.devices) == 1 and len(pool_devices) > 1:
+        extra = max_midflight_branches_per_wave if live_observe else 0
+        parallel_trials = min(len(pool_devices), branches_per_wave + max(0, extra))
+        for device in pool_devices:
+            local_devices.put(device)
     controller = (TimeBudgetController(duration_s, grace_s=grace_s, clock=clock, devices=parallel_trials)
                   if duration_s is not None else None)
     allocator = NodeIdAllocator(task_id)
@@ -489,8 +567,19 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             options["device_pool"] = pool_devices if device_pool is not None else None
         if variadic or "priority" in accepted:
             options["priority"] = priority
-        return measure_fn(adapter, settings, root, overlay, node, label, scheduler_queue,
-                          bwrap, controller, clock, **options)
+        if measure_fn is _measure or (live_observe and (variadic or "live_tracker" in accepted)):
+            options["live_tracker"] = live_tracker
+        leased = local_devices.get() if parallel_trials > 1 and scheduler_queue is None else None
+        try:
+            if leased is not None:
+                settings = replace(settings, devices=(leased,))
+                if "device_pool" in options:
+                    options["device_pool"] = (leased,)
+            return measure_fn(adapter, settings, root, overlay, node, label, scheduler_queue,
+                              bwrap, controller, clock, **options)
+        finally:
+            if leased is not None:
+                local_devices.put(leased)
 
     catalog = list_package_files(spec.source_root, package_name=package, extra_sources=extra_sources)
     directories = {Path(n).parent for n in targets}
@@ -513,10 +602,14 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     planner = WavePlanner(config, traces, controller, api_retries)
 
     state_lock = Lock()
+    live_tracker = LiveRunTracker(work)
+    inspector = LiveInspector(spec.source_root, package, extra_sources=extra_sources, work_dir=work,
+                              live_tracker=live_tracker, target_files=targets, history_provider=history.copy)
 
     def monitor(termination=None):
         summary = dict(**planner.layer_state(), task_id=task_id, rounds_run=len(history), passes=counts["PASS"],
                        rejects=counts["REJECT"], invalids=counts["INVALID"],
+                       live_consults=counts["live_consults"], midflight_dispatches=counts["midflight_dispatches"],
                        abstentions=counts["optimizer_abstained"],
                        screen_only=counts["SCREEN_ONLY"], termination=termination,
                        best_node_id=best_id, best_speedup=best_speedup,
@@ -560,7 +653,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         try:
             if not planner.plan(task_id=task_id, history=history, hardware=hardware,
                                 workload=workload, package_files=package_files,
-                                best_id=best_id, parents=parents, slots=slots, chain_best=chain_best):
+                                best_id=best_id, parents=parents, slots=slots, chain_best=chain_best, inspector=inspector):
                 termination = "director"
                 break
         except _Expired:
@@ -576,8 +669,10 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         plan = planner.plan_data
         wave_history = history.copy()
         wave_parents = parents.copy()
+        wave_best = best_id
 
         def propose(job, prompt, source):
+            plan = job["plan"]
             ids = job["parent_ids"]
             if len(ids) == 2:
                 merge_overlays(spec.source_root, *(wave_parents[p] for p in ids), source,
@@ -629,6 +724,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     row["reasons"] = ["stage2_confirm_failed", reason]
 
         def prepare_trial(job, source, future):
+            plan = job["plan"]
             node_id, ids, meta = job["node_id"], job["parent_ids"], job["metadata"]
             if termination != "max_rounds":
                 if len(ids) == 2 and source.exists():
@@ -660,6 +756,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 inherited = [f for r in wave_history if r.get("node_id") in ids
                              for f in r.get("modified_files", [])]
                 row["modified_files"] = sorted(set(inherited + row["files"]))
+                node["modified_files"] = row["modified_files"]
                 write_env_snapshot(root / "proposal.json", proposal)
                 requested = proposal.get("screen_min_speedup", plan.get("screen_min_speedup", threshold))
                 row["screen_threshold_used"] = screen_threshold(spec.min_speedup, confirmation, requested)
@@ -668,7 +765,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     planner.layers_tried[meta["layer"]] += 1
                     monitor()
                 row["gpu_attempted"] = bool(spec.devices)
-                return row, screen, node, proposal
+                return row, screen, node, proposal, plan
             except failures as exc:
                 failed(row, "stage1_screen", root, exc)
                 if overlay.exists():
@@ -678,7 +775,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 if len(ids) == 2 and source.exists():
                     shutil.rmtree(source)
 
-        def run_trial(row, screen, node, proposal):
+        def run_trial(row, screen, node, proposal, plan):
             nonlocal best_id, best_speedup
             node_id = node["node_id"]
             root = work / node_id
@@ -713,49 +810,116 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     shutil.rmtree(overlay)
                 record(row)
 
-        jobs = []
-        with ThreadPoolExecutor(max_workers=min(3, len(planner.pending))) as proposal_pool:
+        jobs, trials = {}, set()
+        admitted = checks = dispatched = 0
+        due = None
+        observe = live_observe and bool(spec.devices) and max_live_consults_per_wave > 0
+
+        def submit_branch(plan, meta, prompt):
+            nonlocal admitted
+            default = planner.parent_ids if chain_best else resolve_parent_ids(plan, wave_parents)
+            ids = default if chain_best else resolve_parent_ids(meta["branch"], wave_parents, default)
+            node_id, = allocator.allocate(ids, metadata=meta)
+            admitted += 1
+            source = wave_parents[ids[0]] if len(ids) == 1 else work / node_id / "merged"
+            job = dict(node_id=node_id, parent_ids=ids, round=len(wave_history) + admitted, metadata=meta, plan=plan)
+            allocator.write_lineage(work / "lineage.json")
+            if plan["action"] == "dispatch":
+                counts["midflight_dispatches"] += 1
+                live_tracker.record_event("director_midflight_dispatch", wave=wave, node_id=node_id,
+                                          reason=plan["reason"], parent_ids=ids)
+            future = proposal_pool.submit(propose, job, prompt, source)
+            jobs[future] = job, source
+            return future
+
+        def check_live():
+            nonlocal due, checks, dispatched
+            if not observe or checks >= max_live_consults_per_wave or termination != "max_rounds":
+                return
+            if due is not None and time.monotonic() < due:
+                return
+            runs = live_tracker.active_snapshots()
+            if not runs:
+                due = None
+                return
+            now = time.monotonic()
+            if due is None:
+                elapsed = max(0, time.time() - min(r["started_at"] for r in runs))
+                due = now + max(0, live_observe_delay_s - elapsed)
+            if controller and controller.should_stop_before_epoch():
+                checks = max_live_consults_per_wave
+                return
+            if now < due:
+                return
+            room = max_midflight_branches_per_wave - dispatched
+            if max_rounds is not None:
+                room = min(room, max_rounds - len(wave_history) - admitted)
+            checks += 1
+            with state_lock:
+                counts["live_consults"] += 1
+                live_tracker.record_event("director_live_check", wave=wave, check_index=checks,
+                                          nodes=[r["node_id"] for r in runs])
+                monitor()
+                recent = history.copy()
+            try:
+                decision, items = planner.observe_inflight(
+                    task_id=task_id, check_index=checks, inflight_runs=runs, history=recent,
+                    hardware=hardware, workload=workload, best_id=wave_best,
+                    parents=wave_parents, slots=max(0, room), chain_best=chain_best,
+                    package_files=package_files, inspector=inspector)
+            except failures as exc:
+                live_tracker.record_event("director_live_error", wave=wave, error=type(exc).__name__)
+            else:
+                with state_lock:
+                    if termination == "max_rounds" and live_tracker.active_snapshots():
+                        for meta, prompt in items:
+                            if controller and controller.should_stop_before_epoch():
+                                break
+                            submit_branch(decision, meta, prompt)
+                            dispatched += 1
+                        monitor()
+            due = time.monotonic() + live_observe_interval_s
+
+        executor = (ThreadPoolExecutor(max_workers=parallel_trials, thread_name_prefix=f"trial-{task_id}")
+                    if parallel_trials > 1 or observe else nullcontext())
+        with ThreadPoolExecutor(max_workers=3) as proposal_pool, executor as trial_pool:
             while planner.pending:
                 if controller and controller.should_stop_before_epoch():
                     termination = "time_budget"
                     break
-                meta, prompt = planner.take()
-                ids = planner.parent_ids if chain_best else resolve_parent_ids(
-                    meta["branch"], wave_parents, planner.parent_ids)
-                node_id, = allocator.allocate(ids, metadata=meta)
-                source = wave_parents[ids[0]] if len(ids) == 1 else work / node_id / "merged"
-                job = dict(node_id=node_id, parent_ids=ids, round=len(history) + len(jobs) + 1, metadata=meta)
-                future = proposal_pool.submit(propose, job, prompt, source)
-                jobs.append((job, source, future))
-                # Give immediate provider failures a chance to stop further admissions.
+                future = submit_branch(plan, *planner.take())
                 if planner.pending and wait([future], timeout=0.01).done:
                     error = future.exception()
                     if isinstance(error, transport.TransportError) and str(error) in transport.PERMANENT_ERRORS:
                         break
-            allocator.write_lineage(work / "lineage.json")
 
-            # Both executors drain before the next plan reads history or parents.
-            trials = []
-            executor = (ThreadPoolExecutor(max_workers=parallel_trials, thread_name_prefix=f"trial-{task_id}")
-                        if parallel_trials > 1 else nullcontext())
-            with executor as trial_pool:
-                ready = jobs
-                if trial_pool:
-                    by_future = {item[2]: item for item in jobs}
-                    ready = (by_future[f] for f in as_completed(by_future))
-                for job, source, future in ready:
-                    # Serial mode waits in branch order, outside the state lock.
-                    if not trial_pool:
-                        wait([future])
+            # One coordinator owns both future sets, including dynamically admitted siblings.
+            while jobs or trials:
+                pending = list(jobs) if parallel_trials > 1 else list(jobs)[:1]
+                watching = observe and checks < max_live_consults_per_wave and termination == "max_rounds"
+                timeout = .05 if watching and trials else None
+                if timeout and due is None and not jobs and not any(f.done() for f in trials):
+                    # Wake on lease admission even if no optimizer future is ready.
+                    live_tracker.wait_for_active(timeout)
+                    timeout = 0
+                if timeout and due is not None:
+                    timeout = min(timeout, max(.005, due - time.monotonic()))
+                done, _ = wait([*pending, *trials], timeout=timeout, return_when=FIRST_COMPLETED)
+                for future in done:
+                    if future in trials:
+                        trials.remove(future)
+                        future.result()
+                        continue
+                    job, source = jobs.pop(future)
                     with state_lock:
                         prepared = prepare_trial(job, source, future)
-                    if prepared is not None:
+                    if prepared:
                         if trial_pool:
-                            trials.append(trial_pool.submit(run_trial, *prepared))
+                            trials.add(trial_pool.submit(run_trial, *prepared))
                         else:
                             run_trial(*prepared)
-                for trial in trials:
-                    trial.result()
+                if trials:
+                    check_live()
 
     summary = monitor(termination)
     if controller:

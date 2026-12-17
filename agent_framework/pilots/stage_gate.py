@@ -150,3 +150,39 @@ def validate_director_plan(plan, parents):
             raise ValueError("invalid director branch")
         resolve_parent_ids(branch, parents, selected)
         selections(branch, ("skills", "skill_ids"))
+
+
+_VALID_INSPECT_TOOLS = ("query_live_telemetry", "query_process_and_log",
+                        "query_memory_compute_profile", "query_source_window")
+
+
+def validate_inspect_action(plan):
+    if (not isinstance(plan, dict) or plan.get("action") != "inspect"
+            or not isinstance(plan.get("reason"), str) or not plan["reason"].strip()
+            or not isinstance(plan.get("queries"), list) or not 1 <= len(plan["queries"]) <= 4):
+        raise ValueError("expected inspect reason and 1-4 queries")
+    for query in plan["queries"]:
+        if not isinstance(query, dict) or query.get("tool") not in _VALID_INSPECT_TOOLS:
+            raise ValueError("invalid inspection tool")
+        source = query["tool"] == "query_source_window"
+        numbers = {"start_line", "end_line"} if source else (
+            {"tail_lines"} if query["tool"] == "query_process_and_log" else set())
+        strings = {"file", "node_id"} if source else {"node_id"}
+        if (set(query) - numbers - strings - {"tool"}
+                or ("file" if source else "node_id") not in query
+                or any(type(query[k]) is not int for k in numbers.intersection(query))
+                or any(not isinstance(query[k], str) or not query[k].strip()
+                       for k in strings.intersection(query))):
+            raise ValueError("invalid inspection arguments")
+
+
+def validate_live_observe_decision(plan, parents):
+    if not isinstance(plan, dict) or not isinstance(plan.get("reason"), str) or not plan["reason"].strip():
+        raise ValueError("expected live decision reason")
+    action = plan.get("action")
+    if action == "inspect":
+        validate_inspect_action(plan)
+    elif action == "dispatch":
+        validate_director_plan(dict(plan, action="branch"), parents)
+    elif action != "continue":
+        raise ValueError("invalid live decision")

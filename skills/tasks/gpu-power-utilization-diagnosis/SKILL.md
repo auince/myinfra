@@ -27,3 +27,9 @@ Interpret `gpu_telemetry` (`power_draw_w_mean`, `power_limit_w`, `power_wall_rat
 
 3. **Online Serving Under SLO / Mixed Concurrency (vLLM / Continuous Batching)**
    - Evaluate goodput under latency SLOs and concurrency headroom; ensure batch scheduler overhead and KV-cache paging do not stall active slots between prefill/decode steps.
+
+4. **Live In-Flight Inspection & Mid-Flight Dispatch (`live_observe` + `inspect`)**
+   - Do not wait passively for long trials to finish before diagnosing bottlenecks. Upon receiving an in-flight `inflight_runs` check where `power_wall_ratio < 0.65` or `gpu_util_mean_pct < 75%` or `bottleneck_hint == "memory_bandwidth_bound"`:
+     1. Trigger `action: "inspect"` with `query_memory_compute_profile` (`node_id`) and `query_process_and_log` to separate **DRAM memory-bandwidth bound** (`mem_util_mean_pct` elevated relative to `gpu_util_mean_pct`, low arithmetic intensity, unfused elementwise/norm/layout copies) from **host/launch starvation** (low `gpu_util` and low `mem_util`, Python/DataLoader/`.synchronize()` stalls).
+     2. Follow up with `query_source_window` on the flagged hotspot file/lines inside the running node's overlay to verify exact operator shapes, dtype, or pipeline loops.
+     3. Immediately return `action: "dispatch"` with targeted orthogonal follow-up branches (`L4`/`L5` Triton/CUDA fusion & contiguous/channels_last layout for memory-bound steps; `L1`/`L3` `_pipeline/*.py` async prefetch, batching, `torch.compile` for host/launch starvation) so optimizers start coding and queueing onto pooled GPUs in parallel while the active trial continues.

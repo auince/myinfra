@@ -24,7 +24,7 @@ STAGE_KEYS = """status speedup reasons correctness_ok iou_match max_abs_err base
     loss_rel_diff grad_rel_diff overall_speedup steady_speedup screen_min_speedup min_speedup
     unique_images_verified detections_observed steady_prompts_observed steady_steps_observed
     num_images max_steps max_new_tokens""".split()
-PLAN_KEYS = """action name reason rationale diagnosis hypothesis focus instructions branches parent_id
+PLAN_KEYS = """queries action name reason rationale diagnosis hypothesis focus instructions branches parent_id
     requests windows file target_file start_line end_line edits file_edits new_files screen_min_speedup
     escalate_to_stage2 layer director_skills optimizer_skills skills selected_skills""".split()
 
@@ -100,6 +100,25 @@ def journal(path):
     return rows
 
 
+def tail_jsonl(path, limit=30):
+    if not regular(path):
+        return []
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 262144))
+            rows = []
+            for line in stream.read(262144).splitlines():
+                try:
+                    row = json.loads(line)
+                    if isinstance(row, dict):
+                        rows.append(row)
+                except (ValueError, RecursionError):
+                    continue
+            return rows[-limit:]
+    except OSError:
+        return []
+
+
 def discover(roots):
     """Stop at a task boundary, so a trace's summary never becomes a task."""
     runs, seen, sessions = [], set(), {}
@@ -148,7 +167,7 @@ def signature(roots):
     tasks, sessions = discover(roots)
     paths = [session / f for session in sessions for f in SESSION]
     for path, _, _ in tasks.values():
-        paths.extend(path / f for f in (*TASK, "quota_freeze.json", "director_chat.jsonl", "env_snapshot.json"))
+        paths.extend(path / f for f in (*TASK, "live_runs.json", "director_events.jsonl", "quota_freeze.json", "director_chat.jsonl", "env_snapshot.json"))
         paths.extend(f for pair in trace_files(path) for f in pair)
     result = []
     for path in paths:
@@ -478,7 +497,9 @@ def detail(key, path, session, timeline, *, summary_only=False):
                 stage1_status=obj(measured["stage1"]).get("status"),
                 stage2_status=obj(measured["stage2"]).get("status"),
                 escalated_reason=history[-1].get("escalated_reason") if history else None)
-    route_state = dict(steps=items(info.get("steps")) or ["基线", "分支规划", "候选优化", "初筛", "复验", "晋升"],
+    route_state = dict(live_runs=read(path / "live_runs.json") or None,
+                       director_events=tail_jsonl(path / "director_events.jsonl"),
+                       steps=items(info.get("steps")) or ["基线", "分支规划", "候选优化", "初筛", "复验", "晋升"],
                        active_layer=active, gate=gate, active_lease=lease, active_leases=active_leases,
                        best_parent=task["best_node"],
                        current_step=5 if state == "completed" else 4 if lease and "stage2" in lease["label"]
