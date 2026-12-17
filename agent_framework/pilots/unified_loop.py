@@ -112,7 +112,8 @@ class WavePlanner:
             suffix = f"_turn_{turn + 1:02d}" if live else (f"_turn_{turn:02d}" if turn else "")
             path = self.traces / (prefix + suffix + retry_suffix(context))
             prompt = UNIFIED_DIRECTOR_PROMPT + json.dumps(context, ensure_ascii=False, allow_nan=False)
-            plan = parse_json_reply(complete_with_retry(self.config, prompt, path, self.controller, self.retries))
+            answer = complete_with_retry(self.config, prompt, path, self.controller, self.retries)
+            plan = parse_json_reply(answer, allow_inspects=True)
             if plan.get("action") != "inspect":
                 return plan
             if not context["inspect_turns_remaining"]:
@@ -136,8 +137,15 @@ class WavePlanner:
                        available_skills=task_skills.list_skill_catalog(), loaded_director_skills=self.loaded)
         if self.controller:
             context["time_budget"] = self.controller.snapshot_dict()
-        plan = self._consult(context, inspector, max_inspect_turns, check_index)
-        validate_live_observe_decision(plan, parents)
+        for attempt in (1, 2):
+            try:
+                plan = self._consult(context, inspector, max_inspect_turns, check_index)
+                validate_live_observe_decision(plan, parents)
+                break
+            except (ValueError, TypeError, KeyError) as exc:
+                if attempt == 2:
+                    raise
+                context.update(retry_feedback=clean_text(str(exc))[:600], attempt=attempt + 1)
         items = []
         if plan["action"] == "dispatch":
             items = [self._build_branch_meta_prompt(plan, branch) for branch in plan["branches"][:slots]]
@@ -296,8 +304,9 @@ def _device_context(snapshot, devices):
 def _traceback_excerpt(root, exc):
     candidates = [exc.stderr, exc.output]
     for arm in ("b2", "c", "b1", ""):
-        for filename in ("driver.log", "stderr.log", "stderr", "run.log"):
-            path = root / arm / filename
+        directory = root / arm
+        for path in (directory / "driver.log", *sorted(directory.glob("driver_rank*.log")),
+                     directory / "stderr.log", directory / "stderr", directory / "run.log"):
             try:
                 if not path.is_file() or path.resolve() != path.absolute():
                     continue
@@ -854,6 +863,9 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             room = max_midflight_branches_per_wave - dispatched
             if max_rounds is not None:
                 room = min(room, max_rounds - len(wave_history) - admitted)
+            if room <= 0:
+                checks = max_live_consults_per_wave
+                return
             checks += 1
             with state_lock:
                 counts["live_consults"] += 1
@@ -865,7 +877,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 decision, items = planner.observe_inflight(
                     task_id=task_id, check_index=checks, inflight_runs=runs, history=recent,
                     hardware=hardware, workload=workload, best_id=wave_best,
-                    parents=wave_parents, slots=max(0, room), chain_best=chain_best,
+                    parents=wave_parents, slots=room, chain_best=chain_best,
                     package_files=package_files, inspector=inspector)
             except failures as exc:
                 live_tracker.record_event("director_live_error", wave=wave, error=type(exc).__name__)

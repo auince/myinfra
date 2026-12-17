@@ -8,6 +8,7 @@ import re
 import subprocess
 import threading
 import time
+from itertools import islice, zip_longest
 from pathlib import Path
 
 from .director_chat import clean_text, public_data
@@ -15,7 +16,7 @@ from .env_snapshot import write_env_snapshot
 from .gpu_telemetry import classify_bottleneck
 from .node_naming import is_canonical_node_id
 from .pilots.source_overlay import is_allowed_package_file, source_path
-from .pilots.stage_gate import validate_inspect_action
+from .pilots.stage_gate import validate_inspect_action, validate_symbol
 
 
 class LiveRunTracker:
@@ -125,9 +126,32 @@ def _tail(path, count):
         return [clean_text(line) for line in stream.read(65536).decode(errors="replace").splitlines()[-count:]]
 
 
-def _probe(command):
+def _arm_logs(arm: Path) -> list[Path]:
+    paths = [arm / "driver.log", *sorted(arm.glob("driver_rank*.log")), arm / "stderr.log"]
+    return [path for path in dict.fromkeys(paths) if _regular(path)]
+
+
+def _log_lines(paths, limit, *, timing_only=False):
+    # Interleave newest lines first so even a noisy rank cannot crowd out its peers.
+    tails = []
+    for path in paths:
+        lines = _tail(path, 150 if timing_only else limit)
+        if timing_only:
+            lines = [s for s in lines if re.search(r"step|time|\d\s*(?:ms|us|s\b)|throughput|tokens/s", s, re.I)]
+        prefix = f"[{clean_text(path.name)}] " if len(paths) > 1 else ""
+        tails.append([prefix + line for line in reversed(lines)])
+    result = []
+    for group in zip_longest(*tails):
+        result.extend(line for line in group if line is not None)
+        if len(result) >= limit:
+            break
+    return result[:limit][::-1]
+
+
+def _probe(command, *, timeout=1.5):
     try:
-        return subprocess.check_output(command, text=True, timeout=0.4, stderr=subprocess.DEVNULL)
+        return subprocess.check_output(command, text=True, timeout=timeout, stderr=subprocess.DEVNULL,
+                                       env={k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH") if k in os.environ})
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
 
@@ -201,7 +225,7 @@ class LiveInspector:
                     break
                 selected.update(children)
         return dict(node_id=node_id, processes=[clean_text(" ".join(processes[p])) for p in sorted(selected)[:40]],
-                    log_tail=_tail(arm / "driver.log", max(1, min(200, tail_lines))) if arm else [])
+                    log_tail=_log_lines(_arm_logs(arm), max(1, min(200, tail_lines))) if arm else [])
 
     def _source_file(self, file, row):
         if not is_allowed_package_file(file, self.package, self.extras):
@@ -215,21 +239,41 @@ class LiveInspector:
             raise ValueError("unavailable source")
         return path
 
-    def query_source_window(self, file, start_line=1, end_line=220, node_id=None):
+    def query_source_window(self, file, start_line=1, end_line=220, node_id=None, symbol=None):
         row = self._row(node_id) if node_id not in (None, "base") else {}
         path = self._source_file(file, row)
         if start_line < 1 or end_line < start_line:
             raise ValueError("invalid source range")
-        end = min(end_line, start_line + 249)
-        with path.open(encoding="utf8") as stream:
-            lines = []
-            for number, line in enumerate(stream, 1):
-                if number > end:
-                    break
-                if number >= start_line:
-                    indent = len(line) - len(line.lstrip(" \t"))
-                    lines.append(line[:min(indent, 120)] + clean_text(line))
-        return dict(file=file, start_line=start_line, end_line=start_line+len(lines)-1, text="\n".join(lines))
+        result = dict(file=file)
+        if symbol is not None:
+            validate_symbol(symbol)
+            text = path.read_text(encoding="utf8")
+            tree = ast.parse(text)
+            scope = tree.body
+            *classes, name = symbol.split(".")
+            for cls in classes:
+                match = next((n for n in scope if isinstance(n, ast.ClassDef) and n.name == cls), None)
+                if match is None:
+                    raise ValueError(f"unknown symbol: {symbol}")
+                scope = match.body
+            if not classes:
+                scope = [*scope, *(n for cls in tree.body if isinstance(cls, ast.ClassDef) for n in cls.body)]
+            definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            node = next((n for n in scope if isinstance(n, definitions) and n.name == name), None)
+            if node is None:
+                raise ValueError(f"unknown symbol: {symbol}")
+            start_line = node.lineno
+            end_line = min(node.end_lineno or start_line + 249, start_line + 249)
+            result["matched_symbol"] = symbol
+            source = text.splitlines()[start_line - 1:end_line]
+        else:
+            with path.open(encoding="utf8") as stream:
+                source = list(islice(stream, start_line - 1, min(end_line, start_line + 249)))
+        lines = []
+        for line in source:
+            indent = len(line) - len(line.lstrip(" \t"))
+            lines.append(line[:min(indent, 120)] + clean_text(line))
+        return dict(result, start_line=start_line, end_line=start_line+len(lines)-1, text="\n".join(lines))
 
     def _hotspots(self, row):
         root = self._directory(row, "root")
@@ -265,12 +309,19 @@ class LiveInspector:
             except (SyntaxError, ValueError, OSError, RecursionError):
                 continue
             lines = text.splitlines()
+            annotations = set()
             for node in ast.walk(tree):
+                annotation = getattr(node, "annotation", None) or getattr(node, "returns", None)
+                if annotation is not None:
+                    annotations.update(ast.walk(annotation))
+            for node in ast.walk(tree):
+                if node in annotations:
+                    continue
                 if isinstance(node, ast.Call):
                     kind = getattr(node.func, "attr", getattr(node.func, "id", ""))
                     if kind not in calls:
                         continue
-                elif isinstance(node, ast.BinOp) and isinstance(node.left, ast.BinOp):
+                elif isinstance(node, ast.BinOp) and isinstance(node.left, ast.BinOp) and not isinstance(node.op, ast.BitOr):
                     kind = "elementwise_chain"
                 else:
                     continue
@@ -291,15 +342,19 @@ class LiveInspector:
         counters = {}
         if "finished_at" not in row and row.get("arm") and re.fullmatch(r"\d+(,\d+)*", devices):
             for mode, count, fields in (("pmon", "1", "um"), ("dmon", "2", "pucm")):
-                counters[mode] = clean_text(_probe(["nvidia-smi", mode, "-c", count, "-s", fields, "-i", devices]))
+                command = ["nvidia-smi", mode, "-c", count, "-s", fields, "-i", devices]
+                counters[mode] = clean_text(_probe(command, timeout=2.5 if mode == "dmon" else 1.5))
         arm = self._directory(row, "arm_dir")
-        logs = _tail(arm / "driver.log", 150) if arm else []
-        timing = [s for s in logs if re.search(r"step|time|\d\s*(?:ms|us|s\b)|throughput|tokens/s", s, re.I)]
+        timing = _log_lines(_arm_logs(arm), 12, timing_only=True) if arm else []
+        keys = ("WORLD_SIZE", "ACCELERATE_USE_FSDP", "FSDP_VERSION", "FSDP_RESHARD_AFTER_FORWARD",
+                "FSDP_AUTO_WRAP_POLICY", "NCCL_IB_DISABLE", "NCCL_CUMEM_ENABLE", "NCCL_CUMEM_HOST_ENABLE",
+                "TORCH_CUDA_ARCH_LIST", "OMP_NUM_THREADS", "VLLM_USE_FLASHINFER_SAMPLER")
+        runtime_config = {k: clean_text(os.environ[k]) for k in keys if k in os.environ}
         metrics = _tail(arm / "metrics.json", 20) if arm else []
-        timings = [dict(value=float(value), unit=unit) for line in timing[-12:]
+        timings = [dict(value=float(value), unit=unit) for line in timing
                    for value, unit in re.findall(r"([0-9]{1,12}(?:[.][0-9]+)?)\s*(ms|us|s)\b", line)][:24]
         return dict(node_id=node_id, bottleneck_diagnosis=diagnosis, roofline=roofline, timings=timings,
-                    timing_lines=timing[-12:], metrics=metrics,
+                    timing_lines=timing, metrics=metrics, runtime_config=runtime_config,
                     hotspots=self._hotspots(row), **counters)
 
     def execute_queries(self, queries, *, max_queries=4) -> list[dict]:

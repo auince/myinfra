@@ -5,6 +5,7 @@ import re
 
 from ..api_quota_freeze import wait_for_quota_recovery, wait_if_frozen
 from .qwen3_loop import transport
+from .stage_gate import validate_inspect_action
 
 
 class _Expired(Exception):
@@ -79,18 +80,33 @@ def complete_reserved(config, prompt, work, *, run_dir=None, controller=None, se
             wait_for_quota_recovery(config, str(exc), run_dir=run_dir, trace_root=work, controller=controller)
 
 
-def parse_json_reply(answer, *, allow_reads=False):
-    """Keep plans and edits singular. Only read windows can span multiple objects."""
+def parse_json_reply(answer, *, allow_reads=False, allow_inspects=False):
+    """Keep plans and edits singular. Only homogeneous read or inspect batches may span objects."""
     remaining = answer.strip()
     if remaining.startswith("```") and remaining.endswith("```"):
         remaining = re.sub(r"^\s*json\b", "", remaining[3:-3], flags=re.I).strip()
     decoder = json.JSONDecoder()
+    queries = []
+    reasons = []
     requests = []
     while True:
         data, end = decoder.raw_decode(remaining)
         remaining = remaining[end:].lstrip()
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
+        if allow_inspects and data.get("action") == "inspect" and not requests:
+            validate_inspect_action(data)
+            queries.extend(data["queries"])
+            if len(queries) > 4:
+                raise ValueError("expected at most four inspection queries")
+            reason = data["reason"].strip()
+            if reason not in reasons:
+                reasons.append(reason)
+            if not remaining:
+                return dict(action="inspect", queries=queries, reason="；".join(reasons))
+            continue
+        if queries:
+            raise ValueError("cannot mix inspection and other actions")
         if not allow_reads or data.get("action") != "read":
             if remaining or requests:
                 raise ValueError("expected a single plan or proposal")

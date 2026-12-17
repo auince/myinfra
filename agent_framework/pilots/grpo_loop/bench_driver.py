@@ -396,6 +396,11 @@ def _build_grpo_profile(timings, history, optimizer_cls, embed_hooks):
         "entropy_mean": round(sum(entropies) / len(entropies), 4) if entropies else None,
         "mean_completion_len": round(sum(comp_lens) / len(comp_lens), 2) if comp_lens else None,
     }
+    generation = timings.get("generate") or timings.get("turn_totals")
+    if generation:
+        avg_generate = _avg(generation[sl] or generation)
+        profile["steady_generate_s"] = avg_generate
+        profile["steady_post_rollout_s"] = max(0.0, avg_r - avg_generate)
     return profile, steady_tot
 
 
@@ -429,7 +434,8 @@ def _train_grpo(args, output_dir):
         data_seed=args.seed, logging_steps=1, save_strategy="no", report_to="none",
     )
 
-    timings = {"rollout": [], "logps": [], "train_step": [], "optim": []}
+    timings = {"rollout": [], "generate": [], "generate_single_turn": [], "turn_totals": [],
+               "logps": [], "train_step": [], "optim": []}
     embed_hooks: list[int] = []
     cls = trl.GRPOTrainer
     can_wrap = (
@@ -445,6 +451,8 @@ def _train_grpo(args, output_dir):
 
         for attr, key in (
             ("_generate_and_score_completions", "rollout"),
+            ("_generate", "generate"),
+            ("_generate_single_turn", "generate_single_turn"),
             ("_get_per_token_logps_and_entropies", "logps"),
             ("training_step", "train_step"),
         ):
@@ -455,11 +463,15 @@ def _train_grpo(args, output_dir):
                 def _make_wrap(fn, bucket, record_hooks=False):
                     def _wrapped(self, *a, **kw):
                         _sync()
+                        turns = timings["generate_single_turn"]
+                        first_turn = len(turns)
                         t0 = time.perf_counter()
                         res = fn(self, *a, **kw)
                         _sync()
                         timings[bucket].append(time.perf_counter() - t0)
                         if record_hooks:
+                            if len(turns) > first_turn:
+                                timings["turn_totals"].append(sum(turns[first_turn:]))
                             hc = _count_embed_hooks(getattr(self, "model", None))
                             if hc is not None:
                                 embed_hooks.append(hc)
@@ -553,6 +565,20 @@ def _train_grpo(args, output_dir):
             if timings["rollout"] and timings["train_step"]
             else (None, [])
         )
+        if profile is not None:
+            model_config = getattr(getattr(trainer, "model", None), "config", None)
+            settings = dict(
+                world_size=world,
+                fsdp_enabled=os.environ.get("ACCELERATE_USE_FSDP") == "true",
+                fsdp_version=os.environ.get("FSDP_VERSION"),
+                fsdp_reshard_after_forward=os.environ.get("FSDP_RESHARD_AFTER_FORWARD"),
+                use_vllm=getattr(config, "use_vllm", None),
+                gradient_checkpointing=getattr(config, "gradient_checkpointing", True),
+                use_cache=getattr(model_config, "use_cache", None),
+            )
+            profile["distributed_config"] = {
+                key: value if type(value) in (bool, int, str) else None for key, value in settings.items()
+            }
         if callback is not None:
             steady_tot = callback.step_wall_times_s[1:]
         steady_tps = steady_step_ms = steady_source = steady_toks = None

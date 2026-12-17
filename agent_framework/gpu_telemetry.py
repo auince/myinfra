@@ -47,7 +47,9 @@ def classify_bottleneck(summary: dict) -> dict:
         regime = "memory_bandwidth_bound"
     elif gpu < 35 and mem < 35 and (wall is None or wall < .65):
         regime = "host_or_launch_bound"
-    elif gpu >= 85 or (wall is not None and wall >= .9):
+    elif gpu >= 75 and mem < 25 and wall is not None and wall < 0.45:
+        regime = "comm_or_launch_spin_bound"
+    elif (gpu >= 85 and (wall is None or wall >= 0.65)) or (wall is not None and wall >= 0.85):
         regime = "compute_or_power_bound"
     else:
         regime = "latency_or_small_batch_bound"

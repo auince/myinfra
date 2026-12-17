@@ -1,6 +1,7 @@
 """Shared admission rules for the short screen and independent confirmation."""
 
 import math
+import re
 import subprocess
 
 from ..director_chat import clean_text
@@ -156,6 +157,12 @@ _VALID_INSPECT_TOOLS = ("query_live_telemetry", "query_process_and_log",
                         "query_memory_compute_profile", "query_source_window")
 
 
+def validate_symbol(symbol):
+    if (not isinstance(symbol, str) or len(symbol) > 128
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", symbol)):
+        raise ValueError("invalid symbol")
+
+
 def validate_inspect_action(plan):
     if (not isinstance(plan, dict) or plan.get("action") != "inspect"
             or not isinstance(plan.get("reason"), str) or not plan["reason"].strip()
@@ -167,13 +174,18 @@ def validate_inspect_action(plan):
         source = query["tool"] == "query_source_window"
         numbers = {"start_line", "end_line"} if source else (
             {"tail_lines"} if query["tool"] == "query_process_and_log" else set())
-        strings = {"file", "node_id"} if source else {"node_id"}
+        strings = {"file", "node_id", "symbol"} if source else {"node_id"}
         if (set(query) - numbers - strings - {"tool"}
                 or ("file" if source else "node_id") not in query
                 or any(type(query[k]) is not int for k in numbers.intersection(query))
                 or any(not isinstance(query[k], str) or not query[k].strip()
                        for k in strings.intersection(query))):
             raise ValueError("invalid inspection arguments")
+        if "symbol" in query:
+            validate_symbol(query["symbol"])
+        if source and (query.get("start_line", 1) < 1
+                       or query.get("end_line", 220) < query.get("start_line", 1)):
+            raise ValueError("invalid source range")
 
 
 def validate_live_observe_decision(plan, parents):

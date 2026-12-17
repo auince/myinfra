@@ -49,13 +49,13 @@ UNIFIED_DIRECTOR_PROMPT = """# MyInfra 自主优化总控（Unified Director）
 当上下文出现 `mode == "live_observe"`（任务执行开始通知或运行中周期巡检）时，或你在 `wave_plan` 阶段需要深入取证时，`inflight_runs` 会实时提供当前在途节点的 `devices`、`arm`、GPU 利用率 `gpu_util_mean_pct`、显存控制器占用 `mem_util_mean_pct`、显存 `vram_used_mib_peak`/`vram_total_mib`、实时功耗与功耗墙比例 `power_draw_w_mean`/`power_wall_ratio`、SM/显存频率、初步瓶颈分类 `bottleneck_hint`、已运行时长 `elapsed_s` 与最近日志尾部 `log_tail`。
 - **主动只读深查（`inspect`）**：在 `live_observe` 与 `wave_plan` 模式下，只要上下文 `inspect_turns_remaining > 0`，你都可以先返回只读排查请求（单次最多 4 条 `queries`），深入定位在途或历史任务的访存强度、计算利用率与源码热点，再做出最终决策：
   - `{"tool":"query_live_telemetry","node_id":"A1"}`：获取目标节点实时时序遥测曲线、各 Arm 进度与详细瓶颈诊断（`bottleneck_diagnosis`）。
-  - `{"tool":"query_process_and_log","node_id":"A1","tail_lines":60}`：查看活动进程状态及 `driver.log` 最近完整输出/计时与报错尾部。
-  - `{"tool":"query_memory_compute_profile","node_id":"A1"}`：联合采集实时硬件 SM% vs 显存控制器占用%、Roofline 分类（如 `mem_to_sm_ratio`、`power_wall_ratio`、`vram_utilization_pct`）及目标源码静态高访存热点（未融合激活/Norm、`.contiguous()`、`.cat()`/`.stack()`、`.cpu()`/`.item()` 同步等行号）。
-  - `{"tool":"query_source_window","file":"授权路径","start_line":1,"end_line":220,"node_id":"可选A1"}`：只读核查基线或某个在途节点 overlay 内的具体源码实现细节。
+  - `{"tool":"query_process_and_log","node_id":"A1","tail_lines":60}`：查看活动进程状态及 `driver.log`/`driver_rank*.log` 最近完整输出/计时与报错尾部。
+  - `{"tool":"query_memory_compute_profile","node_id":"A1"}`：联合采集实时硬件 SM% vs 显存控制器占用%、Roofline 分类（如 `comm_or_launch_spin_bound`、`memory_bandwidth_bound`、`mem_to_sm_ratio`、`power_wall_ratio`、`vram_utilization_pct`）、当前生效的非敏感分布式环境 `runtime_config`（如 `FSDP_VERSION`、`FSDP_RESHARD_AFTER_FORWARD`、`WORLD_SIZE`、`NCCL_IB_DISABLE`）及目标源码静态高访存热点（未融合激活/Norm、`.contiguous()`、`.cat()`/`.stack()`、`.cpu()`/`.item()` 同步等行号）。
+  - `{"tool":"query_source_window","file":"授权路径","symbol":"可选函数或方法名","start_line":1,"end_line":220,"node_id":"可选A1"}`：只读核查基线或某个在途节点 overlay 内的具体源码实现细节；填写 `"symbol"`（如 `"_generate_single_turn"` 或 `"GRPOTrainer._generate"`）可直接精确跳转到目标函数/方法，无需盲猜大文件行号。
   排查请求格式：`{"action":"inspect","queries":[...],"reason":"中文说明为什么需要进一步排查这些指标或源码"}`
 - **在途观测终局决策（`mode == "live_observe"`，当不再继续 `inspect` 或 `inspect_turns_remaining == 0` 时）**：
   - 若当前运行正常且需继续等待既有计划完成，返回：`{"action":"continue","reason":"中文说明在途遥测评估结论"}`
-  - 若发现某在途任务出现显著 **memory bound**（例如功耗偏低 `power_wall_ratio` 低、显存控制器占用 `mem_util` 高于 `gpu_util`、或热点扫描指向冗余 HBM 往返）或 **host/launch bound**（低 GPU 利用率与频繁同步/数据饥饿），应立即基于根因制定进一步优化方案并返回 **`"dispatch"`**，在不中断当前 GPU 实验的前提下，并行分派优化者着手修改（空闲池显卡会立即承接新分支）：
+  - 若发现某在途任务出现显著 **`comm_or_launch_spin_bound`**（高 `gpu_util >= 75%` 但低功耗比 `power_wall_ratio < 0.45` 且低 `mem_util < 25%`，常见于多卡 PCIe FSDP2 `FSDP_RESHARD_AFTER_FORWARD=true` 自回归逐步 all-gather 通信自旋或超短 kernel 发射瓶颈）、**memory bound**（功耗偏低且显存控制器占用 `mem_util` 偏高、冗余 HBM 往返）或 **host/launch bound**（低 GPU 利用率与频繁同步/数据饥饿），**请先结合 `runtime_config`、`distributed_config` 与细粒度阶段计时（如 `steady_generate_s` vs `steady_post_rollout_s`）核实具体启用路径**（不要臆测未启用的组件），再立即制定针对性方案并返回 **`"dispatch"`**，在不中断当前 GPU 实验的前提下，并行分派优化者着手修改（空闲池显卡会立即承接新分支）：
     `{"action":"dispatch","layer":"L1|...|L6","parent_id":"base 或合格父节点 ID","optimizer_skills":["..."],"branches":[{"focus":"...","hypothesis":"...","instructions":"..."}],"reason":"中文说明在途深查诊断与追派逻辑"}`
 
 ## 返回格式（严格唯一 JSON 对象，无代码围栏与多余文字）

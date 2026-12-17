@@ -565,17 +565,19 @@ def run_grpo_loop(
             delay = live_observe_delay_s
             while checks < max_live_consults_per_wave and not stop.wait(delay):
                 delay = live_observe_interval_s
-                checks += 1
                 room = max_midflight_branches_per_wave - dispatched
                 if config.max_rounds is not None:
                     room = min(room, config.max_rounds - idx - len(planner.dispatched))
+                if room <= 0:
+                    break
+                checks += 1
                 tracker.record_event("director_live_check", wave=planner.wave, check_index=checks,
                                      node_id=node["node_id"])
                 try:
                     decision, items = planner.observe_inflight(
                         task_id=task_id, check_index=checks, inflight_runs=tracker.active_snapshots(),
                         history=history, hardware=hardware, workload=workload, best_id=best_id,
-                        parents=parents, slots=max(0, room), chain_best=config.chain_best,
+                        parents=parents, slots=room, chain_best=config.chain_best,
                         package_files=package_files, inspector=inspector)
                     if stop.is_set() or not items:
                         continue
@@ -587,7 +589,9 @@ def run_grpo_loop(
                         planner.dispatched.append((decision, ids[0], meta, prompt))
                         dispatched += 1
                         tracker.record_event("director_midflight_dispatch", wave=planner.wave,
-                                             parent_id=ids[0], reason=decision["reason"])
+                                             parent_id=ids[0], reason=decision["reason"],
+                                             branch_focus=meta["branch"]["focus"], layer=meta["layer"],
+                                             dispatch_index=dispatched)
                 except Exception as exc:
                     tracker.record_event("director_live_error", wave=planner.wave, error=type(exc).__name__)
 
@@ -601,11 +605,15 @@ def run_grpo_loop(
                 arm = directory / folder
                 power = GpuPowerMonitor(workload.devices)
                 publish = tracker.update_arm(node_id, name, arm_dir=arm, monitor=power)
-                with power:
-                    result = run_trial_fn(path) if run_trial_fn else _run_driver(workload, arm, path)
+                try:
+                    with power:
+                        result = run_trial_fn(path) if run_trial_fn else _run_driver(workload, arm, path)
+                finally:
+                    if name == "c":
+                        candidate.update(power.summary())
+                        if candidate.get("samples"):
+                            row["gpu_telemetry"] = candidate
                 publish(power.live_snapshot(20))
-                if path is not None:
-                    candidate.update(power.summary())
                 return result
 
             def evaluate():
