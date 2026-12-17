@@ -11,6 +11,7 @@ import sys
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from agent_framework.pilots.worker_launch import isolated, launch_command, verify_worker, worker_environment
 
 from agent_framework.env_snapshot import record_run_snapshot
 from agent_framework.time_budget import parse_round_limit
@@ -140,10 +141,9 @@ def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
         cmd.extend(["--images-dir", str(Path(spec.images_dir).resolve())])
     if spec.early_stop_steady:
         cmd.append("--early-stop-steady")
-    if bwrap:
-        cmd = ["bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--ro-bind", "/", "/",
-               "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind", str(work), str(work),
-               "--", *cmd]
+    cmd, expected_code = launch_command(
+        cmd, work, env, devices=spec.devices, readonly=(*roots, spec.weights, spec.images_dir),
+        restricted=bwrap or isolated())
     with (work / "driver.log").open("x") as log:
         try:
             subprocess.run(cmd, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -151,6 +151,7 @@ def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
         except subprocess.CalledProcessError as exc:
             exc.stderr = _traceback_excerpt(work, exc)
             raise
+    verify_worker(expected_code)
     return json.loads(out.read_bytes())
 
 

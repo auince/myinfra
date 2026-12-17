@@ -239,7 +239,7 @@ class ProtocolTests(unittest.TestCase):
             options = dict(spec=source, devices="0,1", propose_fn=self.fail, run_trial_fn=self.fail)
             resolved, _ = task_registry.get_adapter("grpo").prepare(options, self.root / "run")
             self.assertEqual(resolved.devices, ("0", "1"))
-            with (patch.dict(os.environ, settings),
+            with (patch.dict(os.environ, settings, MYINFRA_EXECUTION_MODE="trusted"),
                   patch.object(training, "_run_local_ranks", side_effect=StopIteration) as launch,
                   self.assertRaises(StopIteration)):
                 training.run_trl_subprocess(resolved, self.root / "arm")

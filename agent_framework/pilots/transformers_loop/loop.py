@@ -10,6 +10,7 @@ import time
 from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
+from agent_framework.pilots.worker_launch import isolated
 
 from agent_framework.director_chat import clean_text, run_populated
 from agent_framework.task_contract import task_context
@@ -118,11 +119,11 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
     snapshot = record_run_snapshot(
         work, track="transformers", python_bin=spec.python_bin, devices=devices,
         repo_dirs={"transformers": repo}, source_root=spec.source_root,
-        sandbox={"isolation_mode": "isolated_overlay_subprocess"},
+        sandbox={"requested_mode": "isolated" if isolated() else "trusted"},
         workload=dict(workload, model_dir=spec.model_dir, train_file=spec.train_file,
                       **(controller.scheduling() if controller else {})),
     ) or {}
-    bwrap = snapshot.get("sandbox", {}).get("bwrap_usable") is True
+    bwrap = isolated()
     hardware = _device_context(snapshot, devices)
     history = []
     counts = Counter()

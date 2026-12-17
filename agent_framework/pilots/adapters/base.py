@@ -9,6 +9,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+from agent_framework.pilots.worker_launch import isolated, launch_command, verify_worker, worker_environment
 
 from ...task_registry import TaskAdapter
 
@@ -174,27 +175,9 @@ class DriverAdapter(TaskAdapter):
         try:
             tmpdir = (created_tmp or work).resolve()
             env["TMPDIR"] = str(tmpdir)
-            if bwrap:
-                cmd = [
-                    "bwrap",
-                    "--die-with-parent",
-                    "--unshare-net",
-                    "--unshare-pid",
-                    "--ro-bind",
-                    "/",
-                    "/",
-                    "--dev-bind",
-                    "/dev",
-                    "/dev",
-                    "--proc",
-                    "/proc",
-                    "--bind",
-                    str(work),
-                    str(work),
-                    *(["--bind", str(tmpdir), str(tmpdir)] if tmpdir != work else []),
-                    "--",
-                    *cmd,
-                ]
+            cmd, expected_code = launch_command(
+                cmd, work, env, devices=spec.devices, readonly=(root, spec.data, spec.model),
+                restricted=bwrap or isolated(), scratch=tmpdir)
             with (work / "driver.log").open("x") as log:
                 subprocess.run(
                     cmd,
@@ -208,6 +191,7 @@ class DriverAdapter(TaskAdapter):
         finally:
             if created_tmp is not None:
                 shutil.rmtree(created_tmp, ignore_errors=True)
+        verify_worker(expected_code)
         return json.loads(out.read_bytes())
 
     def judge_bcb(self, spec, trial, overlay):

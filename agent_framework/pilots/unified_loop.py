@@ -15,6 +15,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from agent_framework.pilots.worker_launch import isolated
 from queue import Queue
 from threading import Lock, RLock
 
@@ -661,10 +662,10 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     snapshot = snapshot_fn(
         work, track=adapter.name, python_bin=spec.python_bin, devices=pool_devices if spec.devices else (),
         repo_dirs={package: spec.source_root}, source_root=spec.source_root,
-        sandbox={"isolation_mode": "isolated_overlay_subprocess"},
+        sandbox={"requested_mode": "isolated" if isolated() else "trusted"},
         workload=dict(workload, **inputs, **(controller.scheduling() if controller else {})),
     ) or {}
-    bwrap = snapshot.get("sandbox", {}).get("bwrap_usable") is True
+    bwrap = isolated()
     hardware = _device_context(snapshot, pool_devices if spec.devices else ())
     history, counts = [], Counter()
     parents = {"base": spec.source_root}
@@ -976,6 +977,12 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                         and any(r.get("node_id") for r in history))
             budget_ok = not (controller and controller.should_stop_before_epoch())
             director_idle = plan_future is None and live_future is None
+            if director_stopped and not inflight and best_id != plan_snap["wave_best"]:
+                # A late promotion invalidates the stop. Replan under the normal budget gates.
+                live_tracker.record_event("director_stop_superseded", wave=plan_snap["wave"],
+                                          previous_best=plan_snap["wave_best"], best_node_id=best_id)
+                director_stopped = False
+                stop_new_waves = budget_expired
             available = director_idle and not stop_new_waves and termination == "max_rounds" and budget_ok
             can_plan = available and (remaining is None or remaining > 0) and not stagnant
             need_plan = can_plan and (not inflight or (rolling and resolved_since_plan > 0

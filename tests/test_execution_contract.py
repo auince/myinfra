@@ -217,6 +217,39 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(result["history"][0]["reasons"], ["TimeoutError"])
         self.assertIsNone(result["history"][0]["stage1_screen"])
 
+    def test_rolling_stop_reconsidered_after_late_promotion(self):
+        started, stopping = threading.Event(), threading.Event()
+        decisions = []
+
+        def complete(config, prompt, *args, **kwargs):
+            body = json.loads(prompt.splitlines()[-1])
+            if "node_id" in body:
+                return json.dumps(edit("sample/a.py"))
+            decisions.append((body["best_node_id"], [r["node_id"] for r in body["history"]]))
+            if body["wave"] == 1:
+                return json.dumps(plan("fast", "slow"))
+            stopping.set()
+            return json.dumps(plan(action="stop"))
+
+        def measure(adapter, settings, root, overlay, node, label, *args, **kwargs):
+            if node["node_id"] == "A1":
+                self.assertTrue(started.wait(5))
+                return dict(status="REJECT", device="cuda:0", speedup=.9, correctness_ok=True, reasons=["slow"])
+            started.set()
+            self.assertTrue(stopping.wait(5))
+            return dict(status="PASS", device="cuda:0", speedup=1.2, correctness_ok=True, reasons=[])
+
+        with patch.object(loop, "complete_with_retry", complete):
+            result = loop.run_unified_loop(
+                self.generic, self.root / "rolling", self.root, targets=("sample/a.py",), task_id="sample",
+                branches_per_wave=2, max_rounds=6, device_pool=("0", "1"), live_observe=True,
+                max_live_consults_per_wave=0, measure_fn=measure, snapshot_fn=lambda *a, **kw: {})
+        self.assertEqual(decisions, [("base", []), ("base", ["A1"]), ("A2", ["A1", "A2"])])
+        self.assertEqual(result["termination"], "director")
+        self.assertEqual(result["stop_evidence"], ["A2"])
+        self.assertEqual(result["rounds_run"], 2)
+        self.assertEqual(result["gpu_attempted_nodes"], 2)
+
     def test_live_chain_best_uses_same_parent_as_director(self):
         promoted, refill = threading.Event(), threading.Event()
         write_snapshot = loop.write_env_snapshot

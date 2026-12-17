@@ -9,6 +9,7 @@ import subprocess
 import sys
 from dataclasses import KW_ONLY, dataclass, field, replace
 from pathlib import Path
+from agent_framework.pilots.worker_launch import isolated, launch_command, verify_worker, worker_environment
 
 from ..grpo_loop.evaluator import check_gpus_free
 from ..grpo_loop.steady_state import steady_decode
@@ -152,9 +153,7 @@ def run_transformers_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False
     roots = [spec.source_root, Path(__file__).resolve().parents[3]]
     if overlay_dir is not None:
         roots.insert(0, overlay_dir.resolve())
-    roots.extend(Path(p).absolute() for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p)
-    env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "CUDA_HOME", "HF_HOME",
-                                      "HF_HUB_CACHE", "HOME") if k in os.environ}
+    env = worker_environment()
     env.update(PYTHONPATH=os.pathsep.join(map(str, roots)), CUDA_VISIBLE_DEVICES=",".join(spec.devices),
                PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1", TMPDIR=str(work),
                TOKENIZERS_PARALLELISM="false")
@@ -173,12 +172,9 @@ def run_transformers_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False
         command.extend(["--min-new-tokens", str(spec.min_new_tokens)])
     if spec.early_stop_steady:
         command.extend(["--early-stop-steady", "--min-steady-prompts", str(spec.min_steady_prompts)])
-    if bwrap:
-        command = [
-            "bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--ro-bind", "/", "/",
-            "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind", str(work), str(work),
-            "--", *command,
-        ]
+    command, expected_code = launch_command(
+        command, work, env, devices=spec.devices, restricted=bwrap or isolated(),
+        readonly=(spec.source_root, overlay_dir, spec.model_dir, spec.train_file))
     require_free(spec)
     try:
         with (work / "driver.log").open("x") as log:
@@ -186,6 +182,7 @@ def run_transformers_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False
                            stdin=subprocess.DEVNULL, check=True, timeout=spec.timeout_s)
     finally:
         require_free(spec)
+    verify_worker(expected_code)
     receipt = json.loads(out.read_bytes())
     receipt["from_driver"] = True
     return TransformersMeasurement(**receipt)

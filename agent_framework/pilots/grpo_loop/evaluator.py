@@ -11,6 +11,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from agent_framework.pilots.worker_launch import isolated, launch_command, verify_worker, worker_environment
 from typing import Callable, Literal
 
 from agent_framework.redaction import PRIVATE_VALUE as _SECRET_RE
@@ -697,11 +698,8 @@ def run_trl_subprocess(
     roots = [spec.trl_repo, str(Path(__file__).resolve().parents[3])]
     if overlay_dir is not None:
         roots.insert(0, str(overlay_dir.resolve()))
-    for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep):
-        if entry and Path(entry).resolve() != Path.cwd():
-            roots.append(str(Path(entry).absolute()))
     env = dict(
-        os.environ,
+        worker_environment(),
         CUDA_VISIBLE_DEVICES=",".join(spec.devices),
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONUNBUFFERED="1",
@@ -715,9 +713,22 @@ def run_trl_subprocess(
     if spec.mode == "grpo-trainer":
         env.setdefault("TORCH_LOGS", "recompiles")
     command = _driver_command(spec, out)
-    if len(spec.devices) > 1 and spec.mode == "grpo-trainer":
+    world = len(spec.devices) if spec.mode == "grpo-trainer" else 1
+    restricted = isolated() and spec.mode != "synthetic"
+    if world > 1 and restricted:
+        command = [spec.python_bin, "-B", "-m", "agent_framework.pilots.rank_group",
+                   str(world), str(spec.timeout_s), *command]
+    command, expected_code = launch_command(
+        command, work_dir, env, devices=spec.devices, world=world, restricted=restricted,
+        readonly=(spec.trl_repo, overlay_dir, spec.model_dir, spec.train_file))
+    if world > 1:
         try:
-            _run_local_ranks(command, env, work_dir, len(spec.devices), spec.timeout_s)
+            if restricted:
+                with (work_dir / "driver.log").open("w") as log:
+                    subprocess.run(command, cwd=work_dir, env=env, check=True, stdin=subprocess.DEVNULL,
+                                   stdout=log, stderr=subprocess.STDOUT, timeout=spec.timeout_s)
+            else:
+                _run_local_ranks(command, env, work_dir, world, spec.timeout_s)
         except subprocess.CalledProcessError as exc:
             failed = getattr(exc, "rank", None)
             ranks = sorted(range(len(spec.devices)), key=lambda rank: rank != failed)
@@ -737,6 +748,7 @@ def run_trl_subprocess(
                 if diag:
                     exc.output = diag
                 raise
+    verify_worker(expected_code)
     metrics = json.loads(out.read_text(encoding="utf-8"))
     metrics["from_driver"] = True
     measurement = GrpoMeasurement(**{

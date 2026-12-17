@@ -332,7 +332,7 @@ class InfrastructureTests(unittest.TestCase):
             stdout.write(f"RuntimeError: worker {rank} failed\n")
             return Mock(**{"poll.return_value": 7 if rank == 3 else 0})
 
-        with patch.object(evaluator.socket, "socket") as sock, patch.object(subprocess, "Popen", worker):
+        with patch.dict("os.environ", MYINFRA_EXECUTION_MODE="trusted"), patch.object(evaluator.socket, "socket") as sock, patch.object(subprocess, "Popen", worker):
             sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 48123)
             with self.assertRaises(subprocess.CalledProcessError) as failure:
                 evaluator.run_trl_subprocess(spec, self.root)

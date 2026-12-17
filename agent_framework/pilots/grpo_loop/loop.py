@@ -15,6 +15,7 @@ import threading
 from contextlib import suppress
 from dataclasses import KW_ONLY, asdict, dataclass, field, fields, replace
 from pathlib import Path
+from agent_framework.pilots.worker_launch import isolated
 from tempfile import TemporaryDirectory
 
 from agent_framework.director_chat import ack_guidance, peek_guidance, run_populated
@@ -398,7 +399,7 @@ def run_grpo_loop(
     snapshot = record_run_snapshot(
         work_dir, track="grpo", python_bin=spec.python_bin, devices=list(devices),
         repo_dirs={"trl": spec.trl_repo},
-        sandbox={"isolation_mode": "isolated_overlay_subprocess"},
+        sandbox={"requested_mode": "isolated" if isolated() else "trusted"},
         workload=dict(workload, model_dir=spec.model_dir, train_file=spec.train_file,
                       **(controller.scheduling() if controller else {})),
         probe_external=spec.mode != "synthetic" and run_trial_fn is None,
