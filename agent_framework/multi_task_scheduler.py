@@ -91,6 +91,19 @@ def run_experiment(queue, task_id, node_id, parent_ids, label, devices, run_fn, 
     return outcome.result
 
 
+def run_on_devices(queue, task_id, node_id, parent_ids, label, spec, run_fn, device_pool=None):
+    """Keep the workload width, binding its physical devices only after dispatch."""
+    devices = tuple(spec.devices)
+    pool = tuple(device_pool) if device_pool is not None and devices else devices
+
+    def bound(leased):
+        active = replace(spec, devices=tuple(leased)) if tuple(leased) != devices else spec
+        return run_fn(active)
+
+    return run_experiment(queue, task_id, node_id, parent_ids, label, pool, bound,
+                          gpu_count=len(devices) if device_pool is not None and devices else None)
+
+
 def _gpu_idle(devices):
     """Fail closed unless every selected GPU has less than 500 MiB in use."""
     if not devices:
@@ -410,10 +423,14 @@ class MultiTaskScheduler:
             kwargs["workload_ref"] = task.workload_ref
         pool = _device_pool(kwargs.pop("device_pool", None))
         spec, kwargs = adapter.prepare(kwargs, work)
-        if pool is not None and "device_pool" in inspect.signature(getattr(adapter, "loop", adapter.run_loop)).parameters:
-            if pool != "auto" and len(pool) < len(spec.devices):
+        if pool is not None:
+            devices = tuple(str(d) for d in getattr(spec, "devices", ()))
+            if pool != "auto" and len(pool) < len(devices):
                 raise ValueError("device_pool too small for task")
-            kwargs["device_pool"] = pool
+            if "device_pool" in inspect.signature(getattr(adapter, "loop", adapter.run_loop)).parameters:
+                kwargs["device_pool"] = pool
+            elif pool != "auto" and not set(devices).issubset(pool):
+                raise ValueError("fixed device assignment outside device_pool")
         kwargs.update(work_dir=work, task_id=task.task_id)
         inspect.signature(adapter.run_loop).bind(spec, scheduler_queue=None, **kwargs)
         return adapter.run_loop, spec, kwargs

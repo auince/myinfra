@@ -158,13 +158,14 @@ def _probe(command, *, timeout=1.5):
 
 class LiveInspector:
     def __init__(self, source_root, package_name, *, extra_sources=None, work_dir=None,
-                 live_tracker=None, target_files=(), history_provider=None):
+                 live_tracker=None, target_files=(), history_provider=None, allowed_files=None):
         self.source = Path(source_root).resolve()
         self.package = package_name
         self.extras = extra_sources or {}
         self.live_tracker = live_tracker
         self.work = Path(work_dir).resolve() if work_dir else getattr(live_tracker, "work", None)
         self.targets = target_files
+        self.allowed_files = None if allowed_files is None else frozenset(allowed_files)
         self.history = history_provider or list
 
     def _row(self, node_id):
@@ -176,9 +177,7 @@ class LiveInspector:
         for entry in reversed(self.history()):
             if entry.get("node_id") == node_id:
                 stage = entry.get("stage2_realistic") or entry.get("stage1_screen") or {}
-                root = node_id
-                if self.package == "trl" and type(entry.get("round")) is int:
-                    root = f"round_{entry['round']:02d}"
+                root = entry.get("artifact_root") or node_id
                 return dict(node_id=node_id, root=root, overlay=f"{root}/overlay",
                             modified_files=entry.get("modified_files", entry.get("files", [])),
                             telemetry=dict(summary=entry.get("gpu_telemetry") or stage.get("gpu_telemetry") or {}))
@@ -228,12 +227,16 @@ class LiveInspector:
                     log_tail=_log_lines(_arm_logs(arm), max(1, min(200, tail_lines))) if arm else [])
 
     def _source_file(self, file, row):
+        if self.allowed_files is not None and file not in self.allowed_files:
+            raise ValueError("source outside requested scope")
         if not is_allowed_package_file(file, self.package, self.extras):
             raise ValueError("forbidden source")
         for key in ("overlay", "root"):
             directory = self._directory(row, key)
             if directory and _regular(directory / file):
                 return directory / file
+        if row.get("node_id") not in (None, "base"):
+            raise ValueError("requested node source unavailable")
         path = source_path(self.source, file, self.extras)
         if not _regular(path):
             raise ValueError("unavailable source")
@@ -244,7 +247,7 @@ class LiveInspector:
         path = self._source_file(file, row)
         if start_line < 1 or end_line < start_line:
             raise ValueError("invalid source range")
-        result = dict(file=file)
+        result = dict(file=file, source_node_id=node_id or "base")
         if symbol is not None:
             validate_symbol(symbol)
             text = path.read_text(encoding="utf8")
@@ -349,12 +352,19 @@ class LiveInspector:
         keys = ("WORLD_SIZE", "ACCELERATE_USE_FSDP", "FSDP_VERSION", "FSDP_RESHARD_AFTER_FORWARD",
                 "FSDP_AUTO_WRAP_POLICY", "NCCL_IB_DISABLE", "NCCL_CUMEM_ENABLE", "NCCL_CUMEM_HOST_ENABLE",
                 "TORCH_CUDA_ARCH_LIST", "OMP_NUM_THREADS", "VLLM_USE_FLASHINFER_SAMPLER")
-        runtime_config = {k: clean_text(os.environ[k]) for k in keys if k in os.environ}
+        runtime_config = {}
+        if arm and _regular(arm / "launch.json"):
+            try:
+                runtime = json.loads((arm / "launch.json").read_text()).get("runtime_config", {})
+                runtime_config = {k: clean_text(str(runtime[k])) for k in keys if k in runtime}
+            except (OSError, ValueError, AttributeError, TypeError):
+                pass
         metrics = _tail(arm / "metrics.json", 20) if arm else []
         timings = [dict(value=float(value), unit=unit) for line in timing
                    for value, unit in re.findall(r"([0-9]{1,12}(?:[.][0-9]+)?)\s*(ms|us|s)\b", line)][:24]
         return dict(node_id=node_id, bottleneck_diagnosis=diagnosis, roofline=roofline, timings=timings,
                     timing_lines=timing, metrics=metrics, runtime_config=runtime_config,
+                    runtime_source="worker_launch" if runtime_config else "unavailable",
                     hotspots=self._hotspots(row), **counters)
 
     def execute_queries(self, queries, *, max_queries=4) -> list[dict]:

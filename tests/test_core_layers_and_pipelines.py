@@ -153,8 +153,8 @@ def train():
         plan = dict(action="branch", parent_id="base", reason="test", layer="L2", branches=[branch] * 3)
         edit = json.dumps(dict(name="kernel", new_files={self.kernel: "x = 1"}))
         replies = [json.dumps(plan), "{}", edit, edit]
-        results = [dict(status="REJECT", speedup=s, correctness_ok=True, reasons=["insufficient_speedup"])
-                   for s in (1.029, 1.03)]
+        results = [dict(status="REJECT", speedup=1.05, correctness_ok=True, reasons=["insufficient_speedup"]),
+                   dict(status="REJECT", speedup=1.05, correctness_ok=False, reasons=["quality_regression"])]
         with patch.object(unified_loop, "complete_with_retry", side_effect=replies):
             summary = unified_loop.run_unified_loop(
                 GenericWorkloadSpec(self.source, "pkg"), self.root / "depth", self.root, targets=[self.target],
@@ -163,7 +163,7 @@ def train():
         self.assertEqual([r["status"] for r in summary["history"]], ["INVALID", "REJECT", "REJECT"])
         self.assertEqual(summary["layers_evaluated"], dict(dict.fromkeys(LAYERS, 0), L2=2))
         self.assertEqual(summary["layers_near_miss"], dict(dict.fromkeys(LAYERS, 0), L2=1))
-        self.assertEqual(summary["min_evals_per_layer"], 6)
+        self.assertNotIn("min_evals_per_layer", summary)
 
     def test_runtime_compile_and_indexing(self):
         for code in ("import torch\ntorch.compile(model)", "import torch as t\nt.compile(model)", "x[i]"):
@@ -438,8 +438,8 @@ class ScoreTests(unittest.TestCase):
         row = dict(inputs="x", loss=1, train_loss=1, images_per_s=1)
         for x, y, z, count, reject in (
             (.5, .6, .52, 202, False), (.5, .5, .52, 202, False), (.5, .485, .5, None, False),
-            (.5, .484, .5, 202, True), (.5, .486, .52, 202, False), (.5, .485, .52, 202, True),
-            (.5, .48, .5, 40, False), (0, -.001, 0, 202, True), (.5, float("nan"), .5, 202, True),
+            (.5, .484, .5, 202, True), (.5, .486, .52, 202, True), (.5, .485, .52, 202, True),
+            (.5, .48, .5, 40, True), (0, -.001, 0, 202, True), (.5, float("nan"), .5, 202, True),
             (.5, 1.1, .5, 202, True),
         ):
             with self.subTest(x=x, y=y, z=z, count=count):
@@ -461,5 +461,6 @@ class ScoreTests(unittest.TestCase):
                 with self.subTest(key=key):
                     spec = SimpleNamespace(max_p95_ratio=1.05)
                     for delta, expected in ((tolerance * .9, []), (tolerance + .001, [key + suffix])):
-                        _, reasons = adapter.compare(spec, row, dict(row, **{key: 1 + delta}), row)
+                        proposed = 1 - delta if key in adapter.absolute else 1 + delta
+                        _, reasons = adapter.compare(spec, row, dict(row, **{key: proposed}), row)
                         self.assertEqual(reasons, expected)

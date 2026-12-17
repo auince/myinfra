@@ -27,7 +27,7 @@ def plan():
     return dict(action="branch", parent_id="base", reason="measure",
                 director_skills=[POWER], optimizer_skills=["action-ladder", "unknown"],
                 branches=[dict(focus="ops", hypothesis=f"option {i}", instructions="test",
-                               skills=[name]) for i, name in enumerate(
+                               skill_ids=[name]) for i, name in enumerate(
                                    ("llm-inference", "rl-grpo-training", "vision-detection-yolo"))])
 
 
@@ -58,9 +58,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(catalog["action-ladder"]["category"], "generic")
         self.assertFalse(any(k.startswith("l40-") for k in catalog))
         bodies, unknown = task_skills.load_skills([POWER, POWER, "action-ladder", "../private"], max_chars=47)
-        self.assertEqual(sum(map(len, bodies.values())), 47)
-        self.assertEqual(unknown, ["../private"])
-        self.assertFalse(bodies[POWER].startswith("---"))
+        self.assertEqual(bodies, {})
+        self.assertEqual(unknown, [POWER, "action-ladder", "../private"])
+        self.assertFalse(task_skills.load_skills([POWER])[0][POWER].startswith("---"))
         self.assertEqual(len(task_skills.load_skills(list(catalog), max_skills=2)[0]), 2)
         (self.root / "tasks").symlink_to(task_skills.SKILLS_ROOT / "tasks")
         (self.root / "action-ladder").symlink_to(task_skills.SKILLS_ROOT / "action-ladder")
@@ -105,6 +105,9 @@ class ProtocolTests(unittest.TestCase):
                             self.assertIn("workload", body)
                             self.assertIn(POWER, [s["name"] for s in body["available_skills"]])
                             self.assertEqual(body["loaded_director_skills"], {})
+                            return json.dumps(dict(action="load_skills", director_skills=[POWER]))
+                        if len(directors) == 2:
+                            self.assertIn(POWER, body["loaded_director_skills"])
                             return json.dumps(plan())
                         self.assertIn(POWER, body["loaded_director_skills"])
                         self.assertEqual(len(body["history"]), 3)
@@ -114,7 +117,7 @@ class ProtocolTests(unittest.TestCase):
                     self.assertIn("every sibling", body["user_guidance"][0]["text"])
                     self.assertFalse(chat.pending_guidance(work))
                     self.assertIn("unknown", body["unknown_skills"])
-                    names = plan()["branches"][len(calls)]["skills"] + ["action-ladder", POWER]
+                    names = plan()["branches"][len(calls)]["skill_ids"] + ["action-ladder"]
                     self.assertEqual(body["assigned_skills"], task_skills.load_skills(names)[0])
                     calls.append(body["node_id"])
                     return json.dumps(dict(name="identity", diagnosis="copy", rationale="test",
@@ -153,7 +156,7 @@ class ProtocolTests(unittest.TestCase):
                             self.repo, "custom", lambda spec, arm, overlay: 110 if overlay else 100, judge)
                         unified_loop.run_unified_loop(spec, work, self.root, **options)
                 self.assertEqual(calls, ["A1", "A2", "A3"])
-                self.assertEqual(len(directors), 2)
+                self.assertEqual(len(directors), 3)
                 ledger = json.loads((work / "lineage.json").read_bytes())["nodes"]
                 journal = (work / "journal.jsonl").read_text()
                 self.assertNotIn("every sibling", journal)
@@ -207,7 +210,7 @@ class ProtocolTests(unittest.TestCase):
                           source_root=self.repo, package_name="custom", max_rounds=1,
                           run_arm_fn=lambda spec, arm, overlay: 110 if overlay else 100, judge_bcb_fn=judge)
             proposal = dict(name="identity", file_edits={"custom/ops.py": [dict(old="x * 1", new="x")]})
-            with patch.object(transport, "complete", side_effect=map(json.dumps, (plan(), proposal))) as api:
+            with patch.object(transport, "complete", side_effect=map(json.dumps, (plan(), plan(), proposal))) as api:
                 result = scheduler.MultiTaskScheduler(self.root / "scheduled", [config]).run()
             self.assertEqual(result["audio"]["passes"], 1)
             ctx = json.loads(api.call_args_list[0].args[1].splitlines()[-1])

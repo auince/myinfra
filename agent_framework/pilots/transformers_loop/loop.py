@@ -11,22 +11,22 @@ from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from agent_framework.director_chat import ack_guidance, clean_text, peek_guidance, run_populated
+from agent_framework.director_chat import clean_text, run_populated
+from agent_framework.task_contract import task_context
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
 from agent_framework.gpu_telemetry import GpuPowerMonitor
-from agent_framework.multi_task_scheduler import run_experiment
+from agent_framework.multi_task_scheduler import run_on_devices
 from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, loop_budget
 
 from ..unified_loop import (
-    WavePlanner, _device_context, _outline_source, _read_window, _safe_json, planning_failure,
+    WavePlanner, _device_context, _optimize, _safe_json, planning_failure,
 )
-from ..stage_gate import failure_reason
-from ..proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit
+from ..stage_gate import OptimizerAbstained, abstention, failure_reason, modified_files
+from ..proposal_api import _Expired, _admit, provider_failure_limit
 from ..qwen3_loop import transport
-from ..source_overlay import apply_overlay, validate_targets
-from ..unified_prompts import UNIFIED_OPTIMIZER_PROMPT
-from ..stage_gate import PrematureStop, escalation_reason, request_decision, retry_suffix, screen_threshold
+from ..source_overlay import apply_overlay, merge_overlays, validate_targets
+from ..stage_gate import PrematureStop, escalation_reason, request_decision, screen_threshold
 from .evaluator import GpuBusy, evaluate_transformers_bcb, require_free, run_transformers_subprocess
 
 DEFAULT_TARGETS = (
@@ -34,9 +34,6 @@ DEFAULT_TARGETS = (
     "transformers/cache_utils.py",
     "transformers/generation/utils.py",
 )
-
-_INSTRUCTIONS = UNIFIED_OPTIMIZER_PROMPT + "\n"
-
 
 def resolve_targets(spec, targets=None):
     if targets is not None:
@@ -56,39 +53,8 @@ def resolve_targets(spec, targets=None):
 
 
 def _propose(config_dir, traces, source, targets, context, controller, api_retries):
-    files = {name: (source / name).read_text(encoding="utf-8") for name in targets}
-    inline = sum(map(len, files.values())) <= 45_000
-    if inline:
-        context["sources"] = files
-    else:
-        context["outlines"] = {name: _outline_source(text) for name, text in files.items()}
-        context["windows"] = []
-    for turn in range(1, 5):
-        can_read = not inline and turn < 4
-        prompt = _INSTRUCTIONS
-        if can_read:
-            prompt += ('You may first request up to 260 lines as JSON '
-                       '{"action":"read","file":"path","start_line":1,"end_line":260}.\n')
-        if controller:
-            context["time_budget"] = controller.snapshot_dict()
-        work = traces / f"round_{context['round']:04d}{retry_suffix(context)}_turn_{turn}"
-        ids = peek_guidance(traces.parent, context)
-        answer = complete_with_retry(
-            config_dir, prompt + json.dumps(context), work, controller, api_retries,
-            on_success=lambda: ack_guidance(traces.parent, ids, context["round"], context.get("node_id")),
-        )
-        data = parse_json_reply(answer, allow_reads=can_read)
-        if data.get("action") != "read":
-            return data
-        if not can_read:
-            break
-        for window in data["requests"]:
-            name = window["file"]
-            if name not in files:
-                raise ValueError("unapproved source window")
-            lines = _read_window(source, name, window["start_line"], window["end_line"])
-            context["windows"].append(dict(file=name, lines=lines))
-    raise ValueError("too many read requests")
+    return _optimize(config_dir, traces, source, targets, context, controller, api_retries,
+                     trace_prefix=f"round_{context['round']:04d}")
 
 
 def _stage_settings(spec):
@@ -105,14 +71,16 @@ def _stage_result(spec, verdict):
                 baseline_drift=verdict.baseline_drift, baseline_tokens_per_s=verdict.baseline.tokens_per_s,
                 device=m.device, dtype=m.dtype, tokens_per_s=m.tokens_per_s,
                 ttft_ms=m.ttft_ms, tpot_ms=m.tpot_ms,
-                early_stopped_steady=verdict.baseline.early_stopped_steady,
+                prompts_verified=len(m.token_ids), generated_tokens=sum(map(len, m.token_ids)),
+                peak_by_device_mib=m.peak_by_device_mib, placement=m.placement,
+                early_stopped_steady=m.early_stopped_steady,
                 steady_prompts_observed=m.steady_prompts_observed)
 
 
 def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_rounds=None,
                           duration_s=None, grace_s=None, unlimited=False, chain_best=False, clock=time.monotonic,
                           scheduler_queue=None, task_id="transformers", branches_per_wave=3,
-                          api_retries: int = 2, workload_ref=None, propose_fn=None):
+                          api_retries: int = 2, workload_ref=None, propose_fn=None, device_pool=None):
     if type(api_retries) is not int or api_retries < 0:
         raise ValueError("expected nonnegative api_retries")
     if type(branches_per_wave) is not int or branches_per_wave < 1:
@@ -124,6 +92,10 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
         raise ValueError("keep run and checkout directories separate")
     if run_populated(work):
         raise FileExistsError("run directory already populated")
+    restricted_targets = targets is not None
+    devices = tuple(device_pool) if device_pool is not None else tuple(spec.devices)
+    if len(devices) < len(spec.devices):
+        raise ValueError("device_pool too small for task")
     targets = resolve_targets(spec, targets)
     validate_targets(spec.source_root, targets)
     duration_s, max_rounds, unlimited = loop_budget(duration_s, max_rounds, unlimited)
@@ -141,16 +113,17 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
     threshold = screen_threshold(spec.min_speedup, confirmation, spec.screen_min_speedup)
     staged = dict(stage1_screen=dict(**_stage_settings(spec), screen_min_speedup=threshold),
                   stage2_realistic=_stage_settings(confirmation) if confirmation else None)
-    workload.update(workload_ref=workload_ref, target_files=targets, staged_verification=staged)
+    workload.update(workload_ref=workload_ref, target_files=targets, staged_verification=staged, device_pool=devices)
+    workload["assessment"] = spec.assessment_contract()
     snapshot = record_run_snapshot(
-        work, track="transformers", python_bin=spec.python_bin, devices=spec.devices,
+        work, track="transformers", python_bin=spec.python_bin, devices=devices,
         repo_dirs={"transformers": repo}, source_root=spec.source_root,
         sandbox={"isolation_mode": "isolated_overlay_subprocess"},
         workload=dict(workload, model_dir=spec.model_dir, train_file=spec.train_file,
                       **(controller.scheduling() if controller else {})),
     ) or {}
     bwrap = snapshot.get("sandbox", {}).get("bwrap_usable") is True
-    hardware = _device_context(snapshot, spec.devices)
+    hardware = _device_context(snapshot, devices)
     history = []
     counts = Counter()
     best = None
@@ -161,9 +134,11 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
     propose = propose_fn or _propose
 
     def monitor(termination=None):
-        summary = dict(rounds_run=len(history), passes=counts["PASS"], rejects=counts["REJECT"],
+        summary = dict(**planner.layer_state(), rounds_run=len(history), passes=counts["PASS"], rejects=counts["REJECT"],
                        invalids=counts["INVALID"], best_speedup=best_speedup, termination=termination,
                        best_overlay=str(best.relative_to(work)) if best else None)
+        if termination in ("director", "blocked"):
+            summary["stop_evidence"] = planner.plan_data.get("evidence_ids", [])
         if controller:
             summary["time_budget"] = controller.snapshot_dict()
         write_env_snapshot(work / "monitor.json", summary)
@@ -177,7 +152,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
         overlay = root / "overlay"
         try:
             _admit(controller)
-            if scheduler_queue is None:
+            if scheduler_queue is None and device_pool is None:
                 require_free(spec)
             choice = planner.next_branch(
                 allocator, lineage_path, history=history, hardware=hardware, workload=workload, parents=parents,
@@ -198,11 +173,13 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
                 break
             continue
         if choice is None:
-            termination = "director"
+            termination = planner.stop_outcome
             break
         node, inputs = choice
-        plan = planner.plan_data
-        source, parent_speedup = parents[node["parent_id"]]
+        plan = planner.current_plan
+        ids = node["parent_ids"]
+        source, parent_speedup = parents[ids[0]]
+        merged = root / "merged"
         row = dict(**node, round=idx, status="INVALID", promoted=False, reasons=[], speedup=0.0,
                    screen_threshold_used=threshold, escalated_reason=None,
                    stage1_screen=None, stage2_realistic=None)
@@ -212,31 +189,40 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
         def measure(workload_spec, directory):
             arms = iter(("b1", "c", "b2"))
 
-            power = GpuPowerMonitor(workload_spec.devices)
-
-            def trial(path, settings=workload_spec):
-                arm = directory / next(arms)
-                if path is None:
-                    return run_transformers_subprocess(settings, arm, path, bwrap=bwrap)
-                with power:
-                    return run_transformers_subprocess(settings, arm, path, bwrap=bwrap)
-
-            def evaluate():
+            def evaluate(settings):
                 _admit(controller)
+                if scheduler_queue is not None or device_pool is not None:
+                    require_free(settings)
+                row.update(gpu_attempted=bool(settings.devices), leased_devices=list(settings.devices))
+                power = GpuPowerMonitor(settings.devices)
+
+                def trial(path):
+                    arm = directory / next(arms)
+                    if path is None:
+                        return run_transformers_subprocess(settings, arm, path, bwrap=bwrap)
+                    with power:
+                        return run_transformers_subprocess(settings, arm, path, bwrap=bwrap)
+
                 started = clock()
-                verdict = evaluate_transformers_bcb(workload_spec, trial, overlay)
+                verdict = evaluate_transformers_bcb(settings, trial, overlay)
                 verdict.gpu_telemetry = power.summary()
                 if controller:
                     controller.record_trial(clock() - started)
                 return verdict
 
-            return run_experiment(scheduler_queue, task_id, node["node_id"], node["parent_ids"],
+            return run_on_devices(scheduler_queue, task_id, node["node_id"], ids,
                                   "stage2_realistic" if confirming else "stage1_screen",
-                                  spec.devices, evaluate)
+                                  workload_spec, evaluate, device_pool)
 
         try:
             _admit(controller)
-            context = dict(**node, **inputs, round=idx, history=history[-8:], hardware=hardware, workload=workload,
+            if len(ids) == 2:
+                merge_overlays(spec.source_root, *(parents[k][0] for k in ids), merged,
+                               package_name="transformers")
+                source = merged
+                parent_speedup = max(parents[k][1] for k in ids)
+            context = dict(**node, **inputs, round=idx, history=history[-8:], hardware=hardware,
+                           workload=task_context(workload), target_files=targets,
                            staged_verification=staged, parent_speedup=parent_speedup)
             proposal = request_decision(
                 lambda ctx: propose(config_dir, traces, source, targets, ctx, controller, api_retries),
@@ -244,12 +230,18 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
             )
             if proposal.get("action") == "stop":
                 raise ValueError("only the Director may stop a wave")
+            if reason := abstention(proposal):
+                raise OptimizerAbstained(reason)
+            if restricted_targets and proposal.get("new_files"):
+                raise ValueError("new files outside explicit targets")
             proposal = proposal.copy()
             for field in ("rationale", "diagnosis"):
                 if not isinstance(proposal.pop(field, ""), str):
                     raise ValueError("invalid proposal text")
             apply_overlay(source, proposal, overlay, targets)
-            row.update(name=proposal["name"], files=list(proposal["file_edits"]))
+            row.update(name=proposal["name"], files=[*proposal.get("file_edits", {}), *proposal.get("new_files", {})])
+            row["modified_files"] = modified_files(history, ids, row["files"])
+            write_env_snapshot(root / "proposal.json", proposal)
             row["screen_threshold_used"] = screen_threshold(
                 spec.min_speedup, confirmation,
                 proposal.get("screen_min_speedup", plan.get("screen_min_speedup", threshold)))
@@ -281,6 +273,8 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
             if str(exc) in transport.PERMANENT_ERRORS:
                 termination = "provider_failed"
             row["reasons"] = ["provider_failed"]
+        except OptimizerAbstained as exc:
+            row.update(reasons=["optimizer_abstained"], diagnostic=str(exc))
         except PrematureStop:
             termination = "director_failed"
             break
@@ -299,8 +293,12 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
                                                reasons=[reason])
                 row["reasons"] = ["stage2_confirm_failed", reason]
         finally:
+            if merged.exists():
+                shutil.rmtree(merged)
             if overlay != best and overlay.exists():
                 shutil.rmtree(overlay)
+        row["artifact_root"] = root.name
+        planner.record_result(row, spec.min_speedup)
         history.append(_safe_json(row))
         if provider_failure_limit(history):
             termination = "provider_failed"

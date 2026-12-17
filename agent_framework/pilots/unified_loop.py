@@ -19,6 +19,7 @@ from queue import Queue
 from threading import Lock, RLock
 
 from agent_framework import task_skills
+from agent_framework.task_contract import assessment, task_context
 from agent_framework.director_chat import ack_guidance, clean_text, peek_guidance, run_populated
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
 from agent_framework.live_telemetry import LiveInspector, LiveRunTracker
@@ -35,6 +36,7 @@ from .source_overlay import (
 )
 from .stage_gate import (
     LAYERS, PrematureStop, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
+    validate_stop_evidence, abstention, branch_parents, evaluated, modified_files,
     resolve_parent_ids, screen_threshold, validate_director_plan, validate_inspect_action,
     validate_live_observe_decision, _VALID_INSPECT_TOOLS,
 )
@@ -70,6 +72,7 @@ class WavePlanner:
         self.controller = controller
         self.retries = retries
         self.require_confirmation = require_confirmation
+        self.catalog = task_skills.SkillCatalog()
         self.loaded = {}
         self.unknown = []
         self.pending = []
@@ -93,8 +96,34 @@ class WavePlanner:
                         layers_passed={layer: self.layers_passed[layer] for layer in LAYERS},
                         layers_evaluated={layer: self.layers_evaluated[layer] for layer in LAYERS},
                         layers_near_miss={layer: self.layers_near_miss[layer] for layer in LAYERS},
-                        min_evals_per_layer=6,
                         unexplored_layers=[layer for layer in LAYERS if not self.layers_tried[layer]])
+
+    def record_result(self, row, threshold):
+        """Use the same completed-receipt accounting in serial and rolling execution."""
+        with self.state_lock:
+            if row.get("gpu_attempted"):
+                self.gpu_attempted_nodes += 1
+            if row.get("promoted"):
+                self.last_promotion_wave = self.wave
+            layer = row.get("layer")
+            if not layer:
+                return
+            if row.get("gpu_attempted") or row.get("stage1_screen") is not None:
+                self.layers_tried[layer] += 1
+            if evaluated(row, "stage1_screen"):
+                self.layers_evaluated[layer] += 1
+            if row["status"] == "PASS":
+                self.layers_passed[layer] += 1
+            result = row.get("stage2_realistic") or row.get("stage1_screen")
+            if (isinstance(result, dict) and result.get("status") == "REJECT"
+                    and result.get("correctness_ok") is False
+                    and isinstance(result.get("speedup"), (int, float))
+                    and result["speedup"] >= threshold and result.get("reasons")):
+                self.layers_near_miss[layer] += 1
+
+    @property
+    def stop_outcome(self):
+        return "blocked" if self.plan_data.get("stop_kind") == "blocked" else "director"
 
     @property
     def waves_since_promotion(self):
@@ -113,11 +142,27 @@ class WavePlanner:
         while True:
             context["inspect_turns_remaining"] = max(0, limit - turn) if inspector else 0
             suffix = f"_turn_{turn + 1:02d}" if live else (f"_turn_{turn:02d}" if turn else "")
+            skill_turn = context.get("skill_turn", 0)
+            context["skill_turns_remaining"] = max(0, 3 - skill_turn)
+            if skill_turn:
+                suffix += f"_skills_{skill_turn:02d}"
             path = self.traces / (prefix + suffix + retry_suffix(context))
             prompt = UNIFIED_DIRECTOR_PROMPT + json.dumps(context, ensure_ascii=False, allow_nan=False)
             answer = complete_with_retry(self.config, prompt, path, self.controller, self.retries)
             plan = parse_json_reply(answer, allow_inspects=True)
+            # A first-turn selection is provisional until the Director sees the bodies.
+            if "director_skills" in plan or plan.get("action") == "load_skills":
+                cards, issues = self.catalog.select(plan.get("director_skills"), "director")
+                if (plan.get("action") == "load_skills" or cards != context["loaded_director_skills"]
+                        or issues != context.get("skill_issues", {})):
+                    if not context["skill_turns_remaining"]:
+                        raise ValueError("skill selection budget exhausted")
+                    context.update(loaded_director_skills=cards, skill_issues=issues,
+                                   unknown_skills=list(issues), skill_turn=skill_turn + 1)
+                    continue
             if plan.get("action") != "inspect":
+                plan.setdefault("director_skills", [*context["loaded_director_skills"],
+                                                   *context.get("skill_issues", {})])
                 return plan
             if not context["inspect_turns_remaining"]:
                 raise ValueError("inspection budget exhausted")
@@ -134,10 +179,10 @@ class WavePlanner:
                          best_id, parents, slots, chain_best=False, package_files=None,
                          inspector=None, max_inspect_turns=3):
         context = dict(task_id=task_id, wave=self.wave, check_index=check_index, inflight_runs=inflight_runs,
-                       history=history[-8:], hardware=hardware, workload=workload, best_node_id=best_id,
+                       history=history[-8:], hardware=hardware, workload=task_context(workload), best_node_id=best_id,
                        eligible_parents=[best_id] if chain_best else list(parents), branches_per_wave=slots,
                        layer_state=self.layer_state(), package_files=package_files or workload.get("package_files", []),
-                       available_skills=task_skills.list_skill_catalog(), loaded_director_skills=self.loaded)
+                       available_skills=self.catalog.describe(), loaded_director_skills=self.loaded)
         if self.controller:
             context["time_budget"] = self.controller.snapshot_dict()
         for attempt in (1, 2):
@@ -156,11 +201,9 @@ class WavePlanner:
 
     def plan(self, *, task_id, history, hardware, workload, best_id, parents, slots, chain_best=False,
              package_files=None, inspector=None, max_inspect_turns=3, inflight_nodes=None):
-        attempts = [r for r in history if r.get("node_id") and (
-            r.get("gpu_attempted") or r.get("stage1_screen") is not None)]
         with self.state_lock:
             self.gpu_attempted_nodes = max(
-                self.gpu_attempted_nodes, sum(r.get("gpu_attempted", True) for r in attempts))
+                self.gpu_attempted_nodes, sum(bool(r.get("gpu_attempted")) for r in history))
             recent = history[-12:]
             convergence = dict(waves_since_promotion=self.waves_since_promotion,
                                same_parent_waves=self.same_parent_waves,
@@ -170,7 +213,7 @@ class WavePlanner:
             self.pending = []
             layers = self.layer_state()
         context = dict(task_id=task_id, round=len(history) + 1, wave=self.wave, branches_per_wave=slots,
-                       hardware=hardware, workload=workload, history=recent, best_node_id=best_id,
+                       hardware=hardware, workload=task_context(workload), history=recent, best_node_id=best_id,
                        convergence_state=convergence, layer_state=layers,
                        package_files=package_files or workload.get("package_files", []),
                        mergeable_pass_parents=[
@@ -178,7 +221,7 @@ class WavePlanner:
                            for r in history if r.get("status") == "PASS" and r.get("node_id") in parents
                            and not chain_best],
                        eligible_parents=[best_id] if chain_best else list(parents),
-                       available_skills=task_skills.list_skill_catalog(), loaded_director_skills=self.loaded,
+                       available_skills=self.catalog.describe(), loaded_director_skills=self.loaded,
                        unknown_skills=self.unknown, user_guidance=[])
         if self.controller:
             context["time_budget"] = self.controller.snapshot_dict()
@@ -192,35 +235,22 @@ class WavePlanner:
 
         def validate_stop(plan):
             validate_director_plan(plan, parents)
-            if not self.require_confirmation:
-                return
-            reason = plan.get("reason")
-            layers = {r.get("layer") for r in attempts}
-            cited = _cites_node(attempts, reason)
-            exhausted = re.search(r"exhaust|inapplicable|not applicable|unsupported|耗尽|不适用|不支持", reason, re.I)
-            if layers - {None} == {"L1"} and not (len(attempts) >= 6 and cited and exhausted):
-                raise PrematureStop("explore beyond L1 before stopping")
-            if _cites_confirmation(history, reason):
-                return
-            if cited and exhausted and layers.intersection({"L4", "L5", "L6"}):
-                return
-            if (cited and len(attempts) >= 6
-                    and not any(_evaluated(r, "stage2_realistic") for r in history)):
-                return
-            raise PrematureStop("cite a completed Stage-2 node ID or, without Stage-2, "
-                                "cite a Stage-1 node after six attempts or explain higher-layer exhaustion")
+            validate_stop_evidence(plan, history)
 
         plan = request_decision(consult, context, history,
                                 validate_stop=validate_stop,
                                 validate_plan=lambda p: validate_director_plan(p, parents))
-        loaded, unknown = task_skills.load_skills(plan.get("director_skills", list(self.loaded)))
+        loaded, issues = self.catalog.select(plan.get("director_skills", list(self.loaded)), "director")
         with _guidance_lock:
             ack_guidance(self.traces.parent, ids, context["round"], None)
         with self.state_lock:
             self.active_layer = normalize_layer(plan.get("layer"))
-            self.loaded, self.unknown = loaded, unknown
+            self.loaded, self.unknown = loaded, list(issues)
             self.guidance = context["user_guidance"]
-            self.parent_ids = [best_id] if chain_best else resolve_parent_ids(plan, parents)
+            self.wave_best = best_id
+            self.wave_parents = tuple(parents)
+            self.parent_ids = ([best_id] if chain_best or plan["action"] == "stop"
+                               else resolve_parent_ids(plan, parents))
             parent = self.parent_ids[0]
             self.same_parent_waves = self.same_parent_waves + 1 if parent == self.parent else 1
             self.parent = parent
@@ -239,11 +269,17 @@ class WavePlanner:
             self.slot = 0
         self.slot += 1
         if self.dispatched:
-            self.current_plan, parent, meta, prompt = self.dispatched.pop(0)
+            self.current_plan, ids, meta, prompt = self.dispatched.pop(0)
         else:
-            self.current_plan, parent = self.plan_data, self.parent
+            self.current_plan = self.plan_data
             meta, prompt = self.take()
-        node = allocator.branch_context(parent, self.slot, max(width, self.slot), lineage, metadata=meta)
+            ids = branch_parents(self.current_plan, meta["branch"], self.wave_parents,
+                                 chain_best=chain_best, best_id=self.wave_best)
+        metadata = dict(meta, slot=self.slot, branches_per_wave=max(width, self.slot))
+        node_id, = allocator.allocate(ids, metadata=metadata)
+        allocator.write_lineage(lineage)
+        node = dict(task_id=allocator.task_id, node_id=node_id, parent_ids=ids,
+                    parent_id=ids[0], branch_index=allocator.lineage(node_id)["branch_index"])
         node.update(meta, branch_focus=meta["branch"]["focus"])
         return node, prompt
 
@@ -252,18 +288,20 @@ class WavePlanner:
         return self._build_branch_meta_prompt(self.plan_data, self.pending.pop(0))
 
     def _build_branch_meta_prompt(self, plan, branch):
-        loaded, missing = (task_skills.load_skills(plan["director_skills"]) if "director_skills" in plan
-                           else (self.loaded, self.unknown))
-        names = [*branch.get("skills", []), *branch.get("skill_ids", []),
-                 *plan.get("optimizer_skills", []), *plan.get("skill_ids", []), *loaded]
-        bodies, unknown = task_skills.load_skills(names)
+        loaded, missing = self.catalog.select(plan.get("director_skills", list(self.loaded)), "director")
+        defaults = [*plan.get("optimizer_skills", []), *plan.get("skill_ids", [])]
+        names = [*branch.get("skills", defaults), *branch.get("skill_ids", [])]
+        bodies, issues = self.catalog.select(names, "optimizer")
         selected = dict(director_skills=list(loaded), optimizer_skills=list(bodies),
-                        unknown_skills=list(dict.fromkeys(missing + unknown)))
+                        director_sha256=self.catalog.digests(loaded), optimizer_sha256=self.catalog.digests(bodies),
+                        skill_issues={"director": missing, "optimizer": issues},
+                        unknown_skills=list(dict.fromkeys([*missing, *issues])))
         layer = normalize_layer(branch.get("layer")) or normalize_layer(plan.get("layer"))
         with self.state_lock:
             self.active_layer = layer
         meta = dict(wave=self.wave, branch=branch, layer=layer, director_reason=plan["reason"], selected_skills=selected)
-        prompt = dict(assigned_skills=bodies, unknown_skills=selected["unknown_skills"], user_guidance=self.guidance)
+        prompt = dict(assigned_skills=bodies, unknown_skills=list(issues), skill_issues=issues,
+                      user_guidance=self.guidance)
         # Include messages arriving while the Director was generating this wave.
         with _guidance_lock:
             peek_guidance(self.traces.parent, prompt)
@@ -387,12 +425,15 @@ def _complete(config, traces, label, prompt, context, controller, api_retries, *
     prompt += json.dumps(context, ensure_ascii=False, allow_nan=False)
     answer = complete_with_retry(
         config, prompt, traces / label, controller, api_retries,
-        on_success=acknowledge,
     )
-    return parse_json_reply(answer, allow_reads=allow_reads)
+    proposal = parse_json_reply(answer, allow_reads=allow_reads)
+    if proposal.get("name") and (proposal.get("file_edits") or proposal.get("new_files")):
+        acknowledge()
+    return proposal
 
 
-def _optimize(config, traces, source, targets, context, controller, api_retries, *, extra_sources=None):
+def _optimize(config, traces, source, targets, context, controller, api_retries, *, extra_sources=None,
+              trace_prefix=None):
     source = source.resolve()
 
     def read(name):
@@ -418,7 +459,8 @@ def _optimize(config, traces, source, targets, context, controller, api_retries,
     for turn in range(1, max_read_turns + 2):
         remaining = max_read_turns - (turn - 1)
         context["read_turns_remaining"] = remaining
-        label = f"optimizer_{context['node_id']}{retry_suffix(context)}_turn_{turn}"
+        prefix = trace_prefix or f"optimizer_{context['node_id']}"
+        label = f"{prefix}{retry_suffix(context)}_turn_{turn}"
         data = _complete(config, traces, label, UNIFIED_OPTIMIZER_PROMPT, context, controller,
                          api_retries, allow_reads=(remaining > 0))
         if data.get("action") != "read":
@@ -445,6 +487,7 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
         arms = iter(("b1", "c", "b2"))
 
         node_id = node["node_id"]
+        node["gpu_attempted"] = bool(active_devices)
         candidate = {}
         if live_tracker:
             live_tracker.register_trial_start(node_id, task_id=node["task_id"], label=label,
@@ -485,13 +528,8 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
                           label, candidates, evaluate, gpu_count=gpu_count, priority=priority)
 
 
-def _evaluated(row, stage):
-    result = row.get(stage)
-    return isinstance(result, dict) and result.get("status") in ("PASS", "REJECT")
-
-
 def _cites_confirmation(history, reason):
-    return _cites_node((r for r in history if _evaluated(r, "stage2_realistic")), reason)
+    return _cites_node((r for r in history if evaluated(r, "stage2_realistic")), reason)
 
 
 def _cites_node(history, reason):
@@ -506,10 +544,8 @@ def _checked(result, spec, confirmation):
     """Enforce execution and coverage evidence before admitting any promotion."""
     if spec.devices and not str(result.get("device", "")).startswith("cuda"):
         raise InvalidReceipt("cuda_unavailable")
-    if confirmation and getattr(spec, "num_images", None) is not None:
-        count = result.get("unique_images_verified")
-        if type(count) is not int or count < spec.num_images:
-            raise InvalidReceipt("incomplete_image_coverage")
+    if confirmation and callable(getattr(spec, "validate_confirmation", None)):
+        spec.validate_confirmation(result)
     if result["status"] == "PASS" and (
             result["correctness_ok"] is not True or not math.isfinite(result["speedup"])
             or result["speedup"] < spec.min_speedup):
@@ -583,7 +619,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     threshold = screen_threshold(spec.min_speedup, confirmation, spec.screen_min_speedup)
     staged = dict(stage1_screen=dict(adapter.summary_fields(spec), screen_min_speedup=threshold),
                   stage2_realistic=adapter.summary_fields(confirmation) if confirmation else None)
-    workload = dict(adapter.summary_fields(spec), max_rounds=max_rounds, unlimited=unlimited,
+    workload = dict(adapter.summary_fields(spec), assessment=assessment(adapter, spec), max_rounds=max_rounds, unlimited=unlimited,
                     task_id=task_id, branches_per_wave=branches_per_wave, workload_ref=workload_ref,
                     target_files=targets, chain_best=chain_best, staged_verification=staged,
                     rolling_replenish=rolling)
@@ -654,6 +690,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                        screen_only=counts["SCREEN_ONLY"], termination=termination,
                        best_node_id=best_id, best_speedup=best_speedup,
                        best_overlay=str(parents[best_id].relative_to(work)) if best_id != "base" else None)
+        if termination in ("director", "blocked"):
+            summary["stop_evidence"] = planner.plan_data.get("evidence_ids", [])
         if controller:
             summary["time_budget"] = controller.snapshot_dict()
         write_env_snapshot(work / "monitor.json", summary)
@@ -661,17 +699,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
 
     def record(row):
         nonlocal termination
-        if row.get("gpu_attempted"):
-            planner.gpu_attempted_nodes += 1
-        layer = row.get("layer")
-        if layer:
-            if row["status"] == "PASS":
-                planner.layers_passed[layer] += 1
-            if row.get("stage1_screen") is not None:
-                planner.layers_evaluated[layer] += 1
-            speedup = row.get("speedup")
-            if row["status"] == "REJECT" and isinstance(speedup, (int, float)) and speedup >= 1.03:
-                planner.layers_near_miss[layer] += 1
+        planner.record_result(row, spec.min_speedup)
         history.append(_safe_json(row))
         counts[row["status"]] += 1
         if row["node_id"] is not None:
@@ -699,7 +727,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 selected.append(name)
         names = list(dict.fromkeys([*selected, *targets]))
         body = dict(task_id=task_id, round=job["round"], node_id=job["node_id"],
-                    parent_id=ids[0], parent_ids=ids, hardware=hardware, workload=workload,
+                    parent_id=ids[0], parent_ids=ids, hardware=hardware, workload=task_context(workload),
                     package_name=package, package_files=package_files, target_files=names,
                     allowed_new_file_prefix=f"{package}/_myinfra_kernels/",
                     history=wave_history[-8:], **job["metadata"], **prompt)
@@ -754,29 +782,21 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         try:
             proposal = future.result()
             _admit(controller)
-            if isinstance(proposal, dict) and (
-                    proposal.get("action") == "skip" or
-                    (any(k in proposal for k in ("file_edits", "new_files"))
-                     and all(proposal.get(k, {}) == {} for k in ("file_edits", "new_files")))):
-                reason = proposal.get("reason") or proposal.get("diagnosis") or "optimizer_abstained"
-                row.update(status="INVALID", reasons=["optimizer_abstained"], diagnostic=clean_text(reason)[:600])
+            reason = abstention(proposal)
+            if reason:
+                row.update(status="INVALID", reasons=["optimizer_abstained"], diagnostic=reason)
                 counts["optimizer_abstained"] += 1
                 record(row)
                 return
             apply_proposal(source, proposal, overlay, targets, package, extra_sources=extra_sources)
             row.update(name=proposal["name"], files=[*proposal.get("file_edits", {}), *proposal.get("new_files", {})])
-            inherited = [f for r in job["wave_history"] if r.get("node_id") in ids
-                         for f in r.get("modified_files", [])]
-            row["modified_files"] = sorted(set(inherited + row["files"]))
+            row["modified_files"] = modified_files(job["wave_history"], ids, row["files"])
             node["modified_files"] = row["modified_files"]
             write_env_snapshot(root / "proposal.json", proposal)
             requested = proposal.get("screen_min_speedup", plan.get("screen_min_speedup", threshold))
             row["screen_threshold_used"] = screen_threshold(spec.min_speedup, confirmation, requested)
             screen = replace(spec, min_speedup=row["screen_threshold_used"]) if confirmation else spec
-            if meta["layer"]:
-                planner.layers_tried[meta["layer"]] += 1
-                monitor()
-            row["gpu_attempted"] = bool(spec.devices)
+            row["gpu_attempted"] = False
             return row, screen, node, proposal, plan
         except failures as exc:
             failed(row, "stage1_screen", root, exc)
@@ -793,7 +813,12 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         overlay = root / "overlay"
         label = "stage1_screen"
         try:
-            result = _invoke_measure(screen, root, overlay, node, label, priority=0)
+            try:
+                result = _invoke_measure(screen, root, overlay, node, label, priority=0)
+            finally:
+                row["gpu_attempted"] = node.get("gpu_attempted", False)
+            if measure_fn is not _measure:
+                row["gpu_attempted"] = bool(screen.devices)
             row[label] = _checked(result, screen, False)
             if confirmation:
                 force = plan.get("escalate_to_stage2") or proposal.get("escalate_to_stage2")
@@ -822,7 +847,6 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 if row["speedup"] > best_speedup:
                     best_id, best_speedup = node_id, row["speedup"]
                     row["promoted"] = True
-                    planner.last_promotion_wave = max(planner.last_promotion_wave, planner.wave)
             elif overlay.exists():
                 shutil.rmtree(overlay)
             record(row)
@@ -841,19 +865,14 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         committed = len(history) + len(jobs) + len(trials)
         return None if max_rounds is None else max_rounds - committed
 
-    def snapshot(wave, parent_ids):
+    def snapshot(wave):
         return dict(wave=wave, wave_history=history.copy(), wave_parents=parents.copy(),
-                    wave_best=best_id, default_ids=list(parent_ids))
+                    wave_best=best_id)
 
     def submit_branch(plan, meta, prompt, snap):
         nonlocal round_seq
         sources = snap["wave_parents"]
-        default = snap["default_ids"]
-        if chain_best:
-            ids = default
-        else:
-            default = resolve_parent_ids(plan, sources, default)
-            ids = resolve_parent_ids(meta["branch"], sources, default)
+        ids = branch_parents(plan, meta["branch"], sources, chain_best=chain_best, best_id=snap["wave_best"])
         node_id, = allocator.allocate(ids, metadata=meta)
         round_seq += 1
         source = sources[ids[0]] if len(ids) == 1 else work / node_id / "merged"
@@ -923,7 +942,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     elif termination == "max_rounds":
                         wave_checks = wave_dispatched = 0
                         due = None
-                        current = snapshot(expected_wave, planner.parent_ids)
+                        current = plan_snap
                         while planner.pending and room_left() != 0:
                             if controller and controller.should_stop_before_epoch():
                                 stop_new_waves = budget_expired = True
@@ -967,13 +986,13 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 slots = branches_per_wave if remaining is None else min(branches_per_wave, remaining)
                 resolved_since_plan = 0
                 expected_wave = planner.wave + 1
-                parents_snap, best_snap = parents.copy(), best_id
+                plan_snap = snapshot(expected_wave)
                 if inflight:
                     live_tracker.record_event("director_rolling_plan", wave=expected_wave,
                                               inflight_count=inflight, slots=slots)
                 plan_future = director_pool.submit(
-                    planner.plan, **director_args, history=history.copy(), parents=parents_snap,
-                    best_id=best_snap, slots=slots, inflight_nodes=_inflight_summary(jobs, trials) or None)
+                    planner.plan, **director_args, history=plan_snap["wave_history"], parents=plan_snap["wave_parents"],
+                    best_id=plan_snap["wave_best"], slots=slots, inflight_nodes=_inflight_summary(jobs, trials) or None)
             elif watching:
                 room = max_midflight_branches_per_wave - wave_dispatched
                 if remaining is not None:
@@ -992,7 +1011,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     if runs and now >= due:
                         wave_checks += 1
                         counts["live_consults"] += 1
-                        live_snap = snapshot(planner.wave, planner.parent_ids)
+                        live_snap = snapshot(planner.wave)
                         live_tracker.record_event("director_live_check", wave=planner.wave, check_index=wave_checks,
                                                   nodes=[r["node_id"] for r in runs])
                         monitor()
@@ -1005,7 +1024,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 if termination != "max_rounds":
                     break
                 if director_stopped:
-                    termination = "director"
+                    termination = planner.stop_outcome
                 elif budget_expired or not budget_ok:
                     termination = "time_budget"
                 elif remaining is not None and remaining <= 0:

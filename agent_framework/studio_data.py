@@ -20,7 +20,7 @@ LAYERS = ("logic", "semantics", "graph", "subgraph", "operator", "hardware")
 ID = re.compile(r"[\w-][\w.-]{0,99}")
 STAGE_KEYS = """status speedup reasons correctness_ok iou_match max_abs_err baseline_drift drift
     baseline_fps fps rollback_fps baseline_tokens_per_s tokens_per_s rollback_tokens_per_s
-    baseline_metric candidate_metric rollback_metric metric_unit p50_ms p95_ms ttft_ms tpot_ms
+    primary_metric baseline_metric candidate_metric rollback_metric metric_unit p50_ms p95_ms ttft_ms tpot_ms
     loss_rel_diff grad_rel_diff overall_speedup steady_speedup screen_min_speedup min_speedup
     unique_images_verified detections_observed steady_prompts_observed steady_steps_observed
     num_images max_steps max_new_tokens""".split()
@@ -224,7 +224,7 @@ def stage(source):
     data = select(obj(source), STAGE_KEYS)
     if not data:
         return None
-    unit = data.get("metric_unit") or ("fps" if "fps" in data else "tok/s")
+    unit = data.get("metric_unit") or ("fps" if "fps" in data else "tok/s" if "tokens_per_s" in data else None)
     for arm in ("baseline", "candidate", "rollback"):
         prefix = "" if arm == "candidate" else arm + "_"
         data[arm + "_metric"] = number(data.get(arm + "_metric"), data.get(prefix + "fps"),
@@ -242,7 +242,8 @@ def make_node(name, row, base):
     parents = [] if root else [p for p in parents if safe_id(p) and p != name]
     first = stage(row.get("stage1_screen") or row.get("stage1"))
     second = stage(row.get("stage2_realistic") or row.get("stage2"))
-    if not first and not second and not root and "speedup" in row:
+    if (not root and "stage1_screen" not in row and "stage2_realistic" not in row
+            and not first and not second and row.get("status") in ("PASS", "REJECT") and "speedup" in row):
         first = stage(row)
     metrics = {**(second or first or {}), **row}
     values = stage(metrics) or {}
@@ -566,5 +567,5 @@ def overview(details, timeline, sessions, roots, session_filter=""):
                 events=sorted(events, key=lambda e: number(e["ts"]) or 0, reverse=True)[:40],
                 kpis=dict(tasks=len(tasks), running=sum(t["status"] == "running" for t in tasks),
                           best_speedup=max((t["best_speedup"] or 0 for t in tasks), default=None),
-                          evaluations=sum(verdicts.values()), passes=verdicts["passes"],
+                          attempts=sum(verdicts.values()), evaluations=stages["stage1"], passes=verdicts["passes"],
                           api_calls=sum(a["calls"] for a in api), queued=sum(t["queued_guidance"] for t in tasks)))

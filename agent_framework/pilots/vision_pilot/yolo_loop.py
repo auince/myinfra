@@ -78,6 +78,18 @@ class YoloWorkloadSpec:
     def source_root(self):
         return Path(self.ultralytics_repo).resolve()
 
+    def assessment_contract(self):
+        return dict(primary_metric="fps", unit="images/s", direction="higher_is_better",
+                    quality=dict(min_iou_match=self.min_iou_match, max_p95_regression=self.max_p95_regression),
+                    coverage=dict(unique_images=self.num_images, batch_size=self.batch_size,
+                                  confirmation_batch_size=self.confirm_batch_size),
+                    timing="decoded image batch through final detections")
+
+    def validate_confirmation(self, result):
+        count = result.get("unique_images_verified")
+        if type(count) is not int or count < self.num_images:
+            raise ValueError("incomplete_image_coverage")
+
     def confirmation(self):
         if not self.confirm_repeats:
             return None

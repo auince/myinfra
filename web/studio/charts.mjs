@@ -109,6 +109,7 @@ export function gantt(leases, tasks) {
   const machines = new Map(tasks.map(t => [t.id, t.node_id]));
   const occupiedUntil = new Map();
   for (const row of rows) {
+    if (row.stale) uncertain = true;
     const end = row.active ? now : row.end;
     if (!Number.isFinite(end) || end < row.start) {
       uncertain = true;
@@ -143,7 +144,7 @@ export function gantt(leases, tasks) {
     for (const row of lanes.get(id) ?? []) {
       const gap = row.gap == null ? '首条租约' : row.gap < 0 ? '重叠 ' + seconds(-row.gap) : seconds(row.gap);
       const tip = esc(
-        `${id} / ${row.node_id}    GPU ${row.devices.join(', ') || '—'}\n${clock(row.start)} – ${row.active ? '进行中' : clock(row.end)}\n时长 ${seconds(row.end - row.start)}    排队等待 ${seconds(row.queue_wait_s)}\n租约间隔（含冷却） ${gap}`,
+        `${id} / ${row.node_id}    GPU ${row.devices.join(', ') || '—'}\n${clock(row.start)} – ${row.stale ? '最后观测 ' + clock(row.end) : row.active ? '进行中' : clock(row.end)}\n时长 ${seconds(row.end - row.start)}    排队等待 ${seconds(row.queue_wait_s)}\n租约间隔（含冷却） ${gap}`,
       );
       const width = Math.max(1.5, x(row.end) - x(row.start));
       plot += `<a href="${taskLink(id)}" data-tip="${tip}" aria-label="${tip}"><rect x="${x(row.start)}" y="${y}" width="${width}" height="21" rx="1.8" fill="${color(i)}"/><rect class="hit" x="${x(row.start) - 3}" y="${y - 4}" width="${width + 6}" height="29"/></a>`;

@@ -108,6 +108,7 @@ class GenericWorkloadSpec:
     screen_min_speedup: float | None = None
     num_images: int | None = None
     python_bin: str = sys.executable
+    assessment: dict | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "source_root", Path(self.source_root).resolve())

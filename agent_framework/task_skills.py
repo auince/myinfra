@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -86,24 +87,44 @@ def _catalog():
     return catalog
 
 
-def list_skill_catalog() -> list[dict]:
-    return [meta for meta, _ in _catalog().values()]
+class SkillCatalog:
+    """A run pins one catalog. Never deliver a partial rule or a card for another role."""
+
+    def __init__(self):
+        self.entries = _catalog()
+
+    def describe(self):
+        return [meta.copy() for meta, _ in self.entries.values()]
+
+    def select(self, names, role, *, max_skills=6, max_chars=24000):
+        if not isinstance(names, (tuple, list)) or not all(isinstance(k, str) and k.strip() for k in names):
+            raise ValueError("expected a list of skill names")
+        bodies, issues = {}, {}
+        for name in dict.fromkeys(names):
+            if name not in self.entries:
+                issues[name] = "unknown"
+                continue
+            meta, body = self.entries[name]
+            if role is not None and role not in meta["roles"]:
+                issues[name] = "role_mismatch"
+            elif len(bodies) >= max_skills or len(body) > max_chars:
+                issues[name] = "budget_exceeded"
+            else:
+                bodies[name] = body
+                max_chars -= len(body)
+        return bodies, issues
+
+    @staticmethod
+    def digests(cards):
+        return {name: hashlib.sha256(text.encode()).hexdigest() for name, text in cards.items()}
 
 
-def load_skills(names, *, max_skills=6, max_chars=24000) -> tuple[dict[str, str], list[str]]:
-    """Resolve by catalog key only. Bound the total body text in request order."""
-    catalog = _catalog()
-    bodies, unknown = {}, []
-    seen = set()
-    if isinstance(names, str):
-        names = [names]
-    for name in names or ():
-        if not isinstance(name, str) or name in seen:
-            continue
-        seen.add(name)
-        if name not in catalog:
-            unknown.append(name)
-        elif len(bodies) < max_skills and max_chars > 0:
-            bodies[name] = catalog[name][1][:max_chars]
-            max_chars -= len(bodies[name])
-    return bodies, unknown
+def list_skill_catalog():
+    return SkillCatalog().describe()
+
+
+def load_skills(names, *, max_skills=6, max_chars=24000):
+    """Standalone callers get all unresolved names, including cards that did not fit."""
+    names = [names] if isinstance(names, str) else (names or [])
+    bodies, issues = SkillCatalog().select(names, None, max_skills=max_skills, max_chars=max_chars)
+    return bodies, list(issues)

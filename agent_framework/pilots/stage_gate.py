@@ -61,10 +61,61 @@ class PrematureStop(ValueError):
     """The Director must propose a candidate before it can end a run."""
 
 
+def evaluated(row, stage):
+    result = row.get(stage)
+    return isinstance(result, dict) and result.get("status") in ("PASS", "REJECT")
+
+
 def require_evaluation(history):
-    # Invalid proposals and baseline profiles do not count as evaluated candidates.
-    if not any(row["stage1_screen"] is not None for row in history):
+    if not any(evaluated(row, "stage1_screen") for row in history):
         raise PrematureStop("cannot stop before evaluating at least one real candidate")
+
+
+def validate_stop_evidence(plan, history):
+    """Only completed measurements support convergence. Blockage is a separate outcome."""
+    kind = plan.get("stop_kind", "converged")
+    if kind not in ("converged", "blocked"):
+        raise PrematureStop("expected stop_kind converged or blocked")
+    if kind == "blocked":
+        evidence = [r for r in history if r.get("node_id") and (
+            r.get("status") == "INVALID" and r.get("reasons")
+            or any(isinstance(r.get(k), dict) and r[k].get("status") == "INVALID"
+                   for k in ("stage1_screen", "stage2_realistic")))]
+        if not evidence:
+            raise PrematureStop("blocked requires an observed failure")
+    else:
+        require_evaluation(history)
+        evidence = [r for r in history if evaluated(r, "stage2_realistic")]
+        if not evidence:
+            # A failed confirmation supersedes the screen that triggered it.
+            evidence = [r for r in history if r.get("stage2_realistic") is None
+                        and evaluated(r, "stage1_screen")]
+            if not evidence:
+                raise PrematureStop("invalid confirmations cannot support convergence")
+    eligible = {r["node_id"] for r in evidence if r.get("node_id")}
+    ids = plan.get("evidence_ids")
+    if ids is None:
+        # Existing direct clients can omit the field. Bind the effective receipt explicitly.
+        ids = [evidence[-1].get("node_id")]
+    if not isinstance(ids, list) or not ids or not all(isinstance(k, str) and k in eligible for k in ids):
+        raise PrematureStop("evidence_ids must name eligible completed measurements or observed failures")
+    plan.update(stop_kind=kind, evidence_ids=ids)
+
+
+def abstention(proposal):
+    if not isinstance(proposal, dict):
+        return None
+    if proposal.get("action") == "skip" or (
+            any(k in proposal for k in ("file_edits", "new_files"))
+            and not proposal.get("edits")
+            and all(proposal.get(k, {}) == {} for k in ("file_edits", "new_files"))):
+        reason = proposal.get("reason") or proposal.get("diagnosis") or "optimizer_abstained"
+        return clean_text(reason)[:600] or "optimizer_abstained"
+    return None
+
+
+class OptimizerAbstained(Exception):
+    """A well-formed negative decision must not consume retry or hardware budget."""
 
 
 def retry_suffix(context):
@@ -77,9 +128,9 @@ def request_decision(request, context, history, *, validate_stop=None, validate_
         try:
             proposal = request(context)
             if proposal.get("action") == "stop":
-                if validate_stop is None or not any(r.get("gpu_attempted") for r in history):
+                if validate_stop is None:
                     require_evaluation(history)
-                if validate_stop is not None:
+                else:
                     validate_stop(proposal)
             elif validate_plan is not None:
                 validate_plan(proposal)
@@ -117,6 +168,19 @@ def resolve_parent_ids(obj, parents, default=()):
     return [p for p in ids if p != "base"] or ["base"]
 
 
+def branch_parents(plan, branch, parents, *, chain_best, best_id):
+    """Bind both the ordinary and live plan to the same selection snapshot."""
+    if chain_best:
+        return [best_id]
+    return resolve_parent_ids(branch, parents, resolve_parent_ids(plan, parents))
+
+
+def modified_files(history, ids, files):
+    inherited = (name for row in history if row.get("node_id") in ids
+                 for name in row.get("modified_files", row.get("files", [])))
+    return sorted({*inherited, *files})
+
+
 def validate_director_plan(plan, parents):
     """Validate selections separately from the immutable optimizer edit schema."""
     validate_screen_options(plan)
@@ -135,7 +199,6 @@ def validate_director_plan(plan, parents):
 
     selections(plan, ("director_skills", "optimizer_skills", "skill_ids"))
     branches = plan.get("branches")
-    selected = resolve_parent_ids(plan, parents)
     if (not isinstance(branches, list)
             or not isinstance(plan.get("reason"), str) or not plan["reason"].strip()):
         raise ValueError("invalid director plan")
@@ -143,6 +206,7 @@ def validate_director_plan(plan, parents):
         return
     if plan.get("action") != "branch" or not branches:
         raise ValueError("invalid director action")
+    selected = resolve_parent_ids(plan, parents)
     required = {"focus", "hypothesis", "instructions"}
     optional = {"skills", "skill_ids", "layer", "parent_id", "parent_ids", "merge_with", "target_files"}
     for branch in branches:

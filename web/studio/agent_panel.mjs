@@ -145,7 +145,7 @@ function renderMessages(messages) {
         (m) => `<div class="bubble ${esc(m.role)}">
     <div><b>${m.role === 'director' ? '总控' : '我'}</b><time>${clock(m.ts)}</time></div>
     <p>${esc(m.text)}</p>
-    ${badge(m.status, m.status === 'applied' && m.applied_round != null ? '已在第 ' + m.applied_round + ' 轮生效' : labels[m.status])}</div>`,
+    ${badge(m.status, m.status === 'applied' && m.applied_round != null ? '已投递至第 ' + m.applied_round + ' 轮' : labels[m.status])}</div>`,
       )
       .join('') || empty('向总控提问，或为下一轮发送建议。');
   if (bottom) box.scrollTop = box.scrollHeight;

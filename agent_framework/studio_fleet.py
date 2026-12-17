@@ -211,7 +211,7 @@ def ssh_request(node, key="", message=""):
 def public_node(node, snapshot=None, *, status="connecting", latency_ms=None, last_sync_ts=None, error_code=None):
     snap = snapshot or {}
     tasks = snap.get("tasks", [])
-    counts = Counter(t.get("status") for t in tasks)
+    counts = Counter(t.get("status") for t in tasks) if status == "online" else Counter()
     label = urlsplit(node.url).hostname if node.kind == "http" else node.host or "本机"
     require(status in ("online", "offline", "disabled", "degraded", "connecting"))
     return dict(id=node.id, name=node.name, kind=node.kind, enabled=node.enabled, tags=node.tags.copy(),
@@ -445,6 +445,10 @@ class FleetManager:
             tasks = {t["id"]: dict(t, id=prefix + t["id"], node_id=node.id, node_name=node.name,
                                    node_kind=node.kind, node_status=info["status"])
                      for t in snap.get("tasks", []) if not session_filter or t["session"] == session_filter}
+            if info["status"] != "online":
+                for task in tasks.values():
+                    task.update(last_observed_status=task["status"], status="unknown",
+                                last_sync_ts=info["last_sync_ts"])
             yield node, snap, tasks
 
     def aggregate_tasks(self, node_filter="", session_filter=""):
@@ -468,8 +472,14 @@ class FleetManager:
                 else:
                     snap = snap["scoped"][session_filter]
             for field in ("speedup_series", "gpu_timeline", "events"):
-                result[field].extend(dict(row, task_id=tasks[row["task_id"]]["id"])
-                                     for row in snap.get(field, []) if row["task_id"] in tasks)
+                for row in snap.get(field, []):
+                    task = tasks.get(row["task_id"])
+                    if task is None:
+                        continue
+                    copy = dict(row, task_id=task["id"])
+                    if field == "gpu_timeline" and task["node_status"] != "online" and row.get("active"):
+                        copy.update(active=False, end=task.get("last_sync_ts"), stale=True)
+                    result[field].append(copy)
             for field in ("api_telemetry", "hardware"):
                 result[field].extend(snap.get(field, []))
             for field in ("layers", "stages", "verdicts", "rejection_reasons"):
@@ -485,7 +495,8 @@ class FleetManager:
         result["kpis"] = dict(tasks=len(tasks), total_tasks=len(tasks), frozen=frozen,
                               running=sum(t["status"] == "running" for t in tasks),
                               best_speedup=max((t.get("best_speedup") or 0 for t in tasks), default=None),
-                              evaluations=sum(verdicts.values()), passes=verdicts.get("passes", 0),
+                              attempts=sum(verdicts.values()), evaluations=result["stages"].get("stage1", 0),
+                              passes=verdicts.get("passes", 0),
                               api_calls=sum(a["calls"] for a in result["api_telemetry"]),
                               queued=sum(t.get("queued_guidance", 0) for t in tasks))
         # Legacy demo clients count only unfrozen workloads.

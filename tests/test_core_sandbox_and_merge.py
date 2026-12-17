@@ -103,9 +103,9 @@ class EvaluationTests(unittest.TestCase):
                    **dict.fromkeys(sft.exact, 1))
         rollback = dict(row, grad_norm=[1.2], inputs="y", input_tokens=2)
         result, reasons = sft.compare(None, row, dict(row, grad_norm=[1.25]), rollback)
-        self.assertEqual(reasons, ["unstable_baseline"])
-        self.assertEqual(result["unstable_fields"], ["inputs", "input_tokens"])
-        self.assertTrue(result["metric_comparisons"]["grad_norm"]["passed"])
+        self.assertEqual(reasons, ["unstable_baseline", "grad_norm_regression"])
+        self.assertEqual(result["unstable_fields"], ["inputs", "input_tokens", "grad_norm"])
+        self.assertFalse(result["metric_comparisons"]["grad_norm"]["passed"])
         for grad in (0, 1.31):
             self.assertIn("grad_norm_regression", sft.compare(None, row, dict(row, grad_norm=[grad]), rollback)[1])
         for grad in (float("nan"), float("inf")):
@@ -228,9 +228,10 @@ class OverlayTests(unittest.TestCase):
             with self.assertRaises(PrematureStop):
                 planner.plan(**args)
             history[-1].update(layer="L5", stage1_screen=dict(status="INVALID", reasons=["unstable_baseline"]))
-            self.assertFalse(planner.plan(**args))
+            with self.assertRaises(PrematureStop):
+                planner.plan(**args)
             self.assertEqual(planner.layer_state()["gpu_attempted_nodes"], 6)
-        stop["reason"] = "A5 exhausted available L5 kernels on sm_61"
+        stop.update(stop_kind="blocked", evidence_ids=["A5"], reason="baseline measurements diverged")
         with patch.object(loop, "complete_with_retry", return_value=json.dumps(stop)):
             history[:] = history[-1:]
             self.assertFalse(planner.plan(**args))

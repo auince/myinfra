@@ -156,21 +156,21 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.contexts[-1]["convergence_state"], dict(
             waves_since_promotion=1, same_parent_waves=1, recent_abstentions=2, total_rounds=2))
 
-    def test_stage1_stop_retries_at_five_and_accepts_at_six(self):
+    def test_stage1_stop_uses_real_rejections_without_layer_quota(self):
         edit = dict(name="change", file_edits={"custom/ops.py": [dict(old="return x * 1", new="return x")]})
         result = self.simulate([edit] * 6, stop_at=5)
         self.assertEqual(result["termination"], "director")
-        self.assertEqual(result["rounds_run"], 6)
+        self.assertEqual(result["rounds_run"], 5)
         self.assertTrue(all(r["stage1_screen"] and not r["stage2_realistic"] for r in result["history"]))
-        self.assertEqual(self.contexts[-2]["attempt"], 2)
-        self.assertIn("Stage-1", self.contexts[-2]["retry_feedback"])
+        self.assertNotIn("attempt", self.contexts[-1])
+        self.assertEqual(result["stop_evidence"], ["A5"])
 
     def test_completed_stage2_takes_priority_over_six_screens(self):
         planner = unified_loop.WavePlanner(self.root, self.root / "traces", None, 0)
         history = [dict(node_id=f"A{i}", stage1_screen=dict(status="REJECT")) for i in range(1, 7)]
         history[-1]["stage2_realistic"] = dict(status="REJECT")
-        replies = [json.dumps(dict(action="stop", parent_id="base", branches=[], reason=node))
-                   for node in ("A1", "A6")]
+        replies = [json.dumps(dict(action="stop", parent_id="base", branches=[], reason="done",
+                                   evidence_ids=[node])) for node in ("A1", "A6")]
         with patch.object(unified_loop, "complete_with_retry", side_effect=replies) as complete:
             self.assertFalse(planner.plan(task_id="task", history=history, hardware=[], workload={},
                                           best_id="base", parents=["base"], slots=1))

@@ -21,18 +21,19 @@ from agent_framework.director_chat import ack_guidance, peek_guidance, run_popul
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload
 from agent_framework.live_telemetry import LiveInspector, LiveRunTracker
 from agent_framework.gpu_telemetry import GpuPowerMonitor
-from agent_framework.multi_task_scheduler import run_experiment
+from agent_framework.multi_task_scheduler import run_on_devices
+from agent_framework.task_contract import task_context
 from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.time_budget import TimeBudgetController, loop_budget, parse_round_limit
 
 from ..kernel_loop.materialize import _apply, _guard, explain_preflight
 from ..source_overlay import (
-    _compile_source, _interface_preserved, _write_overlay, is_allowed_package_file, list_package_files,
+    _compile_source, _interface_preserved, _write_overlay, is_allowed_package_file, list_package_files, merge_overlays,
 )
 from ..unified_loop import (
     WavePlanner, _device_context, _outline_source, _read_window, _safe_json, _traceback_excerpt, planning_failure,
 )
-from ..stage_gate import failure_reason, resolve_parent_ids
+from ..stage_gate import OptimizerAbstained, abstention, branch_parents, failure_reason, modified_files
 from ..proposal_api import _Expired, _retryable, complete_with_retry, parse_json_reply, provider_failure_limit
 from ..qwen3_loop import transport
 from ..stage_gate import (
@@ -283,6 +284,9 @@ def _stage_result(spec, verdict):
         steady_valid=verdict.steady_valid, loss_rel_diff=verdict.loss_rel_diff,
         candidate_peak_mem_mib=verdict.candidate.peak_mem_mib,
         baseline_peak_mem_mib=verdict.baseline.peak_mem_mib,
+        compared_steps=verdict.compared_steps, max_reward_drop=verdict.max_reward_drop,
+        param_dtype=verdict.candidate.param_dtype, input_sha256=verdict.candidate.input_sha256,
+        rank_evidence=verdict.candidate.rank_evidence,
         early_stopped_steady=verdict.candidate.early_stopped_steady,
         steady_steps_observed=verdict.candidate.steady_steps_observed,
     )
@@ -311,7 +315,7 @@ def run_grpo_loop(
     spec: GrpoWorkloadSpec, work_dir: Path, propose_fn=None, *, run_trial_fn=None,
     config_dir=None, workload_ref=None, api_retries=2,
     config: GrpoLoopConfig | None = None, clock=time.monotonic,
-    scheduler_queue=None, task_id="grpo", branches_per_wave=None,
+    scheduler_queue=None, task_id="grpo", branches_per_wave=None, device_pool=None,
     live_observe=None, live_observe_delay_s=25.0, live_observe_interval_s=60.0,
     max_live_consults_per_wave=2, max_midflight_branches_per_wave=2,
 ) -> GrpoLoopSummary:
@@ -320,6 +324,9 @@ def run_grpo_loop(
     if type(branches_per_wave) is not int or branches_per_wave < 1:
         raise ValueError("expected positive branches_per_wave")
     work_dir = Path(work_dir)
+    devices = tuple(device_pool) if device_pool is not None else tuple(spec.devices)
+    if len(devices) < len(spec.devices):
+        raise ValueError("device_pool too small for task")
     if type(api_retries) is not int or api_retries < 0:
         raise ValueError("expected nonnegative api_retries")
     if propose_fn is None:
@@ -365,6 +372,9 @@ def run_grpo_loop(
     catalog = list_package_files(repo, package_name="trl")
     targets = GRPO_TARGET_FILES if config.target_files is None else config.target_files
     available = tuple(f for f in targets if f in catalog)
+    restricted = config.target_files is not None
+    if restricted and (not available or len(available) != len(targets)):
+        raise ValueError("missing or unsafe GRPO target")
     if not available and config.target_files is None:
         available = tuple(catalog[:len(GRPO_TARGET_FILES)])
     if spec.mode == "kernel-bench" and run_trial_fn is None:
@@ -381,11 +391,12 @@ def run_grpo_loop(
         dtype=spec.dtype, reward_fn=spec.reward_fn, max_loss_rel_diff=spec.max_loss_rel_diff,
         max_grad_rel_diff=spec.max_grad_rel_diff, min_speedup=spec.min_speedup, workload_ref=workload_ref,
         chain_best=config.chain_best, target_files=available, task_id=task_id, branches_per_wave=branches_per_wave,
-        staged_verification=staged, package_files=catalog,
+        staged_verification=staged, package_files=available if restricted else catalog, device_pool=devices,
         **({"kernel": spec.kernel, "available_targets": available} if spec.mode == "kernel-bench" else {}),
     )
+    workload["assessment"] = spec.assessment_contract()
     snapshot = record_run_snapshot(
-        work_dir, track="grpo", python_bin=spec.python_bin, devices=list(spec.devices),
+        work_dir, track="grpo", python_bin=spec.python_bin, devices=list(devices),
         repo_dirs={"trl": spec.trl_repo},
         sandbox={"isolation_mode": "isolated_overlay_subprocess"},
         workload=dict(workload, model_dir=spec.model_dir, train_file=spec.train_file,
@@ -393,7 +404,7 @@ def run_grpo_loop(
         probe_external=spec.mode != "synthetic" and run_trial_fn is None,
     )
 
-    hardware = _device_context(snapshot, spec.devices)
+    hardware = _device_context(snapshot, devices)
     planner = None
     if config_dir is not None:
         traces = work_dir / "api-traces"
@@ -406,7 +417,8 @@ def run_grpo_loop(
     tracker = LiveRunTracker(work_dir)
     history = []
     inspector = LiveInspector(repo, "trl", work_dir=work_dir, live_tracker=tracker,
-                              target_files=available, history_provider=history.copy)
+                              target_files=available, history_provider=history.copy,
+                              allowed_files=available if restricted else None)
     observed_wave = checks = dispatched = 0
 
     def admission():
@@ -425,37 +437,36 @@ def run_grpo_loop(
     if spec.mode == "kernel-bench" and run_trial_fn is None and not available:
         return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, "no_kernel_target", []))
 
-    def require_free():
-        if run_trial_fn is None and spec.min_free_mem_mib > 0:
-            busy = check_gpus_free(spec.devices, spec.min_free_mem_mib)
+    def require_free(settings):
+        if run_trial_fn is None and settings.min_free_mem_mib > 0:
+            busy = check_gpus_free(settings.devices, settings.min_free_mem_mib)
             if busy:
                 raise _GpuBusy(f"gpu_busy_external: {busy}")
 
     # The initial profile also uses hardware and must wait for its own lease.
     if spec.mode == "grpo-trainer" and run_trial_fn is None:
-        baseline_power = GpuPowerMonitor(spec.devices)
-
-        def profile():
+        def profile(settings):
             admission()
-            require_free()
+            require_free(settings)
+            baseline_power = GpuPowerMonitor(settings.devices)
             directory = work_dir / "baseline_profile"
             tracker.register_trial_start("base", task_id=task_id, label="baseline_profile", parent_ids=[],
-                                         devices=spec.devices, root=directory, overlay=None)
+                                         devices=settings.devices, root=directory, overlay=None)
             status = "INVALID"
             try:
                 publish = tracker.update_arm("base", "baseline_profile", arm_dir=directory, monitor=baseline_power)
                 with baseline_power:
-                    measurement = _run_driver(spec, directory, None)
+                    measurement = _run_driver(settings, directory, None)
                 publish(baseline_power.live_snapshot(20))
-                validate_baseline(spec, measurement)
+                validate_baseline(settings, measurement)
                 status = "PASS"
-                return measurement
+                return measurement, baseline_power.summary(), settings.devices
             finally:
                 tracker.register_trial_end("base", status=status)
 
         try:
-            base_m = run_experiment(scheduler_queue, task_id, "base", (), "baseline_profile",
-                                    spec.devices, profile)
+            base_m, baseline_power, base_devices = run_on_devices(
+                scheduler_queue, task_id, "base", (), "baseline_profile", spec, profile, device_pool)
         except (_GpuBusy, _TimeExpired) as exc:
             reason = "time_budget" if isinstance(exc, _TimeExpired) else str(exc)
             return finish(GrpoLoopSummary(0, 0, 0, 0, None, 0.0, reason, []))
@@ -471,7 +482,7 @@ def run_grpo_loop(
             )
             return finish(summary)
         base_prof = dict(
-            gpu_telemetry=baseline_power.summary(),
+            gpu_telemetry=baseline_power, leased_devices=list(base_devices),
             tokens_per_s=base_m.tokens_per_s,
             steady_tokens_per_s=base_m.steady_tokens_per_s,
             step_time_ms=base_m.step_time_ms,
@@ -500,9 +511,9 @@ def run_grpo_loop(
         if controller is not None and controller.should_stop_before_epoch():
             termination = "time_budget"
             break
-        if scheduler_queue is None:
+        if scheduler_queue is None and device_pool is None:
             try:
-                require_free()
+                require_free(spec)
             except _GpuBusy as exc:
                 termination = str(exc)
                 break
@@ -529,14 +540,15 @@ def run_grpo_loop(
                     break
                 continue
             if choice is None:
-                termination = "director"
+                termination = planner.stop_outcome
                 break
             node, wave_inputs = choice
             plan = planner.current_plan
             parent_id = node["parent_id"]
             if observed_wave != planner.wave:
                 observed_wave, checks, dispatched = planner.wave, 0, 0
-            base_repo, parent_screen, parent_result = parents[parent_id]
+            source_parent = max(node["parent_ids"], key=lambda k: (parents[k][2] or {}).get("speedup", 0))
+            base_repo, parent_screen, parent_result = parents[source_parent]
         else:
             slot = (idx - 1) % branches_per_wave + 1
             if slot == 1:
@@ -545,20 +557,9 @@ def run_grpo_loop(
                 wave_inputs = dict(assigned_skills={}, user_guidance=[])
                 peek_guidance(work_dir, wave_inputs)
             node = allocator.branch_context(parent_id, slot, branches_per_wave, lineage_path)
-        package_files = catalog if base_repo == repo else list_package_files(base_repo, package_name="trl")
-        requested = [*node.get("branch", {}).get("target_files", []), *plan.get("target_files", [])]
-        focus = tuple(dict.fromkeys(name for name in (*requested, *available) if name in package_files))
-        editable = tuple(dict.fromkeys((*focus, *package_files)))
-        set_node = getattr(propose_fn, "set_node_context", None)
-        guidance_ids = []
-        if callable(set_node):
-            context = dict(node, **wave_inputs, package_files=package_files, package_name="trl",
-                           allowed_new_file_prefix="trl/_myinfra_kernels/", target_files=focus)
-            if not callable(set_mailbox):
-                guidance_ids = peek_guidance(work_dir, context)
-            set_node(context)
         root = work_dir / f"round_{idx:02d}"
         overlay = root / "overlay"
+        merged = root / "merged"
 
         def observe(stop):
             nonlocal checks, dispatched
@@ -581,50 +582,52 @@ def run_grpo_loop(
                         package_files=package_files, inspector=inspector)
                     if stop.is_set() or not items:
                         continue
-                    default = resolve_parent_ids(decision, parents)
                     for meta, prompt in items:
-                        ids = [best_id] if config.chain_best else resolve_parent_ids(meta["branch"], parents, default)
-                        if len(ids) != 1:
-                            raise ValueError("GRPO requires one parent")
-                        planner.dispatched.append((decision, ids[0], meta, prompt))
+                        ids = branch_parents(decision, meta["branch"], parents,
+                                             chain_best=config.chain_best, best_id=best_id)
+                        planner.dispatched.append((decision, ids, meta, prompt))
                         dispatched += 1
                         tracker.record_event("director_midflight_dispatch", wave=planner.wave,
-                                             parent_id=ids[0], reason=decision["reason"],
+                                             parent_id=ids[0], parent_ids=ids, reason=decision["reason"],
                                              branch_focus=meta["branch"]["focus"], layer=meta["layer"],
                                              dispatch_index=dispatched)
                 except Exception as exc:
                     tracker.record_event("director_live_error", wave=planner.wave, error=type(exc).__name__)
 
-        def measure(workload, directory):
+        def measure(settings, directory):
+            observer = None
+            stop = threading.Event()
             arms = iter((("b1", "baseline"), ("c", "candidate"), ("b2", "rollback")))
             node_id = node["node_id"]
             candidate = {}
 
-            def measured(path):
-                name, folder = next(arms)
-                arm = directory / folder
-                power = GpuPowerMonitor(workload.devices)
-                publish = tracker.update_arm(node_id, name, arm_dir=arm, monitor=power)
-                try:
-                    with power:
-                        result = run_trial_fn(path) if run_trial_fn else _run_driver(workload, arm, path)
-                finally:
-                    if name == "c":
-                        candidate.update(power.summary())
-                        if candidate.get("samples"):
-                            row["gpu_telemetry"] = candidate
-                publish(power.live_snapshot(20))
-                return result
-
-            def evaluate():
+            def evaluate(workload):
+                nonlocal observer
                 admission()
-                require_free()
+                require_free(workload)
+                row.update(gpu_attempted=bool(workload.devices), leased_devices=list(workload.devices))
                 start = clock() if controller else None
+
+                def measured(path):
+                    name, folder = next(arms)
+                    arm = directory / folder
+                    power = GpuPowerMonitor(workload.devices)
+                    publish = tracker.update_arm(node_id, name, arm_dir=arm, monitor=power)
+                    try:
+                        with power:
+                            result = run_trial_fn(path) if run_trial_fn else _run_driver(workload, arm, path)
+                    finally:
+                        if name == "c":
+                            candidate.update(power.summary())
+                            if candidate.get("samples"):
+                                row["gpu_telemetry"] = candidate
+                    publish(power.live_snapshot(20))
+                    return result
+
+
                 tracker.register_trial_start(node_id, task_id=task_id, parent_ids=node["parent_ids"],
                     label="stage2_realistic" if confirming else "stage1_screen", devices=workload.devices,
                     root=directory, overlay=overlay, layer=node.get("layer"), modified_files=touched_files)
-                observer = None
-                stop = threading.Event()
                 verdict = None
                 try:
                     if live_observe and planner and checks < max_live_consults_per_wave:
@@ -637,14 +640,17 @@ def run_grpo_loop(
                     return verdict
                 finally:
                     stop.set()
-                    if observer:
-                        observer.join()
                     tracker.register_trial_end(node_id, status=getattr(verdict, "status", "INVALID"),
                                                speedup=_safe_json(getattr(verdict, "speedup", None)))
 
-            return run_experiment(scheduler_queue, task_id, node["node_id"], node["parent_ids"],
-                                  "stage2_realistic" if confirming else "stage1_screen",
-                                  spec.devices, evaluate)
+            try:
+                return run_on_devices(scheduler_queue, task_id, node["node_id"], node["parent_ids"],
+                                      "stage2_realistic" if confirming else "stage1_screen",
+                                      settings, evaluate, device_pool)
+            finally:
+                # A slow remote observation must never hold the hardware lease.
+                if observer:
+                    observer.join()
 
         def beats_best(result, parent, incumbent, min_speedup):
             # Compare siblings against the same parent, then rank qualifying siblings.
@@ -662,7 +668,26 @@ def run_grpo_loop(
         trial_spec = spec
         confirming = False
         improved = False
+        row["artifact_root"] = root.name
         try:
+            if len(node["parent_ids"]) == 2:
+                merge_overlays(repo, *(parents[k][0] for k in node["parent_ids"]), merged, package_name="trl")
+                base_repo = merged
+            package_files = available if restricted else (
+                catalog if base_repo == repo else list_package_files(base_repo, package_name="trl"))
+            requested = [*node.get("branch", {}).get("target_files", []), *plan.get("target_files", [])]
+            focus = tuple(dict.fromkeys(name for name in (*requested, *available) if name in package_files))
+            editable = tuple(dict.fromkeys((*focus, *package_files)))
+            set_node = getattr(propose_fn, "set_node_context", None)
+            guidance_ids = []
+            if callable(set_node):
+                context = dict(node, **wave_inputs, package_files=package_files, package_name="trl",
+                               workload=task_context(workload), target_files=focus)
+                if not restricted:
+                    context["allowed_new_file_prefix"] = "trl/_myinfra_kernels/"
+                if not callable(set_mailbox):
+                    guidance_ids = peek_guidance(work_dir, context)
+                set_node(context)
             set_source_root = getattr(propose_fn, "set_source_root", None)
             if callable(set_source_root):
                 set_source_root(base_repo)
@@ -678,6 +703,8 @@ def run_grpo_loop(
                             set_budget(controller.snapshot_dict())
                     admission()
                     proposal = propose_fn(idx, history, editable)
+                    if reason := abstention(proposal):
+                        raise OptimizerAbstained(reason)
                     if guidance_ids:
                         ack_guidance(work_dir, guidance_ids, idx, node["node_id"])
                         guidance_ids = []
@@ -700,6 +727,8 @@ def run_grpo_loop(
                     touched = list(proposal.normalized_file_edits().keys())
                     if not touched and not (proposal.new_files or {}):
                         raise ValueError("proposal has no edits")
+                    if restricted and proposal.new_files:
+                        raise ValueError("new files outside explicit targets")
                     for tf in touched:
                         if tf not in editable:
                             raise ValueError(f"proposal outside available targets: {tf}")
@@ -714,7 +743,7 @@ def run_grpo_loop(
                     break
                 except _Expired:
                     raise _TimeExpired from None
-                except _TimeExpired:
+                except (_TimeExpired, OptimizerAbstained):
                     raise
                 except Exception as prop_exc:
                     if isinstance(prop_exc, transport.TransportError) and not _retryable(prop_exc):
@@ -736,8 +765,9 @@ def run_grpo_loop(
             row.update(
                 name=proposal.name,
                 target_file=proposal.target_file or (touched_files[0] if touched_files else ""),
-                files=touched_files,
+                files=touched_files, modified_files=modified_files(history, node["parent_ids"], touched_files),
             )
+            _save(root / "proposal.json", record["proposal"])
             record["overlay_path"] = str(overlay_path)
             requested = proposal.screen_min_speedup
             if requested is None:
@@ -774,6 +804,8 @@ def run_grpo_loop(
                 row["candidate_profile"] = verdict.candidate.profile
             if verdict.baseline.profile is not None:
                 row["baseline_profile"] = verdict.baseline.profile
+        except OptimizerAbstained as exc:
+            row.update(reasons=["optimizer_abstained"], diagnostic=str(exc))
         except Exception as exc:
             if isinstance(exc, (_TimeExpired, _GpuBusy)):
                 termination = "time_budget" if isinstance(exc, _TimeExpired) else str(exc)
@@ -798,6 +830,10 @@ def run_grpo_loop(
                                                reasons=[reason])
                 row["reasons"] = ["stage2_confirm_failed", reason]
 
+        finally:
+            if merged.exists():
+                shutil.rmtree(merged)
+
         counts[row["status"]] += 1
         stagnant += 1
         record["promoted"] = row["promoted"] = (
@@ -813,6 +849,8 @@ def run_grpo_loop(
             stagnant = 0
         elif row["status"] == "PASS" and "speedup_vs_parent" in row:
             row["reasons"] = [*row["reasons"], "no_gain_over_parent"]
+        if planner:
+            planner.record_result(row, spec.min_speedup)
         history.append(_safe_json(row))
         if provider_failure_limit(history):
             termination = "provider_failed"
@@ -969,17 +1007,13 @@ def astra_proposer(
             from agent_framework.pilots.unified_prompts import UNIFIED_OPTIMIZER_PROMPT
 
             for turn in range(1, max_read_turns + 2):
-                must_propose = inline_mode or turn > max_read_turns
-                header = (
-                    UNIFIED_OPTIMIZER_PROMPT
-                    + f"\nTurn {turn}/{max_read_turns + 1}"
-                    + (" (final turn: return edit proposal or stop JSON).\n" if must_propose else ".\n")
-                )
+                must_propose = turn > max_read_turns
+                header = UNIFIED_OPTIMIZER_PROMPT
                 ids = peek_guidance(mailbox, node_context) if mailbox else []
                 body = dict(
-                    **node_context, round=idx,
-                    attempt=attempt,
-                    workload=workload_hint, mode=mode, hardware=hardware,
+                    node_context, round=idx,
+                    attempt=attempt, read_turns_remaining=max_read_turns + 1 - turn,
+                    workload=node_context.get("workload", workload_hint), mode=mode, hardware=hardware,
                     staged_verification=staged_verification,
                     available_files=list(available_files),
                     baseline_profile=baseline_profile,
@@ -993,16 +1027,14 @@ def astra_proposer(
                     body["sources"] = sources
                 else:
                     body["outlines"] = outlines
-                    if opened_windows:
-                        body["opened_windows"] = opened_windows
+                if opened_windows:
+                    body["opened_windows"] = opened_windows
 
                 body.setdefault("package_files", list(available_files))
                 prompt = header + json.dumps(_safe_json(body))
                 if controller is not None and controller.should_stop_before_epoch():
                     raise _TimeExpired
                 answer = _call_model(prompt, idx, attempt, turn)
-                if mailbox:
-                    ack_guidance(mailbox, ids, idx, node_context.get("node_id"))
                 trace["raw_response_len"] += len(answer)
                 parsed = parse_json_reply(answer, allow_reads=not must_propose)
                 trace["turns"].append({"turn": turn, "action": parsed.get("action", "propose"), "len": len(answer)})
@@ -1024,9 +1056,11 @@ def astra_proposer(
                         })
                     continue
 
-                if parsed.get("action") == "stop":
+                if parsed.get("action") == "stop" or abstention(parsed):
                     return parsed
                 proposal = _parse_proposal_payload(parsed, source_root)
+                if mailbox:
+                    ack_guidance(mailbox, ids, idx, node_context.get("node_id"))
                 trace["parsed_proposal"] = asdict(proposal)
                 return proposal
 

@@ -99,9 +99,11 @@ class PilotTests(StudioCase):
                 return json.dumps(dict(action="branch", parent_id="base", reason="test",
                                        branches=[dict(focus="layout", hypothesis="copy", instructions="try")]))
             self.assertIn("Second suggestion", prompt)
-            return "{}"
+            return json.dumps(dict(name="identity", file_edits={target: [dict(old="x * 1", new="x")]}))
 
-        with patch.object(yolo.transport, "complete", side_effect=respond) as mocked:
+        with patch.object(yolo, "_measure", return_value=dict(status="REJECT", speedup=1.,
+                          reasons=["insufficient_speedup"], correctness_ok=True, device="cuda:0")), \
+             patch.object(yolo.transport, "complete", side_effect=respond) as mocked:
             yolo.run_yolo_loop(spec, self.work, self.root, targets=(target,), max_rounds=1)
         self.check(mocked.call_args.args[1])
         self.assertEqual(mocked.call_count, 2)
@@ -123,7 +125,9 @@ class PilotTests(StudioCase):
         with patch.object(transport, "complete", return_value="{}") as api:
             grpo.run_grpo_loop(spec, self.work, grpo.astra_proposer(self.root, self.repo),
                                run_trial_fn=lambda _: None, config=grpo.GrpoLoopConfig(max_rounds=1))
-        self.check(api.call_args.args[1])
+        self.assertIn("Check shapes", api.call_args.args[1])
+        self.assertEqual(len(chat.pending_guidance(self.work)), 1)
+        self.assertIsNone(chat.list_messages(self.work)[0]["applied_node"])
         self.assertNotIn("user_guidance", (self.work / "journal.jsonl").read_text())
 
 
