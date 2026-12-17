@@ -14,6 +14,7 @@ from agent_framework import env_snapshot, studio_data
 from agent_framework.multi_task_scheduler import (
     HardwareLeaseQueue, MultiTaskScheduler, ScheduledExperiment, main,
 )
+from agent_framework.pilots import unified_loop
 from agent_framework.pilots.adapters.base import _short_tmpdir
 from agent_framework.pilots.qwen3_loop import transport
 from agent_framework.pilots.vision_pilot import yolo_loop
@@ -83,6 +84,175 @@ class DynamicSchedulerTests(unittest.TestCase):
             return yolo_loop.run_yolo_loop(
                 spec, self.work, self.root, task_id="I1", targets=(TARGET,), max_rounds=2,
                 branches_per_wave=2, scheduler_queue=self.queue(), device_pool=POOL)
+
+    def run_coordinator(self, director, execute, *, optimize=lambda node: None, width=3, limit=5, live=False):
+        def reply(config, prompt, trace):
+            body = json.loads(prompt.splitlines()[-1])
+            if "node_id" not in body:
+                return director(body)
+            node = body["node_id"]
+            return json.dumps(optimize(node) or proposal(node, 1, 2))
+
+        def measure(adapter, settings, root, overlay, node, label, *args, live_tracker, **kwargs):
+            name = node["node_id"]
+            live_tracker.register_trial_start(name, task_id="I1", label=label, parent_ids=["base"],
+                                              devices=settings.devices, root=root, overlay=overlay)
+            try:
+                execute(name, settings.devices)
+                return dict(status="REJECT", reasons=["slow"], speedup=.8, device="cuda:0")
+            finally:
+                live_tracker.register_trial_end(name, status="REJECT")
+
+        spec = yolo_loop.YoloWorkloadSpec(str(self.repo), "fake.pt", confirm_repeats=0)
+        with patch.object(transport, "complete", reply):
+            return unified_loop.run_unified_loop(
+                spec, self.work, self.root, adapter=YoloAdapter(), task_id="I1", targets=(TARGET,),
+                branches_per_wave=width, max_rounds=limit, device_pool=POOL, live_observe=True,
+                live_observe_delay_s=0, max_live_consults_per_wave=int(live),
+                measure_fn=measure, snapshot_fn=lambda *a, **kw: {})
+
+    def test_rolling_replenish_overlaps_next_wave_before_straggler_finishes(self):
+        started, release, refill = threading.Event(), threading.Event(), threading.Event()
+        devices = {}
+
+        def director(ctx):
+            if ctx["wave"] == 1:
+                self.assertNotIn("inflight_nodes", ctx)
+                return plan("base", "first", "slow", "pending")
+            self.assertEqual(ctx["wave"], 2)
+            self.assertEqual(ctx["branches_per_wave"], 2)
+            self.assertEqual({n["node_id"]: n["state"] for n in ctx["inflight_nodes"]},
+                             {"A2": "running", "A3": "proposing"})
+            self.assertFalse(refill.is_set())
+            return plan("base", "refill", "extra")
+
+        def optimize(node):
+            if node in ("A3", "A5"):
+                self.assertTrue(refill.wait(5))
+
+        def execute(node, gpu):
+            devices[node] = gpu
+            if node == "A1":
+                started.set()
+                self.assertTrue(release.wait(5))
+            elif node == "A2":
+                self.assertTrue(started.wait(5))
+                release.set()
+                self.assertTrue(refill.wait(5))
+            elif node == "A4":
+                self.assertEqual(gpu, devices["A1"])
+                refill.set()
+
+        result = self.run_coordinator(director, execute, optimize=optimize)
+        self.assertTrue(result["rolling_replenish"])
+        self.assertEqual(result["rejects"], 5)
+        self.assertCountEqual([r["round"] for r in result["history"]], range(1, 6))
+
+    def test_rolling_replenish_refills_pre_gpu_invalid(self):
+        running = threading.Barrier(3, timeout=5)
+        planned, refill = threading.Event(), threading.Event()
+
+        def director(ctx):
+            if ctx["wave"] == 1:
+                return plan("base", "one", "two", "invalid")
+            self.assertEqual(ctx["history"][0]["reasons"], ["optimizer_abstained"])
+            self.assertCountEqual([n["node_id"] for n in ctx["inflight_nodes"]], ["A1", "A2"])
+            planned.set()
+            return plan("base", "replacement")
+
+        def optimize(node):
+            if node == "A3":
+                running.wait()
+                return dict(action="skip", reason="no valid edit")
+
+        def execute(node, gpu):
+            if node == "A4":
+                refill.set()
+            else:
+                running.wait()
+                self.assertTrue((planned if node == "A1" else refill).wait(5))
+
+        result = self.run_coordinator(director, execute, optimize=optimize, limit=4)
+        self.assertEqual((result["abstentions"], result["rejects"]), (1, 3))
+        self.assertTrue(refill.is_set())
+
+    def test_rolling_replenish_backpressure_and_director_stop_drain(self):
+        before = set(threading.enumerate())
+        release = threading.Event()
+        waves = []
+        write_snapshot = unified_loop.write_env_snapshot
+
+        def publish(path, data):
+            write_snapshot(path, data)
+            # Keep A2, A3 and A6 pending until A1, A4 and A5 are recorded.
+            if path.name == "monitor.json" and data["rounds_run"] == 3:
+                release.set()
+
+
+        def director(ctx):
+            waves.append(ctx["wave"])
+            if ctx["wave"] == 3:
+                self.assertLessEqual(len(ctx.get("inflight_nodes", [])), 2)
+                self.assertEqual(ctx["branches_per_wave"], 1)
+            return plan("base", "one", "two", "three")
+
+        def optimize(node):
+            if node in ("A2", "A3", "A6"):
+                self.assertTrue(release.wait(5))
+
+        with patch.object(unified_loop, "write_env_snapshot", publish):
+            result = self.run_coordinator(director, lambda *args: None, optimize=optimize, limit=7)
+        self.assertEqual(waves, [1, 2, 3])
+        self.assertEqual(result["rounds_run"], 7)
+        self.assertEqual(result["termination"], "max_rounds")
+
+        self.work = self.root / "drain"
+        started, stop = threading.Event(), threading.Event()
+
+        def stopping(ctx):
+            if ctx["wave"] == 1:
+                return json.dumps(dict(json.loads(plan("base", "first", "slow")), layer="L4"))
+            self.assertEqual([n["node_id"] for n in ctx["inflight_nodes"]], ["A2"])
+            stop.set()
+            return json.dumps(dict(action="stop", parent_id="base", branches=[], reason="A1 exhausted L4"))
+
+        def drain(node, gpu):
+            if node == "A1":
+                self.assertTrue(started.wait(5))
+            else:
+                started.set()
+                self.assertTrue(stop.wait(5))
+
+        result = self.run_coordinator(stopping, drain, width=2)
+        self.assertEqual((result["termination"], result["rejects"]), ("director", 2))
+        self.assertFalse(set(threading.enumerate()) - before)
+
+    def test_async_live_observe_does_not_block_trial_dispatch(self):
+        observing, dispatched = threading.Event(), threading.Event()
+        devices = {}
+
+        def director(ctx):
+            if ctx["mode"] == "live_observe":
+                observing.set()
+                self.assertTrue(dispatched.wait(5))
+                return json.dumps(dict(action="continue", reason="both busy"))
+            return plan("base", "first", "second")
+
+        def optimize(node):
+            if node == "A2":
+                self.assertTrue(observing.wait(5))
+
+        def execute(node, gpu):
+            devices[node] = gpu
+            if node == "A1":
+                self.assertTrue(dispatched.wait(5))
+            elif node == "A2":
+                self.assertTrue(observing.is_set())
+                dispatched.set()
+
+        result = self.run_coordinator(director, execute, optimize=optimize, width=2, limit=3, live=True)
+        self.assertNotEqual(devices["A1"], devices["A2"])
+        self.assertEqual((result["live_consults"], result["rejects"]), (1, 3))
 
     def test_parallel_wave(self):
         started = threading.Event()
