@@ -37,7 +37,7 @@ from .source_overlay import (
 )
 from .stage_gate import (
     LAYERS, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
-    validate_stop_evidence, confirmed_pass, abstention, branch_parents, evaluated, modified_files,
+    validate_stop_evidence, confirmed_pass, beats_reference, abstention, branch_parents, evaluated, modified_files,
     resolve_parent_ids, screen_threshold, validate_director_plan, validate_inspect_action,
     validate_live_observe_decision, _VALID_INSPECT_TOOLS,
 )
@@ -826,11 +826,14 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             if len(ids) == 2 and source.exists():
                 shutil.rmtree(source)
 
+    project = getattr(adapter, "comparable_speedups", None)
+
     def improves(result, rows, label, minimum):
-        if not hasattr(adapter, "better"):
+        if not chain_best or not rows:
             return True
-        previous = max((r[label] for r in rows if r.get(label)), key=lambda x: x["speedup"], default=None)
-        return adapter.better(result, previous, chain_best, minimum)
+        # Chain mode admits only the best node captured when this job was dispatched.
+        parent, = rows
+        return beats_reference(result, parent[label], project=project, minimum=minimum, record_parent=True)
 
     def run_trial(row, screen, verify, parent_rows, node, proposal, plan, trial_wave):
         node_id = node["node_id"]
@@ -874,11 +877,10 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             if exc is None and confirmed_pass(row):
                 parents[node_id] = overlay
                 incumbent = next((r for r in reversed(history) if r.get("node_id") == best_id), None)
-                if hasattr(adapter, "better") and incumbent:
-                    gain = adapter.better(row, incumbent["stage2_realistic"], False, spec.min_speedup)
-                else:
-                    gain = row["speedup"] > best_speedup
-                if gain:
+                # A sibling can replace the incumbent while this branch is in flight.
+                reference = incumbent["stage2_realistic"] if incumbent else None
+                if beats_reference(row, reference, project=project,
+                                   minimum=spec.min_speedup if chain_best else None):
                     best_id, best_speedup = node_id, row["speedup"]
                     row["promoted"] = True
             elif overlay.exists() and not (exc and getattr(adapter, "keep_failed_overlay", False)):

@@ -252,6 +252,32 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(result["rounds_run"], 2)
         self.assertEqual(result["gpu_attempted_nodes"], 2)
 
+    def test_chain_best_requires_a_gain_over_the_confirmed_parent(self):
+        def complete(config, prompt, *args, **kwargs):
+            body = json.loads(prompt.splitlines()[-1])
+            if "node_id" in body:
+                file = "a" if body["parent_ids"] == ["base"] else "b"
+                return json.dumps(edit(f"sample/{file}.py"))
+            return json.dumps(plan("child", parent=body["best_node_id"]))
+
+        gains = iter([1.20, 1.20, 1.24, 1.21, 1.30, 1.26])
+
+        def measure(*args, **kwargs):
+            return dict(status="PASS", speedup=next(gains), device="cuda:0", correctness_ok=True, reasons=[])
+
+        with patch.object(loop, "complete_with_retry", complete):
+            result = loop.run_unified_loop(
+                self.generic, self.root / "chain", self.root, targets=("sample/a.py", "sample/b.py"),
+                branches_per_wave=1, max_rounds=3, chain_best=True, measure_fn=measure,
+                snapshot_fn=lambda *a, **kw: {})
+        parent, marginal, winner = result["history"]
+        self.assertEqual((parent["promoted"], marginal["promoted"], winner["promoted"]), (True, False, True))
+        self.assertEqual(marginal["stage2_realistic"]["status"], "PASS")
+        self.assertEqual(marginal["reasons"], ["no_gain_over_parent"])
+        self.assertEqual(marginal["speedup_vs_parent"], 1.0083)
+        self.assertEqual(winner["parent_ids"], ["A1"])
+        self.assertEqual(winner["speedup_vs_parent"], 1.05)
+
     def test_live_chain_best_uses_same_parent_as_director(self):
         promoted, refill = threading.Event(), threading.Event()
         write_snapshot = loop.write_env_snapshot

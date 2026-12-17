@@ -193,6 +193,10 @@ Open `http://127.0.0.1:8765/?source=demo` to explore the interactive optimizatio
 
 ---
 
+## Shared optimization loop
+
+All registered tasks use [`run_unified_loop`](agent_framework/pilots/unified_loop.py) for skill selection, branching, device leases, confirmation, promotion and stopping. A new task provides its inputs, editable scope, worker and judge through an adapter. Skills describe optimization strategies. [`yolo_loop.py`](agent_framework/pilots/vision_pilot/yolo_loop.py) preserves the original CLI and worker launcher. See [adding a workload](docs/multi-task-scheduler.md#adding-a-workload).
+
 ## Domain Skills
 
 The director and optimizer each use one stable role prompt. Adapters supply workload, metric and quality requirements. The director can read cards before the first plan and select a different or empty set for each branch. Runs snapshot the [task catalog](skills/README.md) and record digests of the cards delivered.

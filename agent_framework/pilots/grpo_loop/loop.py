@@ -30,7 +30,7 @@ from ..source_overlay import (
     _compile_source, _interface_preserved, _write_overlay, is_allowed_package_file, list_package_files,
 )
 from ..unified_loop import HardwareBusy, WavePlanner, _outline_source, _read_window, _safe_json, _traceback_excerpt
-from ..stage_gate import SCREEN_FIELDS, abstention, validate_screen_options
+from ..stage_gate import IncomparableMetrics, SCREEN_FIELDS, abstention, validate_screen_options
 from ..proposal_api import _admit, complete_with_retry, parse_json_reply
 from .evaluator import (
     GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
@@ -268,25 +268,6 @@ def _stage_result(spec, verdict):
     )
 
 
-def _beats_parent(result, parent, chain_best, min_speedup):
-    """Compare only like workloads, using the incumbent's valid metric basis."""
-    if parent is None:
-        return result["speedup"] > 0
-    basis = parent["metric_basis"]
-    previous, current = parent[basis + "_speedup"], result[basis + "_speedup"]
-    if chain_best:
-        result.update(parent_best_speedup=previous, parent_metric_basis=basis)
-    if current is None or not result[basis + "_valid"]:
-        problem = "missing" if current is None else "invalid"
-        result["promotion_blocked_reason"] = f"{problem}_{basis}_metric"
-        return False
-    if chain_best:
-        ratio = current / previous
-        result["speedup_vs_parent"] = round(ratio, 4)
-        return ratio > 1.0 and ratio >= min_speedup
-    return current > previous
-
-
 class GrpoExecutionAdapter(GrpoAdapter):
     """Bind a single run's user callbacks and training contract to the shared loop."""
 
@@ -472,11 +453,15 @@ class GrpoExecutionAdapter(GrpoAdapter):
         return result
 
     @staticmethod
-    def better(result, previous, chain_best, min_speedup):
-        if previous and result.get("kernel") != previous.get("kernel"):
-            result["promotion_blocked_reason"] = "kernel_mismatch"
-            return False
-        return _beats_parent(result, previous, chain_best, min_speedup)
+    def comparable_speedups(result, reference):
+        if result.get("kernel") != reference.get("kernel"):
+            raise IncomparableMetrics("kernel_mismatch")
+        basis = reference["metric_basis"]
+        current = result[basis + "_speedup"]
+        if current is None or not result[basis + "_valid"]:
+            problem = "missing" if current is None else "invalid"
+            raise IncomparableMetrics(f"{problem}_{basis}_metric")
+        return basis, current, reference[basis + "_speedup"]
 
     @staticmethod
     def record(root, row, raw):

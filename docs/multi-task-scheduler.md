@@ -1,6 +1,6 @@
 # Running optimization pilots on shared hardware
 
-Run from the repository root with Python 3.11. Put all tasks sharing the hardware in **one** manifest and launch a single scheduler process. Separate scheduler processes have independent queues.
+Run from the repository root with Python 3.11. Use one manifest to share a round-robin queue and a session journal. Separate scheduler processes have independent queues and coordinate GPU access with host locks.
 
 ```sh
 python3.11 -m agent_framework.multi_task_scheduler \
@@ -60,21 +60,30 @@ Example `tasks.json` using local paths and one GPU:
 
 Use the existing private Responses configuration directory containing `config.toml`, `api.key` and `allowed_endpoint.sha256`. Keep credentials out of manifests. Each target Python environment needs the dependencies for its checkout. Run generated code on an isolated worker. Built-in GPU workers require isolation by default. See [execution modes](../SECURITY.md) for trusted callbacks and local development.
 
-The task threads plan independently. One worker runs each baseline, candidate and rollback sequence without interleaving. It rotates between ready tasks and checks that every GPU involved in a task switch has less than 500 MiB in use. Missing or busy readings block that switch and time out after 60 seconds. See `scheduler_journal.jsonl` for dispatch order and `scheduler_summary.json` for counts. Each task keeps its own environment snapshot, source overlays, prompts, lineage and results in its task directory.
+The task threads plan independently. A lease spans the complete baseline, candidate and rollback sequence. Workers holding disjoint leases can run concurrently. The scheduler rotates between ready tasks and checks that every GPU involved in a task switch has less than 500 MiB in use. Missing or busy readings block that switch and time out after 60 seconds. See `scheduler_journal.jsonl` for dispatch order and `scheduler_summary.json` for counts. Each task keeps its own environment snapshot, source overlays, prompts, lineage and results in its task directory.
 
 Each controller locks the selected physical GPU UUIDs for an entire three-arm measurement. The advisory locks coordinate cooperating MyInfra processes sharing the host filesystem and /tmp. A process can use a different free device from its authorized pool. Multi-device requests acquire the full set or release it before waiting. The default cross-process wait is 300 seconds. Set `MYINFRA_GPU_LEASE_TIMEOUT_S` to a finite nonnegative number of seconds to change it. Locks do not prevent unrelated CUDA applications from running. Check the lease scope, wait and timeout events in the scheduler journal.
 
-Each task starts at `base`. Branches from that checkout receive `A1`, `A2`, etc. Children of any A-generation parent share the B counter. GRPO and Transformers use the best verified parent for the next wave when `chain_best` is enabled. With chaining off they continue editing the original checkout in private copies. `max_rounds` counts individual proposals.
+Each task starts at `base`. Branches from that checkout receive `A1`, `A2`, etc. Children of any A-generation parent share the B counter. With `chain_best` enabled, each job inherits the current best verified source at dispatch. Its gain must clear the stage threshold against the corresponding result of that parent. For example, with `min_speedup=1.02`, a confirmed 1.21× candidate cannot replace a 1.20× parent because their ratio is 1.0083×. If a sibling wins during measurement, promotion also checks the latest incumbent. With chaining off, the director can choose the base, a verified branch or two compatible parents. `max_rounds` counts individual proposals.
+
+## Adding a workload
+
+All [registered adapters](../agent_framework/pilots/adapters/__init__.py) and the generic adapter enter [`run_unified_loop`](../agent_framework/pilots/unified_loop.py). The controller plans waves, delivers skills, records ancestry, obtains leases, schedules confirmation and decides which results qualify for promotion. The older YOLO, Transformers and GRPO entry points preserve their calling conventions. The standalone vision demo, fixed kernel experiments and A0 harness are separate tools.
+
+1. Use [`GenericWorkloadSpec`](../agent_framework/task_registry.py) with trusted callbacks for an in-process experiment. For a reusable driver, supply a spec and adapter with source scope, read-only inputs, assessment criteria and confirmation settings. Register the class in the host process. [`DriverAdapter`](../agent_framework/pilots/adapters/base.py) supports isolated external workers.
+2. Implement `run_arm` for one execution and `judge_bcb` for independent baseline, candidate and rollback measurements. Report normalized speedup, correctness, coverage and control drift. Where metrics have several valid bases, `comparable_speedups` can project both results onto the reference basis or raise `IncomparableMetrics`.
+3. Put domain strategies into [skills](../skills/README.md). Express mandatory measurement constraints in the workload contract and judge. Keep task names out of the shared decision logic and role prompts.
+4. Check the [routing test](../tests/test_one_controller.py), an unchanged control, a wrong fast candidate and a known valid candidate. Record screen and confirmation counts separately.
 
 ## Screening and confirmation
 
 The Director must cite explicit `evidence_ids` for a stop. A `converged` decision needs a completed confirmation. Use `screened` for a rejected screen or a screen-only run and `blocked` for a recorded failure. Queuing, planning and baseline profiling alone do not establish convergence.
 
-When confirmation is enabled, the Stage-1 speed threshold defaults to the smaller of `1.005` and `min_speedup`. Set `screen_min_speedup` in task options or use `--screen-min-speedup` on the CLI. A proposal can override this value within `[0.99, min_speedup]`. Setting `escalate_to_stage2` to `true` requests confirmation even below the screen threshold if speedup is at least `0.99` and all other checks pass. YOLO also accepts both fields on the Director plan.
+When confirmation is enabled, the Stage-1 speed threshold defaults to the smaller of `1.005` and `min_speedup`. Set `screen_min_speedup` in task options or use `--screen-min-speedup` on the CLI. A proposal can override this value within `[0.99, min_speedup]`. Setting `escalate_to_stage2` to `true` requests confirmation even below the screen threshold if speedup is at least `0.99` and all other checks pass. The shared controller also reads both fields from the director plan.
 
 Only Stage-2 results that meet the original `min_speedup` and pass the correctness and drift checks qualify for promotion. A passing screen with confirmation explicitly disabled is recorded as `SCREEN_ONLY` and cannot become a parent. A long generation cap never disables confirmation. Confirmation covers the specified number of prompts or completed training updates. When the midpoint clears the threshold but the gain against the faster control falls short, the built-in paired judge reports `inconclusive_speedup` and the result needs a new measurement. Check `screen_threshold_used` and `escalated_reason` in the journal or the round's `verdict.json`.
 
-## Standalone YOLO
+## YOLO compatibility CLI
 
 ```sh
 python3.11 -m agent_framework.pilots.vision_pilot.yolo_loop \

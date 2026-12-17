@@ -193,6 +193,10 @@ node web/monitor/serve.mjs 8766 --fixture-api
 
 ---
 
+## 统一优化循环
+
+所有注册任务共用 [`run_unified_loop`](agent_framework/pilots/unified_loop.py)，由它处理选卡、分支、设备租约、复验、晋升和停机。接入新任务时，在适配器中描述输入、可修改范围、单次执行和裁判，在 Skill 中写优化策略。[`yolo_loop.py`](agent_framework/pilots/vision_pilot/yolo_loop.py) 保留原有命令行和工作进程入口。详见[调度和接入说明](docs/multi-task-scheduler.md#adding-a-workload)。
+
 ## 领域技能库
 
 训推循环为总控和优化者各使用一份固定角色指令。适配器提供工作量、指标和质量限制。总控可以先读取技能再决定分支，分支能独立换卡或显式不选卡。每次运行固定一份[任务卡目录](skills/README.md)，记录实际投递的内容摘要。

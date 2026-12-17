@@ -71,6 +71,32 @@ def require_evaluation(history):
         raise PrematureStop("cannot stop before evaluating at least one real candidate")
 
 
+class IncomparableMetrics(ValueError):
+    """An adapter could not express both measurements on the same basis."""
+
+
+def beats_reference(result, reference, *, project=None, minimum=None, record_parent=False):
+    """Compare like-for-like speedups. Only a chained search requires a relative margin."""
+    if reference is None:
+        return True
+    if project is None:
+        basis, current, previous = "speedup", result["speedup"], reference["speedup"]
+    else:
+        try:
+            basis, current, previous = project(result, reference)
+        except IncomparableMetrics as exc:
+            result["promotion_blocked_reason"] = str(exc)
+            return False
+    if not all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in (current, previous)):
+        result["promotion_blocked_reason"] = "invalid_comparison"
+        return False
+    ratio = current / previous
+    if record_parent:
+        result.update(parent_best_speedup=previous, parent_metric_basis=basis,
+                      speedup_vs_parent=round(ratio, 4))
+    return current > previous and (minimum is None or ratio >= minimum)
+
+
 def confirmed_pass(row):
     """One promotion rule for all loops. Keep the original stage receipts untouched."""
     if row.get("status") != "PASS":
@@ -99,7 +125,7 @@ def validate_stop_evidence(plan, history):
     elif kind == "screened":
         evidence = [r for r in history if evaluated(r, "stage1_screen")
                     and r.get("stage2_realistic") is None
-                    and (r["stage1_screen"]["status"] == "REJECT" or r.get("status") == "SCREEN_ONLY")]
+                    and (r["stage1_screen"]["status"] == "REJECT" or r.get("status") in ("SCREEN_ONLY", "REJECT"))]
     elif kind == "converged":
         require_evaluation(history)
         evidence = [r for r in history if evaluated(r, "stage1_screen") and evaluated(r, "stage2_realistic")]

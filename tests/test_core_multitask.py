@@ -456,7 +456,13 @@ class MultiTaskTests(unittest.TestCase):
             yolo_loop.main(["--run", str(work), "--config", str(self.root), "--ultralytics-repo", str(repo),
                             "--weights", "fake.pt", "--targets", TARGET, "--max-rounds", "4", "--chain-best"])
         result = json.loads(output.getvalue())
-        self.assertEqual((result["termination"], result["invalids"], result["passes"]), ("max_rounds", 2, 2))
+        self.assertEqual((result["termination"], result["invalids"], result["passes"], result["rejects"]),
+                         ("max_rounds", 2, 1, 1))
+        # The second valid patch ties A2. A chained search requires an incremental gain.
+        last = result["history"][-1]
+        self.assertEqual((last["speedup_vs_parent"], last["reasons"]), (1.0, ["no_gain_over_parent"]))
+        self.assertIsNone(last["stage2_realistic"])
+        self.assertEqual(result["best_node_id"], "A2")
         self.assertEqual([row["reasons"] for row in result["history"][:2]], [["provider_failed"]] * 2)
         self.assertEqual(result["history"][-1]["parent_id"], "A2")
         self.assertTrue(load(work / "env_snapshot.json")["workload"]["chain_best"])
