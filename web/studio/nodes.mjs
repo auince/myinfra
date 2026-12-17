@@ -12,7 +12,7 @@ export function fleetStrip(nodes) {
         const values = n.gpus.map(g => g[key]).filter(Number.isFinite);
         return values.length ? Math.round(values.reduce((a,b) => a+b) / values.length) : '—';
       };
-      return `<a href="${taskURL(n)}"><b>${esc(n.name)} ${state(n)}</b>
+      return `<a href="#/${scopeQuery(n.id)}"><b>${esc(n.name)} ${state(n)}</b>
         <span>GPU 均值　${avg('util')}%　${avg('power')} W</span>
         <small>${n.task_counts.running} / ${n.task_counts.total} 运行中　最佳 ${speed(n.best_speedup)}</small></a>`;
     }).join('')}</div></section>`;
@@ -43,6 +43,21 @@ function gpu(g) {
     <div>显存 <span>${gib(g.used)} / ${gib(g.total)} GiB</span></div>${meter('显存',g.used,g.total,'memory-bar')}
   </div>`;
 }
+function diskMeters(disks) {
+  return disks.map((d,i) => `<div class="gpu-bars"><div>${i ? '系统磁盘' : '运行磁盘'} <span>可用 ${gib(d.free/2**20)} GiB</span></div>
+      ${meter('磁盘占用',d.total-d.free,d.total,'disk-bar')}</div>`).join('');
+}
+
+export function machineGpuPanel(machine) {
+  const age = Math.max(0, Math.floor(Date.now()/1000 - machine.last_sync_ts));
+  const sync = !machine.last_sync_ts ? '暂无同步记录' :
+    (age < 60 ? age + ' 秒' : Math.floor(age/60) + ' 分钟') + '前同步';
+  return `<section class="panel">
+    <div class="heading"><h2>${esc(machine.name)} ${state(machine)}</h2><small>${sync}</small></div>
+    <div class="machine-gpu-grid">${machine.gpus.map(gpu).join('') || '<p>暂无 GPU 遥测</p>'}</div>
+    <div class="machine-gpu-grid">${diskMeters(machine.disk)}</div></section>`;
+}
+
 function card(n) {
   const c = n.task_counts;
   const action = (key, label, symbol) => `<button id="${key}-${n.id}" data-action="${key}">${symbol ? icon(symbol) : ''}${label}</button>`;
@@ -52,8 +67,7 @@ function card(n) {
     <small>${esc(n.latency_ms)} ms　同步 ${clock(n.last_sync_ts)}　每 ${n.poll_interval_s} 秒</small>
     ${n.error_code ? '<p class="offline">连接失败，保留上次同步结果</p>' : ''}
     ${n.gpus.map(gpu).join('') || '<p>暂无 GPU 遥测</p>'}
-    ${n.disk.map((d,i) => `<div class="gpu-bars"><div>${i ? '系统磁盘' : '运行磁盘'} <span>可用 ${gib(d.free/2**20)} GiB</span></div>
-      ${meter('磁盘占用',d.total-d.free,d.total,'disk-bar')}</div>`).join('')}
+    ${diskMeters(n.disk)}
     <div class="machine-counts">${c.total} 个任务　${c.running} 运行　${c.frozen} 封存 <b>最佳 ${speed(n.best_speedup)}</b></div>
     <div class="machine-actions"><a class="link" href="${taskURL(n)}">查看该机任务</a>
       ${n.enabled ? action('sync','立即同步','refresh') : ''}
@@ -153,4 +167,32 @@ export function machines(nodes, filter, refresh) {
       $('#notice').hidden = false;
     }
   };
+}
+
+export function visibleNodes(nodes) {
+  return nodes.some(n => n.id !== 'local')
+    ? nodes.filter(n => n.id !== 'local' || n.task_counts?.total)
+    : nodes;
+}
+
+function gpuChip(g) {
+  const tone = g.util >= 80 ? 'busy' : g.util >= 30 ? 'working' : '';
+  return `<span class="gpu-chip ${tone}">G${esc(g.index)} ${Number.isFinite(g.util) ? Math.round(g.util) + '%' : '—'}</span>`;
+}
+
+export function machineBar(nodes, activeNode, allTasks = []) {
+  const machines = visibleNodes(nodes);
+  const online = machines.filter(n => n.status === 'online').length;
+  const running = n => n.task_counts?.running ??
+    allTasks.filter(t => t.node_id === n.id && t.status === 'running').length;
+  const total = machines.reduce((sum, n) => sum + running(n), 0);
+  return `<button class="machine-pill ${!activeNode ? 'active' : ''}" data-switch-node="" aria-pressed="${!activeNode}">
+    <b>全部机器</b><span>${online} 在线 · ${esc(total)} 运行</span></button>
+    ${machines.map(n => `<button class="machine-pill ${activeNode === n.id ? 'active' : ''}"
+      data-switch-node="${esc(n.id)}" aria-pressed="${activeNode === n.id}">
+      <b><i class="machine-dot ${esc(n.status)}" role="img" aria-label="${badgeText(n.status)}"></i>${esc(n.name || n.id)}
+        <span>${esc(running(n))} 运行</span></b>
+      <span>${(n.gpus || []).map(gpuChip).join('')}<strong>${speed(n.best_speedup)}</strong></span>
+    </button>`).join('')}
+    <a class="machine-manage" href="#/nodes">机器管理</a>`;
 }

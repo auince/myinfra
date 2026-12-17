@@ -30,7 +30,7 @@ function generations(depth) {
   return cols.map((i) => (i === null ? '…' : generation(i) + (i ? '*' : ''))).join(' → ');
 }
 
-export function taskList(tasks, params, nodes) {
+export function taskList(tasks, params) {
   function filter(key, title) {
     const values = [...new Set(tasks.map((t) => String(t[key])))];
     return chips(
@@ -45,7 +45,7 @@ export function taskList(tasks, params, nodes) {
   }
   $('#page').innerHTML = `<div class="title"><h1>任务 <small id="count" aria-live="polite"></small></h1>
     <label class="search">${icon('search')}<input type="search" id="search" name="q" autocomplete="off" aria-label="搜索任务" placeholder="搜索任务、路线或节点" value="${esc(params.get('q') || '')}"><kbd>/</kbd></label></div>
-    <div class="filters">${chips('node', '机器', [['', '全部机器'], ...nodes.map(n => [n.id,n.name])], params.get('node') || '')}${filter('pilot', 'Pilot')}${filter('status', '状态')}</div><div id="rows"></div>`;
+    <div class="filters">${filter('pilot', 'Pilot')}${filter('status', '状态')}</div><div id="rows"></div>`;
   const search = $('#search');
   function draw() {
     const query = search.value.trim().toLowerCase();
@@ -83,9 +83,34 @@ export function taskList(tasks, params, nodes) {
   draw();
 }
 
-export function workspace(d, params, refresh) {
+function siblingTabs(tasks, current) {
+  return `<div class="sibling-tasks" role="navigation" aria-label="同机任务切换">
+    ${tasks.map(t => `<a class="sibling-tab" href="${taskLink(t.id)}" ${t.id === current.id ? 'aria-current="page"' : ''}>
+      <b>${esc(t.task_id)}</b>${badge(t.status)}${badge('layer', t.active_layer || '—')}${speed(t.best_speedup)}</a>`).join('')}
+  </div>`;
+}
+
+const devices = run => Array.isArray(run.devices) ? run.devices.join(', ') : run.devices;
+
+function liveTelemetry(runs) {
+  if (!runs?.length) return '';
+  return `<div class="live-telemetry-strip" role="region" aria-label="在途实时遥测" tabindex="0">
+    ${runs.map(run => {
+      const m = run.telemetry ?? run;
+      const value = n => Number.isFinite(n) ? Math.round(n * 10) / 10 : '—';
+      return `<div><b>${esc(run.node_id)} · GPU ${esc(devices(run))}</b>
+        <span>${esc(run.arm)}</span><span>GPU ${value(m.gpu_util_mean_pct)}%</span>
+        <span>显存控制器 ${value(m.mem_util_mean_pct)}%</span>
+        <span>功耗 ${value(m.power_draw_w_mean)} / ${value(m.power_limit_w)} W</span>
+        <span>峰值显存 ${value(m.vram_used_mib_peak)} MiB</span>
+        ${badge('idle', m.bottleneck_hint || '待诊断')}</div>`;
+    }).join('')}</div>`;
+}
+
+export function workspace(d, params, refresh, siblingTasks = []) {
   const { task: t, route_state: r } = d,
     g = r.gate;
+  const leases = r.active_leases ?? (r.active_lease ? [r.active_lease] : []);
   const active = layers.findIndex((_, i) => t.active_layer === 'L' + (i + 1));
 
   const stage = (n, title) =>
@@ -93,6 +118,8 @@ export function workspace(d, params, refresh) {
   $('#page').innerHTML =
     `<div class="title"><div class="crumb"><a href="#/tasks${taskScope(t.id)}">任务</a>${badge("machine", t.node_name)}${icon('next')}<h1>${esc(t.task_id)}</h1>${badge(t.status)}<small>${esc(t.pilot)}</small></div>
     <button type="button" class="primary" id="toggle" aria-controls="drawer" aria-expanded="false">${icon('chat')}总控对话 ${t.queued_guidance ? esc(t.queued_guidance) : ''}</button></div>
+    ${siblingTabs(siblingTasks.length ? siblingTasks : [t], t)}
+    ${liveTelemetry(r.live_runs?.active)}
     ${t.status === 'frozen' ? `<aside class="freeze-banner" role="status">${icon('snow')}<strong>API 余额封存中</strong>
       <span>原因　${esc(t.quota_freeze?.reason || '等待额度恢复')}</span><span>已探测 ${esc(t.quota_freeze?.probe_count ?? 0)} 次</span>
       <span>退避 ${esc(t.quota_freeze?.backoff_s)} 秒</span><span>下次探测 ${clock(t.quota_freeze?.next_probe_at)}</span></aside>` : ''}
@@ -102,7 +129,7 @@ export function workspace(d, params, refresh) {
       <div class="layers">${layers.map((l, i) => `<span aria-current="${i === active ? 'step' : 'false'}" data-tip="${l}" class="${i === active ? 'current' : i < active ? 'previous' : ''}">L${i + 1}<small>${l}</small></span>`).join('')}</div></div></div>
       <div class="metrics">${stage(1, '动态门槛')}${stage(2, '复验门槛')}
       <div><small>已晋升最优父节点</small><b><span class="pill promoted">${icon('star')}${esc(r.best_parent)}　${speed(t.best_speedup)}</span></b></div>
-      <div><small>GPU 租约</small><b>${r.active_lease ? badge('running', 'GPU ' + r.active_lease.devices.join(', ') + ' / ' + r.active_lease.node_id) : badge('idle', '无活跃租约')}</b></div>
+      <div><small>GPU 租约</small><b class="lease-badges">${leases.map(l => badge('running', 'GPU ' + devices(l) + ' · ' + l.node_id)).join('') || badge('idle', '无活跃租约')}</b></div>
       <div><small>时间预算</small>${budget(t)}</div></div></section>
     <section class="panel" id="tree"></section><section class="panel" id="history"></section>`;
   const cleanup = mountTree(d.tree, t.best_node, params);

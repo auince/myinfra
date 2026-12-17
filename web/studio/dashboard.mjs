@@ -1,4 +1,4 @@
-import { fleetStrip } from './nodes.mjs';
+import { fleetStrip, machineGpuPanel, visibleNodes } from './nodes.mjs';
 import { $, esc, icon, badge, speed, pct, color, clock, taskLink, empty, gain, delta } from './api.mjs';
 import { evolution, gantt, distribution, funnel, sparkline } from './charts.mjs';
 
@@ -126,12 +126,13 @@ function feed(events, session) {
   show(offset);
 }
 
-export function dashboard(d, session) {
+export function dashboard(d, session, selectedNode) {
   const disk = d.disk[0];
   $('#page').innerHTML =
     `<div class="title"><h1>运行总览</h1><span class="snapshot">${icon('chip')}${esc(d.hardware.join(' / ') || '硬件未上报')}${disk ? icon('disk') + '可用 ' + (disk.free / 2 ** 30).toFixed(1) + ' GiB' : ''}</span></div>
+  ${selectedNode ? machineGpuPanel(selectedNode) : ''}
   ${kpis(d, session)}
-  ${fleetStrip(d.nodes)}
+  ${selectedNode ? '' : fleetStrip(visibleNodes(d.nodes))}
   <div class="columns">
     <section class="panel"><div class="heading"><h2>多任务提速演进</h2><small>各轮最佳通过值</small></div>${evolution(d.speedup_series)}</section>
     <section class="panel"><div class="heading"><h2>GPU 串行租约</h2><small>按任务分配</small></div>${gantt(d.gpu_timeline, d.tasks)}</section>

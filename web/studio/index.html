@@ -43,7 +43,7 @@
           <time id="updated">--:--:--</time>
           <button type="button" id="pause" aria-label="暂停更新"></button>
           <button type="button" id="refresh" aria-label="立即刷新" title="立即刷新"></button>
-          <select aria-label="机器" id="node-filter"><option value="">全部机器</option></select>
+          <select aria-label="机器" id="node-filter" class="sr-only"><option value="">全部机器</option></select>
           <select aria-label="会话" id="sessions">
             <option value="">全部会话</option>
           </select>
@@ -51,6 +51,7 @@
         </div>
       </div>
     </header>
+    <div class="machine-bar-wrap"><div class="wrap" id="machine-bar" role="region" aria-label="快捷切换机器"></div></div>
     <main class="wrap" id="content" tabindex="-1">
       <div id="notice" role="alert" hidden></div>
       <div id="page">

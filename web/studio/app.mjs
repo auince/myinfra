@@ -1,9 +1,11 @@
-import { machines } from './nodes.mjs';
+import { machines, machineBar, visibleNodes } from './nodes.mjs';
 import { $, request, scopeQuery, stream, options, icon, clock, empty } from './api.mjs';
 import { dashboard } from './dashboard.mjs';
 import { taskList, workspace } from './tasks.mjs';
 import { bindTooltips } from './charts.mjs';
 
+const bar = $('#machine-bar');
+let lastTasks = [], lastBar = '';
 let source,
   cleanup,
   revision = 0,
@@ -64,6 +66,16 @@ window.addEventListener('keydown', (event) => {
     return;
   }
   switch (event.key.toLowerCase()) {
+    case '[':
+    case ']': {
+      const buttons = [...bar.querySelectorAll('[data-switch-node]')];
+      if (!buttons.length) return;
+      const index = buttons.findIndex(b => b.getAttribute('aria-pressed') === 'true');
+      const next = buttons[(index + (event.key === ']' ? 1 : -1) + buttons.length) % buttons.length];
+      next.focus({ preventScroll: true });
+      next.click();
+      break;
+    }
     case 't':
       $('#theme').click();
       break;
@@ -98,6 +110,45 @@ function updateSource() {
   if (paused) status('已暂停');
   else source = stream(refresh, status, streamScope);
 }
+function setNavigation(q) {
+  $('#tasks').href = '#/tasks' + q;
+  $('#overview').href = '#/' + q;
+  $('#nodes').href = '#/nodes' + q;
+}
+
+function switchMachine(targetNodeId) {
+  const [route] = location.hash.split('?');
+  const scope = scopeQuery(targetNodeId, '');
+  if (!route.startsWith('#/tasks/')) {
+    location.hash = (route || '#/') + scope;
+    return;
+  }
+  const tasks = lastTasks.filter(t => t.node_id === targetNodeId);
+  const next = tasks.find(t => t.status === 'running') || tasks[0];
+  location.hash = next ? '#/tasks/' + encodeURIComponent(next.id) : '#/tasks' + scope;
+}
+
+bar.onclick = event => {
+  const button = event.target.closest('[data-switch-node]');
+  if (button) switchMachine(button.dataset.switchNode);
+};
+
+function renderMachineBar(nodes, allTasks) {
+  const html = machineBar(nodes, node, allTasks);
+  if (html === lastBar) return;
+  lastBar = html;
+  const focus = bar.contains(document.activeElement) ? document.activeElement : null;
+  const left = bar.scrollLeft;
+  const changed = bar.querySelector('.active')?.dataset.switchNode !== node;
+  bar.innerHTML = html;
+  if (focus) {
+    const target = [...bar.children].find(el => el.dataset.switchNode === focus.dataset.switchNode);
+    target?.focus({ preventScroll: true });
+  }
+  bar.scrollTo({ left, behavior: 'instant' });
+  if (changed) bar.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
 async function refresh() {
   const id = ++revision;
   const [route] = location.hash.split('?');
@@ -106,12 +157,10 @@ async function refresh() {
   const params = new URLSearchParams(location.hash.split('?')[1]);
   const fleetPage = route === '#/nodes';
   const parts = new URLSearchParams('id=' + (key || '')).get('id').split('::');
-  node = params.get('node') || (parts.length === 3 ? parts[0] : '');
+  node = params.get('node') || (parts.length === 3 ? parts[0] : parts.length === 2 ? 'local' : '');
   session = params.get('session') || parts.at(-2) || '';
   const q = scopeQuery(node, session);
-  $('#tasks').href = '#/tasks' + q;
-  $('#overview').href = '#/' + q;
-  $('#nodes').href = '#/nodes' + q;
+  setNavigation(q);
   if (streamScope !== q) {
     streamScope = q;
     updateSource();
@@ -134,23 +183,36 @@ async function refresh() {
     $('#' + name).setAttribute('aria-current', (fleetPage ? 'nodes' : taskPage ? 'tasks' : 'overview') === name ? 'page' : 'false');
   try {
     const path = key ? 'tasks/' + key : taskPage ? 'tasks' : fleetPage ? 'nodes' : 'overview';
-    const [data, all] = await Promise.all([request(path + q), taskPage ? request('nodes') : null]);
+    const [data, all, summaries] = await Promise.all([
+      request(path + q),
+      taskPage ? request('nodes') : null,
+      key ? request('tasks') : null,
+    ]);
     const nodes = all ?? (fleetPage ? data : data.nodes);
     if (revision !== id) return;
+    const allTasks = summaries ?? (fleetPage ? [] : taskPage ? data : data.tasks);
+    if (key) {
+      node = data.task.node_id;
+      lastTasks = allTasks;
+    }
+    renderMachineBar(nodes, allTasks);
     // Pin a legacy bare link as soon as it resolves, including across live refreshes.
     if (key && key !== encodeURIComponent(data.task.id)) {
       session = data.task.session;
       params.set('session', session);
+      const resolvedScope = scopeQuery(node, session);
+      setNavigation(resolvedScope);
       const canonical = '#/tasks/' + encodeURIComponent(data.task.id);
-      current = canonical + scopeQuery(node, session);
+      current = canonical + resolvedScope;
       history.replaceState(null, '', canonical + '?' + params);
     }
     const expanded = [...document.querySelectorAll('[data-turn][open]')].map((el) => el.dataset.turn);
-    const scroll = ['.turns', '.canvas'].map((k) => [k, $(k)?.scrollTop, $(k)?.scrollLeft]);
+    const firstWorkspace = key && !$('.sibling-tasks');
+    const scroll = ['.turns', '.canvas', '.sibling-tasks', '.live-telemetry-strip'].map((k) => [k, $(k)?.scrollTop, $(k)?.scrollLeft]);
     const focus = page.contains(document.activeElement) ? document.activeElement : null;
     const caret = focus?.selectionStart;
     const end = focus?.selectionEnd;
-    $('#node-filter').innerHTML = options([['', '全部机器'], ...nodes.map(n => [n.id,n.name])], node);
+    $('#node-filter').innerHTML = options([['', '全部机器'], ...visibleNodes(nodes).map(n => [n.id,n.name])], node);
     sessions = [...new Set(nodes.filter(n => !node || n.id === node).flatMap(n => n.sessions))];
     $('#sessions').innerHTML = options(
       [['', '全部会话'], ...sessions.map((n) => [n, n === 'Demo' ? 'Demo 演示' : n])],
@@ -161,15 +223,18 @@ async function refresh() {
     $('#tooltip').hidden = true;
     cleanup?.();
     if (fleetPage) machines(nodes, node, refresh);
-    else if (key) cleanup = workspace(data, params, refresh);
+    else if (key) cleanup = workspace(data, params, refresh, allTasks.filter(t => t.node_id === node));
     else if (!taskPage && !data.tasks.length && !nodes.length)
       page.innerHTML = empty('暂无任务。请在运行目录启动任务，或使用 --demo 预览。');
-    else if (taskPage) taskList(data, params, nodes);
-    else dashboard(data, q);
+    else if (taskPage) taskList(data, params);
+    else dashboard(data, q, nodes.find(n => n.id === node));
     for (const el of document.querySelectorAll('[data-turn]'))
       if (expanded.includes(el.dataset.turn)) el.open = true;
-    for (const [name, y, x] of scroll) if (y || x) $(name)?.scrollTo(x, y);
-    if (focusSearch && $('#search')) {
+    for (const [name, y, x] of scroll) if (y || x) $(name)?.scrollTo({ left: x, top: y, behavior: 'instant' });
+    if (firstWorkspace) $('.sibling-tab[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (focus?.matches('.sibling-tab')) {
+      [...document.querySelectorAll('.sibling-tab')].find(a => a.href === focus.href)?.focus({ preventScroll: true });
+    } else if (focusSearch && $('#search')) {
       $('#search').select();
       focusSearch = false;
     } else if (focus?.id) {
@@ -210,7 +275,7 @@ function changeScope(machine, run) {
   location.hash = (detail ? '#/tasks' : route || '#/') + (next.size ? '?' + next : '');
 }
 $('#sessions').onchange = e => changeScope(node, e.target.value);
-$('#node-filter').onchange = e => changeScope(e.target.value, '');
+$('#node-filter').onchange = e => switchMachine(e.target.value);
 page.onclick = (e) => {
   const row = e.target.closest('[data-href]');
   if (row && !e.target.closest('a')) location.hash = row.dataset.href;
