@@ -393,7 +393,7 @@ def conversations(path, nodes, history, chat):
                           select(node, ("stage1", "stage2", "reasons", "speedup")),
                           node_id=name, round=idx, status=node["status"]))
     for msg in chat:
-        turns.append(turn(msg["role"], msg["id"], msg["ts"], msg["text"], {"kind": msg["kind"]},
+        turns.append(turn(msg["role"], msg["id"], msg["ts"], msg["text"], select(msg, ("kind", "guidance_branches")),
                           node_id=msg["applied_node"], round=msg["applied_round"], status=msg["status"]))
     return sorted(turns, key=lambda t: (number(t["ts"]) or 0, number(t["round"]) or 0))
 
@@ -412,11 +412,55 @@ def mailbox_snapshot(path):
     return []
 
 
+def task_chat(path, history=None):
+    """Join explicit optimizer adoptions to their own receipts, never to a nearby round."""
+    messages = mailbox_snapshot(path / "director_chat.jsonl")
+    if not messages:
+        return messages
+    if history is None:
+        history = journal(path / "journal.jsonl") or items(read(path / "summary.json").get("history"))
+    receipts = {(r["node_id"], r["round"]): r for r in history
+                if isinstance(r, dict) and safe_id(r.get("node_id")) and type(r.get("round")) is int}
+    for message in messages:
+        adoptions = message.pop("adoptions", [])
+        if message["kind"] != "guidance" or message["role"] != "user" or message["status"] != "applied":
+            continue
+        # Old applied records only attest delivery. No correlation by text or timing.
+        message["status"] = "delivered"
+        branches = []
+        for binding in adoptions:
+            node, idx = safe_id(binding["node_id"]), binding["round"]
+            if not node:
+                continue
+            branch = dict(node_id=node, round=idx, status="adopted")
+            branches.append(branch)
+            row = receipts.get((node, idx), {})
+            if message["id"] not in items(row.get("adopted_guidance_ids")):
+                continue
+            screen = obj(row.get("stage1_screen"))
+            if screen.get("status") not in ("PASS", "REJECT"):
+                continue
+            branch.update(status="executed", screen=screen["status"])
+            confirm = obj(row.get("stage2_realistic"))
+            if confirm.get("status") in ("REJECT", "INVALID"):
+                branch["confirmation"] = confirm["status"]
+            elif confirm.get("status") == "PASS":
+                if (row.get("status") == "PASS" and confirm.get("correctness_ok") is True
+                        and (number(confirm.get("speedup")) or 0) > 0):
+                    branch.update(status="verified", confirmation="PASS")
+        if branches:
+            stages = ("adopted", "executed", "verified")
+            message["guidance_branches"] = sorted(branches, key=lambda ref: ref["round"])
+            message["status"] = max((ref["status"] for ref in branches), key=stages.index)
+    return messages
+
+
 def detail(key, path, session, timeline, *, summary_only=False):
     lineage, env = read(path / "lineage.json"), read(path / "env_snapshot.json")
     summary = read(path / "summary.json")
     info = {**read(path / "monitor.json"), **summary}
     history = journal(path / "journal.jsonl") or [r for r in items(info.get("history")) if isinstance(r, dict)]
+    chat = task_chat(path, history)
     work = obj(env.get("workload"))
     for i, row in enumerate(history, 1):
         if summary_only:
@@ -468,7 +512,6 @@ def detail(key, path, session, timeline, *, summary_only=False):
         state = "completed" if summary or info.get("termination") else "running"
     if "fail" in str(info.get("termination")):
         state = "failed"
-    chat = mailbox_snapshot(path / "director_chat.jsonl")
     task = dict(node_id="local", node_name="本机 Local", node_kind="local", node_status="online",
                 id=key, task_id=key.rsplit("::", 1)[-1], session=session, status=state, pilot=pilot, hardware=hardware,
                 route=route, active_layer=active, best_node=safe_id(info.get("best_node_id"), best["id"]),

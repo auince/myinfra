@@ -28,6 +28,24 @@ function edits(d) {
     .join('');
 }
 
+export function guidanceBranches(refs) {
+  if (!Array.isArray(refs)) return '';
+  const valid = refs.filter((ref) => typeof ref?.node_id === 'string' && Number.isInteger(ref.round)
+    && ['adopted', 'executed', 'verified'].includes(ref.status));
+  if (!valid.length) return '';
+  const results = { PASS: '通过', REJECT: '未通过', INVALID: '无效' };
+  const branches = valid.map((branch) => {
+    const result = branch.confirmation
+      ? '复验' + (results[branch.confirmation] ?? '状态未知')
+      : branch.screen
+        ? '初筛' + (results[branch.screen] ?? '状态未知')
+        : '';
+    const label = [branch.node_id, `第 ${branch.round} 轮`, labels[branch.status], result].filter(Boolean).join(' ');
+    return `<li>${esc(label)}</li>`;
+  });
+  return `<ul class="guidance-branches" aria-label="各分支的建议处理记录">${branches.join('')}</ul>`;
+}
+
 function details(turn) {
   const d = turn.details || {};
   const reads = d.requests ?? d.windows ?? (d.action === 'read' ? [d] : []);
@@ -53,6 +71,7 @@ function details(turn) {
     ${turn.model ? badge('', '请求模型 ' + turn.model) : ''}
     ${turn.reasoning_tokens != null ? badge('', '推理 ' + turn.reasoning_tokens + ' tokens') : ''}
     ${turn.output_tokens != null ? badge('', '输出 ' + turn.output_tokens + ' tokens') : ''}</div>
+    ${guidanceBranches(d.guidance_branches)}
     ${plan ? `<b>总控分支规划　Wave ${esc(d.wave ?? turn.round)}　父节点 ${esc(d.parent_id)}</b><ol class="plan">${plan}</ol>` : ''}
     ${windows ? `<div class="result windows"><b>读取窗口</b>${windows}</div>` : ''}
     ${edits(d)}
@@ -145,7 +164,8 @@ function renderMessages(messages) {
         (m) => `<div class="bubble ${esc(m.role)}">
     <div><b>${m.role === 'director' ? '总控' : '我'}</b><time>${clock(m.ts)}</time></div>
     <p>${esc(m.text)}</p>
-    ${badge(m.status, m.status === 'applied' && m.applied_round != null ? '已投递至第 ' + m.applied_round + ' 轮' : labels[m.status])}</div>`,
+    ${badge(m.status, ['delivered', 'applied'].includes(m.status) && m.applied_round != null ? '已投递至第 ' + m.applied_round + ' 轮' : labels[m.status])}
+    ${guidanceBranches(m.guidance_branches)}</div>`,
       )
       .join('') || empty('向总控提问，或为下一轮发送建议。');
   if (bottom) box.scrollTop = box.scrollHeight;

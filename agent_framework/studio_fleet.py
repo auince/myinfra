@@ -137,7 +137,7 @@ def remote_snapshot(root, binary, key, message):
         if path.resolve(strict=True) != path or root not in path.parents:
             raise ValueError
         user = chat.append_message(path, "user", message, kind="guidance", status="queued")
-        return dict(user_message=user, chat=chat.list_messages(path))
+        return dict(user_message=user, chat=data.task_chat(path))
     result = scan([root])
     disk = shutil.disk_usage("/")
     result["disk"].append(dict(total=disk.total, free=disk.free))
@@ -570,4 +570,4 @@ class FleetManager:
         answer = director_reply(None if self.demo else config_dir, detail, user)
         require(path.resolve(strict=True) == path)
         reply = chat.append_message(path, "director", answer, kind="chat", status="answered")
-        return dict(user_message=user, director_reply=reply, chat=chat.list_messages(path))
+        return dict(user_message=user, director_reply=reply, chat=data.task_chat(path))

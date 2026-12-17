@@ -471,13 +471,13 @@ h2 small {
   color: var(--green);
   font-weight: 600;
 }
-.pill:is(.running, .PASS, .applied, .verdict),
+.pill:is(.running, .PASS, .verified, .verdict),
 .up,
 .new {
   background: var(--mint);
   color: var(--green);
 }
-.pill:is(.layer, .director, .answered, .RUNNING, .SCREEN_ONLY, .promoted) {
+.pill:is(.layer, .director, .answered, .adopted, .executed, .RUNNING, .SCREEN_ONLY, .promoted) {
   background: var(--sky);
   color: var(--blue-hover);
 }
@@ -1609,6 +1609,15 @@ dialog h2 {
 }
 .bubble time {
   margin-left: 12px;
+}
+.guidance-branches {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  color: var(--secondary);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
 }
 form {
   display: grid;
