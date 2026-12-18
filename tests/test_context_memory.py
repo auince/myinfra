@@ -61,7 +61,7 @@ def test_store_ingestion_retrieval_contradictions_and_threads(tmp_path):
     assert len(store.retrieve(adapter='generic', hardware_family='RTX 4090', exclude_current_nodes=[('first', 'A1')])) == 1
     assert store.retrieve(adapter='other', hardware_family='RTX 4090') == []
     assert store.path.stat().st_mode & 0o777 == 0o600
-    assert hardware_family('NVIDIA GeForce RTX 4070 Ti SUPER') == 'RTX 4070 TI SUPER'
+    assert hardware_family('NVIDIA GeForce RTX 4070 Ti SUPER') == 'RTX 4070 Ti SUPER'
 
 
 def test_symlink_fails_closed_and_redaction(tmp_path):
