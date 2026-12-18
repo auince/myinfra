@@ -382,6 +382,8 @@ def traces(path, history):
             if http is None:
                 raw_http = data.get("http_status") or data.get("status_code")
                 http = int(raw_http) if isinstance(raw_http, str) and re.fullmatch(r"[1-5][0-9]{2}", raw_http) else None
+            if not kind:
+                kind = "http_" + str(http) if type(http) is int and 400 <= http <= 599 else "call_failed"
             details.update(error_kind=kind, http_status=http, error=error)
             title = (title or ("规划分支" if director else "生成候选")) + " · " + (kind or "调用失败")
         yield turn("director" if director else "optimizer", safe_id(name, "call"), ts,

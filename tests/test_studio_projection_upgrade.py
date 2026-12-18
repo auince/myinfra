@@ -43,3 +43,11 @@ def test_skills_from_recent_plan_and_public_counts(tmp_path):
     counts = fleet.public_node(node, {'tasks': [{'status': 'failed'}, {'status': 'completed'}]}, status='online')['task_counts']
     assert counts['total'] == 2 and counts['failed'] == 1 and counts['completed'] == 1
     ast.parse(fleet.ssh_script(node), feature_version=(3, 8))
+
+
+def test_failed_trace_without_kind_uses_recorded_http(tmp_path):
+    run = tmp_path / "job"
+    write(run / "api-traces/director_1/api-trace/summary.json", {"status": "failed", "http_status": 503})
+    trace = next(data.traces(run, []))
+    assert trace["details"]["error_kind"] == "http_503"
+    assert "http_503" in trace["summary"]
