@@ -2,6 +2,8 @@ import ast
 import json
 from pathlib import Path
 
+import pytest
+
 from agent_framework import studio_data as data, studio_fleet as fleet
 
 
@@ -51,3 +53,31 @@ def test_failed_trace_without_kind_uses_recorded_http(tmp_path):
     trace = next(data.traces(run, []))
     assert trace["details"]["error_kind"] == "http_503"
     assert "http_503" in trace["summary"]
+
+
+@pytest.mark.parametrize("http", [200, "200"])
+def test_completed_trace_with_http_status_is_not_failed(tmp_path, http):
+    run = tmp_path / "job"
+    write(run / "api-traces/director_1/api-trace/summary.json",
+          {"status": "completed", "http_status": http, "error": "  "})
+    trace = next(data.traces(run, []))
+    assert trace["status"] == "completed"
+    assert "error_kind" not in trace["details"]
+    assert "error" not in trace["details"]
+    assert "call_failed" not in trace["summary"]
+
+
+@pytest.mark.parametrize("reason,fault,expected_error", [
+    ("incomplete_stream", None, None),
+    ("unknown_transport_or_protocol", "protocol", "protocol"),
+    ("protocol", "protocol", None),
+])
+def test_failed_http_200_trace_exposes_transport_reason(tmp_path, reason, fault, expected_error):
+    run = tmp_path / "job"
+    write(run / "api-traces/director_1/api-trace/summary.json",
+          {"status": "failed", "http_status": 200, "reason": reason, "fault": fault})
+    trace = next(data.traces(run, []))
+    assert trace["status"] == "failed"
+    assert trace["details"]["error_kind"] == reason
+    assert trace["details"]["http_status"] == 200
+    assert trace["details"]["error"] == expected_error

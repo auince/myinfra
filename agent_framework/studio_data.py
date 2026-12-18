@@ -374,16 +374,25 @@ def traces(path, history):
             ts = next((p.stat().st_mtime for p in (summary, proposal) if regular(p)), None)
         details = select(parsed, PLAN_KEYS)
         title = parsed.get("name") or parsed.get("reason") or parsed.get("action")
-        failed = data.get("status") == "failed" or any(data.get(k) is not None for k in ("error", "error_kind", "failure_reason", "http_status", "status_code"))
+        http = None
+        for raw_http in (data.get("http_status"), data.get("status_code")):
+            if type(raw_http) is int:
+                http = raw_http
+                break
+            if isinstance(raw_http, str) and re.fullmatch(r"[0-9]{3}", raw_http):
+                http = int(raw_http)
+                break
+        failed = (data.get("status") == "failed" or
+                  any(value.strip() if isinstance(value, str) else value is not None
+                      for value in (data.get(k) for k in ("error", "error_kind", "failure_reason"))) or
+                  (type(http) is int and http >= 400))
         if failed:
-            kind = public_string(data.get("error_kind"))
-            error = public_string(data.get("error") or data.get("failure_reason"))
-            http = number(data.get("http_status"), data.get("status_code"))
-            if http is None:
-                raw_http = data.get("http_status") or data.get("status_code")
-                http = int(raw_http) if isinstance(raw_http, str) and re.fullmatch(r"[1-5][0-9]{2}", raw_http) else None
+            kind = public_string(data.get("error_kind") or data.get("reason") or data.get("fault"))
+            error = public_string(data.get("error") or data.get("failure_reason") or data.get("fault"))
             if not kind:
                 kind = "http_" + str(http) if type(http) is int and 400 <= http <= 599 else "call_failed"
+            if error == kind:
+                error = None
             details.update(error_kind=kind, http_status=http, error=error)
             title = (title or ("规划分支" if director else "生成候选")) + " · " + (kind or "调用失败")
         yield turn("director" if director else "optimizer", safe_id(name, "call"), ts,
