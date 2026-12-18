@@ -167,7 +167,7 @@ class LongTermMemoryStore:
             reasons = []
         if any(x in str(reasons).lower() for x in ('provider_failed', 'gpu_busy_external', 'time_budget')):
             return
-        if status == 'PASS' or row.get('promoted') is True:
+        if (status == 'PASS' or row.get('promoted') is True) and correctness is True:
             kind = 'verified_win'
         elif status == 'REJECT' and correctness is False and isinstance(speed, (int, float)) and speed >= min_speedup:
             kind = 'near_miss'

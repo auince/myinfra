@@ -49,7 +49,7 @@ def test_summary_and_permissions(tmp_path):
 def test_store_ingestion_retrieval_contradictions_and_threads(tmp_path):
     store = LongTermMemoryStore(tmp_path / 'store.json')
     args = dict(adapter='generic', hardware_family='RTX 4090', task_id='first')
-    store.ingest(row(1, 'PASS'), **args)
+    store.ingest(row(1, 'PASS', correctness_ok=True), **args)
     store.ingest(row(2, reasons_override=True), **args)
     store.ingest(dict(row(3), reasons=['time_budget']), **args)
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -72,7 +72,7 @@ def test_symlink_fails_closed_and_redaction(tmp_path):
     with pytest.raises(ValueError):
         ContextMemoryManager(work=tmp_path, adapter='x', task_id='x', hardware='cpu', memory_dir=link)
     store = LongTermMemoryStore(target / 'data.json')
-    store.ingest(dict(row(1, 'PASS'), files=['/private/a', '../secret', 'pkg/ops.py'],
+    store.ingest(dict(row(1, 'PASS', correctness_ok=True), files=['/private/a', '../secret', 'pkg/ops.py'],
                       rationale='source /private/secret'), adapter='x', hardware_family='cpu')
     raw = store.path.read_text()
     assert '/private/' not in raw and '../secret' not in raw
@@ -154,3 +154,12 @@ def test_milestone_ledger_survives_large_history_and_prompt_budget(tmp_path):
     for mode, budget in [('wave_plan', 6000), ('propose', 3000)]:
         _, context = manager.context(mode, layer='L1', files=['pkg/ops.py'])
         assert len(json.dumps(context['tier2_summary'], ensure_ascii=False)) <= budget
+
+
+def test_wins_require_explicit_correctness(tmp_path):
+    store = LongTermMemoryStore(tmp_path / 'memory.json')
+    for receipt in (row(1, 'PASS'), row(2, 'PASS', correctness_ok=False),
+                    row(3, 'PASS', correctness_ok=True)):
+        store.ingest(receipt, adapter='generic', hardware_family='cpu')
+    found = store.retrieve(adapter='generic', hardware_family='cpu')
+    assert len(found) == 1 and found[0]['source_node_id'] == 'A3'
