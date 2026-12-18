@@ -27,7 +27,7 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
                           api_retries: int = 2, workload_ref=None, propose_fn=None, device_pool=None,
                           adapter="transformers", max_stagnant_waves=12, live_observe=None, live_observe_delay_s=25.0,
                           live_observe_interval_s=60.0, max_live_consults_per_wave=2,
-                          max_midflight_branches_per_wave=2, rolling_replenish=None, resume_from=None):
+                          max_midflight_branches_per_wave=2, rolling_replenish=None, resume_from=None, memory_dir=None):
     """Route legacy calls through the same Director, scheduler and gates as every adapter."""
     from ..unified_loop import run_unified_loop
 
@@ -42,5 +42,5 @@ def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_round
         snapshot_fn=record_run_snapshot, max_stagnant_waves=max_stagnant_waves,
         live_observe=live_observe, live_observe_delay_s=live_observe_delay_s,
         live_observe_interval_s=live_observe_interval_s, max_live_consults_per_wave=max_live_consults_per_wave,
-        max_midflight_branches_per_wave=max_midflight_branches_per_wave, rolling_replenish=rolling_replenish, resume_from=resume_from,
+        max_midflight_branches_per_wave=max_midflight_branches_per_wave, rolling_replenish=rolling_replenish, resume_from=resume_from, memory_dir=memory_dir,
     )

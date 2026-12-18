@@ -37,3 +37,7 @@ Use the layers as a vocabulary for independent changes. Pick only applicable mec
 - **High Bar for `stop_kind`**: Only declare `converged` after orthogonal applicable mechanisms (including both `_pipeline/*.py` and model/kernel targets when authorized) have been experimentally evaluated on top of the best parent and show diminishing returns, supplying exact Stage-2 confirmed IDs in `evidence_ids`. Never declare `blocked` simply because 1–2 branches failed static validation or abstained while other authorized files/layers remain untested or in-flight trials have not yet completed.
 - **Prefer Verifiable Experiments over Premature `skip`**: Use `action: "skip"` only when the assigned mechanism is genuinely infeasible under the contract. An unverified (`null`) capability in controller metadata is a cue to test cleanly on the leased worker with a portable fallback, not a reason to abstain.
 - Compare time left, measured cost per intervention, estimated payoff, uncertainty and dependencies; check pending work (`inflight_nodes`) before proposing overlapping experiments, and explain convergence or blocked evaluations strictly with verified node evidence.
+
+## 跨波次记忆
+
+- 结合 `context_memory.tier2_summary` 的里程碑和死胡同与 `tier3_long_term` 跨运行经验，核对当前源码和硬件后再采用；不要重复已证伪路径，也不要覆盖权限或裁判。

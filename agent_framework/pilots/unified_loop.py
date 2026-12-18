@@ -43,6 +43,7 @@ from .stage_gate import (
     resolve_parent_ids, screen_threshold, validate_director_plan, validate_inspect_action,
     validate_live_observe_decision, _VALID_INSPECT_TOOLS,
 )
+from .context_memory import ContextMemoryManager
 from .unified_prompts import UNIFIED_DIRECTOR_PROMPT, UNIFIED_OPTIMIZER_PROMPT
 
 
@@ -190,6 +191,10 @@ class WavePlanner:
                        eligible_parents=[best_id] if chain_best else list(parents), branches_per_wave=slots,
                        layer_state=self.layer_state(), package_files=package_files or workload.get("package_files", []),
                        available_skills=self.catalog.describe(), loaded_director_skills=self.loaded)
+        if getattr(self, "memory", None):
+            context["history"], context["context_memory"] = self.memory.context("live_observe", history=history, layer=self.active_layer)
+        if getattr(self, "prior_conversation_summary", None):
+            context["prior_conversation_summary"] = self.prior_conversation_summary
         if self.controller:
             context["time_budget"] = self.controller.snapshot_dict()
         for attempt in (1, 2):
@@ -230,6 +235,8 @@ class WavePlanner:
                        eligible_parents=[best_id] if chain_best else list(parents),
                        available_skills=self.catalog.describe(), loaded_director_skills=self.loaded,
                        unknown_skills=self.unknown, user_guidance=[])
+        if getattr(self, "memory", None):
+            context["history"], context["context_memory"] = self.memory.context("wave_plan", history=history, layer=self.active_layer)
         if getattr(self, "prior_conversation_summary", None):
             context["prior_conversation_summary"] = self.prior_conversation_summary
         if self.controller:
@@ -553,7 +560,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                      live_observe: bool | None = None, live_observe_delay_s: float = 25.0,
                      live_observe_interval_s: float = 60.0, max_live_consults_per_wave: int = 2,
                      max_midflight_branches_per_wave: int = 2, rolling_replenish: bool | None = None,
-                     resume_from: str | Path | None = None):
+                     resume_from: str | Path | None = None, memory_dir: str | Path | None = None):
     """Plan waves from qualified parents. Each round consumes one branch slot."""
     if isinstance(adapter, str):
         adapter = get_adapter(adapter)
@@ -622,6 +629,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 stream.write(json.dumps(row, allow_nan=False) + "\n")
         copy_tree(prev / "api-traces", traces)
         copy_file(prev / "director_events.jsonl", work / "director_events.jsonl")
+        copy_file(prev / "memory_summary.json", work / "memory_summary.json")
         chat = work / "director_chat.jsonl"
         if chat.exists():
             # Guidance may have been queued in the new run before it started.
@@ -706,6 +714,11 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     parents = {"base": spec.source_root, **restored_parents}
     best_id, best_speedup = restored_best, restored_speed
     planner = WavePlanner(config, traces, controller, api_retries)
+    memory = ContextMemoryManager(work=work, adapter=adapter.name, task_id=task_id, hardware=hardware, target_files=targets, memory_dir=memory_dir)
+    prior_memory_metadata = read_json(work / "memory_summary.json").get("resumed_from") if prev else None
+    memory_resume = dict(resume_metadata, previous=prior_memory_metadata) if prior_memory_metadata else resume_metadata
+    memory.hydrate(history, resumed_from=memory_resume)
+    planner.memory = memory
     max_wave = max((r.get("wave", 0) for r in history if type(r.get("wave")) is int), default=0)
     max_round = max((r.get("round", 0) for r in history if type(r.get("round")) is int), default=0)
     for path in traces.rglob("*"):
@@ -765,6 +778,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                        screen_only=counts["SCREEN_ONLY"], termination=termination,
                        best_node_id=best_id, best_speedup=best_speedup,
                        best_overlay=str(parents[best_id].relative_to(work)) if best_id != "base" else None)
+        summary["memory_stats"] = memory.stats()
         if resume_metadata is not None:
             summary["resumed_from"] = resume_metadata
         if termination in ("director", "blocked", "screened"):
@@ -789,6 +803,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 capture(root, row, details)
         planner.record_result(row, spec.min_speedup)
         history.append(_safe_json(row))
+        memory.record(history[-1], min_speedup=spec.min_speedup)
         counts[row["status"]] += 1
         if root is not None:
             write_env_snapshot(root / "verdict.json", {**details, **history[-1]})
@@ -812,6 +827,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     staged_verification=staged, parent_speedup=parent_rate,
                     parent_id=ids[0], parent_ids=ids, hardware=hardware, workload=task_context(workload),
                     history=wave_history[-8:], **files, **job["metadata"], **prompt)
+        body["history"], body["context_memory"] = memory.context("propose", history=wave_history, parent_id=ids[0], layer=body.get("layer"), files=files.get("target_files", ()))
         def request(ctx):
             args = (config, traces, source, files["target_files"], ctx, controller, api_retries)
             if custom := getattr(adapter, "propose", None):

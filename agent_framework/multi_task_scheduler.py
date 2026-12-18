@@ -448,9 +448,11 @@ def _device_pool(value):
 
 
 class MultiTaskScheduler:
-    def __init__(self, session_dir, specs, *, gpu_idle_checker=None, device_pool=None, resume_from=None):
+    def __init__(self, session_dir, specs, *, gpu_idle_checker=None, device_pool=None, resume_from=None, memory_dir=None):
         self.session_dir = Path(session_dir).resolve()
         self.specs = [_task_spec(s, {"device_pool": device_pool}) for s in specs]
+        for task in self.specs:
+            task.kwargs.setdefault("memory_dir", memory_dir or self.session_dir.parent / ".myinfra_memory")
         if resume_from is not None:
             from .director_chat import run_populated
             source = Path(resume_from)
@@ -533,6 +535,7 @@ def main(argv=None):
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--session-dir", type=Path)
     parser.add_argument("--resume-from", type=Path)
+    parser.add_argument("--memory-dir", type=Path)
     parser.add_argument("--device-pool", help="comma-separated GPU indices or auto")
     parser.add_argument("--duration")
     parser.add_argument("--max-rounds", type=parse_round_limit)
@@ -554,7 +557,7 @@ def main(argv=None):
         # Keep both per-axis values raw until loop_budget resolves them together.
         if args.unlimited or args.duration is not None or args.max_rounds is not None:
             spec.kwargs["unlimited"] = args.unlimited
-    results = MultiTaskScheduler(directory, specs, resume_from=args.resume_from or data.get("resume_from")).run()
+    results = MultiTaskScheduler(directory, specs, resume_from=args.resume_from or data.get("resume_from"), memory_dir=args.memory_dir or data.get("memory_dir")).run()
     print(json.dumps({task: asdict(r) if is_dataclass(r) else r for task, r in results.items()},
                      allow_nan=False))
 

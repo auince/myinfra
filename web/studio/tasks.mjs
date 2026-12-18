@@ -132,6 +132,11 @@ export function directorEvents(events = []) {
   }).join('')}</ul></details>`;
 }
 
+export function memoryMetric(m) {
+  if (!m) return '';
+  return `<div><small>三级记忆</small><b>滑窗 ${esc(m.window_size ?? 0)} · 摘要 ${esc(m.summarized_rounds ?? 0)} 轮 · 里程碑 ${esc(m.milestones ?? 0)} · 死胡同 ${esc(m.dead_ends ?? 0)} · 长期记忆 ${esc(m.long_term_entries ?? 0)} (命中 ${esc(m.long_term_hits ?? 0)})</b></div>`;
+}
+
 export function workspace(d, params, refresh, siblingTasks = []) {
   const { task: t, route_state: r } = d,
     g = r.gate;
@@ -158,7 +163,8 @@ export function workspace(d, params, refresh, siblingTasks = []) {
       <div class="metrics">${stage(1, '动态门槛')}${stage(2, '复验门槛')}
       <div><small>已晋升最优父节点</small><b><span class="pill promoted">${icon('star')}${esc(r.best_parent)}　${speed(t.best_speedup)}</span></b></div>
       <div><small>GPU 租约</small><b class="lease-badges">${leases.map(l => badge('running', 'GPU ' + devices(l) + ' · ' + l.node_id)).join('') || badge('idle', '无活跃租约')}</b></div>
-      <div><small>时间预算</small>${budget(t)}</div></div></section>
+      <div><small>时间预算</small>${budget(t)}</div>
+      ${memoryMetric(t.memory_stats)}</div></section>
     <section class="panel" id="tree"></section><section class="panel" id="history"></section>`;
   const cleanup = mountTree(d.tree, t.best_node, params);
   agentHistory(d.conversations, params);

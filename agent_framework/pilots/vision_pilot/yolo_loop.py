@@ -88,7 +88,7 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=None,
                   clock=time.monotonic, workload_ref=None, adapter="yolo", device_pool: tuple[str, ...] | None = None,
                   max_stagnant_waves=12, live_observe=None, live_observe_delay_s=25.0,
                   live_observe_interval_s=60.0, max_live_consults_per_wave=2,
-                  max_midflight_branches_per_wave=2, rolling_replenish=None, resume_from=None):
+                  max_midflight_branches_per_wave=2, rolling_replenish=None, resume_from=None, memory_dir=None):
     validate_scope(DEFAULT_TARGETS if targets is None else targets, spec.source_root)
     from ..unified_loop import run_unified_loop
     return run_unified_loop(
@@ -99,7 +99,7 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=None,
         snapshot_fn=record_run_snapshot, measure_fn=_measure, max_stagnant_waves=max_stagnant_waves,
         live_observe=live_observe, live_observe_delay_s=live_observe_delay_s,
         live_observe_interval_s=live_observe_interval_s, max_live_consults_per_wave=max_live_consults_per_wave,
-        max_midflight_branches_per_wave=max_midflight_branches_per_wave, rolling_replenish=rolling_replenish, resume_from=resume_from,
+        max_midflight_branches_per_wave=max_midflight_branches_per_wave, rolling_replenish=rolling_replenish, resume_from=resume_from, memory_dir=memory_dir,
     )
 
 

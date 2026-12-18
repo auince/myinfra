@@ -559,7 +559,14 @@ def detail(key, path, session, timeline, *, summary_only=False):
     if "fail" in str(info.get("termination")):
         state = "failed"
     calls = list(traces(path, history))
-    task = dict(termination=public_string(info.get("termination")),
+    raw_memory = info.get("memory_stats")
+    memory_keys = ("window_size", "total_rounds", "summarized_rounds", "milestones",
+                   "dead_ends", "long_term_entries", "long_term_hits")
+    memory_stats = ({k: (raw_memory[k] if isinstance(raw_memory[k], bool) else number(raw_memory[k])) for k in memory_keys
+                     if k in raw_memory and isinstance(raw_memory[k], (int, float, bool))
+                     and (isinstance(raw_memory[k], bool) or number(raw_memory[k]) is not None)}
+                    if isinstance(raw_memory, dict) else None)
+    task = dict(memory_stats=memory_stats, termination=public_string(info.get("termination")),
                 stop_kind=public_string(info.get("stop_kind") or summary.get("stop_kind")),
                 stop_reason=public_string(info.get("stop_reason") or info.get("error") or info.get("reason")),
                 evidence_ids=[safe_id(v) for v in items(info.get("evidence_ids")) if safe_id(v)],
