@@ -52,6 +52,21 @@ def probe_settings(settings, provider):
     )}
 
 
+
+def outage_probe_settings(settings, provider):
+    values = {key: settings.get(key, provider.get(key, default)) for key, default in (
+        ("outage_freeze", True), ("outage_probe_initial_s", 15.0),
+        ("outage_probe_max_s", 300.0), ("outage_probe_multiplier", 2.0),
+        ("outage_max_resumes", 8),
+    )}
+    validate_probe_policy(values["outage_probe_initial_s"], values["outage_probe_max_s"],
+                          values["outage_probe_multiplier"])
+    if type(values["outage_freeze"]) is not bool:
+        raise ValueError("Invalid outage_freeze")
+    if type(values["outage_max_resumes"]) is not int or values["outage_max_resumes"] < 0:
+        raise ValueError("Invalid outage_max_resumes")
+    return values
+
 def load_target(model, config=None):
     """Only an explicit, trusted config can select a custom provider."""
     if config is None:
@@ -91,6 +106,7 @@ def load_target(model, config=None):
     if (parts.scheme != "https" or not parts.hostname or parts.username is not None
             or parts.port == 0):
         raise ValueError("Expected an HTTPS base_url without credentials")
+    outage_probe_settings(settings, provider)
     return Target(model, base.rstrip("/") + "/responses", "MYINFRA_API_KEY", tier, allowed_response_models, strict,
                   balance_url=settings.get("balance_url", provider.get("balance_url")),
                   **probe_settings(settings, provider))

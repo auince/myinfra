@@ -92,6 +92,24 @@ def is_permanent_error(error) -> bool:
     return reason in PERMANENT_ERRORS
 
 
+
+TRANSIENT_OUTAGE_ERRORS = frozenset({
+    "http_408", "http_429", "http_400_upstream_error", "incomplete_stream",
+    "unknown_transport_or_protocol", "provider_failed", "provider_failed_server_error",
+    "provider_failed_upstream_failed", "provider_failed_rate_limit_exceeded",
+    "provider_failed_overloaded", "provider_failed_service_unavailable", "provider_failed_timeout",
+    "provider_failed_upstream_error", "provider_failed_stream_incomplete", "provider_failed_stream_disconnected",
+    "provider_failed_response_failed", "provider_failed_request_timeout", "provider_failed_upstream_timeout",
+    "provider_failed_stream_error", "provider_failed_connection_error", "provider_failed_model_overloaded",
+    "provider_failed_internal_server_error",
+})
+
+
+def is_transient_outage_error(error) -> bool:
+    reason = str(error)
+    return (not is_quota_error(error) and not is_permanent_error(error)
+            and (re.fullmatch(r"http_5[0-9]{2}", reason) is not None or reason in TRANSIENT_OUTAGE_ERRORS))
+
 def _read(stream, trace=None):
     if trace:
         trace.headers(stream)

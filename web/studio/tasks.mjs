@@ -146,7 +146,7 @@ export function workspace(d, params, refresh, siblingTasks = []) {
     ${siblingTabs(siblingTasks.length ? siblingTasks : [t], t)}
     ${liveTelemetry(r.live_runs?.active)}
     ${outcomeBanner(t)}
-    ${t.status === 'frozen' ? `<aside class="freeze-banner" role="status">${icon('snow')}<strong>API 余额封存中</strong>
+    ${t.status === 'frozen' ? `<aside class="freeze-banner" role="status">${icon('snow')}<strong>${t.quota_freeze?.freeze_kind === 'outage' ? 'API 上游波动冷却探测中' : 'API 余额封存中'}</strong>
       <span>原因　${esc(t.quota_freeze?.reason || '等待额度恢复')}</span><span>已探测 ${esc(t.quota_freeze?.probe_count ?? 0)} 次</span>
       <span>退避 ${esc(t.quota_freeze?.backoff_s)} 秒</span><span>下次探测 ${clock(t.quota_freeze?.next_probe_at)}</span></aside>` : ''}
     <section class="panel route"><div class="pipelines"><div><h2>当前技术路线 <small>${esc(t.route)}</small></h2>

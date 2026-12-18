@@ -175,7 +175,8 @@ _PRIVATE = PRIVATE_KEY
 {standalone(chat)}
 chat = SimpleNamespace(append_message=append_message, list_messages=list_messages)
 transport = SimpleNamespace(QUOTA_ERRORS={tuple(transport.QUOTA_ERRORS)!r},
-                            PERMANENT_ERRORS={tuple(transport.PERMANENT_ERRORS)!r})
+                            PERMANENT_ERRORS={tuple(transport.PERMANENT_ERRORS)!r},
+                            TRANSIENT_OUTAGE_ERRORS={tuple(transport.TRANSIENT_OUTAGE_ERRORS)!r})
 {inspect.getsource(data.safe_result)}
 {inspect.getsource(data.parse_json_reply)}
 {standalone(data)}

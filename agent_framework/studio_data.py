@@ -581,7 +581,9 @@ def detail(key, path, session, timeline, *, summary_only=False):
         metadata = {k: number(freeze[k]) for k in (
             "frozen_at", "probe_count", "backoff_s", "next_probe_at", "last_probe_at"
         ) if k in freeze}
-        task["quota_freeze"] = dict(metadata, frozen=True, reason=safe_result(freeze.get("reason")),
+        task["quota_freeze"] = dict(metadata, frozen=True,
+                                    freeze_kind=freeze.get("freeze_kind") if freeze.get("freeze_kind") in ("outage", "quota") else None,
+                                    reason=safe_result(freeze.get("reason")),
                                     last_probe_result=safe_result(freeze.get("last_probe_result")))
     if summary_only:
         return task
