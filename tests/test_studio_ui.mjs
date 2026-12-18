@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { labels } from '../web/studio/api.mjs';
 import { machineBar, fleetStrip } from '../web/studio/nodes.mjs';
-import { outcomeBanner, skillsPanel, directorEvents } from '../web/studio/tasks.mjs';
+import { outcomeBanner, skillsPanel, directorEvents, memoryMetric } from '../web/studio/tasks.mjs';
 import { inspection } from '../web/studio/tree.mjs';
 import { details } from '../web/studio/agent_panel.mjs';
 import { matrix } from '../web/studio/dashboard.mjs';
@@ -23,4 +23,10 @@ test('node, turn and matrix diagnostics', () => {
   assert.match(html,/已晋升/); assert.match(html,/沙箱隔离/); assert.match(html,/相对父节点/);
   assert.match(details({summary:'failed',details:{error_kind:'provider_failed',http_status:503,error:'<bad>'}}), /&lt;bad&gt;/);
   assert.match(matrix({tasks:[{id:'x',task_id:'x',status:'failed',stop_kind:'blocked',stop_reason:'bad'}]}), /受阻/);
+});
+
+test('memory metric is optional and escaped', () => {
+  assert.equal(memoryMetric(null), '');
+  const html = memoryMetric({window_size:6, summarized_rounds:14, milestones:2, dead_ends:3, long_term_entries:4, long_term_hits:'<x>'});
+  assert.match(html, /三级记忆/); assert.match(html, /摘要 14 轮/); assert.match(html, /&lt;x&gt;/);
 });
