@@ -134,7 +134,12 @@ def validate_stop_evidence(plan, history):
     eligible = {r["node_id"] for r in evidence if r.get("node_id")}
     ids = plan.get("evidence_ids")
     if not isinstance(ids, list) or not ids or not all(isinstance(k, str) and k in eligible for k in ids):
-        raise PrematureStop(f"{kind} requires explicit evidence_ids from eligible measurements or failures")
+        message = f"{kind} requires explicit evidence_ids from eligible measurements or failures"
+        if eligible:
+            message += f'; set "evidence_ids" to a non-empty subset of {sorted(eligible)[:12]}'
+        else:
+            message += f" (no eligible nodes for {kind} yet)"
+        raise PrematureStop(message)
     plan["stop_kind"] = kind
 
 

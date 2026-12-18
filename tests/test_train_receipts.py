@@ -1,13 +1,15 @@
 """Regression fixtures for production driver receipts. No GPU or external calls."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 import json
+import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
-from agent_framework.pilots.grpo_loop import evaluator as grpo
+from agent_framework.pilots.grpo_loop import bench_driver, evaluator as grpo
 from agent_framework.pilots.transformers_loop import evaluator as decode
 
 
@@ -40,6 +42,37 @@ class DriverReceipts(unittest.TestCase):
     def judge(self, base, candidate):
         arms = Mock(side_effect=[base, candidate, base])
         return grpo.evaluate_grpo_bcb(self.spec, arms, self.overlay)
+
+    def test_single_gpu_trainer_resolves_unindexed_cuda_device(self):
+        train = self.root / "train.jsonl"
+        train.write_text("".join(json.dumps({"prompt": str(i)}) + "\n" for i in range(8)))
+        args = bench_driver.parse_args(["--mode", self.spec.mode, "--model-dir", "model",
+                                        "--train-file", str(train), "--out", str(self.root / "out")])
+        torch, trl = MagicMock(), MagicMock()
+        torch.cuda.current_device.return_value = 0
+        torch.cuda.max_memory_allocated.return_value = 80 * 2**20
+        trl.__file__ = str(self.repo / "trl/__init__.py")
+        trainer = trl.GRPOTrainer.return_value
+        device = MagicMock(type="cuda", index=None)
+        device.__str__.return_value = "cuda"
+        trainer.accelerator.device = device
+        trainer.model.module.dtype = "torch.float32"
+        trainer.state.global_step = 4
+        trainer.state.log_history = [
+            dict(step=i, loss=1., grad_norm=1., reward=.5, num_tokens=100 * i) for i in range(1, 5)
+        ]
+        callback = Mock(step_wall_times_s=[1.] * 4, early_stopped_steady=False)
+        with (patch.dict(os.environ, WORLD_SIZE="1", RANK="0"),
+              patch.dict(sys.modules, torch=torch, trl=trl, datasets=MagicMock()),
+              patch.object(bench_driver, "_steady_callback", return_value=callback),
+              patch.object(bench_driver.time, "perf_counter", side_effect=[0., 4.])):
+            payload = bench_driver.grpo_trainer(args)
+        self.assertEqual(payload["device"], "cuda:0")
+        self.assertEqual(payload["rank_evidence"][0]["device"], "cuda:0")
+        measurement = grpo.GrpoMeasurement(**{
+            f.name: payload[f.name] for f in fields(grpo.GrpoMeasurement) if f.name in payload
+        })
+        self.assertEqual(list(grpo._training_receipt_errors(replace(self.spec, devices=("0",)), measurement)), [])
 
     def test_redistributing_work_after_warmup_cannot_create_speedup(self):
         base, other = self.sample(), self.sample(True)

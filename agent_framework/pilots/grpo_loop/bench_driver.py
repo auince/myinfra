@@ -609,7 +609,12 @@ def _train_grpo(args, output_dir):
         model = getattr(trainer.model, "module", trainer.model)
         param_dtype = str(getattr(model, "dtype", ""))
         memory = torch.cuda.max_memory_allocated(device) / 2**20
-        rank = dict(rank=int(os.environ.get("RANK", "0")), device=str(device),
+        device_str = (
+            f'cuda:{device.index if getattr(device, "index", None) is not None else torch.cuda.current_device()}'
+            if getattr(device, 'type', None) == 'cuda' or str(device) == 'cuda'
+            else str(device)
+        )
+        rank = dict(rank=int(os.environ.get("RANK", "0")), device=device_str,
                     peak_mem_mib=memory, param_dtype=param_dtype if param_dtype.startswith("torch.") else None,
                     elapsed_s=elapsed, steps=trainer.state.global_step,
                     generation_inputs=generation_inputs,
@@ -698,7 +703,7 @@ def _train_grpo(args, output_dir):
 
         payload = metrics(
             losses or [float(result.training_loss)], trainer.state.global_step,
-            tokens, elapsed, memory, trl.__file__, world, device, "grpo-trainer",
+            tokens, elapsed, memory, trl.__file__, world, device_str, "grpo-trainer",
             grad_norm=grad_norm, steady_tokens_per_s=steady_tps,
             steady_step_time_ms=steady_step_ms, profile=profile,
         )

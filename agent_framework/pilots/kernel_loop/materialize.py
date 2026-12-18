@@ -204,6 +204,10 @@ def _inline(call, bindings):
             )
 
 
+# Distinguish a literal None fallback from an unknown binding (None).
+_NONE_LITERAL = object()
+
+
 class _Scope(ast.NodeVisitor):
     """Collect bindings before resolving uses, including references before a local assignment."""
 
@@ -233,6 +237,23 @@ class _Scope(ast.NodeVisitor):
     def visit_ImportFrom(self, node):
         for item in node.names:
             self.bind(item.asname or item.name, "." * node.level + (node.module or "") + "." + item.name)
+
+    def _visit_target(self, target, value):
+        if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and value.value is None:
+            self.bind(target.id, _NONE_LITERAL)
+        else:
+            self.visit(target)
+
+    def visit_Assign(self, node):
+        for target in node.targets:
+            self._visit_target(target, node.value)
+        self.visit(node.value)
+
+    def visit_AnnAssign(self, node):
+        self._visit_target(node.target, node.value)
+        self.visit(node.annotation)
+        if node.value is not None:
+            self.visit(node.value)
 
     def visit_Name(self, node):
         if isinstance(node.ctx, ast.Load):
@@ -324,8 +345,9 @@ class _Scope(ast.NodeVisitor):
 
 
 def _language_path(name, origins):
-    if len(origins) == 1:
-        origin, = origins
+    real = origins - {_NONE_LITERAL}
+    if len(real) == 1:
+        origin, = real
         if origin in ("triton.language", "vllm.triton_utils.tl"):
             return name
         if origin in ("triton", "vllm.triton_utils.triton"):

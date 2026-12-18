@@ -27,6 +27,19 @@ class TensorParameterGuardTests(unittest.TestCase):
                     self.assertEqual((root / name / target).read_text(),
                                      before.replace("reshape(-1)", "flatten()"))
 
+    def test_optional_triton_import_allows_only_literal_none_fallback(self):
+        imports = "try:\n    import triton\n    import triton.language as tl\nexcept ImportError:\n    triton = None\n"
+        for fallback in ("tl = None", "tl: object = None", "other = tl = None"):
+            before = imports + f"    {fallback}\n"
+            with self.subTest(fallback=fallback):
+                _guard(before, before + "x = tl.load(ptr)\n")
+
+        for fallback in ("import json as tl", "tl = helper()", "tl: object = helper()", "tl = other",
+                         "tl, other = (None, None)"):
+            before = f"try:\n    import triton.language as tl\nexcept ImportError:\n    {fallback}\n"
+            with self.subTest(fallback=fallback), self.assertRaises(ValueError):
+                _guard(before, before + "x = tl.load(ptr)\n")
+
     def test_scope_and_method_chain(self):
         before = ("import time\nimport requests as client\n"
                   "async def f(time, /, *, client):\n    return time.reshape(-1)\n")

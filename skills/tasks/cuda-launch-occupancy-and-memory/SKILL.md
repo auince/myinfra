@@ -17,8 +17,8 @@ tags:
 Base scheduling and precision choices on the measurements and permissions for this run.
 
 ## 1. Per-device capabilities
-- Read each assigned device separately. A null capability is unverified. A package version describes the target interpreter and does not establish that a kernel can run on a particular GPU.
-- Treat Triton support, native precision and available memory as independent facts. Verify required features on the leased worker. Preserve a compatible fallback when the deployment can vary.
+- Read each assigned device separately. Notice that `triton_supported: null` only means the controller did not pre-probe the worker GPU — it does **not** mean Triton is unsupported! When `target_triton_version` is present and `compute_cap >= 7.0`, treat Triton (`L5`/`L6`) as testable directly on the leased worker using a clean `try: import triton; import triton.language as tl except ImportError: triton = None; tl = None` guard and a portable PyTorch fallback rather than abstaining (`skip`). On `compute_cap < 7.0` (e.g. `sm_61`), skip Triton and push deeper into `L1`–`L4` PyTorch/pipeline/graph/layout optimizations or authorized C++ extensions.
+- Treat Triton support, native precision and available memory as independent facts. Verify required features on the leased worker and keep a portable fallback when deployment hardware can vary.
 - For repeated launch overhead, profile a fused implementation against the original, including synchronization and layout conversions. For memory pressure, size tiles from measured live allocations, shared memory and register use.
 - Preserve the requested dtype and numerical checks. A faster precision mode needs explicit permission and a comparison on the same inputs.
 

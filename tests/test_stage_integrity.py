@@ -49,6 +49,18 @@ class StageIntegrity(unittest.TestCase):
         self.assertTrue(stage_gate.confirmed_pass(dict(
             **screen, stage1_screen=screen, stage2_realistic=screen.copy())))
 
+    def test_stop_retry_lists_only_eligible_nodes_in_order(self):
+        history = [dict(node_id=node, status="INVALID", reasons=["failed"]) for node in ("B", "A")]
+        history.append(dict(node_id="C", status="PASS"))
+        for plan in ({}, {"evidence_ids": ["A", "C"]}):
+            with self.subTest(plan=plan), self.assertRaises(stage_gate.PrematureStop) as error:
+                stage_gate.validate_stop_evidence(dict(plan, stop_kind="blocked"), history)
+            self.assertEqual(str(error.exception),
+                             "blocked requires explicit evidence_ids from eligible measurements or failures"
+                             "; set \"evidence_ids\" to a non-empty subset of ['A', 'B']")
+        with self.assertRaisesRegex(stage_gate.PrematureStop, "no eligible nodes for blocked yet"):
+            stage_gate.validate_stop_evidence(dict(stop_kind="blocked"), [])
+
     def test_convergence_requires_explicit_confirmation(self):
         completed = dict(node_id="A2", stage1_screen=dict(status="PASS"), stage2_realistic=dict(status="PASS"))
         screened = dict(node_id="A1", stage1_screen=dict(status="REJECT"))
