@@ -33,9 +33,10 @@ class OneController(TestCase):
                                     best_node_id="base", best_speedup=0., termination="max_rounds")
                     with patch.object(unified_loop, "run_unified_loop", return_value=returned) as run:
                         task.run_loop(spec, work_dir=root / "out", config_dir=root, device_pool=("1",),
-                                      rolling_replenish=False, live_observe=False)
+                                      rolling_replenish=False, live_observe=False, resume_from=root / "prior")
                     run.assert_called_once()
                     self.assertEqual(run.call_args.kwargs["adapter"].name, name)
                     self.assertEqual(run.call_args.kwargs["device_pool"], ("1",))
                     self.assertIs(run.call_args.kwargs["rolling_replenish"], False)
                     self.assertIs(run.call_args.kwargs["live_observe"], False)
+                    self.assertEqual(run.call_args.kwargs["resume_from"], root / "prior")

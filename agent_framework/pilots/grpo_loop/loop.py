@@ -490,7 +490,7 @@ def run_grpo_loop(
     config: GrpoLoopConfig | None = None, clock=time.monotonic,
     scheduler_queue=None, task_id="grpo", branches_per_wave=None, device_pool=None,
     live_observe=None, live_observe_delay_s=25.0, live_observe_interval_s=60.0,
-    max_live_consults_per_wave=2, max_midflight_branches_per_wave=2, rolling_replenish=None,
+    max_live_consults_per_wave=2, max_midflight_branches_per_wave=2, rolling_replenish=None, resume_from=None,
 ) -> GrpoLoopSummary:
     """Run GRPO through the same planning, scheduling and promotion path as all adapters."""
     config = config or GrpoLoopConfig()
@@ -515,7 +515,7 @@ def run_grpo_loop(
         branches_per_wave=branches_per_wave, workload_ref=workload_ref, snapshot_fn=adapter.snapshot,
         live_observe=live_observe, live_observe_delay_s=live_observe_delay_s,
         live_observe_interval_s=live_observe_interval_s, max_live_consults_per_wave=max_live_consults_per_wave,
-        max_midflight_branches_per_wave=max_midflight_branches_per_wave, rolling_replenish=rolling_replenish)
+        max_midflight_branches_per_wave=max_midflight_branches_per_wave, rolling_replenish=rolling_replenish, resume_from=resume_from)
     result["best_name"] = next((row.get("name") for row in result["history"]
                                 if row.get("node_id") == result["best_node_id"]), None)
     if result["termination"] == "stagnation":

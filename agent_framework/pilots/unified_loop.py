@@ -6,6 +6,7 @@ import ast
 import inspect
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -21,7 +22,7 @@ from threading import Lock, RLock
 
 from agent_framework import task_skills
 from agent_framework.task_contract import assessment, task_context
-from agent_framework.director_chat import ack_guidance, commit_guidance, clean_text, peek_guidance, run_populated
+from agent_framework.director_chat import ack_guidance, commit_guidance, clean_text, peek_guidance, run_populated, public_data
 from agent_framework.env_snapshot import record_run_snapshot, update_run_workload, write_env_snapshot
 from agent_framework.live_telemetry import LiveInspector, LiveRunTracker
 from agent_framework.gpu_telemetry import GpuPowerMonitor
@@ -30,6 +31,7 @@ from agent_framework.node_naming import NodeIdAllocator
 from agent_framework.task_registry import get_adapter
 from agent_framework.time_budget import TimeBudgetController, loop_budget
 
+from .resume_state import validate_resume, load_history, restore_allocator, import_artifacts, copy_file, copy_tree, read_json
 from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit, request_patch
 from .qwen3_loop import transport
 from .source_overlay import (
@@ -228,6 +230,8 @@ class WavePlanner:
                        eligible_parents=[best_id] if chain_best else list(parents),
                        available_skills=self.catalog.describe(), loaded_director_skills=self.loaded,
                        unknown_skills=self.unknown, user_guidance=[])
+        if getattr(self, "prior_conversation_summary", None):
+            context["prior_conversation_summary"] = self.prior_conversation_summary
         if self.controller:
             context["time_budget"] = self.controller.snapshot_dict()
         if inflight_nodes:
@@ -548,7 +552,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                      device_pool: tuple[str, ...] | None = None,
                      live_observe: bool | None = None, live_observe_delay_s: float = 25.0,
                      live_observe_interval_s: float = 60.0, max_live_consults_per_wave: int = 2,
-                     max_midflight_branches_per_wave: int = 2, rolling_replenish: bool | None = None):
+                     max_midflight_branches_per_wave: int = 2, rolling_replenish: bool | None = None,
+                     resume_from: str | Path | None = None):
     """Plan waves from qualified parents. Each round consumes one branch slot."""
     if isinstance(adapter, str):
         adapter = get_adapter(adapter)
@@ -569,6 +574,9 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         raise ValueError("keep run and checkout directories separate")
     if run_populated(work):
         raise FileExistsError("run directory already populated")
+    prev = validate_resume(resume_from, work, checkout, task_id) if resume_from is not None else None
+    prior_history = load_history(prev) if prev else []
+    allocator = restore_allocator(prev, task_id, prior_history) if prev else NodeIdAllocator(task_id)
     if type(branches_per_wave) is not int or branches_per_wave < 1:
         raise ValueError("expected positive branches_per_wave")
     if type(max_stagnant_waves) is not int or max_stagnant_waves < 1:
@@ -602,13 +610,34 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             local_devices.put(pool_devices[:len(spec.devices)])
     controller = (TimeBudgetController(duration_s, grace_s=grace_s, clock=clock, devices=parallel_trials)
                   if duration_s is not None else None)
-    allocator = NodeIdAllocator(task_id)
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     traces = work / "api-traces"
     traces.mkdir(mode=0o700)
     journal = work / "journal.jsonl"
     journal.touch(mode=0o600, exist_ok=False)
     allocator.write_lineage(work / "lineage.json")
+    if prev:
+        with journal.open("w", encoding="utf-8") as stream:
+            for row in prior_history:
+                stream.write(json.dumps(row, allow_nan=False) + "\n")
+        copy_tree(prev / "api-traces", traces)
+        copy_file(prev / "director_events.jsonl", work / "director_events.jsonl")
+        chat = work / "director_chat.jsonl"
+        if chat.exists():
+            # Guidance may have been queued in the new run before it started.
+            existing_chat = chat.read_bytes()
+            chat.unlink()
+            copy_file(prev / "director_chat.jsonl", chat)
+            with os.fdopen(os.open(chat, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as stream:
+                if stream.tell() and existing_chat:
+                    stream.write(b"\n")
+                stream.write(existing_chat)
+            chat.chmod(0o600)
+        else:
+            copy_file(prev / "director_chat.jsonl", chat)
+    resumed_rounds = len(prior_history)
+    resume_metadata = dict(source_session=str(prev.parent), source_name=prev.name,
+                           resumed_rounds=resumed_rounds) if prev else None
     confirmation = adapter.stage2_spec(spec)
     threshold = screen_threshold(spec.min_speedup, confirmation, spec.screen_min_speedup)
     staged = dict(stage1_screen=dict(adapter.summary_fields(spec), screen_min_speedup=threshold),
@@ -618,6 +647,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     target_files=targets, source_scope="targets" if restricted else "package",
                     chain_best=chain_best, staged_verification=staged,
                     rolling_replenish=rolling)
+    if resume_metadata is not None:
+        workload["resumed_from"] = resume_metadata
     if device_pool is not None:
         workload["device_pool"] = pool_devices
 
@@ -646,6 +677,20 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             if leased is not None:
                 local_devices.put(leased)
 
+    restored_parents = import_artifacts(prev, work, prior_history) if prev else {}
+    restored_best, restored_speed = "base", 0.0
+    verified = [r for r in prior_history if r.get("node_id") in restored_parents
+                and (r.get("status") == "PASS" or r.get("promoted") is True)
+                and isinstance(r.get("speedup"), (int, float)) and math.isfinite(r["speedup"])]
+    promoted = [r for r in verified if r.get("promoted") is True]
+    if promoted:
+        best_row = promoted[-1]
+        restored_best, restored_speed = best_row["node_id"], best_row["speedup"]
+    elif verified:
+        best_row = verified[-1] if chain_best else max(verified, key=lambda r: r["speedup"])
+        restored_best, restored_speed = best_row["node_id"], best_row["speedup"]
+    if resume_metadata is not None:
+        resume_metadata.update(best_node_id=restored_best, best_speedup=restored_speed)
     inputs = adapter.snapshot_inputs(spec)
     snapshot = snapshot_fn(
         work, track=adapter.name, python_bin=spec.python_bin, devices=pool_devices if spec.devices else (),
@@ -655,10 +700,50 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     ) or {}
     bwrap = isolated()
     hardware = _device_context(snapshot, pool_devices if spec.devices else ())
-    history, counts = [], Counter()
-    parents = {"base": spec.source_root}
-    best_id, best_speedup = "base", 0.0
+    history = prior_history.copy()
+    counts = Counter(row.get("status") for row in history)
+    counts["optimizer_abstained"] = sum("optimizer_abstained" in r.get("reasons", []) for r in history)
+    parents = {"base": spec.source_root, **restored_parents}
+    best_id, best_speedup = restored_best, restored_speed
     planner = WavePlanner(config, traces, controller, api_retries)
+    max_wave = max((r.get("wave", 0) for r in history if type(r.get("wave")) is int), default=0)
+    max_round = max((r.get("round", 0) for r in history if type(r.get("round")) is int), default=0)
+    for path in traces.rglob("*"):
+        if m := re.match(r"director_(\d+)", path.name):
+            max_wave = max(max_wave, int(m[1]))
+        if m := re.match(r"round_(\d+)", path.name):
+            max_round = max(max_round, int(m[1]))
+    for row in history:
+        planner.wave = row.get("wave", 0) if type(row.get("wave")) is int else 0
+        planner.record_result(row, spec.min_speedup)
+    planner.wave = max_wave
+    if history:
+        last = history[-1]
+        planner.parent = last.get("parent_id")
+        planner.active_layer = last.get("layer")
+        waves = {}
+        for row in history:
+            if row.get("wave") is not None:
+                waves[row["wave"]] = row
+        for row in reversed(list(waves.values())):
+            if row.get("parent_id") != planner.parent:
+                break
+            planner.same_parent_waves += 1
+        selected = next((r.get("selected_skills", {}).get("director_skills") for r in reversed(history)
+                         if isinstance(r.get("selected_skills"), dict) and r["selected_skills"].get("director_skills") is not None), None)
+        if selected is None and prev:
+            monitor_skills = read_json(prev / "monitor.json").get("selected_skills")
+            selected = monitor_skills.get("director_skills", []) if isinstance(monitor_skills, dict) else []
+        if isinstance(selected, dict):
+            selected = list(selected)
+        if isinstance(selected, list):
+            planner.loaded, _ = planner.catalog.select(selected, "director")
+        plans = []
+        for wave, row in list(waves.items())[-8:]:
+            plans.append(dict(wave=wave, layer=row.get("layer"), parent_id=row.get("parent_id"),
+                              director_reason=row.get("director_reason"), outcomes=[dict(node_id=r.get("node_id"), status=r.get("status"), speedup=r.get("speedup")) for r in history if r.get("wave") == wave]))
+        planner.prior_conversation_summary = public_data(dict(resumed_from=prev.name, resumed_rounds=resumed_rounds,
+                                                              best_node_id=best_id, best_speedup=best_speedup, plans=plans))
 
     state_lock = planner.state_lock
 
@@ -680,6 +765,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                        screen_only=counts["SCREEN_ONLY"], termination=termination,
                        best_node_id=best_id, best_speedup=best_speedup,
                        best_overlay=str(parents[best_id].relative_to(work)) if best_id != "base" else None)
+        if resume_metadata is not None:
+            summary["resumed_from"] = resume_metadata
         if termination in ("director", "blocked", "screened"):
             summary["stop_evidence"] = planner.plan_data.get("evidence_ids", [])
         if controller:
@@ -707,7 +794,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             write_env_snapshot(root / "verdict.json", {**details, **history[-1]})
         with journal.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(history[-1], allow_nan=False) + "\n")
-        if provider_failure_limit(history):
+        if provider_failure_limit(history[resumed_rounds:]):
             termination = "provider_failed"
         monitor()
 
@@ -907,13 +994,14 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     termination = "max_rounds"
     jobs, trials = {}, {}
     plan_future = live_future = None
-    round_seq = resolved_since_plan = wave_checks = wave_dispatched = 0
+    round_seq = max_round
+    resolved_since_plan = wave_checks = wave_dispatched = 0
     stop_new_waves = director_stopped = budget_expired = False
     observe = live_observe and bool(spec.devices) and max_live_consults_per_wave > 0
     due = None
 
     def room_left():
-        committed = len(history) + len(jobs) + len(trials)
+        committed = len(history) - resumed_rounds + len(jobs) + len(trials)
         return None if max_rounds is None else max_rounds - committed
 
     def snapshot(wave):
@@ -979,7 +1067,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 except _Expired:
                     stop_new_waves = budget_expired = True
                 except (transport.TransportError, ValueError, TypeError, KeyError, OSError) as exc:
-                    row, fatal = planning_failure(task_id, history, expected_wave, exc)
+                    row, fatal = planning_failure(task_id, history[resumed_rounds:], expected_wave, exc)
                     round_seq += 1
                     row["round"] = round_seq
                     if hasattr(adapter, "artifact_root"):

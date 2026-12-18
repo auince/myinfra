@@ -448,9 +448,18 @@ def _device_pool(value):
 
 
 class MultiTaskScheduler:
-    def __init__(self, session_dir, specs, *, gpu_idle_checker=None, device_pool=None):
+    def __init__(self, session_dir, specs, *, gpu_idle_checker=None, device_pool=None, resume_from=None):
         self.session_dir = Path(session_dir).resolve()
         self.specs = [_task_spec(s, {"device_pool": device_pool}) for s in specs]
+        if resume_from is not None:
+            from .director_chat import run_populated
+            source = Path(resume_from)
+            if source.is_symlink() or not source.is_dir():
+                raise ValueError("invalid resume session directory")
+            for task in self.specs:
+                candidate = source / task.task_id
+                if "resume_from" not in task.kwargs and candidate.is_dir() and run_populated(candidate):
+                    task.kwargs["resume_from"] = candidate
         if not self.specs or len({s.task_id.casefold() for s in self.specs}) != len(self.specs):
             raise ValueError("expected nonempty tasks with distinct IDs")
         # Resolve every pilot before creating a journal, starting workers or spending API budget.
@@ -490,6 +499,10 @@ class MultiTaskScheduler:
             kwargs["workload_ref"] = task.workload_ref
         pool = _device_pool(kwargs.pop("device_pool", None))
         spec, kwargs = adapter.prepare(kwargs, work)
+        if kwargs.get("resume_from") is not None:
+            from .pilots.resume_state import validate_resume, load_history, restore_allocator
+            prev = validate_resume(kwargs["resume_from"], work, adapter.checkout(spec), task.task_id)
+            restore_allocator(prev, task.task_id, load_history(prev))
         if pool is not None:
             devices = tuple(str(d) for d in getattr(spec, "devices", ()))
             if pool != "auto" and len(pool) < len(devices):
@@ -519,6 +532,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--session-dir", type=Path)
+    parser.add_argument("--resume-from", type=Path)
     parser.add_argument("--device-pool", help="comma-separated GPU indices or auto")
     parser.add_argument("--duration")
     parser.add_argument("--max-rounds", type=parse_round_limit)
@@ -540,7 +554,7 @@ def main(argv=None):
         # Keep both per-axis values raw until loop_budget resolves them together.
         if args.unlimited or args.duration is not None or args.max_rounds is not None:
             spec.kwargs["unlimited"] = args.unlimited
-    results = MultiTaskScheduler(directory, specs).run()
+    results = MultiTaskScheduler(directory, specs, resume_from=args.resume_from or data.get("resume_from")).run()
     print(json.dumps({task: asdict(r) if is_dataclass(r) else r for task, r in results.items()},
                      allow_nan=False))
 
