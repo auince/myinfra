@@ -51,6 +51,28 @@ def safe_id(name, fallback=""):
     return fallback
 
 
+def public_string(value):
+    return clean_text(value)[:300] or None if isinstance(value, str) else None
+
+
+def active_skills(info, history, calls):
+    result = {"director": [], "optimizer": []}
+    sources = [info] + list(reversed(history)) + [t.get("details", {}) for t in reversed(calls)]
+    for role in result:
+        for source in sources:
+            source = obj(source)
+            nested = obj(source.get("active_skills") or source.get("selected_skills"))
+            value = source.get(role + "_skills")
+            if value is None:
+                value = nested.get(role) if role in nested else nested.get(role + "_skills")
+            if isinstance(value, dict):
+                value = list(value)
+            if isinstance(value, list):
+                result[role] = list(dict.fromkeys(safe_id(v) for v in value if safe_id(v)))
+                break
+    return result
+
+
 def regular(path):
     """All callers build paths below canonical roots using fixed or checked names."""
     try:
@@ -253,7 +275,10 @@ def make_node(name, row, base):
                 layer=layer(row.get("layer") or metadata.get("layer") or branch.get("focus")),
                 action="baseline" if root else "merge" if len(parents) > 1 else
                 row.get("action") or ("brainstorm" if parents == [base] else "continue"),
-                status=status, fast_rejected=bool(row.get("fast_rejected", first and not second and status == "REJECT")),
+                status=status, fast_rejected=status != "SCREEN_ONLY" and bool(row.get("fast_rejected", first and not second and status == "REJECT")),
+                promoted=row.get("promoted") is True,
+                execution_mode=public_string(row.get("execution_mode") or metadata.get("execution_mode")),
+                relative_speedup=number(row.get("relative_speedup"), metadata.get("relative_speedup")),
                 speedup=1.0 if root else number(metrics.get("speedup")),
                 threshold=number(row.get("screen_threshold_used"), row.get("threshold")),
                 **{key: values.get(key) for key in ("baseline_metric", "candidate_metric", "rollback_metric",
@@ -349,10 +374,20 @@ def traces(path, history):
             ts = next((p.stat().st_mtime for p in (summary, proposal) if regular(p)), None)
         details = select(parsed, PLAN_KEYS)
         title = parsed.get("name") or parsed.get("reason") or parsed.get("action")
+        failed = data.get("status") == "failed" or any(data.get(k) is not None for k in ("error", "error_kind", "failure_reason", "http_status", "status_code"))
+        if failed:
+            kind = public_string(data.get("error_kind"))
+            error = public_string(data.get("error") or data.get("failure_reason"))
+            http = number(data.get("http_status"), data.get("status_code"))
+            if http is None:
+                raw_http = data.get("http_status") or data.get("status_code")
+                http = int(raw_http) if isinstance(raw_http, str) and re.fullmatch(r"[1-5][0-9]{2}", raw_http) else None
+            details.update(error_kind=kind, http_status=http, error=error)
+            title = (title or ("规划分支" if director else "生成候选")) + " · " + (kind or "调用失败")
         yield turn("director" if director else "optimizer", safe_id(name, "call"), ts,
                    title or ("规划分支" if director else "生成候选"), details,
                    node_id=node_id or None, round=idx, index=int(index[1]) if index else 1,
-                   status=data.get("status", "completed"), model=data.get("model") or reply.get("model"),
+                   status="failed" if failed else data.get("status", "completed"), model=data.get("model") or reply.get("model"),
                    response_model=reply.get("response_model") or data.get("response_model"),
                    latency_ms=ms(data, "latency_ms", "duration_ns"), ttft_ms=ms(data, "ttft_ms", "first_text_ns"),
                    tokens=number(usage.get("total_tokens"), data.get("tokens")),
@@ -512,7 +547,13 @@ def detail(key, path, session, timeline, *, summary_only=False):
         state = "completed" if summary or info.get("termination") else "running"
     if "fail" in str(info.get("termination")):
         state = "failed"
-    task = dict(node_id="local", node_name="本机 Local", node_kind="local", node_status="online",
+    calls = list(traces(path, history))
+    task = dict(termination=public_string(info.get("termination")),
+                stop_kind=public_string(info.get("stop_kind") or summary.get("stop_kind")),
+                stop_reason=public_string(info.get("stop_reason") or info.get("error") or info.get("reason")),
+                evidence_ids=[safe_id(v) for v in items(info.get("evidence_ids")) if safe_id(v)],
+                active_skills=active_skills(info, history, calls),
+                node_id="local", node_name="本机 Local", node_kind="local", node_status="online",
                 id=key, task_id=key.rsplit("::", 1)[-1], session=session, status=state, pilot=pilot, hardware=hardware,
                 route=route, active_layer=active, best_node=safe_id(info.get("best_node_id"), best["id"]),
                 best_speedup=number(info.get("promoted_speedup"), info.get("best_speedup")) or best["speedup"],

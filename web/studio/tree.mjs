@@ -47,7 +47,7 @@ function metrics(s, label) {
     ${s.iou_match != null ? badge('layer', 'IoU ' + s.iou_match) : ''}${s.max_abs_err != null ? badge('layer', '最大误差 ' + s.max_abs_err) : ''}</div></div>`;
 }
 
-function inspection(node, byId) {
+export function inspection(node, byId) {
   const chain = [...ancestors([node.id], byId)]
     .map((id) => byId.get(id))
     .sort((a, b) => a.generation - b.generation || a.id.localeCompare(b.id));
@@ -60,7 +60,7 @@ function inspection(node, byId) {
       );
     })
     .join('');
-  return `<div class="lineage"><b>${esc(node.id)}</b>${badge(node.status)}<span>${esc(node.layer || '基线')} / ${esc(node.action)}</span>
+  return `<div class="lineage"><b>${esc(node.id)}</b>${badge(node.status)}${node.promoted ? badge('promoted', '已晋升') : ''}${node.execution_mode ? badge(node.execution_mode) : ''}${Number.isFinite(node.relative_speedup) ? `<span>相对父节点 ${speed(node.relative_speedup)}</span>` : ''}<span>${esc(node.layer || '基线')} / ${esc(node.action)}</span>
     <span>门槛 ${speed(node.threshold)}</span><div class="crumbs">血缘 ${crumbs}</div></div>
     <div class="inspector">${metrics(node.stage1, 'Stage-1')}${metrics(node.stage2, 'Stage-2')}
     <div class="notes"><div><b>诊断</b><p>${esc(node.diagnosis || '暂无诊断')}</p></div>

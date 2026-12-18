@@ -14,7 +14,7 @@ export function fleetStrip(nodes) {
       };
       return `<a href="#/${scopeQuery(n.id)}"><b>${esc(n.name)} ${state(n)}</b>
         <span>GPU 均值　${avg('util')}%　${avg('power')} W</span>
-        <small>${n.task_counts.running} / ${n.task_counts.total} 运行中　最佳 ${speed(n.best_speedup)}</small></a>`;
+        <small>${n.task_counts.running} / ${n.task_counts.total} 运行中 ${n.task_counts.failed ? badge('failed', n.task_counts.failed + ' 失败') : ''}　最佳 ${speed(n.best_speedup)}</small></a>`;
     }).join('')}</div></section>`;
 }
 
@@ -177,7 +177,7 @@ export function visibleNodes(nodes) {
 
 function gpuChip(g) {
   const tone = g.util >= 80 ? 'busy' : g.util >= 30 ? 'working' : '';
-  return `<span class="gpu-chip ${tone}">G${esc(g.index)} ${Number.isFinite(g.util) ? Math.round(g.util) + '%' : '—'}</span>`;
+  return `<span class="gpu-chip ${tone}">G${esc(g.index)} ${Number.isFinite(g.util) ? Math.round(g.util) + '%' : '—'} ${Number.isFinite(g.power) ? Math.round(g.power) + ' W' : '— W'}</span>`;
 }
 
 export function machineBar(nodes, activeNode, allTasks = []) {
@@ -191,7 +191,7 @@ export function machineBar(nodes, activeNode, allTasks = []) {
     ${machines.map(n => `<button class="machine-pill ${activeNode === n.id ? 'active' : ''}"
       data-switch-node="${esc(n.id)}" aria-pressed="${activeNode === n.id}">
       <b><i class="machine-dot ${esc(n.status)}" role="img" aria-label="${badgeText(n.status)}"></i>${esc(n.name || n.id)}
-        <span>${esc(running(n))} 运行</span></b>
+        <span>${esc(running(n))} 运行 ${n.task_counts?.failed ? badge('failed', n.task_counts.failed + ' 失败') : ''}</span></b>
       <span>${(n.gpus || []).map(gpuChip).join('')}<strong>${speed(n.best_speedup)}</strong></span>
     </button>`).join('')}
     <a class="machine-manage" href="#/nodes">机器管理</a>`;

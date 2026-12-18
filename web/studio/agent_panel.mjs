@@ -46,7 +46,7 @@ export function guidanceBranches(refs) {
   return `<ul class="guidance-branches" aria-label="各分支的建议处理记录">${branches.join('')}</ul>`;
 }
 
-function details(turn) {
+export function details(turn) {
   const d = turn.details || {};
   const reads = d.requests ?? d.windows ?? (d.action === 'read' ? [d] : []);
   const windows = Array.isArray(reads)
@@ -75,6 +75,7 @@ function details(turn) {
     ${plan ? `<b>总控分支规划　Wave ${esc(d.wave ?? turn.round)}　父节点 ${esc(d.parent_id)}</b><ol class="plan">${plan}</ol>` : ''}
     ${windows ? `<div class="result windows"><b>读取窗口</b>${windows}</div>` : ''}
     ${edits(d)}
+    ${(d.error_kind || d.http_status || d.error) ? `<div class="error-box" role="status">${d.error_kind ? badge('failed', d.error_kind) : ''}${d.http_status ? badge('failed', 'HTTP ' + d.http_status) : ''}${d.error ? `<p>${esc(d.error)}</p>` : ''}</div>` : ''}
     <div class="raw"><details ${!plan && !windows && !d.edits && !d.file_edits ? 'open' : ''}><summary>原始 JSON（已脱敏）</summary><pre>${esc(JSON.stringify(d, null, 2))}</pre></details>
     <button type="button" class="copy">${icon('copy')}复制 JSON</button></div></div>`;
 }

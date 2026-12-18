@@ -1,5 +1,5 @@
 import { fleetStrip, machineGpuPanel, visibleNodes } from './nodes.mjs';
-import { $, esc, icon, badge, speed, pct, color, clock, taskLink, empty, gain, delta } from './api.mjs';
+import { $, esc, icon, badge, speed, pct, color, clock, taskLink, empty, gain, delta, labels } from './api.mjs';
 import { evolution, gantt, distribution, funnel, sparkline } from './charts.mjs';
 
 // A live sample is scoped to the session. Never infer earlier task or queue counts
@@ -72,7 +72,7 @@ function kpis(d, session) {
     .join('')}</section>`;
 }
 
-function matrix(d) {
+export function matrix(d) {
   return `<div class="scroll"><table><thead><tr><th>任务</th><th>机器</th><th>状态</th><th>层级</th><th>最优节点</th><th>提速</th><th>通过 / 拒绝 / 无效</th><th aria-label="查看"></th></tr></thead><tbody>
   ${d.tasks
     .map(
@@ -80,7 +80,7 @@ function matrix(d) {
         t,
         i,
       ) => `<tr data-href="${taskLink(t.id)}"><td><a class="id" href="${taskLink(t.id)}"><i style="--swatch:${color(i)}"></i>${esc(t.task_id)}</a></td><td>${esc(t.node_name)}</td>
-    <td>${badge(t.status)}</td><td>${badge('layer', t.active_layer || '—')}</td><td>${esc(t.best_node)}</td><td><strong>${speed(t.best_speedup)}</strong></td>
+    <td>${badge(t.status)} ${['failed', 'completed'].includes(t.status) && (t.stop_kind || t.stop_reason) ? `<span title="${esc(t.stop_reason || t.stop_kind)}">${badge(t.stop_kind || 'failed', labels[t.stop_kind] || t.stop_kind || '查看原因')}</span>` : ''}</td><td>${badge('layer', t.active_layer || '—')}</td><td>${esc(t.best_node)}</td><td><strong>${speed(t.best_speedup)}</strong></td>
     <td><span class="good">${esc(t.passes)}</span> / ${esc(t.rejects)} / ${esc(t.invalids)}</td><td>${icon('next')}</td></tr>`,
     )
     .join('')}

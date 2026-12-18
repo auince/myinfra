@@ -107,6 +107,31 @@ function liveTelemetry(runs) {
     }).join('')}</div>`;
 }
 
+export function outcomeBanner(t) {
+  if (!['failed', 'completed', 'stopped'].includes(t.status) || !(t.termination || t.stop_kind || t.stop_reason || t.evidence_ids?.length)) return '';
+  return `<aside class="outcome-banner" role="status"><strong>任务结果 ${badge(t.status)}</strong>
+    ${t.termination ? badge(t.termination) : ''}${t.stop_kind ? badge(t.stop_kind) : ''}
+    ${t.stop_reason ? `<p>${esc(t.stop_reason)}</p>` : ''}
+    ${(t.evidence_ids || []).map(id => badge('evidence', id)).join('')}</aside>`;
+}
+
+export function skillsPanel(skills = {}) {
+  const roles = ['director', 'optimizer'];
+  if (!roles.some(role => skills[role]?.length)) return '';
+  return `<div class="loaded-skills"><b>已加载 Skills</b> ${roles.map(role => skills[role]?.length ? `<span>${esc(labels[role])} ${skills[role].map(name => badge('skill', name)).join('')}</span>` : '').join('')}</div>`;
+}
+
+export function directorEvents(events = []) {
+  if (!events.length) return '';
+  return `<details class="director-events"><summary>总控实时观察事件（${events.length}）</summary><ul>${events.map(event => {
+    const telemetry = event.telemetry || {};
+    const hint = event.bottleneck_hint || telemetry.bottleneck_hint;
+    const power = telemetry.power_draw_w_mean ?? event.power_draw_w_mean;
+    const util = telemetry.gpu_util_mean_pct ?? event.gpu_util_mean_pct;
+    return `<li><time>${clock(event.at || event.ts)}</time> <b>${esc(event.event || event.type || '事件')}</b> ${esc(event.node_id || '')} ${hint ? badge('idle', hint) : ''} ${Number.isFinite(power) ? esc(power) + ' W' : ''} ${Number.isFinite(util) ? 'GPU ' + esc(util) + '%' : ''}</li>`;
+  }).join('')}</ul></details>`;
+}
+
 export function workspace(d, params, refresh, siblingTasks = []) {
   const { task: t, route_state: r } = d,
     g = r.gate;
@@ -120,6 +145,7 @@ export function workspace(d, params, refresh, siblingTasks = []) {
     <button type="button" class="primary" id="toggle" aria-controls="drawer" aria-expanded="false">${icon('chat')}总控对话 ${t.queued_guidance ? esc(t.queued_guidance) : ''}</button></div>
     ${siblingTabs(siblingTasks.length ? siblingTasks : [t], t)}
     ${liveTelemetry(r.live_runs?.active)}
+    ${outcomeBanner(t)}
     ${t.status === 'frozen' ? `<aside class="freeze-banner" role="status">${icon('snow')}<strong>API 余额封存中</strong>
       <span>原因　${esc(t.quota_freeze?.reason || '等待额度恢复')}</span><span>已探测 ${esc(t.quota_freeze?.probe_count ?? 0)} 次</span>
       <span>退避 ${esc(t.quota_freeze?.backoff_s)} 秒</span><span>下次探测 ${clock(t.quota_freeze?.next_probe_at)}</span></aside>` : ''}
@@ -127,6 +153,8 @@ export function workspace(d, params, refresh, siblingTasks = []) {
       <div class="steps">${r.steps.map((s, i) => `<span aria-current="${i === r.current_step ? 'step' : 'false'}" class="${i === r.current_step ? 'current' : i < r.current_step ? 'previous' : ''}">${esc(s)}</span>`).join(icon('next'))}</div></div>
       <div><h2>优化层级 <small>${esc(layers[active] || '未报告')}</small></h2>
       <div class="layers">${layers.map((l, i) => `<span aria-current="${i === active ? 'step' : 'false'}" data-tip="${l}" class="${i === active ? 'current' : i < active ? 'previous' : ''}">L${i + 1}<small>${l}</small></span>`).join('')}</div></div></div>
+      ${skillsPanel(t.active_skills)}
+      ${directorEvents(r.director_events)}
       <div class="metrics">${stage(1, '动态门槛')}${stage(2, '复验门槛')}
       <div><small>已晋升最优父节点</small><b><span class="pill promoted">${icon('star')}${esc(r.best_parent)}　${speed(t.best_speedup)}</span></b></div>
       <div><small>GPU 租约</small><b class="lease-badges">${leases.map(l => badge('running', 'GPU ' + devices(l) + ' · ' + l.node_id)).join('') || badge('idle', '无活跃租约')}</b></div>

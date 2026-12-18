@@ -59,6 +59,8 @@ export const options = (values, selected) =>
     )
     .join('');
 export const labels = {
+  SCREEN_ONLY: '仅初筛', BUILD_REJECT: '构建失败', FAST_REJECT: '快拒', PASS: '通过', REJECT: '未通过', INVALID: '无效',
+  converged: '已收敛', blocked: '受阻', screen_only: '仅初筛', isolated: '沙箱隔离', trusted: '受信任',
   online: '在线', offline: '离线', degraded: '降级', connecting: '连接中', disabled: '已停用',
   local: '本地', http: 'HTTP 节点', ssh: 'SSH 主机',
   running: '运行中',

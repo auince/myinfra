@@ -2188,3 +2188,14 @@ textarea {
   .machine-pill, .sibling-tab { padding-inline: 8px; }
   .live-telemetry-strip > div { gap: 8px; }
 }
+
+/* Outcome and diagnostic states share the existing theme tokens. */
+.pill.SCREEN_ONLY, .pill.screen_only, .pill.isolated { background: var(--sky); color: var(--blue); }
+.pill.PASS, .pill.converged, .pill.trusted, .pill.promoted { background: var(--mint); color: var(--green); }
+.pill.BUILD_REJECT, .pill.FAST_REJECT, .pill.REJECT, .pill.INVALID, .pill.blocked, .pill.failed { background: var(--blush); color: var(--red); }
+.outcome-banner, .error-box { background: var(--blush); color: var(--ink); border: 1px solid var(--red); border-radius: var(--radius); padding: 14px 18px; margin: 12px 0; overflow-wrap: anywhere; }
+.outcome-banner p, .error-box p { margin: 8px 0; }
+.loaded-skills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 16px 0; }
+.director-events { margin: 16px 0; color: var(--secondary); }
+.director-events summary { cursor: pointer; color: var(--ink); }
+.director-events li { padding: 5px 0; overflow-wrap: anywhere; }
