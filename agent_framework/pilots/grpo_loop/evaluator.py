@@ -758,6 +758,17 @@ def _run_local_ranks(command, env, work_dir, world, timeout):
                 worker.wait()
 
 
+def _installed_vllm_dir(python_bin: str, work_dir: Path) -> Path | None:
+    """Locate the interpreter's installed package without importing it or using cwd/PYTHONPATH."""
+    probe = ("import importlib.util; s = importlib.util.find_spec('vllm'); "
+             "print(s.origin if s and s.origin else '')")
+    origin = subprocess.check_output([python_bin, "-I", "-B", "-c", probe], cwd=work_dir,
+                                     env=worker_environment(), stdin=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, text=True, timeout=30).strip()
+    path = Path(origin)
+    return path.parent if origin and path.is_absolute() and path.name == "__init__.py" and path.is_file() else None
+
+
 def run_trl_subprocess(
     spec: GrpoWorkloadSpec,
     work_dir: Path,
@@ -782,6 +793,20 @@ def run_trl_subprocess(
     roots = [spec.trl_repo, str(Path(__file__).resolve().parents[3])]
     if overlay_dir is not None:
         roots.insert(0, str(overlay_dir.resolve()))
+    restricted = isolated() and spec.mode != "synthetic"
+    vllm_dir = None
+    if restricted and spec.mode == "grpo-trainer" and spec.use_vllm:
+        vllm_dir = _installed_vllm_dir(spec.python_bin, work_dir)
+        if vllm_dir and not vllm_dir.resolve().is_relative_to(work_dir):
+            if overlay_dir and Path(overlay_dir).resolve().is_relative_to(vllm_dir.resolve()):
+                raise ValueError("vllm package overlaps worker overlay")
+            # Keep trial overlays first. The package's parent also prevents a
+            # sibling checkout from shadowing an editable finder as a namespace.
+            roots.append(str(vllm_dir.parent))
+            if overlay_dir and vllm_dir.resolve().is_relative_to(Path(overlay_dir).resolve()):
+                vllm_dir = None  # Already mounted with the overlay.
+        else:
+            vllm_dir = None
     env = dict(
         worker_environment(),
         CUDA_VISIBLE_DEVICES=",".join(spec.devices),
@@ -798,13 +823,12 @@ def run_trl_subprocess(
         env.setdefault("TORCH_LOGS", "recompiles")
     command = _driver_command(spec, out)
     world = len(spec.devices) if spec.mode == "grpo-trainer" else 1
-    restricted = isolated() and spec.mode != "synthetic"
     if world > 1 and restricted:
         command = [spec.python_bin, "-B", "-m", "agent_framework.pilots.rank_group",
                    str(world), str(spec.timeout_s), *command]
     command, expected_code = launch_command(
         command, work_dir, env, devices=spec.devices, world=world, restricted=restricted,
-        readonly=(spec.trl_repo, overlay_dir, spec.model_dir, spec.train_file))
+        readonly=(spec.trl_repo, overlay_dir, spec.model_dir, spec.train_file, vllm_dir))
     if world > 1:
         try:
             if restricted:

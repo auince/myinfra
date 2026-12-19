@@ -91,7 +91,8 @@ class GrpoTests(unittest.TestCase):
         def driver(cmd, **kwargs):
             commands.append(cmd)
             Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(vars(self.base)))
-        with patch.object(evaluator.subprocess, "run", side_effect=driver):
+        with patch.object(evaluator, "_installed_vllm_dir", return_value=None), \
+             patch.object(evaluator.subprocess, "run", side_effect=driver):
             evaluator.run_trl_subprocess(self.spec, self.root / "disabled")
             evaluator.run_trl_subprocess(replace(self.spec, use_vllm=True, vllm_mode="server",
                                                  vllm_gpu_memory_utilization=0.5), self.root / "enabled")
@@ -100,6 +101,43 @@ class GrpoTests(unittest.TestCase):
         parsed = bench_driver.parse_args(commands[1][commands[1].index("--mode"):])
         self.assertEqual((parsed.use_vllm, parsed.vllm_mode, parsed.vllm_gpu_memory_utilization),
                          (True, "server", 0.5))
+
+    def test_vllm_isolated_mount_and_overlay_precedence(self):
+        package = self.root / "editable" / "vllm"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        overlay = self.root / "overlay"
+        overlay.mkdir()
+        calls = []
+        def launch(command, work, env, **kwargs):
+            calls.append((env.copy(), kwargs))
+            return command, "digest"
+        def driver(cmd, **kwargs):
+            Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(vars(self.base)))
+        with patch.object(evaluator, "isolated", return_value=True), \
+             patch.object(evaluator, "_installed_vllm_dir", return_value=package) as probe, \
+             patch.object(evaluator, "launch_command", side_effect=launch), \
+             patch.object(evaluator, "verify_worker"), \
+             patch.object(evaluator.subprocess, "run", side_effect=driver):
+            evaluator.run_trl_subprocess(replace(self.spec, use_vllm=True), self.work, overlay)
+            evaluator.run_trl_subprocess(self.spec, self.root / "disabled")
+        probe.assert_called_once()
+        self.assertIn(package, calls[0][1]["readonly"])
+        paths = calls[0][0]["PYTHONPATH"].split(os.pathsep)
+        self.assertEqual(paths[0], str(overlay.resolve()))
+        self.assertEqual(paths[-1], str(package.parent))
+        self.assertNotIn(package, calls[1][1]["readonly"])
+
+    def test_vllm_probe_uses_isolated_interpreter(self):
+        package = self.root / "vllm"
+        package.mkdir()
+        init = package / "__init__.py"
+        init.touch()
+        with patch.object(evaluator.subprocess, "check_output", return_value=str(init) + "\n") as probe:
+            self.assertEqual(evaluator._installed_vllm_dir(sys.executable, self.root), package)
+        self.assertEqual(probe.call_args.args[0][1:3], ["-I", "-B"])
+        with patch.object(evaluator.subprocess, "check_output", return_value="\n"):
+            self.assertIsNone(evaluator._installed_vllm_dir(sys.executable, self.root))
 
     def test_vllm_config_compatibility(self):
         train = self.root / "train.jsonl"
