@@ -228,6 +228,10 @@ class Serving(Evaluation):
     execution = SERVING_EXECUTION
     spec_type = ServingWorkload
 
+    def snapshot_inputs(self, spec):
+        from ..vllm_schema import vllm_schema
+        return dict(super().snapshot_inputs(spec), vllm_schema=vllm_schema(spec.python_bin, spec.source_root))
+
     def extra_args(self, spec):
         return ["--max-tokens", str(getattr(spec, "max_tokens", self.execution["max_tokens"]))]
 

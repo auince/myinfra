@@ -700,6 +700,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     if resume_metadata is not None:
         resume_metadata.update(best_node_id=restored_best, best_speedup=restored_speed)
     inputs = adapter.snapshot_inputs(spec)
+    if "vllm_schema" in inputs:
+        workload["vllm_schema"] = inputs["vllm_schema"]
     snapshot = snapshot_fn(
         work, track=adapter.name, python_bin=spec.python_bin, devices=pool_devices if spec.devices else (),
         repo_dirs={package: checkout}, source_root=spec.source_root,
