@@ -26,7 +26,8 @@ def _controller(root, devices, queued, connection, physical):
           patch.object(gpu_leases, "_leased_gpus", return_value=[("GPU-abc", "8")]),
           patch.object(scheduler, "record_run_snapshot")):
         if queued:
-            queue = scheduler.HardwareLeaseQueue(root / "owner", lease_timeout_s=2)
+            queue = scheduler.HardwareLeaseQueue(root / "owner", lease_timeout_s=2,
+                                                 gpu_idle_checker=lambda _: True)
             try:
                 outcome = queue.submit(_job("one", devices, trial))
                 if outcome.error:

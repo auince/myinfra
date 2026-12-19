@@ -86,6 +86,18 @@ class GrpoTests(unittest.TestCase):
                 self.assertEqual([coverage[k] for k in ("use_vllm", "vllm_mode", "vllm_gpu_memory_utilization")],
                                  [True, "server", 0.5])
 
+    def test_vllm_rollout_profile_has_factual_hot_path_hint(self):
+        profile = {"rollout_pct": 82.2, "distributed_config": {"use_vllm": True}}
+        bench_driver._add_hot_path_hint(profile)
+        self.assertEqual(profile["hot_path_hint"], {
+            "dominant_phase": "rollout",
+            "dominant_pct": 82.2,
+            "suggested_files": ["trl/generation/vllm_generation.py"],
+        })
+        quiet = {"rollout_pct": 50.0, "distributed_config": {"use_vllm": True}}
+        bench_driver._add_hot_path_hint(quiet)
+        self.assertNotIn("hot_path_hint", quiet)
+
     def test_vllm_subprocess_arguments(self):
         commands = []
         def driver(cmd, **kwargs):

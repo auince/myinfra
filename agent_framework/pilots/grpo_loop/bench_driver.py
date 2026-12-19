@@ -483,6 +483,17 @@ def _build_grpo_profile(timings, history, optimizer_cls, embed_hooks, updates=()
     return profile
 
 
+def _add_hot_path_hint(profile):
+    rollout_pct = profile.get("rollout_pct")
+    if (profile.get("distributed_config", {}).get("use_vllm") is True
+            and rollout_pct is not None and rollout_pct > 50):
+        profile["hot_path_hint"] = {
+            "dominant_phase": "rollout",
+            "dominant_pct": rollout_pct,
+            "suggested_files": ["trl/generation/vllm_generation.py"],
+        }
+
+
 def grpo_trainer(args):
     import torch
 
@@ -702,6 +713,7 @@ def _train_grpo(args, output_dir):
                 profile["distributed_config"].update(
                     use_vllm=True, vllm_mode=args.vllm_mode,
                     vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization)
+            _add_hot_path_hint(profile)
         # Only complete optimizer intervals may be used for promotion. Phase
         # samples can overlap and are diagnostics, never a timing denominator.
         steady_tot = callback.step_wall_times_s[1:] if callback is not None else []

@@ -150,6 +150,8 @@ class _Request:
     future: Future
     locks: DeviceLocks
     waiting_since: float | None = None
+    external_busy_logged: bool = False
+    external_busy_since: float | None = None
 
 
 class HardwareLeaseQueue:
@@ -244,10 +246,47 @@ class HardwareLeaseQueue:
                     if needed > 1:
                         reserved.update(exp.devices)
                 else:
-                    try:
-                        lease = request.locks.try_acquire(free, needed)
-                    except OSError as exc:
-                        error = exc
+                    # A file lease only excludes other MyInfra controllers. Probe
+                    # every card after leasing it so externally occupied cards do
+                    # not receive a trial. Dynamic pools retry with the remaining
+                    # cards, allowing idle members to dispatch independently.
+                    available = list(free)
+                    external_busy = []
+                    while len(available) >= needed:
+                        try:
+                            lease = request.locks.try_acquire(available, needed)
+                        except OSError as exc:
+                            error = exc
+                            break
+                        if lease is None:
+                            break
+                        busy = []
+                        for device in lease.devices:
+                            try:
+                                idle = bool(self._checker((device,)))
+                            except Exception:
+                                idle = False
+                            if not idle:
+                                busy.append(device)
+                        if not busy:
+                            break
+                        lease.close()
+                        lease = None
+                        external_busy.extend(busy)
+                        available = [device for device in available if device not in busy]
+                    if external_busy and lease is None and len(available) < needed:
+                        if not request.external_busy_logged:
+                            self._log("gpu_busy_external", exp,
+                                      busy_devices=tuple(dict.fromkeys(external_busy)))
+                            request.external_busy_logged = True
+                        now = time.monotonic()
+                        if request.external_busy_since is None:
+                            request.external_busy_since = now
+                        remaining = self._timeout - (now - request.external_busy_since)
+                        if remaining > 0:
+                            self._poll_after = min(remaining, self._poll_after or POLL_S)
+                            continue
+                        error = TimeoutError("GPU occupancy timed out")
                     if lease is None and error is None and request.waiting_since is None:
                         request.waiting_since = time.monotonic()
                         self._stats["lease_waits"] += 1

@@ -364,6 +364,21 @@ def train(): return public_helper()
             with self.subTest(code=code), self.assertRaises(ValueError):
                 _guard("", code, allow_runtime_tuning=True, is_pipeline=True)
 
+    def test_literal_getattr_is_limited_to_safe_attribute_names(self):
+        for code in (
+                "def read(self): return getattr(self, '_myinfra_selective_ckpt_done', False)",
+                "def read(self): return getattr(self, 'state')",
+        ):
+            with self.subTest(code=code):
+                _guard("", code, allow_runtime_tuning=True)
+        for code in (
+                "def read(self, name): return getattr(self, name)",
+                "def read(self): return getattr(self, '__globals__')",
+                "def read(self): return getattr(builtins, 'open')",
+        ):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                _guard("", code, allow_runtime_tuning=True)
+
     def test_relative_kernel_imports(self):
         opts = dict(allow_runtime_tuning=True, allowed_package="transformers",
                     source_rel_path="transformers/models/qwen3/modeling_qwen3.py")

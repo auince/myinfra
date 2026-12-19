@@ -317,11 +317,11 @@ class DynamicSchedulerTests(unittest.TestCase):
         queue.submit(experiment("I1", "A1", lambda: None, ("1",)))
         outcome = queue.submit(experiment("I1", "A2", lambda devices: devices))
         self.assertEqual((outcome.devices, outcome.result), (("1",), ("1",)))
-        self.assertEqual(switches, [])
+        self.assertEqual(switches, [("1",), ("1",)])
         fixed = queue.submit(experiment("I1", "A3", lambda: None, count=None))
         self.assertEqual(fixed.devices, POOL)
         queue.submit(experiment("T1", "A1", lambda: None))
-        self.assertEqual(switches, [("0",)])
+        self.assertEqual(switches, [("1",), ("1",), ("0",), ("1",), ("0",), ("0",)])
 
     def test_reservation(self):
         queue = self.queue()

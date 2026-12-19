@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -325,7 +326,8 @@ class MultiTaskTests(unittest.TestCase):
             self.assertLessEqual(first["finished_at"], second["started_at"])
             switches += first["task_id"] != second["task_id"]
         self.assertGreater(switches, 0)
-        self.assertEqual(cooldowns, [("0",)] * switches)
+        # Occupancy probes run for every trial; task switches add their cooldown probe.
+        self.assertEqual(cooldowns, [("0",)] * (len(done) + switches))
         self.assertEqual(sum(e["event"] == "cooldown" for e in events), switches)
         self.assertEqual(json.loads((session / "scheduler_summary.json").read_bytes())["failed"], 0)
 
@@ -354,15 +356,43 @@ class MultiTaskTests(unittest.TestCase):
         self.assertEqual([f.result(timeout=2).result for f in futures], items)
         self.assertEqual(order, ["a", "b", "c", "a", "a"])
 
-        blocked = HardwareLeaseQueue(self.root / "busy", cooldown_timeout_s=0)
+        external_busy = {"value": False}
+        blocked = HardwareLeaseQueue(self.root / "busy", cooldown_timeout_s=0,
+                                     gpu_idle_checker=lambda devices: external_busy["value"])
         self.addCleanup(blocked.shutdown)
-        with patch("subprocess.check_output", side_effect=["0, 500", "0, 499"]):
-            blocked.submit(ScheduledExperiment("a", "A1", (), "trial", lambda: 1, ("0",)))
-            refused = blocked.submit(ScheduledExperiment("b", "A1", (), "trial", self.fail, ("0",)))
-            self.assertIsInstance(refused.error, TimeoutError)
-            self.assertIsNone(refused.result)
-            retried = blocked.submit(ScheduledExperiment("b", "A2", (), "trial", lambda: 2, ("0",)))
-            self.assertEqual(retried.result, 2)
+        refused = blocked.submit(ScheduledExperiment("a", "A1", (), "trial", lambda: 1, ("0",)))
+        self.assertIsInstance(refused.error, TimeoutError)
+        self.assertIsNone(refused.result)
+        external_busy["value"] = True
+        retried = blocked.submit(ScheduledExperiment("b", "A2", (), "trial", lambda: 2, ("0",)))
+        self.assertEqual(retried.result, 2)
+
+    def test_same_task_dispatch_waits_for_external_gpu_occupancy(self):
+        idle = {"value": True}
+        second_started = threading.Event()
+
+        def checker(devices):
+            return idle["value"]
+
+        queue = HardwareLeaseQueue(self.root / "occupancy", gpu_idle_checker=checker,
+                                   lease_timeout_s=2)
+        self.addCleanup(queue.shutdown)
+        first = queue.submit_async(ScheduledExperiment(
+            "same", "base", (), "trial", lambda: 1, ("0",)))
+        self.assertEqual(first.result(2).result, 1)
+
+        idle["value"] = False
+        second = queue.submit_async(ScheduledExperiment(
+            "same", "A1", (), "trial", lambda: second_started.set() or 2, ("0",)))
+        time.sleep(0.15)
+        self.assertFalse(second_started.is_set())
+        events = [json.loads(row) for row in
+                  (self.root / "occupancy/scheduler_journal.jsonl").read_text().splitlines()]
+        self.assertEqual(sum(event["event"] == "gpu_busy_external" for event in events), 1)
+
+        idle["value"] = True
+        self.assertEqual(second.result(2).result, 2)
+        self.assertTrue(second_started.is_set())
 
     def test_allowed_response_models_and_fenced_multiread_reply(self):
         model, alias = "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017-nvfp4"

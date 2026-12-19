@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from agent_framework.pilots.source_overlay import SourceScope
+from agent_framework.pilots.source_overlay import SourceScope, _interface_preserved
 from agent_framework.pilots import unified_loop as loop
 from agent_framework.pilots.transformers_loop import evaluator, loop as tf
 from agent_framework.task_registry import GenericWorkloadSpec, TaskAdapter
@@ -61,6 +61,17 @@ class SourceScopeTests(unittest.TestCase):
         restricted = SourceScope(self.repo, "transformers", targets, restricted=True, extra_sources=extras)
         self.assertEqual(restricted.package_files, [target])
         self.assertEqual(restricted.allowed_files, frozenset([target]))
+
+    def test_private_module_helper_signature_can_change(self):
+        before = "def _forward_kernel(x, unused):\n    return x\n"
+        after = "def _forward_kernel(x):\n    return x\n"
+        self.assertTrue(_interface_preserved(before, after))
+        self.assertFalse(_interface_preserved(
+            "def forward(x, unused):\n    return x\n",
+            "def forward(x):\n    return x\n"))
+        self.assertFalse(_interface_preserved(
+            "class Kernel:\n    def __call__(self, x, unused):\n        return x\n",
+            "class Kernel:\n    def __call__(self, x):\n        return x\n"))
 
     def reply(self, config, prompt, *args, **kwargs):
         body = json.loads(prompt.splitlines()[-1])

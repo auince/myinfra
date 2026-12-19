@@ -132,7 +132,7 @@ class WhisperAcceptance(unittest.TestCase):
                   return_value=[(f"GPU-abc{i}", str(i)) for i in range(4)]),
             patch("subprocess.run", launch),
         ):
-            result = MultiTaskScheduler(session, [config]).run()["audio"]
+            result = MultiTaskScheduler(session, [config], gpu_idle_checker=lambda _: True).run()["audio"]
         self.assertEqual(nodes, ["A1", "A2"])
         self.assertEqual((result["passes"], result["termination"]), (2, "director"))
         for row in map(json.loads, (work / "journal.jsonl").read_text().splitlines()):

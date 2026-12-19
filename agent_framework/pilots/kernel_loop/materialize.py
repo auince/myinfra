@@ -583,6 +583,21 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 and not any(isinstance(part, ast.Name) and part.id in blocked_aliases | {"builtins", "__builtins__"}
                             for part in ast.walk(ref.value)))
 
+    def safe_getattr_call(call):
+        if (not isinstance(call.func, ast.Name) or call.func.id != "getattr"
+                or len(call.args) not in (2, 3) or call.keywords):
+            return False
+        attribute = call.args[1]
+        if (not isinstance(attribute, ast.Constant) or type(attribute.value) is not str
+                or not attribute.value.isidentifier() or attribute.value.startswith("__")):
+            return False
+        receiver = call.args[0]
+        while isinstance(receiver, ast.Attribute):
+            receiver = receiver.value
+        return not (isinstance(receiver, ast.Name)
+                    and receiver.id in forbidden | blocked_aliases | _BUILTIN_CALLS
+                    | {"builtins", "__builtins__"})
+
     def is_tl_load(ref):
         parent = parents.get(ref)
         return (
@@ -679,6 +694,12 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                              "unsafe imported name", token=a.name)
         if isinstance(n, (ast.Name, ast.Attribute)):
             name = n.id if isinstance(n, ast.Name) else n.attr
+            parent_call = parents.get(n)
+            safe_getattr_name = (
+                isinstance(n, ast.Name) and n.id == "getattr"
+                and isinstance(parent_call, ast.Call) and parent_call.func is n
+                and safe_getattr_call(parent_call)
+            )
             if name in inline_names:
                 parent = parents.get(n)
                 _require(
@@ -687,7 +708,7 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             _require(
                 (not name.startswith("__") or n in runtime)
                 and (name not in forbidden or is_tl_load(n) or n in runtime or n in tensor_receivers)
-                and (name not in _BUILTIN_CALLS or method_eval(n) or n in runtime
+                and (name not in _BUILTIN_CALLS or safe_getattr_name or method_eval(n) or n in runtime
                      or n in local_names and name != "eval"
                      or isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
                 and (name not in blocked_aliases or n in tensor_receivers),
@@ -696,6 +717,9 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             )
         if isinstance(n, ast.Call):
             _require(isinstance(n.func, (ast.Name, ast.Attribute, ast.Subscript)), "indirect call")
+            safe_getattr = safe_getattr_call(n)
+            if isinstance(n.func, ast.Name) and n.func.id == "getattr":
+                _require(safe_getattr, "unsafe call target", token="getattr")
             # An unchanged call target can gain new arguments. Recheck its authority
             # even when the function subtree already occurred in the baseline.
             receiver = _tensor_receiver(n)
@@ -706,7 +730,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                     _require(
                         (not ident.startswith("__") or ref in runtime)
                         and (ident not in blocked_aliases or parameter_receiver)
-                        and (ident not in _BUILTIN_CALLS or method_eval(ref) or ref in runtime
+                        and (ident not in _BUILTIN_CALLS or safe_getattr and ref is n.func
+                             or method_eval(ref) or ref in runtime
                              or ref is not n.func and ref in local_names and ident != "eval")
                         and (ident not in forbidden or is_tl_load(ref) or ref in runtime or parameter_receiver),
                         "unsafe call target",

@@ -7,7 +7,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from agent_framework import director_chat as chat, env_snapshot, gpu_telemetry, studio_data
 from agent_framework import multi_task_scheduler as scheduler
@@ -222,7 +222,9 @@ class PilotTests(unittest.TestCase):
         results = [f.result(2) for f in (a, b, c)]
         self.assertEqual([r.result for r in results], list("abc"))
         self.assertGreaterEqual(results[2].started_at, max(r.finished_at for r in results[:2]))
-        idle.assert_called_once_with(("0", "1"))
+        self.assertEqual(idle.call_args_list[:5],
+                         [call(("0",)), call(("1",)), call(("0",)),
+                          call(("1",)), call(("0", "1"))])
         submit("d", ("1", "2"), both).result(2)
         self.assertEqual(idle.call_args.args[0], ("1",))
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import difflib
 import re
 import shutil
@@ -18,27 +19,62 @@ from .stage_gate import SCREEN_FIELDS, validate_screen_options
 
 
 def _interface(source):
-    signatures = {}
+    return {key: [ast.dump(node) for node in nodes]
+            for key, nodes in _interface_nodes(source).items()}
+
+
+def _interface_nodes(source):
+    interfaces = {}
 
     def collect(body, scope):
         for node in body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             key = (*scope, node.name)
-            if isinstance(node, ast.ClassDef):
-                collect(node.body, key)
+            nested = list(node.body) if isinstance(node, ast.ClassDef) else None
             node.body = []
-            # Preserve repeated definitions such as overloads and property setters.
-            signatures.setdefault(key, []).append(ast.dump(node))
+            interfaces.setdefault(key, []).append(node)
+            if isinstance(node, ast.ClassDef):
+                collect(nested, key)
 
     collect(ast.parse(source).body, ())
-    return signatures
+    return interfaces
+
+
+def _without_signature(node):
+    clone = copy.deepcopy(node)
+    clone.args = None
+    return ast.dump(clone)
+
+
+def _private_module_function(key, nodes):
+    return (len(key) == 1 and key[-1].startswith("_") and not key[-1].startswith("__")
+            and nodes and all(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in nodes))
+
+
+def _has_load_reference(source, name):
+    return any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == name
+               for node in ast.walk(ast.parse(source)))
 
 
 def _interface_preserved(before, after, *, allow_new_public=False):
-    old, new = _interface(before), _interface(after)
-    if not all(new.get(key) == signature for key, signature in old.items()):
-        return False
+    old, new = _interface_nodes(before), _interface_nodes(after)
+    for key, old_nodes in old.items():
+        new_nodes = new.get(key)
+        if new_nodes is None:
+            if _private_module_function(key, old_nodes) and not _has_load_reference(after, key[-1]):
+                continue
+            return False
+        if len(new_nodes) != len(old_nodes):
+            return False
+        for old_node, new_node in zip(old_nodes, new_nodes):
+            if ast.dump(new_node) == ast.dump(old_node):
+                continue
+            if (_private_module_function(key, old_nodes)
+                    and isinstance(new_node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and _without_signature(new_node) == _without_signature(old_node)):
+                continue
+            return False
     if allow_new_public:
         return True
 
