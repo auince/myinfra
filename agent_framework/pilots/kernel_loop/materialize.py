@@ -553,7 +553,11 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
         imports.update(_RUNTIME_IMPORTS)
     trusted_attributes = None
     forbidden = _FORBIDDEN | {"ProcessPoolExecutor"} if allow_runtime_tuning else _FORBIDDEN
-    runtime = _runtime_attributes(tree, parents, is_pipeline=is_pipeline) if allow_runtime_tuning else set()
+    # torch.compile is safe only when the receiver's import origin is certain.
+    # GRPO uses the stricter non-runtime guard, so grant this one exception
+    # there as well without enabling other runtime tuning permissions.
+    granted = _runtime_attributes(tree, parents, is_pipeline=is_pipeline)
+    runtime = granted if allow_runtime_tuning else {ref for ref in granted if ref.attr == "compile"}
 
     restricted_names = forbidden | blocked_aliases
 
@@ -614,8 +618,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             origin = reference_key(n, parents)
             _require(trusted_names[origin] > 0, "unsupported symbol", token=n.id)
             trusted_names[origin] -= 1
-        if (allow_runtime_tuning and isinstance(n, ast.Attribute) and n not in runtime
-                and n.attr in _CONTEXT_ATTRIBUTES and seen[key]):
+        if (isinstance(n, ast.Attribute) and n not in runtime and seen[key]
+                and (allow_runtime_tuning and n.attr in _CONTEXT_ATTRIBUTES or n.attr == "compile")):
             if trusted_attributes is None:
                 original = ast.parse(before)
                 ancestry = {c: p for p in ast.walk(original) for c in ast.iter_child_nodes(p)}

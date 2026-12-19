@@ -9,6 +9,27 @@ from agent_framework.pilots.source_overlay import apply_overlay
 
 
 class TensorParameterGuardTests(unittest.TestCase):
+    def test_compile_requires_unambiguous_torch_receiver(self):
+        for tuning in (False, True):
+            for source in ("import torch\ndef f(x): return torch.compile(x)\n",
+                           "import torch as t\ndef f(x): return t.compile(x)\n"):
+                with self.subTest(tuning=tuning, source=source):
+                    _guard("", source, allow_runtime_tuning=tuning)
+            for source in ("def f(x): return compile(x)\n",
+                           "def f(x): return builtins.compile(x)\n",
+                           "import torch\ndef f(torch, x): return torch.compile(x)\n",
+                           "import torch\ndef f(x):\n    torch = x\n    return torch.compile(x)\n",
+                           "import torch\ndef f(x): return torch.compile\n",
+                           "def f(x): return eval(x)\n",
+                           "def f(x): return exec(x)\n",
+                           "def f(x): return __import__(x)\n",
+                           "def f(x): return x.__dict__\n"):
+                with self.subTest(tuning=tuning, source=source), self.assertRaises(ValueError):
+                    _guard("", source, allow_runtime_tuning=tuning)
+            before = "import torch\ndef f(x): return torch.compile(x)\n"
+            with self.assertRaises(ValueError):
+                _guard(before, before.replace("f(x)", "f(torch, x)"), allow_runtime_tuning=tuning)
+
     def test_shape_edit_is_invariant_under_parameter_renaming(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()

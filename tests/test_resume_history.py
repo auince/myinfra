@@ -106,6 +106,28 @@ def test_prior_provider_failure_does_not_end_new_run(tmp_path):
     assert result['termination'] == 'max_rounds'
 
 
+def test_blocked_resume_delivers_new_factual_guidance_with_history(tmp_path):
+    spec, prev = fixture(tmp_path, failures=True)
+    (prev / 'summary.json').write_text(json.dumps({'termination': 'blocked'}))
+    work = tmp_path / 'new'
+    director_chat.append_message(work, 'user', 'The compile guard has been fixed; reassess A13.')
+    contexts = []
+    def complete(config, prompt, path, *args, **kwargs):
+        if path.name.startswith('director_'):
+            contexts.append(json.loads(prompt.splitlines()[-1]))
+            return json.dumps(dict(action='branch', parent_id='base', reason='reassess', branches=[
+                dict(focus='source', hypothesis='test', instructions='test')]))
+        return json.dumps(dict(action='skip', reason='no edit'))
+    with patch.object(unified_loop, 'complete_with_retry', complete):
+        result = unified_loop.run_unified_loop(spec, work, tmp_path, task_id='task',
+                    resume_from=prev, max_rounds=1, branches_per_wave=1,
+                    max_stagnant_waves=100, snapshot_fn=lambda *a, **kw: {})
+    assert result['rounds_run'] == 4
+    assert contexts[0]['prior_conversation_summary']['resumed_rounds'] == 3
+    assert any('compile guard has been fixed' in m['text'] for m in contexts[0]['user_guidance'])
+    assert any(m['text'] == 'try the earlier suggestion' for m in contexts[0]['user_guidance'])
+
+
 def test_validation_is_fail_closed(tmp_path):
     spec, prev = fixture(tmp_path)
     with pytest.raises(ValueError):
