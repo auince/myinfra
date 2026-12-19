@@ -229,6 +229,28 @@ class GrpoTests(unittest.TestCase):
         self.assertEqual(row["reasons"], ["stage2_confirm_failed", "insufficient_speedup"])
         self.assertEqual((row["status"], row["promoted"], result.best_name), ("REJECT", False, None))
 
+    def test_confirmation_value_error_preserves_sanitized_diagnostic(self):
+        from agent_framework.pilots.context_memory import build_sliding_window
+
+        base = replace(self.base, steady_tokens_per_s=100)
+        faster = replace(base, tokens_per_s=120, steady_tokens_per_s=120)
+        trial = Mock(side_effect=[base, faster, base,
+                                  ValueError("framework changed during execution; password=hidden")])
+        result = loop.run_grpo_loop(
+            self.spec, self.work, lambda *_: self.edit, run_trial_fn=trial,
+            config=loop.GrpoLoopConfig(max_rounds=1),
+        )
+        row, = result.history
+        self.assertEqual(row["stage1_screen"]["status"], "PASS")
+        self.assertEqual(row["status"], "INVALID")
+        self.assertEqual(row["reasons"], ["stage2_confirm_failed", "ValueError"])
+        self.assertIn("framework changed during execution", row["diagnostic"])
+        self.assertNotIn("hidden", json.dumps(row))
+        self.assertEqual(row["stage2_realistic"]["diagnostic"], row["diagnostic"])
+        remembered = build_sliding_window([row])[0]
+        self.assertEqual(remembered["stage2_realistic"]["diagnostic"], row["diagnostic"])
+        self.assertIsNone(result.best_name)
+
     def test_token_accounting_and_gradient_guards(self):
         train = self.root / "train.jsonl"
         train.write_text("".join(json.dumps({"prompt": str(i)}) + "\n" for i in range(8)))

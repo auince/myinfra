@@ -72,6 +72,8 @@ def _compact(row):
                          not isinstance(stage[name], (list, dict))}
             if isinstance(stage.get('reasons'), list):
                 result[k]['reasons'] = stage['reasons'][:8]
+            if isinstance(stage.get('diagnostic'), str):
+                result[k]['diagnostic'] = clean_text(stage['diagnostic'])[:400]
             for name in ('metrics', 'telemetry', 'gpu_telemetry', 'baseline', 'candidate', 'rollback'):
                 if isinstance(stage.get(name), dict):
                     result[k][name] = {a: b for a, b in stage[name].items()

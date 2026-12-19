@@ -857,7 +857,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     excerpt = _traceback_excerpt(root, exc)
                 if excerpt:
                     row["traceback_excerpt"] = excerpt
-            if isinstance(exc, (ValueError, SyntaxError)) and row["stage1_screen"] is None:
+            if isinstance(exc, (ValueError, SyntaxError)):
                 row["diagnostic"] = clean_text(str(exc))[:600]
             if isinstance(exc, _Expired):
                 termination = "time_budget"
@@ -865,6 +865,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             row["reasons"] = [reason]
             if label == "stage2_realistic":
                 row[label] = dict(**staged[label], status="INVALID", reasons=[reason])
+                if row.get("diagnostic"):
+                    row[label]["diagnostic"] = row["diagnostic"]
                 row["reasons"] = ["stage2_confirm_failed", reason]
 
     def prepare_trial(job, source, future):
