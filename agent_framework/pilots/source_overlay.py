@@ -7,6 +7,7 @@ import difflib
 import re
 import shutil
 import tokenize
+from collections import deque
 from collections.abc import Mapping
 from io import BytesIO
 from pathlib import Path
@@ -138,9 +139,24 @@ class SourceScope:
             self.package_files = list(self.targets)
         else:
             catalog = list_package_files(source, package_name=package, extra_sources=self.extras)
-            directories = {Path(n).parent for n in self.targets}
-            catalog.sort(key=lambda name: Path(name).parent not in directories)
-            self.package_files = list(dict.fromkeys([*self.targets, *self.extras, *catalog]))[:160]
+            target_dirs = {Path(n).parent for n in self.targets}
+            self.package_files = list(dict.fromkeys([*self.targets, *self.extras]))[:160]
+            placed = set(self.package_files)
+            groups = {}
+            for name in catalog:
+                if name not in placed:
+                    groups.setdefault(Path(name).parent, deque()).append(name)
+            directories = sorted(groups, key=lambda parent: (
+                parent not in target_dirs, len(parent.parts), parent.as_posix()))
+            while directories and len(self.package_files) < 160:
+                remaining = []
+                for parent in directories:
+                    self.package_files.append(groups[parent].popleft())
+                    if len(self.package_files) == 160:
+                        break
+                    if groups[parent]:
+                        remaining.append(parent)
+                directories = remaining
 
     @property
     def package_edits(self):

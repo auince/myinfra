@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import importlib
+import inspect
 import re
 import json
 import math
@@ -13,6 +14,7 @@ import tempfile
 import time
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
+from dataclasses import fields, is_dataclass
 from functools import wraps
 from pathlib import Path
 
@@ -502,7 +504,19 @@ def _train_grpo(args, output_dir):
     )
     input_sha256 = hashlib.sha256(json.dumps(columns, sort_keys=True).encode()).hexdigest()
     dtype = _auto_precision(torch) if args.dtype == "auto" else args.dtype
+    vllm_kwargs = {}
+    if getattr(args, "use_vllm", False) is True:
+        config_cls = trl.GRPOConfig
+        supported = ({item.name for item in fields(config_cls)} if is_dataclass(config_cls)
+                     else inspect.signature(config_cls.__init__).parameters)
+        if "use_vllm" not in supported:
+            raise ValueError("installed trl.GRPOConfig does not support use_vllm")
+        vllm_kwargs["use_vllm"] = True
+        for name in ("vllm_mode", "vllm_gpu_memory_utilization"):
+            if name in supported:
+                vllm_kwargs[name] = getattr(args, name)
     config = trl.GRPOConfig(
+        **vllm_kwargs,
         output_dir=output_dir, bf16=dtype == "bf16", fp16=dtype == "fp16",
         model_init_kwargs={"dtype": _dtype(torch, dtype, "bf16")},
         gradient_checkpointing=True, optim=args.optim, beta=args.beta, remove_unused_columns=False,
@@ -667,6 +681,8 @@ def _train_grpo(args, output_dir):
             if timings["rollout"] and timings["train_step"]
             else None
         )
+        if profile is None and getattr(args, "use_vllm", False) is True:
+            profile = {}
         if profile is not None:
             profile["generation_inputs"] = generation_inputs
             model_config = getattr(getattr(trainer, "model", None), "config", None)
@@ -682,6 +698,10 @@ def _train_grpo(args, output_dir):
             profile["distributed_config"] = {
                 key: value if type(value) in (bool, int, str) else None for key, value in settings.items()
             }
+            if getattr(args, "use_vllm", False) is True:
+                profile["distributed_config"].update(
+                    use_vllm=True, vllm_mode=args.vllm_mode,
+                    vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization)
         # Only complete optimizer intervals may be used for promotion. Phase
         # samples can overlap and are diagnostics, never a timing denominator.
         steady_tot = callback.step_wall_times_s[1:] if callback is not None else []
@@ -758,6 +778,9 @@ def parse_args(argv=None):
                         choices=("auto", "chunked_logprob", "logprob_entropy", "both", "torch",
                                  "torch_fallback"))
     parser.add_argument("--mode", choices=tuple(MODES), default="kernel-bench")
+    parser.add_argument("--use-vllm", action="store_true")
+    parser.add_argument("--vllm-mode", choices=("colocate", "server"), default="colocate")
+    parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.3)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--model-dir", default="")
     parser.add_argument("--train-file", default="")

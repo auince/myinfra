@@ -6,7 +6,7 @@ import os
 import sys
 import unittest
 from contextlib import redirect_stdout
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
@@ -63,6 +63,87 @@ class GrpoTests(unittest.TestCase):
     def assert_invalid(self, verdict, reason):
         self.assertEqual(verdict.status, "INVALID", verdict.reasons)
         self.assertIn(reason, verdict.reasons)
+
+    def test_vllm_spec_validation_and_contract(self):
+        spec = self.spec
+        self.assertEqual((spec.use_vllm, spec.vllm_mode, spec.vllm_gpu_memory_utilization),
+                         (False, "colocate", 0.3))
+        for field, value in (("use_vllm", 1), ("vllm_mode", "invalid"),
+                             ("vllm_gpu_memory_utilization", True),
+                             ("vllm_gpu_memory_utilization", 0.049),
+                             ("vllm_gpu_memory_utilization", 0.901),
+                             ("vllm_gpu_memory_utilization", math.nan),
+                             ("vllm_gpu_memory_utilization", math.inf)):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                replace(spec, **{field: value})
+        keys = {"use_vllm", "vllm_mode", "vllm_gpu_memory_utilization"}
+        for mode, enabled in (("grpo-trainer", False), ("kernel-bench", True),
+                              ("grpo-trainer", True)):
+            coverage = replace(spec, mode=mode, use_vllm=enabled, vllm_mode="server",
+                               vllm_gpu_memory_utilization=0.5).assessment_contract()["coverage"]
+            self.assertEqual(keys & coverage.keys(), keys if mode == "grpo-trainer" and enabled else set())
+            if mode == "grpo-trainer" and enabled:
+                self.assertEqual([coverage[k] for k in ("use_vllm", "vllm_mode", "vllm_gpu_memory_utilization")],
+                                 [True, "server", 0.5])
+
+    def test_vllm_subprocess_arguments(self):
+        commands = []
+        def driver(cmd, **kwargs):
+            commands.append(cmd)
+            Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(vars(self.base)))
+        with patch.object(evaluator.subprocess, "run", side_effect=driver):
+            evaluator.run_trl_subprocess(self.spec, self.root / "disabled")
+            evaluator.run_trl_subprocess(replace(self.spec, use_vllm=True, vllm_mode="server",
+                                                 vllm_gpu_memory_utilization=0.5), self.root / "enabled")
+        flags = ("--use-vllm", "--vllm-mode", "--vllm-gpu-memory-utilization")
+        self.assertTrue(all(flag not in commands[0] for flag in flags))
+        parsed = bench_driver.parse_args(commands[1][commands[1].index("--mode"):])
+        self.assertEqual((parsed.use_vllm, parsed.vllm_mode, parsed.vllm_gpu_memory_utilization),
+                         (True, "server", 0.5))
+
+    def test_vllm_config_compatibility(self):
+        train = self.root / "train.jsonl"
+        train.write_text('{"prompt":"hello"}\n' * 8)
+        args = bench_driver.parse_args(["--mode", "grpo-trainer", "--model-dir", "model",
+                                        "--train-file", str(train), "--out", str(self.root / "out"),
+                                        "--dtype", "fp32", "--use-vllm", "--vllm-mode", "server",
+                                        "--vllm-gpu-memory-utilization", "0.5"])
+        seen = []
+        class StopConfig(Exception):
+            pass
+        class SignatureConfig:
+            def __init__(self, use_vllm=False, vllm_mode=None, **kwargs):
+                seen.append(dict(use_vllm=use_vllm, vllm_mode=vllm_mode, **kwargs))
+                raise StopConfig
+        @dataclass(init=False)
+        class DataclassConfig:
+            use_vllm: bool = False
+            vllm_mode: str = "colocate"
+            vllm_gpu_memory_utilization: float = 0.3
+            def __init__(self, **kwargs):
+                seen.append(kwargs)
+                raise StopConfig
+        class OldConfig:
+            def __init__(self, **kwargs):
+                seen.append(kwargs)
+                raise StopConfig
+        trl = MagicMock()
+        with patch.dict(sys.modules, torch=MagicMock(), trl=trl, datasets=MagicMock()):
+            for cls in (SignatureConfig, DataclassConfig):
+                trl.GRPOConfig = cls
+                with self.assertRaises(StopConfig):
+                    bench_driver._train_grpo(args, str(self.root))
+                self.assertTrue(seen[-1]["use_vllm"])
+                self.assertEqual(seen[-1]["vllm_mode"], "server")
+            self.assertNotIn("vllm_gpu_memory_utilization", seen[-2])
+            self.assertEqual(seen[-1]["vllm_gpu_memory_utilization"], 0.5)
+            trl.GRPOConfig = OldConfig
+            with self.assertRaisesRegex(ValueError, "installed trl.GRPOConfig does not support use_vllm"):
+                bench_driver._train_grpo(args, str(self.root))
+            args.use_vllm = False
+            with self.assertRaises(StopConfig):
+                bench_driver._train_grpo(args, str(self.root))
+            self.assertTrue({"use_vllm", "vllm_mode", "vllm_gpu_memory_utilization"}.isdisjoint(seen[-1]))
 
     def test_trl_provenance_and_driver_identity(self):
         control = replace(self.base, from_driver=True, mode=self.spec.mode, world_size=1,
@@ -268,6 +349,17 @@ class GrpoTests(unittest.TestCase):
         ]
         with patch.dict(sys.modules, torch=MagicMock(), trl=trl, datasets=MagicMock(), transformers=MagicMock()):
             metrics = bench_driver.grpo_trainer(args)
+        class SupportedConfig:
+            def __init__(self, use_vllm=False, vllm_mode="colocate",
+                         vllm_gpu_memory_utilization=0.3, **kwargs):
+                self.use_vllm = use_vllm
+        trl.GRPOConfig = SupportedConfig
+        args.use_vllm, args.vllm_mode, args.vllm_gpu_memory_utilization = True, "server", 0.5
+        with patch.dict(sys.modules, torch=MagicMock(), trl=trl, datasets=MagicMock(), transformers=MagicMock()):
+            enabled_metrics = bench_driver.grpo_trainer(args)
+        settings = enabled_metrics["profile"]["distributed_config"]
+        self.assertEqual((settings["use_vllm"], settings["vllm_mode"],
+                          settings["vllm_gpu_memory_utilization"]), (True, "server", 0.5))
         self.assertEqual(metrics["nonfinite_grad_steps"], [2, 3])
         self.assertEqual(metrics["grad_norms"], [3, 3])
         accounting = metrics["token_accounting"]

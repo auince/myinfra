@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from agent_framework.pilots.source_overlay import SourceScope
 from agent_framework.pilots import unified_loop as loop
 from agent_framework.pilots.transformers_loop import evaluator, loop as tf
 from agent_framework.task_registry import GenericWorkloadSpec, TaskAdapter
@@ -33,6 +34,33 @@ class SourceScopeTests(unittest.TestCase):
         self.adapter.default_targets = self.default
         self.enterContext(patch.object(tf, "record_run_snapshot", return_value={}))
         self.enterContext(patch.object(loop, "complete_with_retry", self.reply))
+
+    def test_catalog_round_robin_and_restricted_scope(self):
+        target = "transformers/models/target.py"
+        (self.repo / "transformers/models").mkdir(parents=True, exist_ok=True)
+        for index in range(200):
+            path = self.repo / f"transformers/models/model_{index:03}.py"
+            path.write_text("")
+        (self.repo / target).write_text("")
+        others = ["transformers/alpha/a.py", "transformers/beta/b.py",
+                  "transformers/deep/nested/c.py"]
+        for name in others:
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("")
+        extra_path = self.root / "pipeline.py"
+        extra_path.write_text("")
+        extras = {"_pipeline/pipeline.py": extra_path}
+        targets = [target, target]
+        scope = SourceScope(self.repo, "transformers", targets, restricted=False, extra_sources=extras)
+        self.assertEqual(scope.package_files[:2], [target, *extras])
+        self.assertEqual(len(scope.package_files), 160)
+        self.assertEqual(len(set(scope.package_files)), 160)
+        self.assertTrue(set(others).issubset(scope.package_files))
+        self.assertEqual(scope.package_files[2], "transformers/models/model_000.py")
+        restricted = SourceScope(self.repo, "transformers", targets, restricted=True, extra_sources=extras)
+        self.assertEqual(restricted.package_files, [target])
+        self.assertEqual(restricted.allowed_files, frozenset([target]))
 
     def reply(self, config, prompt, *args, **kwargs):
         body = json.loads(prompt.splitlines()[-1])

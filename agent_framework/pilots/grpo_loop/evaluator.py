@@ -82,6 +82,9 @@ class GrpoWorkloadSpec:
     hidden_size: int | None = None
     vocab_size: int | None = None
     screen_min_speedup: float | None = field(default=None, kw_only=True)
+    use_vllm: bool = field(default=False, kw_only=True)
+    vllm_mode: str = field(default="colocate", kw_only=True)
+    vllm_gpu_memory_utilization: float = field(default=0.3, kw_only=True)
 
     @property
     def source_root(self):
@@ -94,6 +97,11 @@ class GrpoWorkloadSpec:
             self.hidden_size = DEFAULT_KERNEL_SHAPE[0]
         if self.vocab_size is None:
             self.vocab_size = DEFAULT_KERNEL_SHAPE[1]
+        if (type(self.use_vllm) is not bool or self.vllm_mode not in ("colocate", "server")
+                or type(self.vllm_gpu_memory_utilization) not in (int, float)
+                or not math.isfinite(self.vllm_gpu_memory_utilization)
+                or not 0.05 <= self.vllm_gpu_memory_utilization <= 0.9):
+            raise ValueError("invalid vLLM options")
         if (type(self.gradient_accumulation_steps) is not int or self.gradient_accumulation_steps < 1
                 or self.dtype not in ("auto", "bf16", "fp16", "fp32")
                 or not all(isinstance(v, str) and v.strip() for v in (self.reward_fn, self.optim))
@@ -113,6 +121,9 @@ class GrpoWorkloadSpec:
             coverage.update(gradient_accumulation_steps=self.gradient_accumulation_steps,
                             reward_fn=self.reward_fn, optim=self.optim, beta=self.beta,
                             early_stop_steady=self.early_stop_steady, min_steady_steps=self.min_steady_steps)
+            if self.use_vllm:
+                coverage.update(use_vllm=True, vllm_mode=self.vllm_mode,
+                                vllm_gpu_memory_utilization=self.vllm_gpu_memory_utilization)
             quality.update(max_reward_drop=self.max_reward_drop, require_gradient_signal=True)
         elif self.mode == "kernel-bench":
             coverage.update(kernel=self.kernel, hidden_size=self.hidden_size, vocab_size=self.vocab_size)
@@ -695,6 +706,9 @@ def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
         "--max-completion-length", str(spec.max_completion_length),
         "--out", str(out),
     ]
+    if spec.use_vllm:
+        command.extend(["--use-vllm", "--vllm-mode", spec.vllm_mode,
+                        "--vllm-gpu-memory-utilization", str(spec.vllm_gpu_memory_utilization)])
     if spec.mode == "grpo-trainer" and spec.early_stop_steady:
         command.extend(["--early-stop-steady", "--min-steady-steps", str(spec.min_steady_steps)])
     return command
