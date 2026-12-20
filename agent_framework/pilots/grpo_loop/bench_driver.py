@@ -1,6 +1,7 @@
 """Standalone GRPO benchmark. Keep imports lightweight for synthetic CI runs."""
 
 import argparse
+import copy
 import hashlib
 import importlib
 import inspect
@@ -12,7 +13,7 @@ import random
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import fields, is_dataclass
 from functools import wraps
@@ -504,10 +505,118 @@ def grpo_trainer(args):
         return _train_grpo(args, output_dir)
 
 
+def _prompt_count(prompts):
+    try:
+        return len(prompts)
+    except (TypeError, AttributeError):
+        return None
+
+
+def _clone_with_seed(value, seed):
+    try:
+        clone = copy.copy(value)
+        setattr(clone, "seed", seed)
+    except (AttributeError, TypeError, ValueError, copy.Error):
+        return value
+    return clone
+
+
+def _wrap_vllm_generate(trainer, seed):
+    """Seed each vLLM request while preserving explicit caller seeds."""
+    engine = (getattr(getattr(trainer, "vllm_generation", None), "llm", None)
+              or getattr(trainer, "llm", None))
+    original = getattr(engine, "generate", None)
+    if not callable(original):
+        return None
+    call_idx = 0
+
+    @wraps(original)
+    def generate(*args, **kwargs):
+        nonlocal call_idx
+        request_idx = call_idx
+        call_idx += 1
+        prompts = kwargs.get("prompts", args[0] if args else ())
+        prompt_count = _prompt_count(prompts)
+        if "sampling_params" in kwargs:
+            sampling_params = kwargs["sampling_params"]
+            params_location = "kwargs"
+        elif len(args) > 1:
+            sampling_params = args[1]
+            params_location = "args"
+        else:
+            return original(*args, **kwargs)
+        if prompt_count is None:
+            return original(*args, **kwargs)
+        try:
+            rank = int(os.environ.get("RANK", "0") or 0)
+        except (TypeError, ValueError):
+            rank = 0
+
+        def request_seed(index):
+            return (seed * 1_000_003 + rank * 100_003 + request_idx * 1_009 + index) & 0x7fffffff
+
+        is_sequence = isinstance(sampling_params, Sequence) and not isinstance(
+            sampling_params, (str, bytes, bytearray))
+        if is_sequence:
+            try:
+                params = list(sampling_params)
+            except (TypeError, ValueError):
+                params = None
+            if params is not None and any(getattr(item, "seed", None) is None for item in params):
+                params = [
+                    _clone_with_seed(item, request_seed(index))
+                    if getattr(item, "seed", None) is None else item
+                    for index, item in enumerate(params)
+                ]
+                if params_location == "kwargs":
+                    kwargs["sampling_params"] = params
+                else:
+                    args = (*args[:1], params, *args[2:])
+        elif getattr(sampling_params, "seed", None) is None:
+            params = [_clone_with_seed(sampling_params, request_seed(index))
+                      for index in range(prompt_count)]
+            if params_location == "kwargs":
+                kwargs["sampling_params"] = params
+            else:
+                args = (*args[:1], params, *args[2:])
+        return original(*args, **kwargs)
+
+    try:
+        setattr(engine, "generate", generate)
+    except (AttributeError, TypeError):
+        return None
+
+    def restore():
+        try:
+            setattr(engine, "generate", original)
+        except (AttributeError, TypeError):
+            pass
+
+    return restore
+
+
 def _train_grpo(args, output_dir):
     import torch
     import trl
     from datasets import Dataset
+
+    seed = getattr(args, "seed", 0)
+    if type(seed) is not int:
+        seed = 0
+    random.seed(seed)
+    manual_seed = getattr(torch, "manual_seed", None)
+    if callable(manual_seed):
+        manual_seed(seed)
+    if torch.cuda.is_available() is True:
+        manual_seed_all = getattr(torch.cuda, "manual_seed_all", None)
+        if callable(manual_seed_all):
+            manual_seed_all(seed)
+    try:
+        import numpy as np
+    except ImportError:
+        pass
+    else:
+        np.random.seed(seed)
 
     world = int(os.environ.get("WORLD_SIZE", "1"))
     columns = load_training_columns(
@@ -609,11 +718,14 @@ def _train_grpo(args, output_dir):
 
             setattr(cls, "create_optimizer", _wrapped_create_opt)
 
+    restore_vllm_generate = None
     try:
         trainer = trl.GRPOTrainer(
             model=args.model_dir, args=config, reward_funcs=resolve_reward(args.reward_fn, columns),
             train_dataset=Dataset.from_dict(columns),
         )
+        if getattr(args, "use_vllm", False) is True:
+            restore_vllm_generate = _wrap_vllm_generate(trainer, seed)
         device = trainer.accelerator.device
         if not torch.cuda.is_available() or not str(device).startswith("cuda"):
             raise ValueError("cuda_unavailable")
@@ -777,6 +889,8 @@ def _train_grpo(args, output_dir):
             payload["param_dtype"] = param_dtype
         return payload
     finally:
+        if restore_vllm_generate is not None:
+            restore_vllm_generate()
         for attr, orig in saved_methods.items():
             setattr(cls, attr, orig)
 

@@ -28,6 +28,52 @@ def worker_environment():
     return {k: os.environ[k] for k in _PASSTHROUGH if k in os.environ}
 
 
+def seed_compile_cache(src_work, dst_work):
+    """Best-effort copy of missing compile-cache files into a private arm directory."""
+    try:
+        src_root = Path(src_work)
+        dst_root = Path(dst_work)
+    except OSError:
+        return
+
+    def copy_tree(src, dst):
+        try:
+            if src.is_symlink() or not src.is_dir():
+                return
+            if dst.exists() or dst.is_symlink():
+                if dst.is_symlink() or not dst.is_dir():
+                    return
+            else:
+                dst.mkdir(parents=True, exist_ok=True)
+            with os.scandir(src) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    source = Path(entry.path)
+                    target = dst / entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            copy_tree(source, target)
+                        elif entry.is_file(follow_symlinks=False):
+                            if target.exists() or target.is_symlink():
+                                continue
+                            shutil.copy2(source, target)
+                    except OSError:
+                        continue
+        except OSError:
+            return
+
+    for name in ("cache", "vllm-cache", "triton"):
+        try:
+            source = src_root / name
+            if source.is_symlink() or not source.is_dir():
+                continue
+            dst_root.mkdir(parents=True, exist_ok=True)
+            copy_tree(source, dst_root / name)
+        except OSError:
+            continue
+
+
 def isolated():
     """A scheduler never silently downgrades an untrusted job when bwrap is absent."""
     mode = os.environ.get("MYINFRA_EXECUTION_MODE", "isolated")

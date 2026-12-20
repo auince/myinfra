@@ -91,7 +91,8 @@ def run(args):
     pipeline = load_pipeline(args, "vllm_serve_pipeline")
     engine = build_engine(pipeline, args)
     policy = dict(EXECUTION, max_tokens=getattr(args, "max_tokens", EXECUTION["max_tokens"]))
-    params = SamplingParams(temperature=policy["temperature"], max_tokens=policy["max_tokens"])
+    params = SamplingParams(temperature=policy["temperature"], max_tokens=policy["max_tokens"],
+                           seed=policy["seed"])
     n = serving_size(args.stage)
     inputs = prompts(args.data, AutoTokenizer.from_pretrained(args.model), n)
     result = {"inputs": digest([inputs, policy]), "requests": n, "max_tokens": policy["max_tokens"],

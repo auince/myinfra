@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 from agent_framework.pilots.grpo_loop import bench_driver, evaluator, loop
 from agent_framework.pilots.qwen3_loop import transport
+from agent_framework.pilots.worker_launch import seed_compile_cache
 
 CHUNKED = "trl/kernels/chunked_logprob.py"
 ENTROPY = "trl/kernels/logprob_entropy.py"
@@ -97,6 +98,99 @@ class GrpoTests(unittest.TestCase):
         quiet = {"rollout_pct": 50.0, "distributed_config": {"use_vllm": True}}
         bench_driver._add_hot_path_hint(quiet)
         self.assertNotIn("hot_path_hint", quiet)
+
+    def test_vllm_generate_seeds_each_request_and_restores(self):
+        class SamplingParams:
+            def __init__(self, seed=None):
+                self.seed = seed
+
+        def collect(seed, rank):
+            engine = SimpleNamespace(generate=Mock(return_value="ok"))
+            original = engine.generate
+            trainer = SimpleNamespace(vllm_generation=SimpleNamespace(llm=engine))
+            restore = bench_driver._wrap_vllm_generate(trainer, seed)
+            self.assertIsNotNone(restore)
+            with patch.dict(os.environ, {"RANK": str(rank)}):
+                engine.generate(prompts=["a", "b"], sampling_params=SamplingParams())
+            params = original.call_args.kwargs["sampling_params"]
+            values = [item.seed for item in params]
+            restore()
+            self.assertIs(engine.generate, original)
+            return values
+
+        first = collect(17, 2)
+        second = collect(17, 2)
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 2)
+        self.assertNotEqual(first[0], first[1])
+
+    def test_vllm_generate_preserves_explicit_seeds(self):
+        class SamplingParams:
+            def __init__(self, seed=None):
+                self.seed = seed
+
+        original = Mock(return_value="ok")
+        engine = SimpleNamespace(generate=original)
+        trainer = SimpleNamespace(llm=engine)
+        restore = bench_driver._wrap_vllm_generate(trainer, 9)
+        explicit = SamplingParams(123)
+        missing = SamplingParams()
+        engine.generate(["a", "b"], [explicit, missing])
+        params = original.call_args.args[1]
+        self.assertIs(params[0], explicit)
+        self.assertEqual(params[0].seed, 123)
+        self.assertIsNot(params[1], missing)
+        self.assertIsNotNone(params[1].seed)
+        restore()
+
+    def test_vllm_false_does_not_wrap_generate(self):
+        train = self.root / "train.jsonl"
+        train.write_text('{"prompt":"hello"}\n' * 8)
+        args = bench_driver.parse_args([
+            "--mode", "grpo-trainer", "--model-dir", "model", "--train-file", str(train),
+            "--out", str(self.root / "out"), "--dtype", "fp32",
+        ])
+        original = Mock(return_value="ok")
+        trainer = SimpleNamespace(
+            accelerator=SimpleNamespace(device="cpu"),
+            llm=SimpleNamespace(generate=original),
+        )
+        trl = MagicMock()
+        trl.GRPOConfig = lambda **kwargs: SimpleNamespace(**kwargs)
+        trl.GRPOTrainer = Mock(return_value=trainer)
+        torch = MagicMock()
+        torch.cuda.is_available.return_value = False
+        with patch.dict(sys.modules, torch=torch, trl=trl, datasets=MagicMock()), \
+             patch.object(bench_driver, "_wrap_vllm_generate") as wrapper, \
+             self.assertRaisesRegex(ValueError, "cuda_unavailable"):
+            bench_driver._train_grpo(args, self.root)
+        wrapper.assert_not_called()
+        self.assertIs(trainer.llm.generate, original)
+
+    def test_seed_compile_cache_is_best_effort_and_non_destructive(self):
+        source = self.root / "b1"
+        destinations = (self.root / "c", self.root / "b2")
+        for name in ("cache", "vllm-cache", "triton"):
+            path = source / name / "nested"
+            path.mkdir(parents=True)
+            (path / "compiled.bin").write_bytes(name.encode())
+        (destinations[0] / "cache").mkdir(parents=True)
+        (destinations[0] / "cache" / "nested").mkdir()
+        (destinations[0] / "cache" / "nested" / "compiled.bin").write_bytes(b"keep")
+        try:
+            (source / "cache" / "skip-link").symlink_to(source / "cache" / "nested" / "compiled.bin")
+        except OSError:
+            pass
+
+        for destination in destinations:
+            seed_compile_cache(source, destination)
+        self.assertEqual((destinations[0] / "cache/nested/compiled.bin").read_bytes(), b"keep")
+        for destination in destinations:
+            for name in ("vllm-cache", "triton"):
+                self.assertEqual((destination / name / "nested/compiled.bin").read_bytes(), name.encode())
+        self.assertEqual((source / "cache/nested/compiled.bin").read_bytes(), b"cache")
+        self.assertFalse((destinations[0] / "cache/skip-link").exists())
+        seed_compile_cache(self.root / "missing", self.root / "absent")
 
     def test_vllm_subprocess_arguments(self):
         commands = []

@@ -813,6 +813,9 @@ def run_trl_subprocess(
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONUNBUFFERED="1",
         PYTHONPATH=os.pathsep.join(roots),
+        TORCHINDUCTOR_CACHE_DIR=str(work_dir / "cache"),
+        VLLM_CACHE_ROOT=str(work_dir / "vllm-cache"),
+        TRITON_CACHE_DIR=str(work_dir / "triton"),
     )
     env.setdefault("USE_LIBUV", "0")
     env.setdefault("NCCL_CUMEM_HOST_ENABLE", "0")

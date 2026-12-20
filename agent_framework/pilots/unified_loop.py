@@ -16,7 +16,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from agent_framework.pilots.worker_launch import isolated
+from agent_framework.pilots.worker_launch import isolated, seed_compile_cache
 from queue import Queue
 from threading import Lock, RLock
 
@@ -481,7 +481,8 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
         if check := getattr(adapter, "require_free", None):
             check(leased_spec)
         labels = ("b1", "c", "b2")
-        arms = iter(zip(labels, getattr(adapter, "arm_names", labels), strict=True))
+        arm_specs = tuple(zip(labels, getattr(adapter, "arm_names", labels), strict=True))
+        arms = iter(arm_specs)
 
         node_id = node["node_id"]
         node["gpu_attempted"] = bool(active_devices)
@@ -503,6 +504,9 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
                 if path is not None:
                     candidate.update(power.summary())
                     node["gpu_telemetry"] = candidate
+            if name == "b1":
+                seed_compile_cache(arm, root / arm_specs[1][1])
+                seed_compile_cache(arm, root / arm_specs[2][1])
             if callback:
                 callback(power.live_snapshot(tail_samples=20))
             device = receipt.get("device") if isinstance(receipt, dict) else getattr(receipt, "device", None)
