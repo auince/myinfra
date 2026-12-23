@@ -596,10 +596,10 @@ def _wrap_vllm_generate(trainer, seed):
 
 
 def _train_with_optimizer(trainer, args):
-    # TRL 1.21 substitutes FastAdafactor only when the optimizer is implicit.
+    # TRL 1.21's implicit FastAdafactor uses nondeterministic floating-point atomics.
     # Pin Transformers' selection on this trainer, keeping its parameter groups.
     select = getattr(trainer, "get_optimizer_cls_and_kwargs", None)
-    if (getattr(args, "use_vllm", False) is True and args.optim == "adafactor"
+    if (args.optim == "adafactor"
             and getattr(trainer, "optimizer", None) is None and callable(select)
             and getattr(trainer, "optimizer_cls_and_kwargs", ()) is None):
         trainer.optimizer_cls_and_kwargs = select(trainer.args, trainer.model)
