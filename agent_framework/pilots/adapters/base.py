@@ -159,8 +159,13 @@ class DriverAdapter(TaskAdapter):
 
     def run_arm(self, spec, work_dir, overlay, *, bwrap=False):
         inputs = self.readonly_inputs(spec)
-        work = Path(work_dir).resolve()
-        work.mkdir(parents=True, mode=0o700)
+        work = Path(work_dir)
+        if work.is_symlink():
+            raise ValueError("unsafe arm directory")
+        work.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if (work / "metrics.json").exists() or (work / "driver.log").exists():
+            raise FileExistsError("arm directory already populated")
+        work = work.resolve()
         root = Path(overlay or spec.source_root).resolve()
         env = worker_environment()
         if "VLLM_USE_FLASHINFER_SAMPLER" not in env and shutil.which("ninja") is None:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import difflib
+import hashlib
 import inspect
 import json
 import math
@@ -28,6 +30,7 @@ from agent_framework.live_telemetry import LiveInspector, LiveRunTracker
 from agent_framework.gpu_telemetry import GpuPowerMonitor
 from agent_framework.multi_task_scheduler import run_experiment
 from agent_framework.node_naming import NodeIdAllocator
+from agent_framework.redaction import PRIVATE_VALUE
 from agent_framework.task_registry import get_adapter
 from agent_framework.time_budget import TimeBudgetController, loop_budget
 
@@ -314,6 +317,55 @@ def apply_proposal(source, proposal, overlay, targets, package, *, extra_sources
             raise ValueError("invalid proposal text")
     (apply_fn or apply_overlay)(source, patch, overlay, targets, package_name=package, extra_sources=extra_sources,
                   allow_package_edits=allow_package_edits)
+
+
+def _write_replay_step(root, spec, node, overlay, parent_overlays, proposal, package, extra_sources):
+    """Capture the delta against the exact input, before temporary merged sources are removed."""
+    try:
+        ids = node["parent_ids"]
+        source = parent_overlays[ids[0]] if len(ids) == 1 else root / "merged"
+        # Overlays copy the entire package. Only the validated edits and a generated
+        # kernel package initializer can differ from the input.
+        names = set(proposal.get("file_edits", {})) | set(proposal.get("new_files", {}))
+        init = f"{package}/_myinfra_kernels/__init__.py"
+        if (overlay / init).is_file():
+            names.add(init)
+        files, patch = {}, bytearray()
+        for name in sorted(names):
+            if not is_allowed_package_file(name, package, extra_sources):
+                return
+            original = source_path(source, name, extra_sources or {})
+            edited = overlay / name
+            if any(p.resolve() != p.absolute() for p in (original, edited)):
+                return
+            before = original.read_bytes() if original.is_file() else None
+            after = edited.read_bytes()
+            if before == after:
+                continue
+            files[name] = dict(before_sha256=hashlib.sha256(before).hexdigest() if before is not None else None,
+                               after_sha256=hashlib.sha256(after).hexdigest())
+            if before is None:
+                # The Git header also represents an added empty __init__.py.
+                patch.extend(f"diff --git a/{name} b/{name}\nnew file mode 100644\n".encode())
+            for line in difflib.diff_bytes(difflib.unified_diff, (before or b"").splitlines(True),
+                                           after.splitlines(True), b"/dev/null" if before is None else f"a/{name}".encode(),
+                                           f"b/{name}".encode()):
+                patch.extend(line)
+                if not line.endswith(b"\n"):
+                    patch.extend(b"\n\\ No newline at end of file\n")
+        if PRIVATE_VALUE.search(patch.decode()):
+            return
+        step = {k: node[k] for k in ("node_id", "task_id", "parent_ids", "layer", "round", "wave")}
+        step.update(schema="myinfra-replay-step/v1", source_root=str(spec.source_root),
+                    modified_files=list(files), files=files,
+                    proposal_sha256=hashlib.sha256((root / "proposal.json").read_bytes()).hexdigest(),
+                    created_at_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        with os.fdopen(os.open(root / "patch.diff", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(patch)
+        write_env_snapshot(root / "replay_step.json", step)
+    except Exception:
+        # Optional replay artifacts must never invalidate a trial or log source text.
+        return
 
 
 def _safe_json(value):
@@ -917,6 +969,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             row["modified_files"] = modified_files(job["wave_history"], ids, row["files"])
             node["modified_files"] = row["modified_files"]
             write_env_snapshot(root / "proposal.json", proposal)
+            _write_replay_step(root, spec, row, overlay, job["wave_parents"], proposal, package, extra_sources)
             requested = proposal.get("screen_min_speedup", plan.get("screen_min_speedup", threshold))
             row["screen_threshold_used"] = screen_threshold(spec.min_speedup, confirmation, requested)
             screen = replace(spec, min_speedup=row["screen_threshold_used"]) if confirmation else spec

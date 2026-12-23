@@ -17,7 +17,7 @@ _RUNTIME = (
     "FSDP_USE_ORIG_PARAMS", "FSDP_SYNC_MODULE_STATES", "FSDP_SHARDING_STRATEGY",
     "FSDP_CPU_RAM_EFFICIENT_LOADING", "NCCL_IB_DISABLE", "NCCL_CUMEM_ENABLE",
     "NCCL_CUMEM_HOST_ENABLE", "NCCL_P2P_DISABLE", "NCCL_SOCKET_IFNAME", "NCCL_DEBUG",
-    "TORCH_CUDA_ARCH_LIST", "OMP_NUM_THREADS", "VLLM_USE_FLASHINFER_SAMPLER",
+    "TORCH_CUDA_ARCH_LIST", "OMP_NUM_THREADS", "VLLM_USE_FLASHINFER_SAMPLER", "VLLM_BATCH_INVARIANT",
 )
 _PASSTHROUGH = (*_RUNTIME, "PATH", "LD_LIBRARY_PATH", "CUDA_HOME", "CUDA_DEVICE_ORDER",
                 "LANG", "LC_ALL", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
@@ -33,6 +33,8 @@ def seed_compile_cache(src_work, dst_work):
     try:
         src_root = Path(src_work)
         dst_root = Path(dst_work)
+        if dst_root.is_symlink():
+            return
     except OSError:
         return
 
@@ -68,7 +70,7 @@ def seed_compile_cache(src_work, dst_work):
             source = src_root / name
             if source.is_symlink() or not source.is_dir():
                 continue
-            dst_root.mkdir(parents=True, exist_ok=True)
+            dst_root.mkdir(parents=True, mode=0o700, exist_ok=True)
             copy_tree(source, dst_root / name)
         except OSError:
             continue

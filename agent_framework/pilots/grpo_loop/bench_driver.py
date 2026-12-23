@@ -595,6 +595,21 @@ def _wrap_vllm_generate(trainer, seed):
     return restore
 
 
+def _train_with_optimizer(trainer, args):
+    # TRL 1.21 substitutes FastAdafactor only when the optimizer is implicit.
+    # Pin Transformers' selection on this trainer, keeping its parameter groups.
+    select = getattr(trainer, "get_optimizer_cls_and_kwargs", None)
+    if (getattr(args, "use_vllm", False) is True and args.optim == "adafactor"
+            and getattr(trainer, "optimizer", None) is None and callable(select)
+            and getattr(trainer, "optimizer_cls_and_kwargs", ()) is None):
+        trainer.optimizer_cls_and_kwargs = select(trainer.args, trainer.model)
+        try:
+            return trainer.train()
+        finally:
+            trainer.optimizer_cls_and_kwargs = None
+    return trainer.train()
+
+
 def _train_grpo(args, output_dir):
     import torch
     import trl
@@ -739,7 +754,7 @@ def _train_grpo(args, output_dir):
         torch.cuda.reset_peak_memory_stats(device)
         trainer.accelerator.wait_for_everyone()
         start = time.perf_counter()
-        result = trainer.train()
+        result = _train_with_optimizer(trainer, args)
         torch.cuda.synchronize(device)
         trainer.accelerator.wait_for_everyone()
         elapsed = time.perf_counter() - start
@@ -815,6 +830,9 @@ def _train_grpo(args, output_dir):
                 fsdp_version=os.environ.get("FSDP_VERSION"),
                 fsdp_reshard_after_forward=os.environ.get("FSDP_RESHARD_AFTER_FORWARD"),
                 use_vllm=getattr(config, "use_vllm", None),
+                deterministic_vllm_seed_wrapped=restore_vllm_generate is not None,
+                vllm_batch_invariant=os.environ.get("VLLM_BATCH_INVARIANT"),
+                optimizer_cls=opt_cls_name,
                 gradient_checkpointing=getattr(config, "gradient_checkpointing", True),
                 use_cache=getattr(model_config, "use_cache", None),
             )

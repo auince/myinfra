@@ -103,9 +103,11 @@ def load_target(model, config=None):
     if not isinstance(base, str) or any(c.isspace() or c in "\\?#" for c in base):
         raise ValueError("Invalid provider base_url")
     parts = urlsplit(base)
-    if (parts.scheme != "https" or not parts.hostname or parts.username is not None
-            or parts.port == 0):
-        raise ValueError("Expected an HTTPS base_url without credentials")
+    local_http = (parts.scheme == "http" and parts.hostname == "127.0.0.1"
+                  and parts.port not in (None, 0))
+    if ((parts.scheme != "https" and not local_http) or not parts.hostname
+            or parts.username is not None or parts.port == 0):
+        raise ValueError("Expected HTTPS or http://127.0.0.1:<port> without credentials")
     outage_probe_settings(settings, provider)
     return Target(model, base.rstrip("/") + "/responses", "MYINFRA_API_KEY", tier, allowed_response_models, strict,
                   balance_url=settings.get("balance_url", provider.get("balance_url")),

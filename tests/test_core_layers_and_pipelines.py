@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -94,6 +95,41 @@ def train():
         link.symlink_to(self.pipe)
         with self.assertRaises(ValueError):
             validate_targets(self.source, [self.pipeline], "pkg", {self.pipeline: link})
+
+    def test_replay_steps_apply_to_parent_including_new_kernel(self):
+        work = self.root / "run"
+        branch = dict(focus="ops", hypothesis="speed", instructions="try")
+        replies = [
+            dict(action="branch", parent_id="base", reason="test", branches=[branch]),
+            dict(name="parent", file_edits={self.target: [dict(old="return x", new="return x+1")]}),
+            dict(action="branch", parent_id="A1", reason="test", branches=[branch]),
+            dict(name="child", file_edits={self.target: [dict(old="return x+1", new="return x+2")]},
+                 new_files={self.kernel: "def fused(x): return x"}),
+        ]
+        with patch.object(unified_loop, "complete_with_retry", side_effect=map(json.dumps, replies)):
+            summary = unified_loop.run_unified_loop(
+                GenericWorkloadSpec(self.source, "pkg"), work, self.root, max_rounds=2, branches_per_wave=1,
+                measure_fn=lambda *a: dict(status="PASS", speedup=1.1, correctness_ok=True, reasons=[]),
+                snapshot_fn=lambda *a, **kw: {})
+        replay = shutil.copytree(self.source, self.root / "replay")
+        self.assertEqual([r["node_id"] for r in summary["history"]], ["A1", "B1"])
+        for row in summary["history"]:
+            root = work / row["node_id"]
+            step = json.loads((root / "replay_step.json").read_bytes())
+            self.assertEqual(step["schema"], "myinfra-replay-step/v1")
+            for key in ("task_id", "node_id", "parent_ids", "layer", "round", "wave"):
+                self.assertEqual(step[key], row[key])
+            self.assertEqual(step["proposal_sha256"], hashlib.sha256((root / "proposal.json").read_bytes()).hexdigest())
+            for name in step["modified_files"]:
+                path = replay / name
+                digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+                self.assertEqual(step["files"][name]["before_sha256"], digest)
+            subprocess.run(["git", "apply", root / "patch.diff"], cwd=replay, check=True, capture_output=True)
+            for name in step["modified_files"]:
+                data = (replay / name).read_bytes()
+                self.assertEqual(data, (root / "overlay" / name).read_bytes())
+                self.assertEqual(step["files"][name]["after_sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(set(step["modified_files"]), {self.target, self.kernel, "pkg/_myinfra_kernels/__init__.py"})
 
     def test_runtime_authority(self):
         _guard("", "import torchvision.io\nfrom PIL import Image\nImage.open(x).convert('RGB')",

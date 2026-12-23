@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+from agent_framework.pilots.adapters.base import DriverAdapter, Workload
 from agent_framework.pilots.grpo_loop import bench_driver, evaluator, loop
 from agent_framework.pilots.qwen3_loop import transport
 from agent_framework.pilots.worker_launch import seed_compile_cache
@@ -167,6 +168,96 @@ class GrpoTests(unittest.TestCase):
         wrapper.assert_not_called()
         self.assertIs(trainer.llm.generate, original)
 
+    def test_vllm_adafactor_selection_is_restored_after_training(self):
+        args = bench_driver.parse_args(["--mode", "grpo-trainer", "--use-vllm",
+                                        "--model-dir", "model", "--train-file", "train",
+                                        "--out", str(self.root / "out"), "--dtype", "fp32"])
+        instances = []
+
+        class Adafactor:
+            pass
+
+        class FastAdafactor(Adafactor):
+            pass
+
+        class Trainer:
+            def __init__(self, model, args, **kwargs):
+                instances.append(self)
+                self.model, self.args = model, args
+                self.optimizer = self.optimizer_cls_and_kwargs = None
+                self.accelerator = MagicMock(device="cuda:0")
+                self.state = SimpleNamespace(global_step=1, log_history=[dict(loss=1, num_tokens=4)])
+                self.llm = SimpleNamespace(generate=Mock())
+
+            def get_optimizer_cls_and_kwargs(self, config, model):
+                return Adafactor, {}
+
+            def create_optimizer(self):
+                cls, kwargs = self.optimizer_cls_and_kwargs or (FastAdafactor, {})
+                self.optimizer = cls(**kwargs)
+                return self.optimizer
+
+            def train(self):
+                self.create_optimizer()
+
+            def is_world_process_zero(self):
+                return True
+
+        class Config(SimpleNamespace):
+            def __init__(self, use_vllm=False, **kwargs):
+                super().__init__(use_vllm=use_vllm, **kwargs)
+
+        trl = SimpleNamespace(GRPOTrainer=Trainer, GRPOConfig=Config, __file__="trl.py")
+        original = Trainer.create_optimizer
+        with patch.dict(sys.modules, torch=MagicMock(), trl=trl, datasets=MagicMock()), \
+             patch.dict(os.environ, WORLD_SIZE="1", VLLM_BATCH_INVARIANT="1"), \
+             patch.object(bench_driver, "load_training_columns", return_value={"prompt": ["test"]}):
+            settings = bench_driver._train_grpo(args, self.root)["profile"]["distributed_config"]
+            self.assertEqual(settings["optimizer_cls"], "Adafactor")
+            self.assertTrue(settings["deterministic_vllm_seed_wrapped"])
+            self.assertEqual(settings["vllm_batch_invariant"], "1")
+            self.assertIsNone(instances[-1].optimizer_cls_and_kwargs)
+            with patch.object(Adafactor, "__init__", side_effect=RuntimeError("optimizer failed")), \
+                 self.assertRaisesRegex(RuntimeError, "optimizer failed"):
+                bench_driver._train_grpo(args, self.root)
+            self.assertIsNone(instances[-1].optimizer_cls_and_kwargs)
+            self.assertIs(Trainer.create_optimizer, original)
+            args.use_vllm = False
+            bench_driver._train_grpo(args, self.root)
+            self.assertIsInstance(instances[-1].optimizer, FastAdafactor)
+            args.use_vllm, args.optim = True, "adamw_torch"
+            with patch.object(Trainer, "get_optimizer_cls_and_kwargs") as select:
+                bench_driver._train_grpo(args, self.root)
+                select.assert_not_called()
+
+    def test_seeded_arm_runs_once_and_refuses_symlinks(self):
+        adapter = DriverAdapter()
+        adapter.driver, adapter.default_targets = "vllm_serve", ("vllm/a.py",)
+        spec = Workload(self.repo, self.repo, self.repo)
+        source = self.root / "b1"
+        (source / "vllm-cache").mkdir(parents=True)
+        (source / "vllm-cache/compiled").touch()
+        seed_compile_cache(source, self.work)
+
+        def run(cmd, *, cwd, env, **kwargs):
+            self.assertTrue((cwd / "vllm-cache/compiled").exists())
+            self.assertNotIn("VLLM_BATCH_INVARIANT", env)
+            (cwd / "metrics.json").write_text('{"ok":true}')
+
+        with patch.dict(os.environ, clear=True), patch("subprocess.run", run):
+            self.assertEqual(adapter.run_arm(spec, self.work, None), {"ok": True})
+            (self.work / "driver.log").unlink()
+            with self.assertRaisesRegex(FileExistsError, "arm directory already populated"):
+                adapter.run_arm(spec, self.work, None)
+            (self.work / "metrics.json").unlink()
+            (self.work / "driver.log").touch()
+            with self.assertRaisesRegex(FileExistsError, "arm directory already populated"):
+                adapter.run_arm(spec, self.work, None)
+            alias = self.root / "alias"
+            alias.symlink_to(source, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "unsafe arm directory"):
+                adapter.run_arm(spec, alias, None)
+
     def test_seed_compile_cache_is_best_effort_and_non_destructive(self):
         source = self.root / "b1"
         destinations = (self.root / "c", self.root / "b2")
@@ -194,14 +285,22 @@ class GrpoTests(unittest.TestCase):
 
     def test_vllm_subprocess_arguments(self):
         commands = []
+        environments = []
         def driver(cmd, **kwargs):
             commands.append(cmd)
+            environments.append(kwargs["env"])
             Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(vars(self.base)))
-        with patch.object(evaluator, "_installed_vllm_dir", return_value=None), \
+        with patch.dict(os.environ, clear=True), \
+             patch.object(evaluator, "_installed_vllm_dir", return_value=None), \
              patch.object(evaluator.subprocess, "run", side_effect=driver):
             evaluator.run_trl_subprocess(self.spec, self.root / "disabled")
             evaluator.run_trl_subprocess(replace(self.spec, use_vllm=True, vllm_mode="server",
                                                  vllm_gpu_memory_utilization=0.5), self.root / "enabled")
+            os.environ["VLLM_BATCH_INVARIANT"] = "0"
+            evaluator.run_trl_subprocess(replace(self.spec, use_vllm=True), self.root / "explicit")
+        self.assertNotIn("VLLM_BATCH_INVARIANT", environments[0])
+        self.assertEqual(environments[1]["VLLM_BATCH_INVARIANT"], "1")
+        self.assertEqual(environments[2]["VLLM_BATCH_INVARIANT"], "0")
         flags = ("--use-vllm", "--vllm-mode", "--vllm-gpu-memory-utilization")
         self.assertTrue(all(flag not in commands[0] for flag in flags))
         parsed = bench_driver.parse_args(commands[1][commands[1].index("--mode"):])
