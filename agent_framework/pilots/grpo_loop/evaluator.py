@@ -85,6 +85,7 @@ class GrpoWorkloadSpec:
     use_vllm: bool = field(default=False, kw_only=True)
     vllm_mode: str = field(default="colocate", kw_only=True)
     vllm_gpu_memory_utilization: float = field(default=0.3, kw_only=True)
+    vllm_max_model_length: int | None = field(default=None, kw_only=True)
 
     @property
     def source_root(self):
@@ -100,7 +101,9 @@ class GrpoWorkloadSpec:
         if (type(self.use_vllm) is not bool or self.vllm_mode not in ("colocate", "server")
                 or type(self.vllm_gpu_memory_utilization) not in (int, float)
                 or not math.isfinite(self.vllm_gpu_memory_utilization)
-                or not 0.05 <= self.vllm_gpu_memory_utilization <= 0.9):
+                or not 0.05 <= self.vllm_gpu_memory_utilization <= 0.9
+                or (self.vllm_max_model_length is not None
+                    and (type(self.vllm_max_model_length) is not int or self.vllm_max_model_length < 128))):
             raise ValueError("invalid vLLM options")
         if (type(self.gradient_accumulation_steps) is not int or self.gradient_accumulation_steps < 1
                 or self.dtype not in ("auto", "bf16", "fp16", "fp32")
@@ -124,6 +127,8 @@ class GrpoWorkloadSpec:
             if self.use_vllm:
                 coverage.update(use_vllm=True, vllm_mode=self.vllm_mode,
                                 vllm_gpu_memory_utilization=self.vllm_gpu_memory_utilization)
+                if self.vllm_max_model_length is not None:
+                    coverage["vllm_max_model_length"] = self.vllm_max_model_length
             quality.update(max_reward_drop=self.max_reward_drop, require_gradient_signal=True)
         elif self.mode == "kernel-bench":
             coverage.update(kernel=self.kernel, hidden_size=self.hidden_size, vocab_size=self.vocab_size)
@@ -709,6 +714,8 @@ def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
     if spec.use_vllm:
         command.extend(["--use-vllm", "--vllm-mode", spec.vllm_mode,
                         "--vllm-gpu-memory-utilization", str(spec.vllm_gpu_memory_utilization)])
+        if spec.vllm_max_model_length is not None:
+            command.extend(["--vllm-max-model-length", str(spec.vllm_max_model_length)])
     if spec.mode == "grpo-trainer" and spec.early_stop_steady:
         command.extend(["--early-stop-steady", "--min-steady-steps", str(spec.min_steady_steps)])
     return command

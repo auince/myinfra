@@ -650,6 +650,8 @@ def _train_grpo(args, output_dir):
         for name in ("vllm_mode", "vllm_gpu_memory_utilization"):
             if name in supported:
                 vllm_kwargs[name] = getattr(args, name)
+        if getattr(args, "vllm_max_model_length", None) is not None and "vllm_max_model_length" in supported:
+            vllm_kwargs["vllm_max_model_length"] = args.vllm_max_model_length
     config = trl.GRPOConfig(
         **vllm_kwargs,
         output_dir=output_dir, bf16=dtype == "bf16", fp16=dtype == "fp16",
@@ -843,6 +845,8 @@ def _train_grpo(args, output_dir):
                 profile["distributed_config"].update(
                     use_vllm=True, vllm_mode=args.vllm_mode,
                     vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization)
+                if "vllm_max_model_length" in vllm_kwargs:
+                    profile["distributed_config"]["vllm_max_model_length"] = vllm_kwargs["vllm_max_model_length"]
             _add_hot_path_hint(profile)
         # Only complete optimizer intervals may be used for promotion. Phase
         # samples can overlap and are diagnostics, never a timing denominator.
@@ -925,6 +929,7 @@ def parse_args(argv=None):
     parser.add_argument("--use-vllm", action="store_true")
     parser.add_argument("--vllm-mode", choices=("colocate", "server"), default="colocate")
     parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.3)
+    parser.add_argument("--vllm-max-model-length", type=int, default=None)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--model-dir", default="")
     parser.add_argument("--train-file", default="")

@@ -88,6 +88,17 @@ class GrpoTests(unittest.TestCase):
                 self.assertEqual([coverage[k] for k in ("use_vllm", "vllm_mode", "vllm_gpu_memory_utilization")],
                                  [True, "server", 0.5])
 
+    def test_vllm_max_model_length_validation_and_coverage(self):
+        spec = replace(self.spec, use_vllm=True)
+        self.assertIsNone(spec.vllm_max_model_length)
+        for value in (True, False, "2048", 2048.0, 127):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                replace(spec, vllm_max_model_length=value)
+        bounded = replace(spec, vllm_max_model_length=128)
+        self.assertEqual(bounded.assessment_contract()["coverage"]["vllm_max_model_length"], 128)
+        for inactive in (spec, replace(bounded, use_vllm=False), replace(bounded, mode="kernel-bench")):
+            self.assertNotIn("vllm_max_model_length", inactive.assessment_contract()["coverage"])
+
     def test_vllm_rollout_profile_has_factual_hot_path_hint(self):
         profile = {"rollout_pct": 82.2, "distributed_config": {"use_vllm": True}}
         bench_driver._add_hot_path_hint(profile)
@@ -304,8 +315,9 @@ class GrpoTests(unittest.TestCase):
         with patch.dict(os.environ, clear=True), \
              patch.object(evaluator, "_installed_vllm_dir", return_value=None), \
              patch.object(evaluator.subprocess, "run", side_effect=driver):
-            evaluator.run_trl_subprocess(self.spec, self.root / "disabled")
-            evaluator.run_trl_subprocess(replace(self.spec, use_vllm=True, vllm_mode="server",
+            bounded = replace(self.spec, vllm_max_model_length=2048)
+            evaluator.run_trl_subprocess(bounded, self.root / "disabled")
+            evaluator.run_trl_subprocess(replace(bounded, use_vllm=True, vllm_mode="server",
                                                  vllm_gpu_memory_utilization=0.5), self.root / "enabled")
             for value in ("0", "1"):
                 os.environ["VLLM_BATCH_INVARIANT"] = value
@@ -314,11 +326,15 @@ class GrpoTests(unittest.TestCase):
         self.assertNotIn("VLLM_BATCH_INVARIANT", environments[1])
         self.assertEqual(environments[2]["VLLM_BATCH_INVARIANT"], "0")
         self.assertEqual(environments[3]["VLLM_BATCH_INVARIANT"], "1")
-        flags = ("--use-vllm", "--vllm-mode", "--vllm-gpu-memory-utilization")
+        flags = ("--use-vllm", "--vllm-mode", "--vllm-gpu-memory-utilization", "--vllm-max-model-length")
         self.assertTrue(all(flag not in commands[0] for flag in flags))
         parsed = bench_driver.parse_args(commands[1][commands[1].index("--mode"):])
         self.assertEqual((parsed.use_vllm, parsed.vllm_mode, parsed.vllm_gpu_memory_utilization),
                          (True, "server", 0.5))
+        self.assertEqual(parsed.vllm_max_model_length, 2048)
+        self.assertNotIn("--vllm-max-model-length", commands[2])
+        default = bench_driver.parse_args(commands[2][commands[2].index("--mode"):])
+        self.assertIsNone(default.vllm_max_model_length)
 
     def test_vllm_isolated_mount_and_overlay_precedence(self):
         package = self.root / "editable" / "vllm"
@@ -363,7 +379,7 @@ class GrpoTests(unittest.TestCase):
         args = bench_driver.parse_args(["--mode", "grpo-trainer", "--model-dir", "model",
                                         "--train-file", str(train), "--out", str(self.root / "out"),
                                         "--dtype", "fp32", "--use-vllm", "--vllm-mode", "server",
-                                        "--vllm-gpu-memory-utilization", "0.5"])
+                                        "--vllm-gpu-memory-utilization", "0.5", "--vllm-max-model-length", "2048"])
         seen = []
         class StopConfig(Exception):
             pass
@@ -376,6 +392,7 @@ class GrpoTests(unittest.TestCase):
             use_vllm: bool = False
             vllm_mode: str = "colocate"
             vllm_gpu_memory_utilization: float = 0.3
+            vllm_max_model_length: int | None = None
             def __init__(self, **kwargs):
                 seen.append(kwargs)
                 raise StopConfig
@@ -393,6 +410,13 @@ class GrpoTests(unittest.TestCase):
                 self.assertEqual(seen[-1]["vllm_mode"], "server")
             self.assertNotIn("vllm_gpu_memory_utilization", seen[-2])
             self.assertEqual(seen[-1]["vllm_gpu_memory_utilization"], 0.5)
+            self.assertNotIn("vllm_max_model_length", seen[-2])
+            self.assertEqual(seen[-1]["vllm_max_model_length"], 2048)
+            args.vllm_max_model_length = None
+            with self.assertRaises(StopConfig):
+                bench_driver._train_grpo(args, str(self.root))
+            self.assertNotIn("vllm_max_model_length", seen[-1])
+            args.vllm_max_model_length = 2048
             trl.GRPOConfig = OldConfig
             with self.assertRaisesRegex(ValueError, "installed trl.GRPOConfig does not support use_vllm"):
                 bench_driver._train_grpo(args, str(self.root))
@@ -400,6 +424,7 @@ class GrpoTests(unittest.TestCase):
             with self.assertRaises(StopConfig):
                 bench_driver._train_grpo(args, str(self.root))
             self.assertTrue({"use_vllm", "vllm_mode", "vllm_gpu_memory_utilization"}.isdisjoint(seen[-1]))
+            self.assertNotIn("vllm_max_model_length", seen[-1])
 
     def test_trl_provenance_and_driver_identity(self):
         control = replace(self.base, from_driver=True, mode=self.spec.mode, world_size=1,
@@ -607,15 +632,21 @@ class GrpoTests(unittest.TestCase):
             metrics = bench_driver.grpo_trainer(args)
         class SupportedConfig:
             def __init__(self, use_vllm=False, vllm_mode="colocate",
-                         vllm_gpu_memory_utilization=0.3, **kwargs):
+                         vllm_gpu_memory_utilization=0.3, vllm_max_model_length=None, **kwargs):
                 self.use_vllm = use_vllm
+                self.vllm_max_model_length = vllm_max_model_length
         trl.GRPOConfig = SupportedConfig
         args.use_vllm, args.vllm_mode, args.vllm_gpu_memory_utilization = True, "server", 0.5
         with patch.dict(sys.modules, torch=MagicMock(), trl=trl, datasets=MagicMock(), transformers=MagicMock()):
+            defaults = bench_driver.grpo_trainer(args)
+            args.vllm_max_model_length = 2048
             enabled_metrics = bench_driver.grpo_trainer(args)
         settings = enabled_metrics["profile"]["distributed_config"]
+        self.assertEqual(trl.GRPOTrainer.call_args.kwargs["args"].vllm_max_model_length, 2048)
         self.assertEqual((settings["use_vllm"], settings["vllm_mode"],
                           settings["vllm_gpu_memory_utilization"]), (True, "server", 0.5))
+        self.assertEqual(settings["vllm_max_model_length"], 2048)
+        self.assertNotIn("vllm_max_model_length", defaults["profile"]["distributed_config"])
         self.assertEqual(metrics["nonfinite_grad_steps"], [2, 3])
         self.assertEqual(metrics["grad_norms"], [3, 3])
         accounting = metrics["token_accounting"]
