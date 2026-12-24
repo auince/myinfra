@@ -198,7 +198,7 @@ class GrpoTests(unittest.TestCase):
              patch.dict(os.environ, WORLD_SIZE="1", CUBLAS_WORKSPACE_CONFIG=":16:8"), \
              patch.object(bench_driver, "load_training_columns", return_value={"prompt": ["test"]}):
             settings = bench_driver._train_grpo(args, self.root)["profile"]["distributed_config"]
-        torch.use_deterministic_algorithms.assert_called_once_with(True, warn_only=True)
+        torch.use_deterministic_algorithms.assert_called_once_with(True)
         self.assertIs(torch.backends.cudnn.deterministic, True)
         self.assertIs(torch.backends.cudnn.benchmark, False)
         self.assertIs(torch.backends.cuda.matmul.allow_tf32, False)

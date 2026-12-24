@@ -636,7 +636,7 @@ def _train_grpo(args, output_dir):
     use_det = getattr(torch, "use_deterministic_algorithms", None)
     if callable(use_det):
         try:
-            use_det(True, warn_only=True)
+            use_det(True)
         except TypeError:
             use_det(True)
     backends = getattr(torch, "backends", None)
