@@ -209,6 +209,24 @@ def test_offline_rustup_and_cuda_mounts(tmp_path, monkeypatch):
     assert worker_launch.worker_environment()["MYINFRA_RUSTC_BIN"] == str(rustc)
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+def test_symlinked_cuda_home_mount(tmp_path, monkeypatch, explicit):
+    cuda = tmp_path.resolve() / "cuda-12.9"
+    (cuda / "bin").mkdir(parents=True)
+    (cuda / "bin/nvcc").touch(mode=0o700)
+    link = tmp_path / "cuda"
+    link.symlink_to(cuda, target_is_directory=True)
+    monkeypatch.setattr(worker_launch, "DEFAULT_CUDA_HOME", tmp_path / "unused" if explicit else link)
+    monkeypatch.setattr(worker_launch, "rust_toolchain", lambda _: None)
+    env = {"CUDA_HOME": str(link)} if explicit else {}
+
+    cmd, _ = worker_launch.launch_command([sys.executable], tmp_path / "arm", env, devices=[], restricted=True)
+    mounts = {(cmd[i + 1], cmd[i + 2]) for i, arg in enumerate(cmd) if arg == "--ro-bind"}
+    assert (str(cuda), str(cuda)) in mounts
+    assert (str(cuda), str(link)) not in mounts
+    assert env["CUDA_HOME"] == str(cuda)
+
+
 @pytest.mark.parametrize("key", ["loss_curve", "grad_norms", "reward_curve", "cumulative_tokens"])
 def test_grpo_first_divergent_step(key):
     spec = grpo.GrpoWorkloadSpec("", "", "", "", devices=(), mode="grpo-trainer", max_steps=3)

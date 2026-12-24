@@ -380,10 +380,12 @@ def launch_command(command, work, env, *, devices, readonly=(), restricted, worl
         env["MYINFRA_RUSTC_BIN"] = str(sysroot / "bin/rustc")
     else:
         env.pop("MYINFRA_RUSTC_BIN", None)
-    if not env.get("CUDA_HOME") and (DEFAULT_CUDA_HOME / "bin/nvcc").is_file():
-        env["CUDA_HOME"] = str(DEFAULT_CUDA_HOME)
-    if env.get("CUDA_HOME"):
-        sources.append(Path(env["CUDA_HOME"]))
+    cuda_home = env.get("CUDA_HOME")
+    if cuda_home or (DEFAULT_CUDA_HOME / "bin/nvcc").is_file():
+        # bwrap cannot bind over the CUDA symlink in the read-only /usr tree.
+        cuda_root = _mount_source(cuda_home or DEFAULT_CUDA_HOME, work, scratch)
+        env["CUDA_HOME"] = str(cuda_root)
+        sources.append(cuda_root)
     sources.extend(Path(p).absolute() for p in readonly if p)
     for path in dict.fromkeys(sources):
         resolved = _mount_source(path, work, scratch)
