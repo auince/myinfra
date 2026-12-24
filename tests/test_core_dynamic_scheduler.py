@@ -61,8 +61,8 @@ class DynamicSchedulerTests(unittest.TestCase):
         (self.repo / "ultralytics/__init__.py").touch()
         self.work = self.root / "I1"
 
-    def queue(self, checker=lambda devices: True):
-        queue = HardwareLeaseQueue(self.root, gpu_idle_checker=checker)
+    def queue(self, checker=lambda devices: True, **kwargs):
+        queue = HardwareLeaseQueue(self.root, gpu_idle_checker=checker, **kwargs)
         self.addCleanup(queue.shutdown)
         return queue
 
@@ -322,6 +322,55 @@ class DynamicSchedulerTests(unittest.TestCase):
         self.assertEqual(fixed.devices, POOL)
         queue.submit(experiment("T1", "A1", lambda: None))
         self.assertEqual(switches, [("1",), ("1",), ("0",), ("1",), ("0",), ("0",)])
+
+    def test_external_busy_timeout_overrides_environment_and_cooldown(self):
+        idle = iter((False, True))
+        with patch.dict(os.environ, MYINFRA_EXTERNAL_BUSY_TIMEOUT_S="0"):
+            queue = self.queue(lambda _: next(idle), cooldown_timeout_s=0, external_busy_timeout_s=2)
+        outcome = queue.submit(experiment("I1", "A1", lambda d: d, ("0",)))
+        self.assertEqual(outcome.result, ("0",))
+        summary = json.loads((self.root / "scheduler_summary.json").read_text())
+        self.assertEqual(summary["external_busy_timeout_s"], 2)
+
+    def test_external_busy_timeout_from_environment(self):
+        idle = iter((False, True))
+        with patch.dict(os.environ, MYINFRA_EXTERNAL_BUSY_TIMEOUT_S="0"):
+            queue = self.queue(lambda _: next(idle))
+        outcome = queue.submit(experiment("I1", "A1", self.fail, ("0",)))
+        self.assertIsInstance(outcome.error, TimeoutError)
+        snapshot = json.loads((self.root / "env_snapshot.json").read_text())
+        self.assertEqual(snapshot["workload"]["external_busy_timeout_s"], 0)
+
+    def test_invalid_external_busy_timeout(self):
+        for value in (-1, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.queue(external_busy_timeout_s=value)
+            with (self.subTest(env=value), patch.dict(os.environ, MYINFRA_EXTERNAL_BUSY_TIMEOUT_S=str(value)),
+                  self.assertRaises(ValueError)):
+                self.queue()
+
+    def test_externally_blocked_gang_does_not_reserve_idle_gpu(self):
+        # GPU 1 is externally busy for both requests on the first dispatch pass.
+        idle = iter((False, False))
+        queue = self.queue(lambda devices: devices != ("1",) or next(idle, True), external_busy_timeout_s=5)
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def hold():
+            started.set()
+            self.assertTrue(release.wait(5))
+
+        # Enqueue both before polling so the gang observes contention before I1 runs.
+        with queue._condition:
+            first = queue.submit_async(experiment("I1", "A1", hold, ("1",)))
+            both = queue.submit_async(experiment("C1", "A1", lambda d: d, count=2))
+        self.assertTrue(started.wait(5))
+        single = queue.submit_async(experiment("A47", "A1", lambda d: d, ("0",)))
+        self.assertEqual(single.result(2).result, ("0",))
+        self.assertFalse(both.done())
+        release.set()
+        self.assertIsNone(first.result(5).error)
+        self.assertEqual(both.result(5).result, POOL)
 
     def test_reservation(self):
         queue = self.queue()

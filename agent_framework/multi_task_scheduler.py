@@ -158,9 +158,14 @@ class HardwareLeaseQueue:
     """Round-robin among ready tasks, then priority and FIFO within each task."""
 
     def __init__(self, session_dir, *, gpu_idle_checker=None, min_free_cooldown_s=0.0,
-                 cooldown_timeout_s=60.0, lease_timeout_s=None):
+                 cooldown_timeout_s=60.0, lease_timeout_s=None, external_busy_timeout_s=None):
         if not all(math.isfinite(s) and s >= 0 for s in (min_free_cooldown_s, cooldown_timeout_s)):
             raise ValueError("invalid cooldown settings")
+        if external_busy_timeout_s is None:
+            external_busy_timeout_s = os.environ.get("MYINFRA_EXTERNAL_BUSY_TIMEOUT_S", str(cooldown_timeout_s))
+        self._external_busy_timeout = float(external_busy_timeout_s)
+        if not math.isfinite(self._external_busy_timeout) or self._external_busy_timeout < 0:
+            raise ValueError("expected a finite nonnegative external GPU busy timeout")
         self._lease_timeout = lease_timeout(lease_timeout_s)
         self._condition = threading.Condition()
         self._busy = set()
@@ -174,12 +179,13 @@ class HardwareLeaseQueue:
         self._workers = set()
         self._previous = {}
         self._sequence = 0
+        timeouts = dict(lease_timeout_s=self._lease_timeout, external_busy_timeout_s=self._external_busy_timeout)
         self._stats = dict(queued=0, completed=0, failed=0, cooldowns=0, tasks={},
-                           lease_waits=0, lease_timeouts=0, lease_timeout_s=self._lease_timeout)
+                           lease_waits=0, lease_timeouts=0, **timeouts)
         self._journal = self.session_dir / "scheduler_journal.jsonl"
         self._journal.touch(mode=0o600, exist_ok=False)
         record_run_snapshot(self.session_dir, track="multi_task_scheduler",
-                            workload={"hardware_leases": "host", "lease_timeout_s": self._lease_timeout})
+                            workload={"hardware_leases": "host", **timeouts})
         self._summary()
         self._worker = threading.Thread(target=self._dispatch, name="hardware-lease", daemon=True)
         self._worker.start()
@@ -242,8 +248,8 @@ class HardwareLeaseQueue:
                         and time.monotonic() - request.waiting_since >= self._lease_timeout):
                     error = TimeoutError("GPU lease timed out")
                 elif len(free) < needed:
-                    # Preserve local gang reservations while a running trial drains.
-                    if needed > 1:
+                    # Only reserve for local contention. An external user may hold a GPU indefinitely.
+                    if needed > 1 and request.external_busy_since is None:
                         reserved.update(exp.devices)
                 else:
                     # A file lease only excludes other MyInfra controllers. Probe
@@ -282,7 +288,7 @@ class HardwareLeaseQueue:
                         now = time.monotonic()
                         if request.external_busy_since is None:
                             request.external_busy_since = now
-                        remaining = self._timeout - (now - request.external_busy_since)
+                        remaining = self._external_busy_timeout - (now - request.external_busy_since)
                         if remaining > 0:
                             self._poll_after = min(remaining, self._poll_after or POLL_S)
                             continue

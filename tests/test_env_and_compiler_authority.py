@@ -430,6 +430,51 @@ def test_runtime_calls_require_exact_import_origin(operation):
         _guard("", code.replace("import torch", "import numpy as torch"), allow_runtime_tuning=True)
 
 
+CUSTOM_OP_SOURCE = """import torch
+@torch.library.custom_op("demo::scale", mutates_args=())
+def my_op(x): return x * 2
+"""
+
+
+@pytest.mark.parametrize("registration", [
+    "@my_op.register_fake\ndef fake(x): return x",
+    "def fake(x): return x\nmy_op.register_fake(fake)",
+])
+def test_custom_op_register_fake(registration):
+    code = CUSTOM_OP_SOURCE + registration
+    _guard("", code, allow_runtime_tuning=True)
+    # An unchanged registration must lose its grant when the decorator changes.
+    with pytest.raises(ValueError) as exc:
+        _guard(code, code.replace("torch.library.custom_op", "wrapper"), allow_runtime_tuning=True)
+    assert exc.value.token == "register_fake"
+
+
+def test_custom_op_register_fake_resolves_enclosing_scope_and_import_alias():
+    _guard("", """from torch.library import custom_op as op
+def install():
+    @op
+    def my_op(x): return x
+    def register(fn):
+        my_op.register_fake(fn)
+""", allow_runtime_tuning=True)
+
+
+@pytest.mark.parametrize("code", [
+    "@obj.register_fake\ndef fake(x): return x",
+    "obj.register_fake(fn)",
+    "obj.my_op.register_fake(fn)",
+    "def plain(x): return x\nplain.register_fake(fn)",
+    "def register(my_op): my_op.register_fake(fn)",
+    "my_op = obj\nmy_op.register_fake(fn)",
+    "def my_op(x): return x\nmy_op.register_fake(fn)",
+    "alias = my_op.register_fake",
+])
+def test_register_fake_requires_unambiguous_custom_op(code):
+    with pytest.raises(ValueError) as exc:
+        _guard("", CUSTOM_OP_SOURCE + code, allow_runtime_tuning=True)
+    assert exc.value.token == "register_fake"
+
+
 @pytest.mark.parametrize("code", [
     "from torch import _foreach_add_ as add\ndef f(add): add(x)",
     "from torch.cuda import graph\ndef f(graph): graph(x)",

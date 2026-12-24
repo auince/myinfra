@@ -243,7 +243,8 @@ class _Scope(ast.NodeVisitor):
 
     def visit_FunctionDef(self, node):
         if not isinstance(node, ast.Lambda):
-            self.bind(node.name)
+            # Keep the exact definition so runtime grants respect shadowing and rebinding.
+            self.bind(node.name, node if self.runtime else None)
             for decorator in node.decorator_list:
                 self.visit(decorator)
             if node.returns:
@@ -517,10 +518,16 @@ def _import_origin(ref, origins):
 
 
 def _runtime_attributes(tree, parents, *, is_pipeline=False, allow_backend_tuning=True):
-    """Grant exceptions to individual AST references with unambiguous import origins."""
+    """Grant exceptions to individual AST references with unambiguous origins."""
     scope = _Scope(runtime=True)
     scope.visit(tree)
     origins = dict(scope.uses())
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    custom_ops = {
+        node for node in parents if isinstance(node, functions)
+        and any(_import_origin(dec.func if isinstance(dec, ast.Call) else dec, origins)
+                == "torch.library.custom_op" for dec in node.decorator_list)
+    }
     allowed = set()
     for ref, parent in parents.items():
         called = isinstance(parent, ast.Call) and parent.func is ref
@@ -528,14 +535,18 @@ def _runtime_attributes(tree, parents, *, is_pipeline=False, allow_backend_tunin
                                      allow_backend_tuning=allow_backend_tuning)):
             allowed.add(ref)
             continue
-        if (isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and ref in parent.decorator_list
-                and _import_origin(ref, origins) == "torch.compiler.disable"):
+        decorator = isinstance(parent, functions) and ref in parent.decorator_list
+        if decorator and _import_origin(ref, origins) in {"torch.compiler.disable", "torch.library.custom_op"}:
             allowed.add(ref)
             continue
         if not isinstance(ref, ast.Attribute):
             continue
         base = ref.value
-        if ref.attr == "graph" and not called and isinstance(ref.ctx, ast.Load):
+        if ref.attr == "register_fake" and (called or decorator) and isinstance(base, ast.Name):
+            bindings = origins.get(base, ())
+            if len(bindings) == 1 and next(iter(bindings)) in custom_ops:
+                allowed.add(ref)
+        elif ref.attr == "graph" and not called and isinstance(ref.ctx, ast.Load):
             # Preserve the autograd module and FX graph data without allowing
             # the cuda.graph callable to be captured for indirect dispatch.
             if (_import_origin(base, origins) == "torch.autograd"
