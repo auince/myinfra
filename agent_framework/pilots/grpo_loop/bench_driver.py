@@ -4,6 +4,7 @@ import argparse
 import copy
 import hashlib
 import importlib
+import importlib.util
 import inspect
 import re
 import json
@@ -595,11 +596,147 @@ def _wrap_vllm_generate(trainer, seed):
     return restore
 
 
-def _train_with_optimizer(trainer, args):
+def _load_pipeline(path: Path | None = None):
+    if path is None and __package__:
+        from agent_framework.pilots.eval_pipelines import grpo_pipeline
+        return grpo_pipeline
+    # Direct execution of the standalone script may lack the framework on sys.path.
+    path = Path(path) if path is not None else Path(__file__).resolve().parents[1] / "eval_pipelines/grpo_pipeline.py"
+    if not path.is_file() or path.resolve() != path.absolute():
+        raise ValueError("invalid GRPO pipeline")
+    spec = importlib.util.spec_from_file_location("_pipeline.grpo_pipeline", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("invalid GRPO pipeline")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _apply_runtime_options(torch, options):
+    flags = {"allow_tf32", "cudnn_benchmark", "deterministic"}
+    if (type(options) is not dict or options.keys() - flags - {"sdpa_backends"}
+            or any(type(options[k]) is not bool for k in options.keys() & flags)):
+        raise ValueError("invalid GRPO runtime_options")
+    sdpa = options.get("sdpa_backends")
+    kernels = ("flash", "mem_efficient", "math")
+    if "sdpa_backends" in options and (type(sdpa) not in (list, tuple) or not sdpa
+                                       or any(type(k) is not str or k not in kernels for k in sdpa)):
+        raise ValueError("invalid sdpa_backends")
+    deterministic = options.get("deterministic", True)
+    use_det = getattr(torch, "use_deterministic_algorithms", None)
+    if callable(use_det):
+        use_det(deterministic)
+    backends = getattr(torch, "backends", None)
+    cudnn = getattr(backends, "cudnn", None)
+    if cudnn is not None:
+        cudnn.deterministic = deterministic
+        cudnn.benchmark = options.get("cudnn_benchmark", False)
+        cudnn.allow_tf32 = options.get("allow_tf32", False)
+    cuda = getattr(backends, "cuda", None)
+    matmul = getattr(cuda, "matmul", None)
+    if matmul is not None:
+        matmul.allow_tf32 = options.get("allow_tf32", False)
+    if sdpa:
+        for key in kernels:
+            getattr(cuda, f"enable_{key}_sdp")(key in sdpa)
+        if hasattr(cuda, "enable_cudnn_sdp"):
+            cuda.enable_cudnn_sdp(False)
+    return deterministic and callable(use_det)
+
+
+_GRPO_OVERRIDES = {
+    "gradient_checkpointing", "gradient_checkpointing_kwargs", "optim", "optim_args",
+    "torch_compile", "torch_compile_backend", "torch_compile_mode", "dataloader_num_workers",
+    "dataloader_pin_memory", "dataloader_prefetch_factor", "ddp_find_unused_parameters",
+    "ddp_bucket_cap_mb", "tf32", "generation_kwargs", "use_vllm", "vllm_mode",
+    "vllm_gpu_memory_utilization", "vllm_max_model_length", "vllm_enable_sleep_mode",
+}
+# Positively select execution options so new sampling or length controls stay frozen.
+_GENERATION_PERF_KEYS = {
+    "use_cache", "cache_implementation", "cache_config", "return_legacy_cache",
+    "compile_config", "disable_compile", "prefill_chunk_size", "synced_gpus", "low_memory",
+}
+
+
+def _validate_vllm_options(options):
+    """Keep candidate overrides within the same limits as the workload spec."""
+    utilization = options.get("vllm_gpu_memory_utilization", 0.3)
+    length = options.get("vllm_max_model_length")
+    if (type(options.get("use_vllm", False)) is not bool
+            or type(options.get("vllm_enable_sleep_mode", False)) is not bool
+            or options.get("vllm_mode", "colocate") not in ("colocate", "server")
+            or type(utilization) not in (int, float) or not math.isfinite(utilization)
+            or not 0.05 <= utilization <= 0.9
+            or (length is not None and (type(length) is not int or length < 128))):
+        raise ValueError("invalid vLLM options")
+
+
+def _validate_grpo_config_overrides(overrides):
+    if type(overrides) is not dict:
+        raise ValueError("grpo_config_overrides must return a dict")
+    unknown = overrides.keys() - _GRPO_OVERRIDES
+    if unknown:
+        raise ValueError(f"frozen or unknown GRPOConfig fields: {unknown}")
+    generation = overrides.get("generation_kwargs", {})
+    if type(generation) is not dict or generation.keys() - _GENERATION_PERF_KEYS:
+        raise ValueError("generation_kwargs must contain only cache or execution options")
+    _validate_vllm_options(overrides)
+    if "optim" in overrides and (type(overrides["optim"]) is not str or not overrides["optim"].strip()):
+        raise ValueError("optim must be a non-empty string")
+    return overrides
+
+
+def _config_options(config_cls, args, overrides):
+    """Keep optional flags compatible across TRL releases."""
+    options = dict(gradient_checkpointing=True, optim=args.optim)
+    if not overrides and getattr(args, "use_vllm", False) is not True:
+        return options
+    supported = ({item.name for item in fields(config_cls) if item.init} if is_dataclass(config_cls)
+                 else inspect.signature(config_cls.__init__).parameters)
+    if overrides.get("use_vllm", getattr(args, "use_vllm", False)) is True:
+        if "use_vllm" not in supported:
+            raise ValueError("installed trl.GRPOConfig does not support use_vllm")
+        options["use_vllm"] = True
+        for key in ("vllm_mode", "vllm_gpu_memory_utilization", "vllm_max_model_length"):
+            if key in supported and getattr(args, key, None) is not None:
+                options[key] = getattr(args, key)
+    options.update((k, v) for k, v in overrides.items() if k in supported or k in options)
+    return options
+
+
+def _frozen_workload(trainer, config):
+    """Freeze normalized arguments, including defaults and TRL's cached copies."""
+    def snapshot(value):
+        if isinstance(value, Mapping):
+            return {k: snapshot(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value), tuple(map(snapshot, value))
+        if isinstance(value, (bool, int, float, str, type(None))):
+            return type(value), value
+        # Don't duplicate opaque objects such as datasets, tensors or dtypes.
+        return id(value)
+
+    def public_fields(obj):
+        if isinstance(obj, Mapping):
+            return obj
+        return {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+
+    args = public_fields(getattr(trainer, "args", config))
+    if args.get("generation_kwargs") is not None and not isinstance(args["generation_kwargs"], Mapping):
+        raise ValueError("invalid generation_kwargs")
+    fields = vars(trainer)
+    generation = fields.get("generation_config")
+    # GRPOTrainer consumes several fields directly instead of consulting args.
+    keys = set(args) | {"train_dataset", "reward_funcs", "generation_kwargs"}
+    cached = {k: fields[k] for k in keys if k in fields}
+    return snapshot((args, cached, public_fields(generation) if generation is not None else None))
+
+
+def _train_with_optimizer(trainer, args, effective_optim=None):
     # TRL 1.21's implicit FastAdafactor uses nondeterministic floating-point atomics.
     # Pin Transformers' selection on this trainer, keeping its parameter groups.
     select = getattr(trainer, "get_optimizer_cls_and_kwargs", None)
-    if (args.optim == "adafactor"
+    if ((effective_optim or args.optim) == "adafactor"
             and getattr(trainer, "optimizer", None) is None and callable(select)
             and getattr(trainer, "optimizer_cls_and_kwargs", ()) is None):
         trainer.optimizer_cls_and_kwargs = select(trainer.args, trainer.model)
@@ -633,20 +770,13 @@ def _train_grpo(args, output_dir):
     else:
         np.random.seed(seed)
 
-    use_det = getattr(torch, "use_deterministic_algorithms", None)
-    if callable(use_det):
-        try:
-            use_det(True)
-        except TypeError:
-            use_det(True)
-    backends = getattr(torch, "backends", None)
-    cudnn = getattr(backends, "cudnn", None)
-    if cudnn is not None:
-        cudnn.deterministic = True
-        cudnn.benchmark = False
-    matmul = getattr(getattr(backends, "cuda", None), "matmul", None)
-    if matmul is not None:
-        matmul.allow_tf32 = False
+    pipeline_path = vars(args).get("pipeline")
+    pipeline = _load_pipeline(pipeline_path)
+    # The hooks can inspect the invocation without rewriting its fixed inputs.
+    runtime = pipeline.runtime_options(copy.copy(args))
+    deterministic = _apply_runtime_options(torch, runtime)
+    runtime = copy.deepcopy(runtime)  # Later hooks must not change the recorded options.
+    overrides = _validate_grpo_config_overrides(pipeline.grpo_config_overrides(copy.copy(args)))
 
     world = int(os.environ.get("WORLD_SIZE", "1"))
     columns = load_training_columns(
@@ -654,29 +784,19 @@ def _train_grpo(args, output_dir):
     )
     input_sha256 = hashlib.sha256(json.dumps(columns, sort_keys=True).encode()).hexdigest()
     dtype = _auto_precision(torch) if args.dtype == "auto" else args.dtype
-    vllm_kwargs = {}
-    if getattr(args, "use_vllm", False) is True:
-        config_cls = trl.GRPOConfig
-        supported = ({item.name for item in fields(config_cls)} if is_dataclass(config_cls)
-                     else inspect.signature(config_cls.__init__).parameters)
-        if "use_vllm" not in supported:
-            raise ValueError("installed trl.GRPOConfig does not support use_vllm")
-        vllm_kwargs["use_vllm"] = True
-        for name in ("vllm_mode", "vllm_gpu_memory_utilization"):
-            if name in supported:
-                vllm_kwargs[name] = getattr(args, name)
-        if getattr(args, "vllm_max_model_length", None) is not None and "vllm_max_model_length" in supported:
-            vllm_kwargs["vllm_max_model_length"] = args.vllm_max_model_length
-    config = trl.GRPOConfig(
-        **vllm_kwargs,
+    config_options = _config_options(trl.GRPOConfig, args, overrides)
+    effective_use_vllm = config_options.get("use_vllm", False)
+    effective_optim = config_options["optim"]
+    workload = dict(
         output_dir=output_dir, bf16=dtype == "bf16", fp16=dtype == "fp16",
         model_init_kwargs={"dtype": _dtype(torch, dtype, "bf16")},
-        gradient_checkpointing=True, optim=args.optim, beta=args.beta, remove_unused_columns=False,
+        beta=args.beta, remove_unused_columns=False,
         max_steps=args.max_steps, per_device_train_batch_size=args.batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps, num_generations=args.num_generations,
         max_completion_length=args.max_completion_length, seed=args.seed,
         data_seed=args.seed, logging_steps=1, save_strategy="no", report_to="none",
     )
+    config = trl.GRPOConfig(**workload, **config_options)
 
     timings = {"rollout": [], "generate": [], "generate_single_turn": [], "turn_totals": [],
                "logps": [], "train_step": [], "optim": []}
@@ -756,7 +876,12 @@ def _train_grpo(args, output_dir):
             model=args.model_dir, args=config, reward_funcs=resolve_reward(args.reward_fn, columns),
             train_dataset=Dataset.from_dict(columns),
         )
-        if getattr(args, "use_vllm", False) is True:
+        if pipeline_path:
+            frozen = _frozen_workload(trainer, config)
+        pipeline.prepare_trainer(trainer, copy.copy(args))
+        if pipeline_path and _frozen_workload(trainer, config) != frozen:
+            raise ValueError("prepare_trainer changed the frozen GRPO workload")
+        if effective_use_vllm:
             restore_vllm_generate = _wrap_vllm_generate(trainer, seed)
         device = trainer.accelerator.device
         if not torch.cuda.is_available() or not str(device).startswith("cuda"):
@@ -771,7 +896,7 @@ def _train_grpo(args, output_dir):
         torch.cuda.reset_peak_memory_stats(device)
         trainer.accelerator.wait_for_everyone()
         start = time.perf_counter()
-        result = _train_with_optimizer(trainer, args)
+        result = _train_with_optimizer(trainer, args, effective_optim)
         torch.cuda.synchronize(device)
         trainer.accelerator.wait_for_everyone()
         elapsed = time.perf_counter() - start
@@ -834,37 +959,36 @@ def _train_grpo(args, output_dir):
             _build_grpo_profile(timings, history, opt_cls_name, embed_hooks,
                                 callback.updates if callback else ())
             if timings["rollout"] and timings["train_step"]
-            else None
+            else {}
         )
-        if profile is None and getattr(args, "use_vllm", False) is True:
-            profile = {}
-        if profile is not None:
-            profile["generation_inputs"] = generation_inputs
-            model_config = getattr(getattr(trainer, "model", None), "config", None)
-            settings = dict(
-                world_size=world,
-                deterministic_algorithms=bool(callable(use_det)),
-                cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
-                fsdp_enabled=os.environ.get("ACCELERATE_USE_FSDP") == "true",
-                fsdp_version=os.environ.get("FSDP_VERSION"),
-                fsdp_reshard_after_forward=os.environ.get("FSDP_RESHARD_AFTER_FORWARD"),
-                use_vllm=getattr(config, "use_vllm", None),
-                deterministic_vllm_seed_wrapped=restore_vllm_generate is not None,
-                vllm_batch_invariant=os.environ.get("VLLM_BATCH_INVARIANT"),
-                optimizer_cls=opt_cls_name,
-                gradient_checkpointing=getattr(config, "gradient_checkpointing", True),
-                use_cache=getattr(model_config, "use_cache", None),
-            )
-            profile["distributed_config"] = {
-                key: value if type(value) in (bool, int, str) else None for key, value in settings.items()
-            }
-            if getattr(args, "use_vllm", False) is True:
-                profile["distributed_config"].update(
-                    use_vllm=True, vllm_mode=args.vllm_mode,
-                    vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization)
-                if "vllm_max_model_length" in vllm_kwargs:
-                    profile["distributed_config"]["vllm_max_model_length"] = vllm_kwargs["vllm_max_model_length"]
-            _add_hot_path_hint(profile)
+        profile["generation_inputs"] = generation_inputs
+        model_config = getattr(getattr(trainer, "model", None), "config", None)
+        checkpointing = getattr(config, "gradient_checkpointing", config_options["gradient_checkpointing"])
+        settings = dict(
+            world_size=world,
+            pipeline_applied=bool(pipeline_path),
+            effective_use_vllm=effective_use_vllm,
+            effective_optim=effective_optim,
+            effective_gradient_checkpointing=checkpointing,
+            deterministic_algorithms=deterministic,
+            cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+            fsdp_enabled=os.environ.get("ACCELERATE_USE_FSDP") == "true",
+            fsdp_version=os.environ.get("FSDP_VERSION"),
+            fsdp_reshard_after_forward=os.environ.get("FSDP_RESHARD_AFTER_FORWARD"),
+            use_vllm=effective_use_vllm,
+            deterministic_vllm_seed_wrapped=restore_vllm_generate is not None,
+            vllm_batch_invariant=os.environ.get("VLLM_BATCH_INVARIANT"),
+            optimizer_cls=opt_cls_name,
+            gradient_checkpointing=checkpointing,
+            use_cache=getattr(model_config, "use_cache", None),
+        )
+        if effective_use_vllm:
+            settings.update((k, v) for k, v in config_options.items() if k.startswith("vllm_"))
+        profile["distributed_config"] = {
+            key: value if type(value) in (bool, int, float, str) else None for key, value in settings.items()
+        }
+        profile["distributed_config"]["runtime_options"] = runtime
+        _add_hot_path_hint(profile)
         # Only complete optimizer intervals may be used for promotion. Phase
         # samples can overlap and are diagnostics, never a timing denominator.
         steady_tot = callback.step_wall_times_s[1:] if callback is not None else []
@@ -943,6 +1067,7 @@ def parse_args(argv=None):
                         choices=("auto", "chunked_logprob", "logprob_entropy", "both", "torch",
                                  "torch_fallback"))
     parser.add_argument("--mode", choices=tuple(MODES), default="kernel-bench")
+    parser.add_argument("--pipeline", type=Path)
     parser.add_argument("--use-vllm", action="store_true")
     parser.add_argument("--vllm-mode", choices=("colocate", "server"), default="colocate")
     parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.3)

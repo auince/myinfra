@@ -6,7 +6,6 @@ import argparse
 import inspect
 import json
 import math
-import re
 import shutil
 import subprocess
 import sys
@@ -25,13 +24,15 @@ from agent_framework.task_registry import GrpoAdapter
 from agent_framework.time_budget import loop_budget, parse_round_limit
 
 from .. import unified_loop
-from ..kernel_loop.materialize import _apply, _guard, explain_preflight
 from ..source_overlay import (
-    _compile_source, _interface_preserved, _write_overlay, is_allowed_package_file, list_package_files,
+    _write_overlay, guarded_edits, is_allowed_package_file, list_package_files, source_path,
+    validate_new_files, validate_targets,
 )
-from ..unified_loop import HardwareBusy, WavePlanner, _outline_source, _read_window, _safe_json, _traceback_excerpt
+from ..unified_loop import HardwareBusy, WavePlanner, _outline_source, _safe_json, _traceback_excerpt, _window
 from ..stage_gate import IncomparableMetrics, SCREEN_FIELDS, abstention, validate_screen_options
 from ..proposal_api import _admit, complete_with_retry, parse_json_reply
+from ..worker_launch import normalize_system_aliases
+from .adapter import GRPO_COMPANIONS, GRPO_PIPELINE
 from .evaluator import (
     GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
     run_trl_subprocess, bind_kernel_spec, validate_baseline,
@@ -46,8 +47,6 @@ GRPO_TARGET_FILES = (
     "trl/trainer/utils.py",
     "trl/models/utils.py",
 )
-
-_NEW_KERNEL_FILE_RE = re.compile(r"^trl/(?:kernels/[a-z][a-z0-9_]*|_myinfra_kernels/[A-Za-z_][A-Za-z0-9_]*)\.py$")
 
 
 @dataclass
@@ -105,7 +104,10 @@ class GrpoLoopConfig:
                 or not math.isfinite(self.confirm_timeout_s) or self.confirm_timeout_s <= 0):
             raise ValueError("invalid GRPO confirmation settings")
         for path in self.target_files or ():
-            if not is_allowed_package_file(path, "trl"):
+            # Actual package availability and mode are checked against the workload.
+            root = path.partition("/")[0] if isinstance(path, str) else ""
+            if path != GRPO_PIPELINE and (root not in ("trl", *GRPO_COMPANIONS)
+                                          or not is_allowed_package_file(path, root)):
                 raise ValueError(f"unknown GRPO target: {path}")
 
     def confirmation(self, spec: GrpoWorkloadSpec) -> GrpoWorkloadSpec | None:
@@ -153,80 +155,46 @@ def _validate_edit_list(edits: list[dict]) -> None:
 
 
 def _validate_new_files(
-    new_files: dict[str, str], file_edits: dict[str, list[dict]], trl_repo: Path | None,
+    new_files: dict[str, str], file_edits: dict[str, list[dict]], trl_repo: Path | None, *,
+    extra_packages=None, max_files=12,
 ) -> None:
-    if not isinstance(new_files, dict):
-        raise ValueError("invalid new_files")
-    occupied = {name.casefold() for name in file_edits}
-    for rel_path, content in new_files.items():
-        if (not is_allowed_package_file(rel_path, "trl") or not _NEW_KERNEL_FILE_RE.fullmatch(rel_path)
-                or rel_path.casefold().endswith("/__init__.py")):
-            raise ValueError(f"expected a new TRL kernel module: {rel_path}")
-        if rel_path.casefold() in occupied:
-            raise ValueError(f"new file conflicts with edits: {rel_path}")
-        occupied.add(rel_path.casefold())
-        if trl_repo is not None and ((trl_repo / rel_path).exists()
-                                     or (trl_repo / rel_path).resolve() != trl_repo.resolve() / rel_path):
-            raise ValueError(f"new file already exists: {rel_path}")
-        if not isinstance(content, str) or not content.strip() or len(content.encode()) > 256 * 1024:
-            raise ValueError(f"empty or oversized new file content: {rel_path}")
+    validate_new_files(new_files, file_edits, trl_repo, package_name="trl", extra_packages=extra_packages,
+                       allow_trl_kernels=True)
+    if len(file_edits) + len(new_files) > max_files:
+        raise ValueError(f"proposal exceeds max_files={max_files}")
 
 
-def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path) -> Path:
-    """Return the primary edited file in a fresh, importable copy of the TRL package."""
+def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path, *,
+                  extra_sources=None, extra_packages=None, max_files=12) -> Path:
+    """Return the primary edited file in a private, importable source tree."""
+    source = trl_repo.resolve()
+    extras, packages = extra_sources or {}, extra_packages or {}
     file_edits = proposal.normalized_file_edits()
-    new_files = proposal.new_files or {}
+    new_files = proposal.new_files if proposal.new_files is not None else {}
     if not file_edits and not new_files:
         raise ValueError("expected an allowed target and nonempty edits")
-    if proposal.target_file and not is_allowed_package_file(proposal.target_file, "trl"):
+    if proposal.target_file and not is_allowed_package_file(proposal.target_file, "trl", extras, packages):
         raise ValueError("expected an allowed target and nonempty edits")
-    _validate_new_files(new_files, file_edits, trl_repo)
-
-    resolved_repo = trl_repo.resolve()
-    edited_contents: dict[str, str] = {}
-
     for target, edits in file_edits.items():
-        if not is_allowed_package_file(target, "trl"):
+        if not is_allowed_package_file(target, "trl", extras, packages):
             raise ValueError(f"disallowed target file: {target}")
         _validate_edit_list(edits)
-        source = trl_repo / target
-        if source.resolve() != resolved_repo / target or not source.is_file():
-            raise ValueError("target outside repository")
-        original = source.read_text(encoding="utf-8")
-        options = dict(allowed_package="trl", source_rel_path=target)
-        try:
-            edited = _apply(original, edits)
-            _guard(original, edited, **options)
-        except (ValueError, SyntaxError) as exc:
-            feedback = explain_preflight(original, edits, **options)
-            if feedback:
-                raise ValueError(feedback[1]) from exc
-            raise
-        _compile_source(target, edited)
-        if not _interface_preserved(original, edited):
-            raise ValueError("changed public interface or module structure")
-        edited_contents[target] = edited
+    _validate_new_files(new_files, file_edits, source, extra_packages=packages, max_files=max_files)
+    if file_edits or extras:
+        validate_targets(source, file_edits or extras, "trl", extras, allow_namespace_package=True,
+                         extra_packages=packages)
+    edited_contents = guarded_edits(source, file_edits, new_files, "trl", extras, packages)
 
-    for rel_path, content in new_files.items():
-        try:
-            _guard("", content, allowed_package="trl", source_rel_path=rel_path)
-        except ValueError as exc:
-            token = getattr(exc, "token", None)
-            hint = f" ({token!r})" if token and len(token) <= 128 else ""
-            raise ValueError(f"{rel_path}: {exc}{hint} - use only approved kernel imports and operations") from exc
-        _compile_source(rel_path, content)
-        edited_contents[rel_path] = content
-
-    if (overlay_dir.resolve().is_relative_to(resolved_repo / "trl") or overlay_dir.is_symlink()
-            or (trl_repo / "trl").is_symlink()):
-        raise ValueError("unsafe TRL overlay")
+    # Legacy standalone callers may reuse an output containing only a TRL copy.
     destination = overlay_dir / "trl"
-    if destination.is_symlink() or (resolved_repo / "trl").is_relative_to(destination.resolve()):
-        raise ValueError("unsafe TRL destination")
-    if destination.exists():
+    if not extras and not packages and destination.exists():
+        if (overlay_dir.resolve() != normalize_system_aliases(overlay_dir.absolute())
+                or overlay_dir.is_symlink() or destination.is_symlink() or not destination.is_dir()
+                or (source / "trl").is_symlink() or destination.resolve().is_relative_to(source / "trl")
+                or (source / "trl").is_relative_to(destination.resolve()) or len(list(overlay_dir.iterdir())) != 1):
+            raise ValueError("unsafe TRL destination")
         shutil.rmtree(destination)
-    _write_overlay(resolved_repo, overlay_dir, "trl", {}, edited_contents)
-
+    _write_overlay(source, overlay_dir, "trl", extras, edited_contents, extra_packages=packages)
     primary = proposal.target_file if proposal.target_file in edited_contents else next(iter(edited_contents))
     return overlay_dir / primary
 
@@ -294,6 +262,8 @@ class GrpoExecutionAdapter(GrpoAdapter):
         self.proposer = propose_fn
 
     def targets(self, spec, requested):
+        if requested is not None:
+            return tuple(requested)
         catalog = list_package_files(spec.source_root, package_name="trl")
         targets = tuple(f for f in GRPO_TARGET_FILES if f in catalog)
         if spec.mode == "kernel-bench" and self.run_trial_fn is None:
@@ -302,7 +272,8 @@ class GrpoExecutionAdapter(GrpoAdapter):
             targets = tuple(f for f in targets if f in allowed)
             if not targets:
                 raise ValueError("no matching GRPO kernel target")
-        return targets or tuple(catalog[:len(GRPO_TARGET_FILES)])
+        targets = targets or tuple(catalog[:len(GRPO_TARGET_FILES)])
+        return (*targets, *self.extra_sources(spec))
 
     def stage2_spec(self, spec):
         return self.config.confirmation(spec)
@@ -369,7 +340,8 @@ class GrpoExecutionAdapter(GrpoAdapter):
                                       spec, measure, device_pool)
         return self.profile
 
-    def propose(self, config, traces, source, targets, context, controller, api_retries, *, allow_package_reads):
+    def propose(self, config, traces, source, targets, context, controller, api_retries, *,
+                allow_package_reads, extra_sources=None, extra_packages=None):
         if self.precheck:
             self.require_free(self.spec)
         idx = context["round"]
@@ -383,9 +355,10 @@ class GrpoExecutionAdapter(GrpoAdapter):
             fn = self._local.fn
         files = tuple(targets)
         if allow_package_reads:
-            catalog = list_package_files(source, package_name="trl")
+            catalog = context.get("package_files") or list_package_files(
+                source, package_name="trl", extra_sources=extra_sources, extra_packages=extra_packages)
             files = tuple(dict.fromkeys((*files, *catalog)))
-        context["package_files"] = list(files)
+        context.setdefault("package_files", list(files))
         context.setdefault("assigned_skills", {})
         peek_guidance(self.work, context)
         for hook, args in (
@@ -395,6 +368,7 @@ class GrpoExecutionAdapter(GrpoAdapter):
             ("set_baseline_profile", (self.profile,)),
             ("set_node_context", (context,)),
             ("set_source_root", (source,)),
+            ("set_source_scope", (extra_sources, extra_packages, allow_package_reads)),
             ("set_retry_feedback", (context.get("retry_feedback"),)),
             ("set_time_budget", (controller.snapshot_dict() if controller else None,)),
         ):
@@ -405,7 +379,8 @@ class GrpoExecutionAdapter(GrpoAdapter):
         if isinstance(proposal, dict):
             if proposal.get("action") == "stop" or abstention(proposal):
                 return proposal
-            proposal = _parse_proposal_payload(proposal, source)
+            proposal = _parse_proposal_payload(proposal, source, extra_sources=extra_sources,
+                                               extra_packages=extra_packages)
         if not isinstance(proposal, GrpoProposal) or not isinstance(proposal.name, str):
             raise ValueError("invalid proposal")
         result = {k: v for k, v in asdict(proposal).items() if v is not None}
@@ -415,14 +390,15 @@ class GrpoExecutionAdapter(GrpoAdapter):
         return result
 
     @staticmethod
-    def apply_proposal(source, proposal, overlay, targets, *, allow_package_edits):
-        patch = _parse_proposal_payload(proposal, source)
+    def apply_proposal(source, proposal, overlay, targets, *, allow_package_edits,
+                       extra_sources=None, extra_packages=None):
+        patch = _parse_proposal_payload(proposal, source, extra_sources=extra_sources, extra_packages=extra_packages)
         if not allow_package_edits:
             if patch.new_files:
                 raise ValueError("new files outside explicit targets")
             if any(f not in targets for f in patch.normalized_file_edits()):
                 raise ValueError("proposal outside available targets")
-        apply_overlay(source, patch, overlay)
+        apply_overlay(source, patch, overlay, extra_sources=extra_sources, extra_packages=extra_packages)
 
     def bind_trial(self, spec, source, overlay, proposal, parent_rows):
         if spec.mode != "kernel-bench" or self.run_trial_fn is not None:
@@ -524,7 +500,8 @@ def run_grpo_loop(
     return summary_type(**{field.name: result[field.name] for field in fields(summary_type) if field.name in result})
 
 
-def _parse_proposal_payload(data: dict, source_root: Path | None = None) -> GrpoProposal:
+def _parse_proposal_payload(data: dict, source_root: Path | None = None, *,
+                            extra_sources=None, extra_packages=None, max_files=12) -> GrpoProposal:
     if isinstance(data.get("proposal"), dict):
         data = {**{k: data[k] for k in (*SCREEN_FIELDS, "adopted_guidance_ids") if k in data}, **data["proposal"]}
     allowed_keys = {"name", "target_file", "edits", "rationale", "diagnosis", "file_edits", "new_files",
@@ -567,8 +544,13 @@ def _parse_proposal_payload(data: dict, source_root: Path | None = None) -> Grpo
                 raise ValueError("invalid file_edits key")
             _validate_edit_list(edits)
     file_edits = proposal.normalized_file_edits()
-    if proposal.new_files is not None:
-        _validate_new_files(proposal.new_files, file_edits, source_root)
+    targets = set(file_edits)
+    if proposal.target_file:
+        targets.add(proposal.target_file)
+    if not all(is_allowed_package_file(name, "trl", extra_sources, extra_packages) for name in targets):
+        raise ValueError("disallowed target file")
+    _validate_new_files(proposal.new_files if proposal.new_files is not None else {}, file_edits, source_root,
+                        extra_packages=extra_packages, max_files=max_files)
     if not file_edits and not proposal.new_files:
         raise ValueError("proposal contains no edits")
     return proposal
@@ -576,7 +558,8 @@ def _parse_proposal_payload(data: dict, source_root: Path | None = None) -> Grpo
 
 def astra_proposer(
     config_dir: Path, trl_repo: Path, *, trace_dir: Path | None = None, workload_hint: str = "",
-    max_read_turns: int = 3, inline_source_limit_bytes: int = 45_000,
+    max_read_turns: int = 3, inline_source_limit_bytes: int = 45_000, extra_sources=None,
+    extra_packages=None, max_files=12,
 ):
 
     attempts = {}
@@ -589,6 +572,11 @@ def astra_proposer(
     node_context = {}
     round_windows: dict[int, dict[str, list[dict]]] = {}
     mode, hardware, controller = "grpo-trainer", [], None
+    allow_package_reads = False
+
+    def set_source_scope(sources, packages, allow_reads):
+        nonlocal extra_sources, extra_packages, allow_package_reads
+        extra_sources, extra_packages, allow_package_reads = sources, packages, allow_reads
 
     def configure_run(run_mode, devices, budget):
         nonlocal mode, hardware, controller
@@ -638,21 +626,24 @@ def astra_proposer(
         trace = dict(round=idx, attempt=attempt, target_files=available_files, turns=[], raw_response_len=0)
         try:
             root = source_root.resolve()
-            for name in available_files:
-                path = root / name
-                if not path.is_relative_to(root) or path.resolve() != path:
+
+            def resolve(name):
+                approved = is_allowed_package_file(name, "trl", extra_sources, extra_packages)
+                # A standalone caller may explicitly provide a top-level Python file.
+                if not approved and not (isinstance(name, str) and "/" not in name and name in available_files):
                     raise ValueError(f"disallowed read file: {name}")
+                path = source_path(root, name, extra_sources, extra_packages)
+                if not path.is_file() or path.resolve() != path:
+                    raise ValueError(f"disallowed read file: {name}")
+                return path
+
+            paths = {name: resolve(name) for name in available_files}
             focus = node_context.get("target_files") or available_files[:len(GRPO_TARGET_FILES)]
-            inline_mode = sum((root / f).stat().st_size for f in available_files) <= inline_source_limit_bytes
+            inline_mode = sum(path.stat().st_size for path in paths.values()) <= inline_source_limit_bytes
             opened_windows: dict[str, list[dict]] = round_windows.setdefault(idx, {})
-            outlines = None if inline_mode else {
-                f: {
-                    "lines": len((source_root / f).read_text(encoding="utf-8").splitlines()),
-                    "symbols": _outline_source((source_root / f).read_text(encoding="utf-8")),
-                }
-                for f in focus if f in available_files
-            }
-            sources = {f: (source_root / f).read_text(encoding="utf-8") for f in available_files} if inline_mode else None
+            sources = {f: path.read_text(encoding="utf-8") for f, path in paths.items() if inline_mode or f in focus}
+            outlines = {f: {"lines": len(text.splitlines()), "symbols": _outline_source(text)}
+                        for f, text in sources.items()} if not inline_mode else None
 
             from agent_framework.pilots.unified_prompts import UNIFIED_OPTIMIZER_PROMPT
 
@@ -695,20 +686,22 @@ def astra_proposer(
                         raise ValueError("empty read requests")
                     for req in reqs[:4]:
                         fpath = req.get("file")
-                        if fpath not in available_files:
+                        if fpath not in paths and not allow_package_reads:
                             raise ValueError(f"disallowed read file: {fpath}")
+                        path = resolve(fpath)
                         s_line = int(req.get("start_line", 1))
                         e_line = int(req.get("end_line", s_line + 200))
                         opened_windows.setdefault(fpath, []).append({
                             "start_line": s_line,
                             "end_line": e_line,
-                            "content": _read_window(source_root, fpath, s_line, e_line),
+                            "content": _window(path.read_text(encoding="utf-8"), s_line, e_line),
                         })
                     continue
 
                 if parsed.get("action") == "stop" or abstention(parsed):
                     return parsed
-                proposal = _parse_proposal_payload(parsed, source_root)
+                proposal = _parse_proposal_payload(parsed, root, extra_sources=extra_sources,
+                                                   extra_packages=extra_packages, max_files=max_files)
                 trace["parsed_proposal"] = asdict(proposal)
                 return proposal
 
@@ -728,7 +721,8 @@ def astra_proposer(
         # Rebuild every mutable closure cell, even if concurrent runs share the factory.
         traces = work / trace_dir.name if trace_dir is not None else None
         return astra_proposer(config_dir, repo, trace_dir=traces, workload_hint=workload_hint,
-                              max_read_turns=max_read_turns, inline_source_limit_bytes=inline_source_limit_bytes)
+                              max_read_turns=max_read_turns, inline_source_limit_bytes=inline_source_limit_bytes,
+                              extra_sources=extra_sources, extra_packages=extra_packages, max_files=max_files)
 
     propose.for_run = for_run
     propose.config_dir = config_dir
@@ -737,6 +731,7 @@ def astra_proposer(
     propose.set_node_context = set_node_context
     propose.set_staged_verification = set_staged_verification
     propose.set_source_root = set_source_root
+    propose.set_source_scope = set_source_scope
     propose.set_baseline_profile = set_baseline_profile
     propose.set_retry_feedback = set_retry_feedback
     propose.set_time_budget = set_time_budget

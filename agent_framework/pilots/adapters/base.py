@@ -9,7 +9,9 @@ import subprocess
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from agent_framework.pilots.worker_launch import isolated, launch_command, verify_worker, worker_environment
+from agent_framework.pilots.worker_launch import (
+    companion_mounts, isolated, launch_command, verify_worker, worker_environment, worker_overlay,
+)
 
 from ...task_registry import TaskAdapter
 from ..paired import inconclusive, paired_floor
@@ -166,7 +168,15 @@ class DriverAdapter(TaskAdapter):
         if (work / "metrics.json").exists() or (work / "driver.log").exists():
             raise FileExistsError("arm directory already populated")
         work = work.resolve()
-        root = Path(overlay or spec.source_root).resolve()
+        root, pipeline = spec.source_root, None
+        if overlay is not None:
+            root, pipeline = worker_overlay(overlay, self.pipeline_file)
+        restricted = bwrap or isolated()
+        companions = ()
+        if restricted:
+            companions = companion_mounts(work, root if overlay is not None else None,
+                                          *self.extra_packages(spec).values())
+        roots = [root, Path(__file__).resolve().parents[3], *(p.parent for p in companions)]
         env = worker_environment()
         if "VLLM_USE_FLASHINFER_SAMPLER" not in env and shutil.which("ninja") is None:
             env["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
@@ -179,7 +189,7 @@ class DriverAdapter(TaskAdapter):
             CUDA_CACHE_PATH=str(work / "cuda"),
             MPLCONFIGDIR=str(work / "mpl"),
             VLLM_NO_USAGE_STATS="1",
-            PYTHONPATH=os.pathsep.join(map(str, (root, Path(__file__).resolve().parents[3]))),
+            PYTHONPATH=os.pathsep.join(map(str, dict.fromkeys(roots))),
             CUDA_VISIBLE_DEVICES=",".join(spec.devices),
             HF_HUB_OFFLINE="1",
             TORCHINDUCTOR_CACHE_DIR=str(work / "cache"),
@@ -208,17 +218,15 @@ class DriverAdapter(TaskAdapter):
             str(root),
             *self.extra_args(spec),
         ]
-        if overlay is not None and self.pipeline_file:
-            candidate_pipe = root / "_pipeline" / self.pipeline_file
-            if candidate_pipe.is_file():
-                cmd.extend(["--pipeline", str(candidate_pipe)])
+        if pipeline is not None:
+            cmd.extend(["--pipeline", str(pipeline)])
         created_tmp = _short_tmpdir(work)
         try:
             tmpdir = (created_tmp or work).resolve()
             env["TMPDIR"] = str(tmpdir)
             cmd, expected_code = launch_command(
-                cmd, work, env, devices=spec.devices, readonly=(root, *inputs),
-                restricted=bwrap or isolated(), scratch=tmpdir)
+                cmd, work, env, devices=spec.devices, readonly=(root, *inputs, *companions),
+                restricted=restricted, scratch=tmpdir)
             with (work / "driver.log").open("x") as log:
                 subprocess.run(
                     cmd,

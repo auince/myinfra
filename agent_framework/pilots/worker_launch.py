@@ -28,6 +28,80 @@ def worker_environment():
     return {k: os.environ[k] for k in _PASSTHROUGH if k in os.environ}
 
 
+def normalize_system_aliases(path: Path) -> Path:
+    """Normalize system temporary roots without following links inside them."""
+    for root in (Path("/tmp"), Path("/var")):
+        if path.is_relative_to(root):
+            return root.resolve() / path.relative_to(root)
+    return path
+
+
+def discover_installed_package(python_bin: str, package_name: str, work_dir: Path | None = None) -> Path | None:
+    """Find a top-level package without executing it or searching cwd/PYTHONPATH."""
+    if not isinstance(package_name, str) or not package_name.isidentifier():
+        return None
+    probe = ("import importlib.util, sys; s = importlib.util.find_spec(sys.argv[1]); "
+             "print(s.origin if s and s.origin else '')")
+    try:
+        origin = subprocess.check_output(
+            [python_bin, "-I", "-B", "-c", probe, package_name], cwd=work_dir,
+            env=worker_environment(), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            text=True, timeout=30,
+        ).rstrip("\r\n")
+        init = normalize_system_aliases(Path(origin))
+        if (not init.is_absolute() or init.name != "__init__.py" or init.parent.name != package_name
+                or "\n" in origin or "\r" in origin or init.resolve(strict=True) != init or not init.is_file()):
+            return None
+        return init.parent
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+
+
+def discover_companions(python_bin: str, source: Path, *names: str) -> dict[str, Path]:
+    """Keep the checkout and independently installed packages disjoint."""
+    source = source.resolve()
+    packages = {}
+    for name in names:
+        path = discover_installed_package(python_bin, name)
+        if path and not path.is_relative_to(source) and not source.is_relative_to(path):
+            packages[name] = path
+    return packages
+
+
+def worker_overlay(directory: Path, pipeline_file: str | None) -> tuple[Path, Path | None]:
+    """A legacy overlay may lack a hook, but never follow links to substitute code."""
+    root = normalize_system_aliases(Path(directory).absolute())
+    if root.resolve() != root or not root.is_dir():
+        raise ValueError("invalid worker overlay")
+    if not pipeline_file:
+        return root, None
+    hook = root / "_pipeline" / pipeline_file
+    if (hook.parent != root / "_pipeline" or hook.resolve() != hook
+            or hook.exists() and not hook.is_file()):
+        raise ValueError("invalid worker pipeline")
+    return root, hook if hook.is_file() else None
+
+
+def companion_mounts(work: Path, overlay: Path | None, *installed: Path | None) -> tuple[Path, ...]:
+    """Expose only installed package trees that the private overlay doesn't supply."""
+    mounts = []
+    for package in installed:
+        if package is None:
+            continue
+        if package.is_relative_to(work) or work.is_relative_to(package):
+            raise ValueError(f"{package.name} package overlaps writable worker directory")
+        if overlay is not None:
+            if overlay.is_relative_to(package) or package.is_relative_to(overlay):
+                raise ValueError(f"{package.name} package overlaps worker overlay")
+            local = overlay / package.name
+            if local.is_symlink() or local.exists() and not local.is_dir():
+                raise ValueError("invalid companion overlay")
+            if local.is_dir():
+                continue
+        mounts.append(package)
+    return tuple(mounts)
+
+
 def seed_compile_cache(src_work, dst_work):
     """Best-effort copy of missing compile-cache files into a private arm directory."""
     try:
@@ -146,6 +220,7 @@ def _mount_source(path, work, scratch):
         if (not candidate.is_absolute() or ".." in candidate.parts
                 or candidate == Path("/") or home.is_relative_to(candidate)
                 or work.is_relative_to(candidate) or scratch.is_relative_to(candidate)
+                or candidate.is_relative_to(work) or candidate.is_relative_to(scratch)
                 or any(part in {".ssh", ".aws", ".gnupg", ".config", ".kube"} for part in candidate.parts)
                 or candidate in (Path("/etc"), Path("/var"), Path("/tmp"), Path("/root"))
                 or any(candidate.is_relative_to(root) for root in ("/dev", "/proc", "/sys"))):

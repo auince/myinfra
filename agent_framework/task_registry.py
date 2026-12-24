@@ -130,9 +130,13 @@ class TaskAdapter:
     def extra_sources(self, spec) -> dict[str, Path]:
         return {}
 
+    def extra_packages(self, spec) -> dict[str, Path]:
+        return {}
+
     def validate(self, spec, targets):
         from .pilots.source_overlay import validate_targets
-        validate_targets(spec.source_root, targets, self.package(spec), extra_sources=self.extra_sources(spec))
+        validate_targets(spec.source_root, targets, self.package(spec), extra_sources=self.extra_sources(spec),
+                         extra_packages=self.extra_packages(spec))
         if type(self).run_arm is TaskAdapter.run_arm and not callable(spec.run_arm_fn):
             raise ValueError("missing generic trial function")
         if type(self).judge_bcb is TaskAdapter.judge_bcb and not callable(spec.judge_bcb_fn):

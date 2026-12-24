@@ -6,11 +6,15 @@ import sys
 
 from ...task_registry import TaskAdapter, _options
 from ..llm_inputs import validate_prompts
+from ..worker_launch import discover_companions
+
+GRPO_PIPELINE = "_pipeline/grpo_pipeline.py"
+GRPO_COMPANIONS = ("transformers", "vllm")
 
 
-def _validate_grpo(spec, config, custom_trial):
+def _validate_grpo(spec, config, custom_trial, extra_sources, extra_packages):
     from .loop import GRPO_TARGET_FILES
-    from ..source_overlay import list_package_files
+    from ..source_overlay import list_package_files, validate_targets
 
     if (spec.mode not in ("synthetic", "kernel-bench", "grpo-trainer")
             or spec.mode == "kernel-bench" and spec.kernel not in ("auto", "both", "chunked_logprob", "logprob_entropy")
@@ -24,14 +28,16 @@ def _validate_grpo(spec, config, custom_trial):
         raise ValueError("invalid GRPO workload")
     repo = Path(spec.trl_repo).resolve()
     targets = config.target_files if config.target_files is not None else list_package_files(repo, package_name="trl")
-    available = {t for t in targets if (repo / t).is_file() and (repo / t).resolve() == repo / t}
-    if not available or config.target_files is not None and available != set(targets):
-        raise ValueError("missing or unsafe GRPO target")
+    try:
+        validate_targets(repo, targets, "trl", extra_sources, allow_namespace_package=True,
+                         extra_packages=extra_packages)
+    except ValueError as exc:
+        raise ValueError("missing or unsafe GRPO target") from exc
     if spec.mode == "kernel-bench" and not custom_trial:
         kernels = set(GRPO_TARGET_FILES[:2])
         if spec.kernel not in ("auto", "both"):
             kernels = {f"trl/kernels/{spec.kernel}.py"}
-        if not kernels.intersection(available) or (
+        if not kernels.intersection(targets) or (
                 spec.kernel == "both" and not all((repo / f).is_file() for f in kernels)):
             raise ValueError("no matching GRPO kernel target")
 
@@ -41,6 +47,22 @@ class GrpoAdapter(TaskAdapter):
 
     def package(self, spec):
         return "trl"
+
+    def extra_sources(self, spec):
+        if spec.mode != "grpo-trainer":
+            return {}
+        path = Path(__file__).resolve().parents[1] / "eval_pipelines" / "grpo_pipeline.py"
+        return {GRPO_PIPELINE: path}
+
+    def extra_packages(self, spec):
+        if spec.mode != "grpo-trainer" or getattr(self, "run_trial_fn", None) is not None:
+            return {}
+        return discover_companions(spec.python_bin, spec.source_root, *GRPO_COMPANIONS)
+
+    def targets(self, spec, requested):
+        if requested is not None:
+            return tuple(requested)
+        return (*self.default_targets, *self.extra_sources(spec))
 
     def for_execution(self, spec, work, config_dir, scheduler_queue=None, device_pool=None):
         from .loop import GrpoExecutionAdapter
@@ -82,7 +104,8 @@ class GrpoAdapter(TaskAdapter):
     def validate(self, spec, config, custom_trial=False):
         if not spec.devices:
             raise ValueError("invalid GPU indices")
-        _validate_grpo(spec, config, custom_trial)
+        _validate_grpo(spec, config, custom_trial, self.extra_sources(spec),
+                       {} if custom_trial else self.extra_packages(spec))
         if spec.mode == "grpo-trainer" and not custom_trial:
             confirmation = self.stage2_spec(spec, config)
             steps = max(spec.max_steps, confirmation.max_steps if confirmation else 0)

@@ -133,6 +133,7 @@ class DriverReceipts(unittest.TestCase):
             (work / "metrics.json").write_text(json.dumps(payload))
 
         with (patch.object(grpo, "isolated", return_value=True),
+              patch.object(grpo, "discover_installed_package", return_value=None),
               patch("agent_framework.pilots.worker_launch._gpu_inventory",
                     return_value=[("GPU-a", "0"), ("GPU-b", "1")]),
               patch.object(grpo.subprocess, "run", side_effect=driver)):

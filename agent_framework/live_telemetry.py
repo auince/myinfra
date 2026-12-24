@@ -157,11 +157,12 @@ def _probe(command, *, timeout=1.5):
 
 
 class LiveInspector:
-    def __init__(self, source_root, package_name, *, extra_sources=None, work_dir=None,
+    def __init__(self, source_root, package_name, *, extra_sources=None, extra_packages=None, work_dir=None,
                  live_tracker=None, target_files=(), history_provider=None, allowed_files=None):
         self.source = Path(source_root).resolve()
         self.package = package_name
         self.extras = extra_sources or {}
+        self.extra_packages = extra_packages or {}
         self.live_tracker = live_tracker
         self.work = Path(work_dir).resolve() if work_dir else getattr(live_tracker, "work", None)
         self.targets = target_files
@@ -229,15 +230,21 @@ class LiveInspector:
     def _source_file(self, file, row):
         if self.allowed_files is not None and file not in self.allowed_files:
             raise ValueError("source outside requested scope")
-        if not is_allowed_package_file(file, self.package, self.extras):
+        if not is_allowed_package_file(file, self.package, self.extras, self.extra_packages):
             raise ValueError("forbidden source")
-        for key in ("overlay", "root"):
-            directory = self._directory(row, key)
-            if directory and _regular(directory / file):
-                return directory / file
+        overlay = self._directory(row, "overlay")
+        directory = overlay or self._directory(row, "root")
+        if directory and _regular(directory / file):
+            return directory / file
         if row.get("node_id") not in (None, "base"):
-            raise ValueError("requested node source unavailable")
-        path = source_path(self.source, file, self.extras)
+            # An untouched companion is imported from its installation. Never
+            # substitute base text for a missing or unsafe candidate copy.
+            package = file.split("/", 1)[0]
+            if (not overlay or not overlay.is_dir() or package not in self.extra_packages
+                    or (overlay / package).exists() or (overlay / package).is_symlink()
+                    or any(name.startswith(package + "/") for name in row.get("modified_files", ()))):
+                raise ValueError("requested node source unavailable")
+        path = source_path(self.source, file, self.extras, self.extra_packages)
         if not _regular(path):
             raise ValueError("unavailable source")
         return path
@@ -295,7 +302,7 @@ class LiveInspector:
         if overlay and not files and not (overlay / self.package).is_symlink():
             for path in (overlay / self.package).rglob("*.py"):
                 name = path.relative_to(overlay).as_posix()
-                if is_allowed_package_file(name, self.package, self.extras) and _regular(path):
+                if is_allowed_package_file(name, self.package, self.extras, self.extra_packages) and _regular(path):
                     files.append(name)
                 if len(files) >= 12:
                     break

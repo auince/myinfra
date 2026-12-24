@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 
 from .base import DriverAdapter, Workload, mean, number
+from ..worker_launch import discover_companions
 from ..eval_drivers.workloads import (
     FOOD_BATCH, FOOD_CLASSES, FOOD_HELD_PER_CLASS, RETRIEVAL_CORPORA, SERVING_EXECUTION,
     SFT_BATCH, images_per_class, retrieval_size, serving_size, sft_size,
@@ -119,6 +120,9 @@ class SFT(Evaluation):
     execution = dict(global_batch=SFT_BATCH, supervision="active assistant labels per optimizer update",
                      split="disjoint encoded sequences", padding="masked only")
 
+    def extra_packages(self, spec):
+        return discover_companions(spec.python_bin, spec.source_root, "transformers")
+
     def units(self, row):
         return row["supervised_tokens"]
 
@@ -227,6 +231,9 @@ class Serving(Evaluation):
     unit = "tokens/s"
     execution = SERVING_EXECUTION
     spec_type = ServingWorkload
+
+    def extra_packages(self, spec):
+        return discover_companions(spec.python_bin, spec.source_root, "transformers")
 
     def snapshot_inputs(self, spec):
         from ..vllm_schema import vllm_schema

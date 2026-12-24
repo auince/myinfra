@@ -104,6 +104,7 @@ walk chdir connect urlopen request send sendall recv exec_module get_data get_so
 save load load_library load_state_dict load_module dumps dump loads download hub distributed
 attrgetter methodcaller open_file write_file raw_alloc malloc free cache_dir manual_seed set_rng_state set_default_dtype
 set_default_device set_device set_num_threads set_float32_matmul_precision monkeypatch
+set_deterministic_debug_mode _set_deterministic_algorithms
 perf_counter monotonic sleep synchronize benchmark judge harness verifier verdict
 invoke run_command run_process start_process Popen forkpty execv execve chroot mkfifo
 ctypeslib fspath pathlike fopen write read sendto import_module getmembers get_attr
@@ -113,7 +114,7 @@ timer
 )
 _DENY_TEXT = re.compile(
     r"(?i)(?:__(?:import|globals|builtins|subclasses|class|code|dict|loader|mro)__|(?:^|[/\\])(?:proc|sys|dev|etc|home|root|tmp|data)(?:[/\\]|$)|"
-    r"(?:https?|file|ftp)://|\.\.[/\\]|\b(?:judge|harness|verdict|site_adapter|agent_framework)\b|"
+    r"(?:https?|file|ftp)://|\.\.[/\\]|\b(?:(?:_myinfra_)?judge\w*|harness|verdict|site_adapter|agent_framework)\b|"
     r"\b(?:api[_-]?key|authorization|access_token|subprocess|execve|fork|popen|socket)\b)"
 )
 _HEADER = re.compile(
@@ -262,8 +263,9 @@ class _Scope(ast.NodeVisitor):
             self.bind(node.id)
 
     def visit_Attribute(self, node):
-        if (self.runtime and node.attr == "benchmark" and isinstance(node.value, ast.Attribute)
-                and node.value.attr == "cudnn"):
+        # These stores change a backend flag, not the imported module binding.
+        # _runtime_attributes checks each receiver against its resolved origin.
+        if self.runtime and node.attr in {"benchmark", "allow_tf32"}:
             return self.generic_visit(node)
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             base = node.value
@@ -430,6 +432,8 @@ torch.utils torch.utils.data torch.utils.checkpoint torch.amp torch.cuda torch.c
 torch.backends torch.backends.cudnn torch.backends.cuda torch.nn.utils torch.optim
 torchvision torchvision.models torchvision.transforms torchvision.transforms.v2 torchvision.io
 PIL PIL.Image itertools collections contextlib dataclasses random peft transformers vllm
+trl torch._dynamo torch._inductor torch.compiler torch.nn.attention torch.nn.attention.flex_attention
+torch.cuda.graphs torch.autograd flash_attn xformers einops numpy weakref enum warnings copy accelerate
 """.split())
 
 
@@ -437,38 +441,64 @@ def _judge_name(name):
     return name.casefold().startswith(("_myinfra_judge", "judge"))
 
 
-def _allowed_import(module, imports, package):
+def _package_roots(package, allowed_packages):
+    if allowed_packages is None:
+        return (package,) if package else ()
+    _require(isinstance(allowed_packages, tuple) and all(
+        isinstance(name, str) and name.isidentifier() and not name.startswith("__")
+        and name not in _FORBIDDEN | _BUILTIN_CALLS | {"_pipeline"} and not _judge_name(name)
+        for name in allowed_packages
+    ), "invalid allowed packages")
+    return allowed_packages
+
+
+def _allowed_import(module, imports, package=None, allowed_packages: tuple[str, ...] | None = None):
     if module in _IMPORTS or (module in imports and module in _RUNTIME_IMPORTS):
         return True
     if not module or not all(part.isidentifier() and not part.startswith("__")
                              and not _judge_name(part) and part not in _FORBIDDEN | _BUILTIN_CALLS
                              for part in module.split(".")):
         return False
-    return module in imports or (
-        isinstance(package, str) and package.isidentifier()
-        and module.split(".")[0] == package
-    )
+    return module in imports or module.split(".")[0] in _package_roots(package, allowed_packages)
 
 
 _SAFE_CLASS_DUNDERS = frozenset({
     "__init__", "__len__", "__getitem__", "__iter__", "__next__", "__call__", "__enter__", "__exit__",
 })
 _PIPELINE_QUEUE = frozenset({"Queue", "SimpleQueue", "LifoQueue", "PriorityQueue", "Empty", "Full"})
-_CONTEXT_ATTRIBUTES = frozenset({"compile", "open", "set_float32_matmul_precision", "synchronize", "__init__"})
+_RUNTIME_CALLS = {
+    "sdp_kernel": "torch.backends.cuda.sdp_kernel",
+    "sdpa_kernel": "torch.nn.attention.sdpa_kernel",
+}
+_PIPELINE_CALLS = _RUNTIME_CALLS | {
+    "Stream": "torch.cuda.Stream",
+    "CUDAGraph": "torch.cuda.CUDAGraph",
+    "empty_cache": "torch.cuda.empty_cache",
+    "use_deterministic_algorithms": "torch.use_deterministic_algorithms",
+}
+_TUNING_ATTRIBUTES = frozenset((*_PIPELINE_CALLS, "allow_tf32"))
+_CONTEXT_ATTRIBUTES = _TUNING_ATTRIBUTES | {
+    "compile", "open", "set_float32_matmul_precision", "synchronize", "__init__", "benchmark",
+}
 _PIPELINE_FUTURES = frozenset({
     "ThreadPoolExecutor", "as_completed", "wait", "Future", "FIRST_COMPLETED", "ALL_COMPLETED",
 })
 
 
-def _relative_import(node, source_rel_path, package, imports, runtime):
-    if not package or not source_rel_path:
+def _relative_import(node, source_rel_path, package, imports, runtime,
+                     allowed_packages: tuple[str, ...] | None = None):
+    packages = _package_roots(package, allowed_packages)
+    if not packages or not source_rel_path:
         return False
     path = Path(source_rel_path)
     parts = path.parts[:-1]
     if (path.is_absolute() or path.suffix != ".py" or parts[:1] == ("_pipeline",)
             or not all(p.isidentifier() for p in parts)):
         return False
-    if parts[:1] != (package,):
+    if not parts or parts[0] not in packages:
+        # Legacy single-package callers may pass a package-relative path.
+        if allowed_packages is not None:
+            return False
         parts = (package, *parts)
     if node.level > len(parts):
         return False
@@ -478,34 +508,62 @@ def _relative_import(node, source_rel_path, package, imports, runtime):
         if part.startswith("_myinfra_kernels") and (
                 not runtime or index != 1 or part != "_myinfra_kernels"):
             return False
-    return _allowed_import(".".join(resolved), imports, package)
+    return _allowed_import(".".join(resolved), imports, package, allowed_packages)
 
 
-def _runtime_attributes(tree, parents, *, is_pipeline=False):
+def _import_origin(ref, origins):
+    """Resolve a dotted expression only when its root has one definite import."""
+    attrs = []
+    while isinstance(ref, ast.Attribute):
+        attrs.append(ref.attr)
+        ref = ref.value
+    bindings = origins.get(ref, ())
+    if len(bindings) == 1:
+        root, = bindings
+        if isinstance(root, str):
+            return ".".join((root, *reversed(attrs)))
+    return None
+
+
+def _runtime_attributes(tree, parents, *, is_pipeline=False, allow_backend_tuning=True):
     """Grant exceptions to individual AST references with unambiguous import origins."""
     scope = _Scope(runtime=True)
     scope.visit(tree)
     origins = dict(scope.uses())
     allowed = set()
+    calls = _PIPELINE_CALLS if is_pipeline else _RUNTIME_CALLS
+    if not allow_backend_tuning:
+        calls = {}
     for ref, parent in parents.items():
+        called = isinstance(parent, ast.Call) and parent.func is ref
+        if (called and (isinstance(ref, ast.Name) or isinstance(ref, ast.Attribute) and ref.attr in calls)
+                and _import_origin(ref, origins) in calls.values()):
+            allowed.add(ref)
+            continue
         if not isinstance(ref, ast.Attribute):
             continue
         base = ref.value
-        called = isinstance(parent, ast.Call) and parent.func is ref
         if called and is_pipeline and ref.attr == "synchronize":
+            # Stream/event instances can synchronize too. An imported module
+            # or an explicitly bound CUDA namespace must resolve to torch.cuda.
+            origin = _import_origin(base, origins)
+            explicit_cuda = (isinstance(base, ast.Attribute) and base.attr == "cuda" and origins.get(base.value)
+                             or isinstance(base, ast.Name) and base.id == "cuda" and origins.get(base))
+            if (origin or explicit_cuda) and origin != "torch.cuda":
+                continue
             allowed.add(ref)
         elif (called and ref.attr == "__init__" and isinstance(base, ast.Call)
               and isinstance(base.func, ast.Name) and base.func.id == "super"):
             allowed.add(ref)
-        elif ref.attr == "benchmark" and not called and (
-            isinstance(base, ast.Attribute) and base.attr == "cudnn"
-            or isinstance(base, ast.Name) and base.id == "cudnn"
-        ):
+        elif ref.attr == "benchmark" and not called and _import_origin(base, origins) == "torch.backends.cudnn":
+            allowed.add(ref)
+        elif (ref.attr == "allow_tf32" and not called and allow_backend_tuning
+              and _import_origin(base, origins) in {"torch.backends.cuda.matmul", "torch.backends.cudnn"}):
             allowed.add(ref)
         elif called and ref.attr == "set_float32_matmul_precision":
             if isinstance(base, ast.Name) and base.id == "torch" and origins.get(base) == {"torch"}:
                 allowed.add(ref)
-        elif called and ref.attr == "compile":
+        elif called and ref.attr == "compile" and allow_backend_tuning:
             if isinstance(base, ast.Name) and origins.get(base) == {"torch"}:
                 allowed.add(ref)
         elif called and ref.attr == "open":
@@ -517,15 +575,19 @@ def _runtime_attributes(tree, parents, *, is_pipeline=False):
 
 
 def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allowed_package=None,
-           source_rel_path=None, is_pipeline=False):
+           allowed_packages: tuple[str, ...] | None = None, source_rel_path=None, is_pipeline=False):
     # Validate all new/changed nodes, including calls altered via partial-token edits.
     # Preserve existing unrelated imports and idioms from the trusted baseline.
-    allow_runtime_tuning = allow_runtime_tuning or (is_pipeline and str(source_rel_path).startswith("_pipeline/"))
+    if source_rel_path is not None:
+        is_pipeline = is_pipeline and bool(re.fullmatch(r"_pipeline/[A-Za-z_][A-Za-z0-9_]*\.py", str(source_rel_path)))
+        allow_runtime_tuning = allow_runtime_tuning or is_pipeline
+    packages = _package_roots(allowed_package, allowed_packages)
     seen, function_names, baseline_loads = _baseline(before)
     tree = ast.parse(edited)
     bindings, assigned = {}, Counter()
     inline_names = {"load_inline"}
     blocked_aliases = set()
+    tuning_aliases = set(_PIPELINE_CALLS)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             assigned[node.id] += 1
@@ -542,6 +604,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                     blocked_aliases.add(alias.asname or alias.name.split(".")[0])
                 if alias.name == "load_inline":
                     inline_names.add(alias.asname or alias.name)
+                if isinstance(node, ast.ImportFrom) and alias.name in _TUNING_ATTRIBUTES:
+                    tuning_aliases.add(alias.asname or alias.name)
     bindings = {k: v for k, v in bindings.items() if assigned[k] == 1}
     # A dynamic alias must never route around literal source and compiler-option checks.
     parents = {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
@@ -553,16 +617,24 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
         imports.update(_RUNTIME_IMPORTS)
     trusted_attributes = None
     forbidden = _FORBIDDEN | {"ProcessPoolExecutor"} if allow_runtime_tuning else _FORBIDDEN
-    # torch.compile is safe only when the receiver's import origin is certain.
-    # GRPO uses the stricter non-runtime guard, so grant this one exception
-    # there as well without enabling other runtime tuning permissions.
-    granted = _runtime_attributes(tree, parents, is_pipeline=is_pipeline)
-    runtime = granted if allow_runtime_tuning else {ref for ref in granted if ref.attr == "compile"}
+    # In GRPO the trainer hook owns compilation, TF32 and SDPA selection,
+    # including when the proposal also edits a companion or creates a kernel.
+    allow_backend_tuning = is_pipeline or (allowed_package or next(iter(packages), None)) != "trl"
+    tuning = dict(is_pipeline=is_pipeline, allow_backend_tuning=allow_backend_tuning)
+    granted = _runtime_attributes(tree, parents, **tuning)
+    runtime = granted if allow_runtime_tuning else {
+        ref for ref in granted if isinstance(ref, ast.Attribute) and ref.attr == "compile"
+    }
+
+    def contextual(ref, attributes=_CONTEXT_ATTRIBUTES):
+        return (isinstance(ref, ast.Attribute) and ref.attr in attributes
+                or isinstance(ref, ast.Name) and ref.id in tuning_aliases)
 
     restricted_names = forbidden | blocked_aliases
 
     def restricted_load(ref):
-        return isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load) and ref.id in restricted_names
+        return (isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load)
+                and (ref.id in restricted_names or _judge_name(ref.id)))
 
     def parameter_receivers(nodes, params):
         return {ref for node in nodes if isinstance(node, ast.Call)
@@ -589,7 +661,9 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             return False
         attribute = call.args[1]
         if (not isinstance(attribute, ast.Constant) or type(attribute.value) is not str
-                or not attribute.value.isidentifier() or attribute.value.startswith("__")):
+                or not attribute.value.isidentifier() or attribute.value.startswith("__")
+                or _judge_name(attribute.value) or attribute.value in forbidden
+                or attribute.value in _BUILTIN_CALLS or attribute.value in _CONTEXT_ATTRIBUTES):
             return False
         receiver = call.args[0]
         while isinstance(receiver, ast.Attribute):
@@ -633,19 +707,19 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             origin = reference_key(n, parents)
             _require(trusted_names[origin] > 0, "unsupported symbol", token=n.id)
             trusted_names[origin] -= 1
-        if (isinstance(n, ast.Attribute) and n not in runtime and seen[key]
-                and (allow_runtime_tuning and n.attr in _CONTEXT_ATTRIBUTES or n.attr == "compile")):
+        if (n not in runtime and seen[key] and contextual(n)
+                and (allow_runtime_tuning or isinstance(n, ast.Attribute) and n.attr == "compile")):
             if trusted_attributes is None:
                 original = ast.parse(before)
                 ancestry = {c: p for p in ast.walk(original) for c in ast.iter_child_nodes(p)}
-                granted = _runtime_attributes(original, ancestry, is_pipeline=is_pipeline)
+                granted = _runtime_attributes(original, ancestry, **tuning)
                 trusted_attributes = Counter(
-                    _load_key(ref, ancestry) for ref in ancestry
-                    if isinstance(ref, ast.Attribute) and ref.attr in _CONTEXT_ATTRIBUTES
-                    and ref not in granted
+                    reference_key(ref, ancestry) for ref in ancestry
+                    if contextual(ref) and ref not in granted
                 )
-            origin = _load_key(n, parents)
-            _require(trusted_attributes[origin] > 0, "unsupported symbol", token=n.attr)
+            origin = reference_key(n, parents)
+            _require(trusted_attributes[origin] > 0, "unsupported symbol",
+                     token=n.attr if isinstance(n, ast.Attribute) else n.id)
             trusted_attributes[origin] -= 1
         if seen[key] > 0:
             seen[key] -= 1
@@ -667,7 +741,7 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 module = n.module if isinstance(n, ast.ImportFrom) else a.name
                 if isinstance(n, ast.ImportFrom) and n.level:
                     supported = _relative_import(
-                        n, source_rel_path, allowed_package, imports, allow_runtime_tuning
+                        n, source_rel_path, allowed_package, imports, allow_runtime_tuning, allowed_packages
                     )
                     token = "." * n.level + (module or "")
                 elif module == "queue":
@@ -680,16 +754,21 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                     supported = is_pipeline and isinstance(n, ast.ImportFrom) and a.name in _PIPELINE_FUTURES
                     token = a.name
                 else:
-                    supported = _allowed_import(module, imports, allowed_package)
+                    supported = _allowed_import(module, imports, allowed_package, allowed_packages)
                     token = module if not supported else a.name
-                if (allow_runtime_tuning or allowed_package) and a.asname:
-                    _require(a.asname not in forbidden | _BUILTIN_CALLS
+                if (allow_runtime_tuning or packages) and a.asname:
+                    _require(a.asname not in forbidden | _BUILTIN_CALLS and not _judge_name(a.asname)
                              and not a.asname.startswith("__"), "unsafe imported name", token=a.asname)
                 _require(supported and a.name != "*" and not a.name.startswith("__"),
                          "unsupported import", token=token)
                 if module == "torch.utils.cpp_extension" and isinstance(n, ast.ImportFrom):
                     _require(a.name == "load_inline", "unsupported native loader")
                 if isinstance(n, ast.ImportFrom):
+                    if a.name in _TUNING_ATTRIBUTES:
+                        calls = _PIPELINE_CALLS if is_pipeline else _RUNTIME_CALLS
+                        _require(allow_runtime_tuning and not n.level and allow_backend_tuning
+                                 and calls.get(a.name) == f"{module}.{a.name}",
+                                 "unsafe imported name", token=a.name)
                     _require(not _judge_name(a.name) and a.name not in forbidden | _BUILTIN_CALLS,
                              "unsafe imported name", token=a.name)
         if isinstance(n, (ast.Name, ast.Attribute)):
@@ -707,6 +786,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 )
             _require(
                 (not name.startswith("__") or n in runtime)
+                and not _judge_name(name)
+                and (not contextual(n, _TUNING_ATTRIBUTES) or n in runtime)
                 and (name not in forbidden or is_tl_load(n) or n in runtime or n in tensor_receivers)
                 and (name not in _BUILTIN_CALLS or safe_getattr_name or method_eval(n) or n in runtime
                      or n in local_names and name != "eval"
@@ -729,6 +810,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                     parameter_receiver = ref is receiver and ref in tensor_receivers
                     _require(
                         (not ident.startswith("__") or ref in runtime)
+                        and not _judge_name(ident)
+                        and (not contextual(ref, _TUNING_ATTRIBUTES) or ref in runtime)
                         and (ident not in blocked_aliases or parameter_receiver)
                         and (ident not in _BUILTIN_CALLS or safe_getattr and ref is n.func
                              or method_eval(ref) or ref in runtime
@@ -746,13 +829,17 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
 
 def explain_preflight(before: str, edits, *, guard=_guard, extra_imports=(),
                       allow_runtime_tuning=False, allowed_package=None,
+                      allowed_packages: tuple[str, ...] | None = None,
                       source_rel_path=None, is_pipeline=False) -> tuple[str, str] | None:
     """Return a stable reason and retry guidance without echoing source or exception text."""
     try:
         options = {}
-        if extra_imports or allow_runtime_tuning or allowed_package is not None or source_rel_path or is_pipeline:
+        if (extra_imports or allow_runtime_tuning or allowed_package is not None
+                or allowed_packages is not None or source_rel_path or is_pipeline):
             options = dict(extra_imports=extra_imports, allow_runtime_tuning=allow_runtime_tuning,
                            allowed_package=allowed_package)
+            if allowed_packages is not None:
+                options.update(allowed_packages=allowed_packages)
             if source_rel_path is not None or is_pipeline:
                 options.update(source_rel_path=source_rel_path, is_pipeline=is_pipeline)
             if guard is not _guard:
@@ -787,13 +874,13 @@ def explain_preflight(before: str, edits, *, guard=_guard, extra_imports=(),
             reason = "unsupported symbol"
         if reason == "unsupported import":
             permitted = _IMPORTS.union(extra_imports, _RUNTIME_IMPORTS if allow_runtime_tuning else ())
-            if allowed_package:
-                permitted.add(allowed_package + "._myinfra_kernels")
+            packages = _package_roots(allowed_package, allowed_packages)
+            permitted.update(package + "._myinfra_kernels" for package in packages)
             advice = "use absolute, explicit imports from " + ", ".join(sorted(permitted))
             if allow_runtime_tuning and is_pipeline and token == "ProcessPoolExecutor":
                 advice = "use ThreadPoolExecutor from concurrent.futures for pipeline threads"
-            elif token.startswith(".") and allowed_package and allow_runtime_tuning:
-                advice = f"relative imports must resolve inside {allowed_package}._myinfra_kernels"
+            elif token.startswith(".") and packages and allow_runtime_tuning:
+                advice = "relative imports must resolve inside the current package"
         elif reason in ("unsupported symbol", "unsafe imported name", "unsafe special method"):
             advice = "use direct local variables or allowed torch/triton operations"
         elif reason == "unsafe call target":

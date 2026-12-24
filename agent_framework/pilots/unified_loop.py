@@ -307,34 +307,37 @@ class WavePlanner:
         return meta, prompt
 
 
-def apply_proposal(source, proposal, overlay, targets, package, *, extra_sources=None, allow_package_edits=False,
-                   apply_fn=None):
+def apply_proposal(source, proposal, overlay, targets, package, *, extra_sources=None, extra_packages=None,
+                   allow_package_edits=False, apply_fn=None):
     if not isinstance(proposal, dict):
         raise ValueError("invalid proposal")
     patch = dict(proposal)
     for key in ("diagnosis", "rationale"):
         if not isinstance(patch.pop(key, ""), str):
             raise ValueError("invalid proposal text")
-    (apply_fn or apply_overlay)(source, patch, overlay, targets, package_name=package, extra_sources=extra_sources,
-                  allow_package_edits=allow_package_edits)
+    options = dict(package_name=package, extra_sources=extra_sources, allow_package_edits=allow_package_edits)
+    if extra_packages:
+        options["extra_packages"] = extra_packages
+    (apply_fn or apply_overlay)(source, patch, overlay, targets, **options)
 
 
-def _write_replay_step(root, spec, node, overlay, parent_overlays, proposal, package, extra_sources):
+def _write_replay_step(root, spec, node, overlay, parent_overlays, proposal, package, extra_sources,
+                       extra_packages=None):
     """Capture the delta against the exact input, before temporary merged sources are removed."""
     try:
         ids = node["parent_ids"]
         source = parent_overlays[ids[0]] if len(ids) == 1 else root / "merged"
-        # Overlays copy the entire package. Only the validated edits and a generated
-        # kernel package initializer can differ from the input.
+        # Each touched package may also acquire an empty kernel initializer.
         names = set(proposal.get("file_edits", {})) | set(proposal.get("new_files", {}))
-        init = f"{package}/_myinfra_kernels/__init__.py"
-        if (overlay / init).is_file():
-            names.add(init)
+        for pkg in (package, *sorted(extra_packages or {})):
+            init = f"{pkg}/_myinfra_kernels/__init__.py"
+            if (overlay / init).is_file():
+                names.add(init)
         files, patch = {}, bytearray()
         for name in sorted(names):
-            if not is_allowed_package_file(name, package, extra_sources):
+            if not is_allowed_package_file(name, package, extra_sources, extra_packages):
                 return
-            original = source_path(source, name, extra_sources or {})
+            original = source_path(source, name, extra_sources or {}, extra_packages)
             edited = overlay / name
             if any(p.resolve() != p.absolute() for p in (original, edited)):
                 return
@@ -479,16 +482,16 @@ def _complete(config, traces, label, prompt, context, controller, api_retries, *
 
 
 def _optimize(config, traces, source, targets, context, controller, api_retries, *, extra_sources=None,
-              trace_prefix=None, allow_package_reads=False):
+              extra_packages=None, trace_prefix=None, allow_package_reads=False):
     source = source.resolve()
 
     def read(name):
         package = context.get("package_name")
-        if package and not is_allowed_package_file(name, package, extra_sources):
+        if package and not is_allowed_package_file(name, package, extra_sources, extra_packages):
             raise ValueError("unapproved source window")
         if (not package or not allow_package_reads) and name not in targets:
             raise ValueError("unapproved source window")
-        path = source_path(source, name, extra_sources or {})
+        path = source_path(source, name, extra_sources or {}, extra_packages)
         if path.resolve() != path.absolute() or not path.is_file():
             raise ValueError("unapproved source window")
         return path.read_text(encoding="utf-8")
@@ -650,8 +653,15 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         raise ValueError("expected bool or None for rolling_replenish")
     duration_s, max_rounds, unlimited = loop_budget(duration_s, max_rounds, unlimited)
     extra_sources = adapter.extra_sources(spec) if hasattr(adapter, "extra_sources") else {}
-    scope = SourceScope(spec.source_root, package, targets, restricted=restricted, extra_sources=extra_sources,
-                        allow_namespace_package=getattr(adapter, "allow_namespace_package", False))
+    extra_packages = adapter.extra_packages(spec) if hasattr(adapter, "extra_packages") else {}
+    sources = dict(extra_sources=extra_sources, extra_packages=extra_packages)
+    # Legacy custom hooks without additional sources keep their original signature.
+    hook_sources = {key: value for key, value in sources.items() if value}
+    namespace = getattr(adapter, "allow_namespace_package", False)
+    scope = SourceScope(spec.source_root, package, targets, restricted=restricted,
+                        allow_namespace_package=namespace, **sources)
+    if any(work.is_relative_to(p) or p.is_relative_to(work) for p in scope.extra_packages.values()):
+        raise ValueError("keep run and companion package directories separate")
     pool_devices = tuple(spec.devices)
     if device_pool is not None:
         pool_devices = tuple(dict.fromkeys(str(int(d)) for d in device_pool))
@@ -713,6 +723,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     rolling_replenish=rolling)
     if resume_metadata is not None:
         workload["resumed_from"] = resume_metadata
+    if extra_packages and scope.package_edits:
+        workload["extra_packages"] = sorted(extra_packages)
     if device_pool is not None:
         workload["device_pool"] = pool_devices
 
@@ -823,7 +835,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             return history.copy()
 
     live_tracker = LiveRunTracker(work)
-    inspector = LiveInspector(spec.source_root, package, extra_sources=extra_sources, work_dir=work,
+    inspector = LiveInspector(spec.source_root, package, **sources, work_dir=work,
                               live_tracker=live_tracker, target_files=targets, history_provider=history_snapshot,
                               allowed_files=scope.allowed_files)
 
@@ -877,7 +889,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         ids = job["parent_ids"]
         if len(ids) == 2:
             merge_overlays(spec.source_root, *(wave_parents[p] for p in ids), source,
-                           package_name=package, extra_sources=extra_sources)
+                           package_name=package, allow_namespace_package=namespace, **sources)
         files = scope.optimizer_inputs(source, plan, job["metadata"]["branch"])
         parent_rate = max((r["speedup"] for r in wave_history
                            if r.get("node_id") in ids and r["status"] == "PASS"), default=1.0)
@@ -889,8 +901,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         def request(ctx):
             args = (config, traces, source, files["target_files"], ctx, controller, api_retries)
             if custom := getattr(adapter, "propose", None):
-                return custom(*args, allow_package_reads=scope.package_edits)
-            return _optimize(*args, extra_sources=extra_sources, allow_package_reads=scope.package_edits)
+                return custom(*args, allow_package_reads=scope.package_edits, **hook_sources)
+            return _optimize(*args, **sources, allow_package_reads=scope.package_edits)
 
         return request_patch(request, body, wave_history, allow_stop=config is None,
                              max_attempts=getattr(adapter, "proposal_attempts", 3))
@@ -960,16 +972,16 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 record(row)
                 return
             if custom := getattr(adapter, "apply_proposal", None):
-                custom(source, proposal, overlay, targets, allow_package_edits=scope.package_edits)
+                custom(source, proposal, overlay, targets, allow_package_edits=scope.package_edits, **hook_sources)
             else:
-                apply_proposal(source, proposal, overlay, targets, package, extra_sources=extra_sources,
+                apply_proposal(source, proposal, overlay, targets, package, **sources,
                                allow_package_edits=scope.package_edits)
             commit_guidance(work, row, guidance)
             row.update(name=proposal["name"], files=[*proposal.get("file_edits", {}), *proposal.get("new_files", {})])
             row["modified_files"] = modified_files(job["wave_history"], ids, row["files"])
             node["modified_files"] = row["modified_files"]
             write_env_snapshot(root / "proposal.json", proposal)
-            _write_replay_step(root, spec, row, overlay, job["wave_parents"], proposal, package, extra_sources)
+            _write_replay_step(root, spec, row, overlay, job["wave_parents"], proposal, package, **sources)
             requested = proposal.get("screen_min_speedup", plan.get("screen_min_speedup", threshold))
             row["screen_threshold_used"] = screen_threshold(spec.min_speedup, confirmation, requested)
             screen = replace(spec, min_speedup=row["screen_threshold_used"]) if confirmation else spec

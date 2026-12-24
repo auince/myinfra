@@ -326,7 +326,7 @@ def train():
             self.assertTrue(common.load_pipeline(SimpleNamespace(root=candidate, pipeline=path), "unused").registered)
         with self.assertRaises(ValueError):
             common.load_pipeline(SimpleNamespace(root=candidate, pipeline=self.pipe), "unused")
-        with patch("subprocess.run", run):
+        with patch.object(adapter, "extra_packages", return_value={}), patch("subprocess.run", run):
             for arm, overlay in (("b1", None), ("c", candidate), ("b2", None)):
                 adapter.run_arm(spec, self.root / arm, overlay)
         self.assertEqual(["--pipeline" in cmd for cmd in commands], [False, True, False])

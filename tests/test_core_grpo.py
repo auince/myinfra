@@ -202,8 +202,92 @@ class GrpoTests(unittest.TestCase):
         self.assertIs(torch.backends.cudnn.deterministic, True)
         self.assertIs(torch.backends.cudnn.benchmark, False)
         self.assertIs(torch.backends.cuda.matmul.allow_tf32, False)
+        self.assertIs(torch.backends.cudnn.allow_tf32, False)
+        self.assertIs(settings["pipeline_applied"], False)
+        self.assertEqual(settings["runtime_options"], {})
         self.assertIs(settings["deterministic_algorithms"], True)
         self.assertEqual(settings["cublas_workspace_config"], ":16:8")
+
+    def test_candidate_pipeline_applies_only_supported_options_and_freezes_workload(self):
+        path = self.root / "_pipeline/grpo_pipeline.py"
+        args = bench_driver.parse_args(evaluator._driver_command(self.spec, self.root / "out", path)[4:])
+        pipeline = Mock()
+        pipeline.runtime_options.return_value = {"deterministic": False, "allow_tf32": True}
+        pipeline.grpo_config_overrides.side_effect = lambda args: dict(
+            use_vllm=True, gradient_checkpointing=False, optim="adamw_torch", torch_compile=True,
+            generation_kwargs={"use_cache": True})
+
+        class Config(SimpleNamespace):
+            def __init__(self, use_vllm=False, generation_kwargs=None, **kwargs):
+                super().__init__(use_vllm=use_vllm, generation_kwargs=generation_kwargs, **kwargs)
+
+        torch = MagicMock()
+        torch.float16 = torch.bfloat16 = "dtype"
+        trainer = MagicMock(optimizer=None, optimizer_cls_and_kwargs=None)
+        trainer.accelerator.device = "cuda:0"
+        trainer.state = SimpleNamespace(global_step=1, log_history=[dict(loss=1, num_tokens=4)])
+
+        def construct(**kwargs):
+            trainer.args = kwargs["args"]
+            trainer.max_completion_length = trainer.args.max_completion_length
+            trainer.generation_config = SimpleNamespace(max_new_tokens=trainer.max_completion_length)
+            trainer.train_dataset = kwargs["train_dataset"]
+            return trainer
+
+        trl = SimpleNamespace(GRPOTrainer=Mock(side_effect=construct), GRPOConfig=Config, __file__="trl.py")
+        with (patch.dict(sys.modules, torch=torch, trl=trl, datasets=MagicMock(), transformers=MagicMock()),
+              patch.dict(os.environ, WORLD_SIZE="1"),
+              patch.object(bench_driver, "_load_pipeline", return_value=pipeline) as load,
+              patch.object(bench_driver, "_wrap_vllm_generate", return_value=None) as wrap,
+              patch.object(bench_driver, "load_training_columns", return_value={"prompt": ["test"]})):
+            settings = bench_driver._train_grpo(args, self.root)["profile"]["distributed_config"]
+            load.assert_called_once_with(path)
+            pipeline.prepare_trainer.assert_called_once_with(trainer, args)
+            trainer.train.assert_called_once()
+            trainer.get_optimizer_cls_and_kwargs.assert_not_called()
+            wrap.assert_called_once_with(trainer, args.seed)
+            torch.use_deterministic_algorithms.assert_called_once_with(False)
+            self.assertEqual(trainer.args.generation_kwargs, {"use_cache": True})
+            self.assertNotIn("torch_compile", vars(trainer.args))
+            self.assertTrue(settings["pipeline_applied"])
+            self.assertTrue(settings["effective_use_vllm"])
+            self.assertFalse(settings["effective_gradient_checkpointing"])
+            self.assertEqual(settings["effective_optim"], "adamw_torch")
+            self.assertEqual(settings["runtime_options"], pipeline.runtime_options.return_value)
+            for key, mutation in (
+                ("max_steps", lambda t, a: setattr(t.args, "max_steps", 1)),
+                ("temperature", lambda t, a: setattr(t.args, "temperature", 0.5)),
+                ("dtype", lambda t, a: t.args.model_init_kwargs.update(dtype="other")),
+                ("sampling", lambda t, a: t.args.generation_kwargs.update(top_k=5)),
+                ("length", lambda t, a: setattr(t, "max_completion_length", 1)),
+                ("tokens", lambda t, a: setattr(t.generation_config, "max_new_tokens", 1)),
+                ("dataset", lambda t, a: setattr(t, "train_dataset", [])),
+            ):
+                pipeline.prepare_trainer.side_effect = mutation
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "frozen GRPO workload"):
+                    bench_driver._train_grpo(args, self.root)
+            trainer.train.assert_called_once()
+
+    def test_candidate_vllm_options_respect_workload_limits(self):
+        spec = replace(self.spec, vllm_max_model_length=2048, vllm_gpu_memory_utilization=0.5)
+        command = evaluator._driver_command(spec, self.root / "out", self.root / "_pipeline/grpo_pipeline.py")
+        args = bench_driver.parse_args(command[4:])
+        self.assertFalse(args.use_vllm)
+        self.assertEqual((args.vllm_max_model_length, args.vllm_gpu_memory_utilization), (2048, 0.5))
+        for overrides in ({"vllm_mode": "unsupported"}, {"vllm_gpu_memory_utilization": 1.0},
+                          {"vllm_max_model_length": 32}, {"vllm_enable_sleep_mode": 1}):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                bench_driver._validate_grpo_config_overrides(overrides)
+
+    def test_legacy_overlay_reuse_rejects_symlink_ancestor_before_cleanup(self):
+        original = self.root / "private/overlay" / ENTROPY
+        original.parent.mkdir(parents=True)
+        original.write_text("preserve")
+        alias = self.root / "alias"
+        alias.symlink_to(self.root / "private", target_is_directory=True)
+        with self.assertRaises(ValueError):
+            loop.apply_overlay(self.repo, loop.GrpoProposal(**self.edit), alias / "overlay")
+        self.assertEqual(original.read_text(), "preserve")
 
     def test_adafactor_selection_is_restored_after_training(self):
         args = bench_driver.parse_args(["--mode", "grpo-trainer", "--optim", "adafactor",
@@ -335,7 +419,8 @@ class GrpoTests(unittest.TestCase):
         def driver(cmd, *, cwd, **kwargs):
             (cwd / "metrics.json").write_text(json.dumps(vars(self.base)))
 
-        with patch.dict(os.environ, clear=True), patch.object(evaluator.subprocess, "run", side_effect=driver) as run:
+        with (patch.dict(os.environ, clear=True), patch.object(evaluator, "discover_installed_package", return_value=None),
+              patch.object(evaluator.subprocess, "run", side_effect=driver) as run):
             evaluator.run_trl_subprocess(self.spec, self.work)
             self.assertEqual(run.call_args.kwargs["env"]["CUBLAS_WORKSPACE_CONFIG"], ":4096:8")
             os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
@@ -350,7 +435,7 @@ class GrpoTests(unittest.TestCase):
             environments.append(kwargs["env"])
             Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(vars(self.base)))
         with patch.dict(os.environ, clear=True), \
-             patch.object(evaluator, "_installed_vllm_dir", return_value=None), \
+             patch.object(evaluator, "discover_installed_package", return_value=None), \
              patch.object(evaluator.subprocess, "run", side_effect=driver):
             bounded = replace(self.spec, vllm_max_model_length=2048)
             evaluator.run_trl_subprocess(bounded, self.root / "disabled")
@@ -379,25 +464,40 @@ class GrpoTests(unittest.TestCase):
         (package / "__init__.py").touch()
         overlay = self.root / "overlay"
         overlay.mkdir()
+        pipeline = overlay / "_pipeline/grpo_pipeline.py"
+        pipeline.parent.mkdir()
+        pipeline.touch()
         calls = []
         def launch(command, work, env, **kwargs):
-            calls.append((env.copy(), kwargs))
+            calls.append((env.copy(), kwargs, command))
             return command, "digest"
         def driver(cmd, **kwargs):
             Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(vars(self.base)))
         with patch.object(evaluator, "isolated", return_value=True), \
+             patch.object(evaluator, "discover_installed_package", return_value=None), \
              patch.object(evaluator, "_installed_vllm_dir", return_value=package) as probe, \
              patch.object(evaluator, "launch_command", side_effect=launch), \
              patch.object(evaluator, "verify_worker"), \
              patch.object(evaluator.subprocess, "run", side_effect=driver):
             evaluator.run_trl_subprocess(replace(self.spec, use_vllm=True), self.work, overlay)
             evaluator.run_trl_subprocess(self.spec, self.root / "disabled")
-        probe.assert_called_once()
+            (overlay / "vllm").mkdir()
+            (overlay / "vllm/__init__.py").touch()
+            evaluator.run_trl_subprocess(self.spec, self.root / "shadow", overlay)
+            with self.assertRaisesRegex(ValueError, "overlaps worker overlay"):
+                evaluator.run_trl_subprocess(self.spec, self.root / "overlap", package)
+        self.assertEqual(probe.call_count, 4)
         self.assertIn(package, calls[0][1]["readonly"])
         paths = calls[0][0]["PYTHONPATH"].split(os.pathsep)
         self.assertEqual(paths[0], str(overlay.resolve()))
         self.assertEqual(paths[-1], str(package.parent))
-        self.assertNotIn(package, calls[1][1]["readonly"])
+        self.assertIn(package, calls[1][1]["readonly"])
+        self.assertNotIn("--pipeline", calls[1][2])
+        self.assertNotIn(package, calls[2][1]["readonly"])
+        self.assertNotIn(str(package.parent), calls[2][0]["PYTHONPATH"].split(os.pathsep))
+        for i in (0, 2):
+            command = calls[i][2]
+            self.assertEqual(command[command.index("--pipeline") + 1], str(pipeline))
 
     def test_vllm_probe_uses_isolated_interpreter(self):
         package = self.root / "vllm"
@@ -480,7 +580,8 @@ class GrpoTests(unittest.TestCase):
             receipt = dict(vars(candidate), from_driver=False, world_size=None)
             Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(receipt))
 
-        with patch.object(evaluator.subprocess, "run", side_effect=driver):
+        with (patch.object(evaluator, "discover_installed_package", return_value=None),
+              patch.object(evaluator.subprocess, "run", side_effect=driver)):
             sample = evaluator.run_trl_subprocess(self.spec, self.root / "driver")
         self.assertTrue(sample.from_driver)
         self.assertEqual(sample.receipt_errors, [])
@@ -611,7 +712,8 @@ class GrpoTests(unittest.TestCase):
                            early_stopped_steady=False, **training_receipt(rate, n))
             args.out.write_text(json.dumps(receipt))
 
-        with (patch.object(evaluator.subprocess, "run", driver),
+        with (patch.object(evaluator.subprocess, "check_output", return_value=""),
+              patch.object(evaluator.subprocess, "run", driver),
               patch.object(transport, "complete", return_value=json.dumps(self.edit)) as api):
             result = loop.run_grpo_loop(replace(self.spec, train_file=str(train)), self.work,
                                         loop.astra_proposer(self.root, self.repo),

@@ -11,11 +11,13 @@ import subprocess
 import time
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from agent_framework.pilots.worker_launch import isolated, launch_command, verify_worker, worker_environment
 from typing import Callable, Literal
 
 from agent_framework.redaction import PRIVATE_VALUE as _SECRET_RE
 from agent_framework.pilots.training_evidence import compare_updates, rate_after_warmup
+from agent_framework.pilots.worker_launch import (
+    companion_mounts, discover_installed_package, isolated, launch_command, verify_worker, worker_environment, worker_overlay,
+)
 
 from ..paired import inconclusive, paired_floor
 from .steady_state import steady_training
@@ -92,19 +94,13 @@ class GrpoWorkloadSpec:
         return Path(self.trl_repo).resolve()
 
     def __post_init__(self):
-        from .bench_driver import DEFAULT_KERNEL_SHAPE
+        from .bench_driver import DEFAULT_KERNEL_SHAPE, _validate_vllm_options
 
         if self.hidden_size is None:
             self.hidden_size = DEFAULT_KERNEL_SHAPE[0]
         if self.vocab_size is None:
             self.vocab_size = DEFAULT_KERNEL_SHAPE[1]
-        if (type(self.use_vllm) is not bool or self.vllm_mode not in ("colocate", "server")
-                or type(self.vllm_gpu_memory_utilization) not in (int, float)
-                or not math.isfinite(self.vllm_gpu_memory_utilization)
-                or not 0.05 <= self.vllm_gpu_memory_utilization <= 0.9
-                or (self.vllm_max_model_length is not None
-                    and (type(self.vllm_max_model_length) is not int or self.vllm_max_model_length < 128))):
-            raise ValueError("invalid vLLM options")
+        _validate_vllm_options(vars(self))
         if (type(self.gradient_accumulation_steps) is not int or self.gradient_accumulation_steps < 1
                 or self.dtype not in ("auto", "bf16", "fp16", "fp32")
                 or not all(isinstance(v, str) and v.strip() for v in (self.reward_fn, self.optim))
@@ -695,7 +691,7 @@ def evaluate_grpo_bcb(
 _DRIVER = "agent_framework.pilots.grpo_loop.bench_driver"
 
 
-def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
+def _driver_command(spec: GrpoWorkloadSpec, out: Path, pipeline: Path | None = None) -> list[str]:
     command = [
         spec.python_bin, "-B", "-m", _DRIVER,
         "--mode", spec.mode,
@@ -712,12 +708,17 @@ def _driver_command(spec: GrpoWorkloadSpec, out: Path) -> list[str]:
         "--out", str(out),
     ]
     if spec.use_vllm:
-        command.extend(["--use-vllm", "--vllm-mode", spec.vllm_mode,
+        command.append("--use-vllm")
+    if spec.use_vllm or pipeline is not None:
+        # A candidate opting in must inherit the site's resource settings.
+        command.extend(["--vllm-mode", spec.vllm_mode,
                         "--vllm-gpu-memory-utilization", str(spec.vllm_gpu_memory_utilization)])
         if spec.vllm_max_model_length is not None:
             command.extend(["--vllm-max-model-length", str(spec.vllm_max_model_length)])
     if spec.mode == "grpo-trainer" and spec.early_stop_steady:
         command.extend(["--early-stop-steady", "--min-steady-steps", str(spec.min_steady_steps)])
+    if pipeline is not None:
+        command.extend(["--pipeline", str(pipeline)])
     return command
 
 
@@ -766,14 +767,7 @@ def _run_local_ranks(command, env, work_dir, world, timeout):
 
 
 def _installed_vllm_dir(python_bin: str, work_dir: Path) -> Path | None:
-    """Locate the interpreter's installed package without importing it or using cwd/PYTHONPATH."""
-    probe = ("import importlib.util; s = importlib.util.find_spec('vllm'); "
-             "print(s.origin if s and s.origin else '')")
-    origin = subprocess.check_output([python_bin, "-I", "-B", "-c", probe], cwd=work_dir,
-                                     env=worker_environment(), stdin=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, text=True, timeout=30).strip()
-    path = Path(origin)
-    return path.parent if origin and path.is_absolute() and path.name == "__init__.py" and path.is_file() else None
+    return discover_installed_package(python_bin, "vllm", work_dir)
 
 
 def run_trl_subprocess(
@@ -798,28 +792,26 @@ def run_trl_subprocess(
         train_file=str(Path(spec.train_file).absolute()) if spec.train_file else "",
     )
     roots = [spec.trl_repo, str(Path(__file__).resolve().parents[3])]
+    pipeline = None
     if overlay_dir is not None:
-        roots.insert(0, str(overlay_dir.resolve()))
+        hook = "grpo_pipeline.py" if spec.mode == "grpo-trainer" else None
+        overlay_dir, pipeline = worker_overlay(overlay_dir, hook)
+        roots.insert(0, str(overlay_dir))
     restricted = isolated() and spec.mode != "synthetic"
-    vllm_dir = None
-    if restricted and spec.mode == "grpo-trainer" and spec.use_vllm:
+    companions = ()
+    if restricted and spec.mode == "grpo-trainer":
+        # A candidate can opt into vLLM even when both controls use Transformers.
         vllm_dir = _installed_vllm_dir(spec.python_bin, work_dir)
-        if vllm_dir and not vllm_dir.resolve().is_relative_to(work_dir):
-            if overlay_dir and Path(overlay_dir).resolve().is_relative_to(vllm_dir.resolve()):
-                raise ValueError("vllm package overlaps worker overlay")
-            # Keep trial overlays first. The package's parent also prevents a
-            # sibling checkout from shadowing an editable finder as a namespace.
-            roots.append(str(vllm_dir.parent))
-            if overlay_dir and vllm_dir.resolve().is_relative_to(Path(overlay_dir).resolve()):
-                vllm_dir = None  # Already mounted with the overlay.
-        else:
-            vllm_dir = None
+        transformers_dir = discover_installed_package(spec.python_bin, "transformers", work_dir)
+        companions = companion_mounts(work_dir, overlay_dir, transformers_dir, vllm_dir)
+        # Editable installs can live outside the venv. Only the package itself is bound.
+        roots.extend(str(p.parent) for p in companions)
     env = dict(
         worker_environment(),
         CUDA_VISIBLE_DEVICES=",".join(spec.devices),
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONUNBUFFERED="1",
-        PYTHONPATH=os.pathsep.join(roots),
+        PYTHONPATH=os.pathsep.join(dict.fromkeys(roots)),
         TORCHINDUCTOR_CACHE_DIR=str(work_dir / "cache"),
         VLLM_CACHE_ROOT=str(work_dir / "vllm-cache"),
         TRITON_CACHE_DIR=str(work_dir / "triton"),
@@ -832,14 +824,14 @@ def run_trl_subprocess(
     env.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     if spec.mode == "grpo-trainer":
         env.setdefault("TORCH_LOGS", "recompiles")
-    command = _driver_command(spec, out)
+    command = _driver_command(spec, out, pipeline)
     world = len(spec.devices) if spec.mode == "grpo-trainer" else 1
     if world > 1 and restricted:
         command = [spec.python_bin, "-B", "-m", "agent_framework.pilots.rank_group",
                    str(world), str(spec.timeout_s), *command]
     command, expected_code = launch_command(
         command, work_dir, env, devices=spec.devices, world=world, restricted=restricted,
-        readonly=(spec.trl_repo, overlay_dir, spec.model_dir, spec.train_file, vllm_dir))
+        readonly=(spec.trl_repo, overlay_dir, spec.model_dir, spec.train_file, *companions))
     if world > 1:
         try:
             if restricted:

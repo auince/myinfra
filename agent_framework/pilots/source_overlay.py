@@ -14,8 +14,11 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from .kernel_loop.materialize import _SAFE_CLASS_DUNDERS, _apply, _guard, explain_preflight
+from .kernel_loop.materialize import (
+    _BUILTIN_CALLS, _FORBIDDEN, _SAFE_CLASS_DUNDERS, _apply, _guard, _judge_name, explain_preflight,
+)
 from .stage_gate import SCREEN_FIELDS, validate_screen_options
+from .worker_launch import normalize_system_aliases
 
 
 def _interface(source):
@@ -94,33 +97,103 @@ def _interface_preserved(before, after, *, allow_new_public=False):
     return True
 
 
-def source_path(source, name, extra_sources):
-    path = source / name
-    if name in extra_sources and not path.exists() and not path.is_symlink():
-        return extra_sources[name]
+_EXCLUDED = {"tests", "__pycache__", "agent_framework", "agent_framework.py"}
+_RESERVED = {n.casefold() for n in _FORBIDDEN | _BUILTIN_CALLS | _EXCLUDED | {"_pipeline"}}
+_SYSTEM_DIRS = tuple(Path(p).resolve() for p in ("/etc", "/dev", "/proc", "/sys"))
+_BROAD_ROOTS = {Path(p).resolve() for p in ("/", "/var", "/tmp", "/root")}
+
+
+def _overlap(a, b):
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _validate_extra_packages(source, package_name, extra_packages):
+    if extra_packages is None:
+        return {}
+    if not isinstance(extra_packages, Mapping):
+        raise ValueError("invalid extra packages")
+    if not extra_packages:
+        return {}
+    names = {package_name.casefold()} if package_name else set()
+    roots = [source.resolve()] if source is not None else []
+    home = Path.home().resolve()
+    for package, root in extra_packages.items():
+        if (not isinstance(package, str) or not package.isidentifier() or package.startswith("__") or _judge_name(package)
+                or package.casefold() in _RESERVED or package.casefold() in names):
+            raise ValueError("invalid extra package name")
+        # A venv under home or a temporary checkout is fine. Never grant the
+        # roots themselves, an enclosing checkout or a system/device tree.
+        if (not isinstance(root, Path) or not root.is_absolute() or not root.is_dir() or root.is_symlink()
+                or root.resolve() != root or (root / "__init__.py").is_symlink()
+                or root in _BROAD_ROOTS or home.is_relative_to(root)
+                or any(_overlap(root, other) for other in (*roots, *_SYSTEM_DIRS))
+                or any(_judge_name(part) or part.casefold() in {
+                           ".ssh", ".aws", ".gnupg", ".config", ".kube", "agent_framework"}
+                       for part in root.parts)):
+            raise ValueError("invalid extra package directory")
+        names.add(package.casefold())
+        roots.append(root)
+    return dict(extra_packages)
+
+
+def _valid_name(name):
+    return (isinstance(name, str) and name.endswith(".py") and "\\" not in name and "\x00" not in name
+            and all(p and not p.startswith(".") and p.casefold() not in _EXCLUDED and not _judge_name(p)
+                    for p in name.split("/")))
+
+
+def _checked_path(path):
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("unsafe source path") from exc
+    if path.is_symlink() or resolved != path.absolute():
+        raise ValueError("unsafe source path")
     return path
 
 
-def validate_targets(source, targets, package_name="transformers", extra_sources: dict[str, Path] | None = None,
-                     *, allow_namespace_package=False):
+def source_path(source, name, extra_sources, extra_packages: Mapping[str, Path] | None = None):
+    """Read a parent's private copy first, falling back to authorized originals."""
+    packages = _validate_extra_packages(source, None, extra_packages)
+    return _source_path(source.resolve(), name, extra_sources, packages)
+
+
+def _source_path(source, name, extra_sources, packages):
+    if not _valid_name(name):
+        raise ValueError("invalid source path")
+    path = _checked_path(source / name)
+    if path.exists():
+        return path
+    package, _, relative = name.partition("/")
+    if package == "_pipeline" and name in (extra_sources or {}):
+        return _checked_path(extra_sources[name])
+    if package in packages and not (source / package).exists():
+        return _checked_path(packages[package] / relative)
+    return path
+
+
+def validate_targets(source, targets, package_name="transformers", extra_sources: Mapping[str, Path] | None = None,
+                     *, allow_namespace_package=False, extra_packages: Mapping[str, Path] | None = None):
+    source = source.resolve()
     package = source / package_name
     init = package / "__init__.py"
     if (not package_name.isidentifier() or package.is_symlink() or init.is_symlink()
             or not package.is_dir() or not targets
             or (not init.is_file() and (not allow_namespace_package or init.exists()))):
         raise ValueError(f"expected {package_name} source checkout and at least one target")
+    packages = _validate_extra_packages(source, package_name, extra_packages)
     extras = extra_sources or {}
     for name, path in extras.items():
         if (not isinstance(name, str) or not re.fullmatch(r"_pipeline/[A-Za-z_][A-Za-z0-9_]*\.py", name)
                 or not isinstance(path, Path) or path.suffix != ".py" or path.resolve() != path
-                or not path.is_file() or path.is_relative_to(source.resolve())
+                or not path.is_file() or path.is_relative_to(source)
                 or (source / "_pipeline").is_symlink()):
             raise ValueError("invalid pipeline source")
     for name in (*targets, *extras):
-        if not is_allowed_package_file(name, package_name, extras):
+        if not is_allowed_package_file(name, package_name, extras, packages):
             raise ValueError(f"invalid source target: {name}")
-        path = source_path(source, name, extras)
-        if path.suffix != ".py" or path.resolve() != path or not path.is_file():
+        path = _source_path(source, name, extras, packages)
+        if path.suffix != ".py" or not path.is_file():
             raise ValueError(f"invalid source target: {name}")
 
 
@@ -135,64 +208,110 @@ def _compile_source(name, text):
 
 
 def is_allowed_package_file(rel_path: str, package_name: str,
-                            extra_sources: Mapping[str, Path] | None = None) -> bool:
-    if (not isinstance(rel_path, str) or not isinstance(package_name, str) or not package_name.isidentifier()
-            or not rel_path.endswith(".py") or "\\" in rel_path or "\x00" in rel_path):
+                            extra_sources: Mapping[str, Path] | None = None,
+                            extra_packages: Mapping[str, Path] | None = None) -> bool:
+    if not _valid_name(rel_path) or not isinstance(package_name, str) or not package_name.isidentifier():
         return False
-    parts = rel_path.split("/")
-    if any(not p or p.startswith(".") or p.casefold() in {"tests", "__pycache__", "agent_framework", "agent_framework.py"}
-           or p.casefold().startswith(("_myinfra_judge", "judge")) for p in parts):
+    package, _, relative = rel_path.partition("/")
+    try:
+        packages = _validate_extra_packages(None, package_name, extra_packages)
+        if package == "_pipeline":
+            path = (extra_sources or {}).get(rel_path)
+            if not isinstance(path, Path) or not re.fullmatch(r"_pipeline/[A-Za-z_][A-Za-z0-9_]*\.py", rel_path):
+                return False
+            _checked_path(path)
+            return True
+        if package == package_name:
+            return bool(relative)
+        if package not in packages or not relative:
+            return False
+        _checked_path(packages[package] / relative)
+    except (ValueError, RuntimeError, OSError):
         return False
-    if parts[0] == "_pipeline":
-        return bool(re.fullmatch(r"_pipeline/[A-Za-z_][A-Za-z0-9_]*\.py", rel_path)
-                    and rel_path in (extra_sources or {}))
-    return len(parts) >= 2 and parts[0] == package_name
+    return True
 
 
 def list_package_files(source: Path, *, package_name: str,
                        extra_sources: Mapping[str, Path] | None = None,
+                       extra_packages: Mapping[str, Path] | None = None,
                        limit: int | None = None) -> list[str]:
-    root = source / package_name
-    if not package_name.isidentifier() or root.is_symlink():
+    if not package_name.isidentifier() or (source / package_name).is_symlink():
         return []
-    names = {p.relative_to(source).as_posix() for p in root.rglob("*.py")
-             if p.is_file() and not p.is_symlink()}
-    names.update(name for name in extra_sources or {} if name.startswith("_pipeline/"))
-    files = sorted(n for n in names if is_allowed_package_file(n, package_name, extra_sources))
+    packages = _validate_extra_packages(source, package_name, extra_packages)
+    names = {n for n in extra_sources or {} if n.startswith("_pipeline/")
+             and is_allowed_package_file(n, package_name, extra_sources)}
+    for package, original in {package_name: source / package_name, **packages}.items():
+        local = source / package
+        if local.is_symlink():
+            raise ValueError("unsafe package directory")
+        root = local if local.is_dir() else original
+        for path in root.rglob("*.py"):
+            name = f"{package}/{path.relative_to(root).as_posix()}"
+            if not path.is_symlink() and path.is_file() and is_allowed_package_file(name, package):
+                names.add(name)
+    files = sorted(names)
     return files if limit is None else files[:max(0, limit)]
+
+
+_PRIORITY_DIRS = ("models", "generation", "layers", "kernels", "attention", "optimization", "trainer")
+
+
+def _balanced_files(catalog, targets, limit, *, companion=False):
+    """Select one file per directory per round, preserving target order."""
+    selected = list(dict.fromkeys(targets))[:limit]
+    placed = set(selected)
+    target_dirs = {Path(n).parent for n in targets}
+    groups = {}
+    if companion:
+        catalog = sorted(catalog, key=lambda n: n.endswith("/__init__.py"))
+    for name in catalog:
+        if name not in placed:
+            groups.setdefault(Path(name).parent, deque()).append(name)
+
+    def priority(parent):
+        hot = companion and any(key in parent.as_posix().casefold() for key in _PRIORITY_DIRS)
+        return parent not in target_dirs, not hot, len(parent.parts), parent.as_posix()
+
+    directories = deque(sorted(groups, key=priority))
+    while directories and len(selected) < limit:
+        parent = directories.popleft()
+        selected.append(groups[parent].popleft())
+        if groups[parent]:
+            directories.append(parent)
+    return selected
 
 
 class SourceScope:
     """Resolve authority once. Plans can focus on files but cannot widen the caller's scope."""
 
-    def __init__(self, source, package, targets, *, restricted, extra_sources=None, allow_namespace_package=False):
+    def __init__(self, source, package, targets, *, restricted, extra_sources=None, allow_namespace_package=False,
+                 extra_packages: Mapping[str, Path] | None = None):
         self.package = package
         self.extras = extra_sources or {}
-        validate_targets(source, targets, package, self.extras, allow_namespace_package=allow_namespace_package)
+        validate_targets(source, targets, package, self.extras, allow_namespace_package=allow_namespace_package,
+                         extra_packages=extra_packages)
+        self.extra_packages = dict(extra_packages or {})
+        # Only a parent overlay may supply a local copy of an external input.
+        # Never mistake an unrelated checkout entry for that private copy.
+        for name in (*self.extras, *self.extra_packages):
+            local = source / name
+            if local.exists() or local.is_symlink():
+                raise ValueError(f"checkout shadows an authorized source: {name}")
         self.targets = tuple(dict.fromkeys(targets))
         self.allowed_files = frozenset(self.targets) if restricted else None
         if restricted:
             self.package_files = list(self.targets)
         else:
-            catalog = list_package_files(source, package_name=package, extra_sources=self.extras)
-            target_dirs = {Path(n).parent for n in self.targets}
-            self.package_files = list(dict.fromkeys([*self.targets, *self.extras]))[:160]
-            placed = set(self.package_files)
-            groups = {}
-            for name in catalog:
-                if name not in placed:
-                    groups.setdefault(Path(name).parent, deque()).append(name)
-            directories = sorted(groups, key=lambda parent: (
-                parent not in target_dirs, len(parent.parts), parent.as_posix()))
-            while directories and len(self.package_files) < 160:
-                remaining = []
-                for parent in directories:
-                    self.package_files.append(groups[parent].popleft())
-                    if len(self.package_files) == 160:
-                        break
-                    if groups[parent]:
-                        remaining.append(parent)
-                directories = remaining
+            catalog = list_package_files(source, package_name=package, extra_sources=self.extras,
+                                         extra_packages=self.extra_packages)
+            primary = (package + "/", "_pipeline/")
+            self.package_files = _balanced_files(
+                [n for n in catalog if n.startswith(primary)],
+                [n for n in (*self.targets, *self.extras) if n.startswith(primary)], 160)
+            for other in sorted(self.extra_packages):
+                self.package_files.extend(_balanced_files(
+                    [n for n in catalog if n.startswith(other + "/")],
+                    [n for n in self.targets if n.startswith(other + "/")], 48, companion=True))
 
     @property
     def package_edits(self):
@@ -202,11 +321,16 @@ class SourceScope:
         fields = dict(package_name=self.package, package_files=self.package_files)
         if self.package_edits:
             fields["allowed_new_file_prefix"] = f"{self.package}/_myinfra_kernels/"
+            if self.extra_packages:
+                fields["extra_packages"] = sorted(self.extra_packages)
+                fields["allowed_new_file_prefixes"] = [
+                    f"{p}/_myinfra_kernels/" for p in (self.package, *sorted(self.extra_packages))]
             references = re.findall(r"[\w./-]+\.py\b", " ".join(
                 branch[k] for k in ("focus", "instructions", "hypothesis")))
             requested = [*branch.get("target_files", []), *plan.get("target_files", []), *references]
-            selected = [name for name in requested if is_allowed_package_file(name, self.package, self.extras)
-                        and source_path(source, name, self.extras).is_file()]
+            selected = [name for name in requested
+                        if is_allowed_package_file(name, self.package, self.extras, self.extra_packages)
+                        and source_path(source, name, self.extras, self.extra_packages).is_file()]
         else:
             # Do not probe guessed paths outside the explicit set, even for existence.
             selected = []
@@ -235,22 +359,31 @@ def _merge_text(name, original, left, right):
 
 
 def merge_overlays(base_source: Path, parent_a: Path, parent_b: Path, out_dir: Path, *,
-                   package_name: str, extra_sources: Mapping[str, Path] | None = None) -> dict[str, Any]:
+                   package_name: str, extra_sources: Mapping[str, Path] | None = None,
+                   extra_packages: Mapping[str, Path] | None = None, allow_namespace_package=False) -> dict[str, Any]:
     base_source, parent_a, parent_b = (p.resolve() for p in (base_source, parent_a, parent_b))
     extras = extra_sources or {}
+    packages = _validate_extra_packages(base_source, package_name, extra_packages)
+    allowed_packages = (package_name, *sorted(packages))
     options = dict(package_name=package_name, extra_sources=extras)
-    validate_targets(base_source, [package_name + "/__init__.py"], **options)
+    targets = [package_name + "/__init__.py"]
+    if allow_namespace_package and not (base_source / targets[0]).exists():
+        targets = list_package_files(base_source, package_name=package_name, limit=1)
+    validate_targets(base_source, targets, extra_packages=packages, allow_namespace_package=allow_namespace_package,
+                     **options)
     if (out_dir.is_symlink() or out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))
             or any(out_dir.resolve().is_relative_to(p.resolve()) for p in (base_source, parent_a, parent_b))):
         raise ValueError("expected a separate empty merge directory")
-    names = set(list_package_files(parent_a, **options)) | set(list_package_files(parent_b, **options))
+    names = set()
+    for parent in (parent_a, parent_b):
+        # Untouched packages are absent on disk. Don't diff an installed package against itself.
+        present = {pkg: root for pkg, root in packages.items() if (parent / pkg).is_dir()}
+        names.update(list_package_files(parent, extra_packages=present, **options))
     edits, from_a, from_b = {}, [], []
     for name in sorted(names):
-        paths = [source_path(root, name, extras) for root in (base_source, parent_a, parent_b)]
-        if any(p.resolve() != p.absolute() for p in paths):
-            raise ValueError(f"unsafe merge path: {name}")
+        paths = [_source_path(root, name, extras, packages) for root in (base_source, parent_a, parent_b)]
         base, left, right = [p.read_bytes() if p.is_file() else None for p in paths]
-        if base is None and name == package_name + "/_myinfra_kernels/__init__.py" and not (left or right):
+        if base is None and name.partition("/")[2] == "_myinfra_kernels/__init__.py" and not (left or right):
             continue
         a = left is not None and left != base
         b = right is not None and right != base
@@ -267,20 +400,46 @@ def merge_overlays(base_source: Path, parent_a: Path, parent_b: Path, out_dir: P
         _compile_source(name, text)
         if base is not None and not _interface_preserved(before, text, allow_new_public=name in extras):
             raise ValueError(f"changed public interface in {name}")
-        _guard(before, text, allowed_package=package_name, source_rel_path=name,
+        _guard(before, text, allowed_package=package_name, allowed_packages=allowed_packages, source_rel_path=name,
                allow_runtime_tuning=True, is_pipeline=name in extras)
         edits[name] = text
-    _write_overlay(base_source, out_dir, package_name, extras, edits)
+    _write_overlay(base_source, out_dir, package_name, extras, edits, extra_packages=packages)
     return dict(merged_files=list(edits), from_a=from_a, from_b=from_b)
 
 
+def validate_new_files(new_files, file_edits, source, *, package_name, extra_packages: Mapping[str, Path] | None = None,
+                       allow_trl_kernels=False):
+    """Check both the active parent and the backing installation before creating modules."""
+    if not isinstance(new_files, dict):
+        raise ValueError("invalid new_files")
+    packages = _validate_extra_packages(source, package_name, extra_packages)
+    occupied = {n.casefold() for n in file_edits}
+    for name, text in new_files.items():
+        if not is_allowed_package_file(name, package_name, extra_packages=packages):
+            raise ValueError("invalid kernel file")
+        package, _, relative = name.partition("/")
+        legacy = allow_trl_kernels and package_name == "trl" and re.fullmatch(r"trl/kernels/[a-z][a-z0-9_]*\.py", name)
+        if ((not legacy and not re.fullmatch(r"_myinfra_kernels/[A-Za-z_][A-Za-z0-9_]*\.py", relative))
+                or name.casefold().endswith("/__init__.py") or name.casefold() in occupied):
+            raise ValueError(f"expected a new kernel module under {package}/_myinfra_kernels/")
+        occupied.add(name.casefold())
+        if source is not None and _checked_path(source.resolve() / name).exists():
+            raise ValueError(f"new file already exists: {name}")
+        if package in packages and _checked_path(packages[package] / relative).exists():
+            raise ValueError(f"new file already exists: {name}")
+        if (not isinstance(text, str) or not text.strip() or "\x00" in text
+                or len(text.encode()) > 256 * 1024):
+            raise ValueError("expected non-empty kernel source up to 256 KiB")
+
+
 def apply_overlay(source, proposal, overlay, targets, *, package_name="transformers",
-                  extra_sources: dict[str, Path] | None = None, allow_package_edits: bool = False,
-                  max_files: int = 6):
+                  extra_sources: Mapping[str, Path] | None = None, allow_package_edits: bool = False,
+                  extra_packages: Mapping[str, Path] | None = None, max_files: int = 12):
     """Validate before copying. Never edit a checkout, symlink or shared inode."""
     extras = extra_sources or {}
     source = source.resolve()
-    validate_targets(source, targets, package_name, extras)
+    validate_targets(source, targets, package_name, extras, extra_packages=extra_packages)
+    packages = dict(extra_packages or {})
     if not isinstance(proposal, dict):
         raise ValueError("invalid proposal")
     validate_screen_options(proposal)
@@ -298,14 +457,20 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
     if len(changes) + len(additions) > max_files:
         raise ValueError(f"proposal exceeds max_files={max_files}")
     if allow_package_edits and changes:
-        if not all(is_allowed_package_file(n, package_name, extras) for n in changes):
-            raise ValueError("invalid package file")
-        validate_targets(source, changes, package_name, extras)
+        validate_targets(source, changes, package_name, extras, extra_packages=packages)
+    validate_new_files(additions, changes, source, package_name=package_name, extra_packages=packages)
+    edits = guarded_edits(source, changes, additions, package_name, extras, packages)
+    _write_overlay(source, overlay, package_name, extras, edits, extra_packages=packages)
+
+
+def guarded_edits(source, changes, additions, package_name, extras, packages) -> dict[str, str]:
+    """Apply replacements and preflight every module before writing the private copy."""
+    allowed_packages = (package_name, *sorted(packages))
     edits = {}
     for name, replacements in changes.items():
-        options = dict(allow_runtime_tuning=True, allowed_package=package_name,
+        options = dict(allow_runtime_tuning=True, allowed_package=package_name, allowed_packages=allowed_packages,
                        source_rel_path=name, is_pipeline=name in extras)
-        before = source_path(source, name, extras).read_text(encoding="utf-8")
+        before = source_path(source, name, extras, packages).read_text(encoding="utf-8")
         try:
             after = _apply(before, replacements)
         except ValueError as exc:
@@ -321,21 +486,10 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
             raise ValueError(feedback[1] if feedback else "static validation failed") from exc
         edits[name] = after
 
-    pattern = rf"{re.escape(package_name)}/_myinfra_kernels/[A-Za-z_][A-Za-z0-9_]*\.py"
-    occupied = {name.casefold() for name in changes}
     for name, text in additions.items():
-        if (not is_allowed_package_file(name, package_name, extras) or not re.fullmatch(pattern, name)
-                or name.casefold().endswith("/__init__.py") or name.casefold() in occupied
-                or (source / name).resolve() != source / name
-                or any((root / name).exists() or (root / name).is_symlink() for root in (source, overlay))):
-            raise ValueError("expected a new kernel module under " + package_name + "/_myinfra_kernels/")
-        occupied.add(name.casefold())
-        if (not isinstance(text, str) or not text.strip() or "\x00" in text
-                or len(text.encode()) > 256 * 1024):
-            raise ValueError("expected non-empty kernel source up to 256 KiB")
         _compile_source(name, text)
         try:
-            _guard("", text, allow_runtime_tuning=True, allowed_package=package_name,
+            _guard("", text, allow_runtime_tuning=True, allowed_package=package_name, allowed_packages=allowed_packages,
                    source_rel_path=name, is_pipeline=False)
         except ValueError as exc:
             token = getattr(exc, "token", None)
@@ -343,26 +497,53 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
             raise ValueError(f"{name}: {exc}{hint} - use only approved kernel imports and operations") from exc
         edits[name] = text
 
-    _write_overlay(source, overlay, package_name, extras, edits)
+    return edits
 
 
-def _write_overlay(source, overlay, package_name, extras, edits):
+def _write_overlay(source, overlay, package_name, extras, edits, extra_packages: Mapping[str, Path] | None = None):
     def ignore(directory, names):
         # Dereferencing a link would make its target readable in later waves.
-        return [n for n in names if n == "__pycache__" or n.endswith(".pyc")
+        return [n for n in names if n.casefold() in {"__pycache__", "tests"} or n.endswith(".pyc")
                 or (Path(directory) / n).is_symlink()]
 
-    shutil.copytree(source / package_name, overlay / package_name, ignore=ignore)
-    if extras:
+    source = source.resolve()
+    packages = _validate_extra_packages(source, package_name, extra_packages)
+    if (not package_name.isidentifier() or not all(
+            is_allowed_package_file(n, package_name, extras, packages) for n in edits)):
+        raise ValueError("invalid overlay source")
+    for name in edits:
+        _checked_path(source / name)
+    pipelines = {}
+    for name in extras or {}:
+        if not name.startswith("_pipeline/") or not is_allowed_package_file(name, package_name, extras):
+            raise ValueError("invalid pipeline source")
+        pipelines[name] = _source_path(source, name, extras, packages)
+    copies = {package_name: _checked_path(source / package_name)}
+    touched = {name.partition("/")[0] for name in edits}
+    for package, original in packages.items():
+        local = _checked_path(source / package)
+        if local.is_dir() or package in touched:
+            copies[package] = local if local.is_dir() else original
+
+    # The GRPO API permits an output directory beside trl/ in a checkout.
+    # In all cases the destination must be disjoint from the copied trees.
+    destination = _checked_path(normalize_system_aliases(overlay.absolute()))
+    if (overlay.is_symlink() or overlay.exists() and (not overlay.is_dir() or any(overlay.iterdir()))
+            or any(_overlap(destination, root) for root in (*copies.values(), *packages.values()))):
+        raise ValueError("expected a separate empty overlay directory")
+    for package, root in copies.items():
+        shutil.copytree(root, overlay / package, ignore=ignore)
+    if pipelines:
         (overlay / "_pipeline").mkdir()
-        for name in extras:
-            shutil.copyfile(source_path(source, name, extras), overlay / name)
-    if any(n.startswith(package_name + "/_myinfra_kernels/") for n in edits):
-        kernels = overlay / package_name / "_myinfra_kernels"
-        kernels.mkdir(exist_ok=True)
-        init = kernels / "__init__.py"
-        if not init.exists():
-            init.touch()
+        for name, path in pipelines.items():
+            shutil.copyfile(path, overlay / name)
+    for package in copies:
+        if any(n.startswith(package + "/_myinfra_kernels/") for n in edits):
+            kernels = overlay / package / "_myinfra_kernels"
+            kernels.mkdir(exist_ok=True)
+            init = kernels / "__init__.py"
+            if not init.exists():
+                init.touch()
     for name, text in edits.items():
         (overlay / name).parent.mkdir(parents=True, exist_ok=True)
         (overlay / name).write_text(text, encoding="utf-8")
