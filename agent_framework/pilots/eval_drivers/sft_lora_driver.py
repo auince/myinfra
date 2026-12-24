@@ -2,7 +2,7 @@ import functools
 import operator
 import inspect
 
-from .common import cli, digest, load_pipeline, records, stamp
+from .common import cli, digest, driver_trace, load_pipeline, records, stamp, training_stages
 from .evidence import ExternalLossObserver, observe_updates
 from .workloads import SFT_BATCH, sft_size
 
@@ -84,87 +84,92 @@ def verify_updates(expected, updates):
 
 def run(args):
     """Qwen3-1.7B-Base directory and UltraChat messages JSONL. Global batch 16."""
-    import random
-    import tempfile
+    with driver_trace(args, ("load", "forward", "backward", "optim", "verify", "eval")) as trace:
+        with trace.stage("load"):
+            import random
+            import tempfile
 
-    import torch
-    from peft import LoraConfig, PeftModel, get_peft_model
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+            import torch
+            from peft import LoraConfig, PeftModel, get_peft_model
+            from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    torch.manual_seed(42)
-    n = sft_size(args.stage)
-    tok = AutoTokenizer.from_pretrained(args.model)
-    rows = sample(args, tok, n + n // 4)
-    # Each bucket has a multiple of five entries. Reserve every fifth
-    # conversation before shuffling so confirmation extends both splits.
-    train = [x for i, x in enumerate(rows) if i % 5]
-    held = rows[::5]
-    random.Random(43).shuffle(train)
+            torch.manual_seed(42)
+            n = sft_size(args.stage)
+            tok = AutoTokenizer.from_pretrained(args.model)
+            rows = sample(args, tok, n + n // 4)
+            # Each bucket has a multiple of five entries. Reserve every fifth
+            # conversation before shuffling so confirmation extends both splits.
+            train = [x for i, x in enumerate(rows) if i % 5]
+            held = rows[::5]
+            random.Random(43).shuffle(train)
 
-    def base():
-        return AutoModelForCausalLM.from_pretrained(
-            args.model, torch_dtype=torch.bfloat16 if args.device != "cpu" else torch.float32
-        ).to(args.device)
+            def base():
+                return AutoModelForCausalLM.from_pretrained(
+                    args.model, torch_dtype=torch.bfloat16 if args.device != "cpu" else torch.float32
+                ).to(args.device)
 
-    model = get_peft_model(
-        base(), LoraConfig(task_type="CAUSAL_LM", r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"])
-    )
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    pipeline = load_pipeline(args, "sft_lora_pipeline")
+            model = get_peft_model(
+                base(), LoraConfig(task_type="CAUSAL_LM", r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"])
+            )
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            pipeline = load_pipeline(args, "sft_lora_pipeline")
 
-    def forward(row):
-        ids, labels, _ = row
-        return model(
-            input_ids=torch.tensor([ids], device=args.device),
-            labels=torch.tensor([labels], device=args.device),
-            use_cache=False,
-        )
+        def forward(row):
+            ids, labels, _ = row
+            return model(
+                input_ids=torch.tensor([ids], device=args.device),
+                labels=torch.tensor([labels], device=args.device),
+                use_cache=False,
+            )
 
-    expected = update_fingerprints(train, SFT_BATCH)
-    inputs = digest([expected, held])
-    options = {}
-    capture, finalize, handle = capture_batch, None, None
-    if "observed_loss" in inspect.signature(pipeline.run_training).parameters:
-        observer = ExternalLossObserver(
-            lambda args, kwargs: list(capture_batch(args, kwargs, external=True)),
-            lambda output: output.logits,
-        )
-        options["observed_loss"] = observer.loss
-        capture, finalize = observer.begin, observer.finish
-        handle = model.register_forward_hook(observer.end)
-    try:
-        with observe_updates(model, capture, finalize=finalize) as updates:
-            start = stamp(args.device)
-            result = pipeline.run_training(model, train, args.device, **options)
-            elapsed = stamp(args.device) - start
-    finally:
-        if handle is not None:
-            handle.remove()
-    evidence = verify_updates(expected, updates)
-    del updates
-    model = result.pop("model")
-    losses, grads = result["loss"], result["grad_norm"]
-    model.eval()
-    with torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
-        nll = sum(forward(x).loss.item() * x[2] for x in held) / sum(x[2] for x in held)
-        logits = forward(held[0]).logits[:, -1].clone()
-        model.save_pretrained(tmp)
-        del model
-        model = PeftModel.from_pretrained(base(), tmp).eval()
-        reload_ok = torch.allclose(logits, forward(held[0]).logits[:, -1], atol=1e-4, rtol=1e-4)
-    return {
-        "inputs": inputs,
-        "conversations": n,
-        "held_out": len(held),
-        "steps": len(losses),
-        "loss": losses,
-        "grad_norm": grads,
-        "held_out_nll": nll,
-        "reload_ok": reload_ok,
-        **evidence,
-        "elapsed_s": elapsed,
-        "supervised_tokens_per_s": evidence["supervised_tokens"] / elapsed,
-    }
+        expected = update_fingerprints(train, SFT_BATCH)
+        inputs = digest([expected, held])
+        options = {}
+        capture, finalize, handle = capture_batch, None, None
+        if "observed_loss" in inspect.signature(pipeline.run_training).parameters:
+            observer = ExternalLossObserver(
+                lambda args, kwargs: list(capture_batch(args, kwargs, external=True)),
+                lambda output: output.logits,
+            )
+            options["observed_loss"] = observer.loss
+            capture, finalize = observer.begin, observer.finish
+            handle = model.register_forward_hook(observer.end)
+        try:
+            with (observe_updates(model, capture, finalize=finalize) as updates,
+                  training_stages(model, trace)):
+                start = stamp(args.device)
+                result = pipeline.run_training(model, train, args.device, **options)
+                elapsed = stamp(args.device) - start
+        finally:
+            if handle is not None:
+                handle.remove()
+        with trace.stage("verify"):
+            evidence = verify_updates(expected, updates)
+        del updates
+        model = result.pop("model")
+        losses, grads = result["loss"], result["grad_norm"]
+        with trace.stage("eval"):
+            model.eval()
+            with torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
+                nll = sum(forward(x).loss.item() * x[2] for x in held) / sum(x[2] for x in held)
+                logits = forward(held[0]).logits[:, -1].clone()
+                model.save_pretrained(tmp)
+                del model
+                model = PeftModel.from_pretrained(base(), tmp).eval()
+                reload_ok = torch.allclose(logits, forward(held[0]).logits[:, -1], atol=1e-4, rtol=1e-4)
+        return {
+            "inputs": inputs,
+            "conversations": n,
+            "held_out": len(held),
+            "steps": len(losses),
+            "loss": losses,
+            "grad_norm": grads,
+            "held_out_nll": nll,
+            "reload_ok": reload_ok,
+            **evidence,
+            "elapsed_s": elapsed,
+            "supervised_tokens_per_s": evidence["supervised_tokens"] / elapsed,
+        }
 
 
 def main(argv=None):

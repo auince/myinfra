@@ -230,6 +230,7 @@ def _stage_result(spec, verdict):
         candidate_peak_mem_mib=verdict.candidate.peak_mem_mib,
         baseline_peak_mem_mib=verdict.baseline.peak_mem_mib,
         compared_steps=verdict.compared_steps, max_reward_drop=verdict.max_reward_drop,
+        first_divergent_step=verdict.first_divergent_step,
         param_dtype=verdict.candidate.param_dtype, input_sha256=verdict.candidate.input_sha256,
         rank_evidence=verdict.candidate.rank_evidence,
         early_stopped_steady=verdict.candidate.early_stopped_steady,

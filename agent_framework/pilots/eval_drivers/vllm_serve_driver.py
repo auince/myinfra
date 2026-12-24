@@ -1,9 +1,12 @@
 import functools
 import operator
 from itertools import chain
+from pathlib import Path
 from time import perf_counter
 
-from .common import cli, digest, load_pipeline, percentile, records
+from agent_framework.env_snapshot import write_env_snapshot
+
+from .common import cli, digest, driver_trace, load_pipeline, percentile, records
 from .workloads import SERVING_EXECUTION as EXECUTION, serving_size
 
 
@@ -81,43 +84,72 @@ def build_engine(pipeline, args):
     return engine
 
 
+def output_digests(outputs):
+    """Keep exact per-request digests and only short prefixes for attribution."""
+    return {key: dict(digest=digest(tokens), length=len(tokens), prefix=tokens[:16])
+            for key, tokens in outputs.items()}
+
+
 def run(args):
     """Qwen3-4B local engine. Data directory contains gsm8k.jsonl and ultrachat.jsonl."""
-    from transformers import AutoTokenizer
-    from vllm import SamplingParams
+    with driver_trace(args, ("engine_init", "prompt_tokenize")) as trace:
+        with trace.stage("engine_init"):
+            from transformers import AutoTokenizer
+            from vllm import SamplingParams
 
-    if args.device != "cuda:0":
-        raise ValueError("requires CUDA")
-    pipeline = load_pipeline(args, "vllm_serve_pipeline")
-    engine = build_engine(pipeline, args)
-    policy = dict(EXECUTION, max_tokens=getattr(args, "max_tokens", EXECUTION["max_tokens"]))
-    params = SamplingParams(temperature=policy["temperature"], max_tokens=policy["max_tokens"],
-                           seed=policy["seed"])
-    n = serving_size(args.stage)
-    inputs = prompts(args.data, AutoTokenizer.from_pretrained(args.model), n)
-    result = {"inputs": digest([inputs, policy]), "requests": n, "max_tokens": policy["max_tokens"],
-              "prefix_caching": policy["prefix_caching"]}
-    total = elapsed = 0
-    for limit in EXECUTION["concurrency"]:
-        outputs, seconds, ttft, tpot = replay(engine, params, inputs, limit)
-        lengths = list(map(len, outputs.values()))
-        total += sum(lengths)
-        elapsed += seconds
-        result[str(limit)] = {
-            "exact": digest([outputs[str(index)] for index in range(n)]),
-            "completed": len(outputs),
-            "output_tokens": sum(lengths),
-            "generation_p50_tokens": percentile(lengths, 50),
-            "generation_p95_tokens": percentile(lengths),
-            "single_token_requests": lengths.count(1),
-            "tpot_samples": len(tpot),
-            "elapsed_s": seconds,
-            "ttft_p50_ms": percentile(ttft, 50),
-            "ttft_p95_ms": percentile(ttft),
-            "tpot_p50_ms": percentile(tpot, 50) if tpot else None,
-            "tpot_p95_ms": percentile(tpot) if tpot else None,
-        }
-    return dict(result, output_tokens=total, elapsed_s=elapsed, output_tokens_per_s=total / elapsed)
+            if args.device != "cuda:0":
+                raise ValueError("requires CUDA")
+            pipeline = load_pipeline(args, "vllm_serve_pipeline")
+            engine = build_engine(pipeline, args)
+            policy = dict(EXECUTION, max_tokens=getattr(args, "max_tokens", EXECUTION["max_tokens"]))
+            params = SamplingParams(temperature=policy["temperature"], max_tokens=policy["max_tokens"],
+                                   seed=policy["seed"])
+            n = serving_size(args.stage)
+        with trace.stage("prompt_tokenize"):
+            inputs = prompts(args.data, AutoTokenizer.from_pretrained(args.model), n)
+        result = {"inputs": digest([inputs, policy]), "requests": n, "max_tokens": policy["max_tokens"],
+                  "prefix_caching": policy["prefix_caching"]}
+        total = elapsed = 0
+        breakdown, digests = {}, {}
+        trace.set_meta("by_concurrency", breakdown)
+        for limit in EXECUTION["concurrency"]:
+            with trace.stage(f"replay_{limit}_ms"):
+                outputs, seconds, ttft, tpot = replay(engine, params, inputs, limit)
+            lengths = list(map(len, outputs.values()))
+            total += sum(lengths)
+            elapsed += seconds
+            result[str(limit)] = {
+                "exact": digest([outputs[str(index)] for index in range(n)]),
+                "completed": len(outputs),
+                "output_tokens": sum(lengths),
+                "generation_p50_tokens": percentile(lengths, 50),
+                "generation_p95_tokens": percentile(lengths),
+                "single_token_requests": lengths.count(1),
+                "tpot_samples": len(tpot),
+                "elapsed_s": seconds,
+                "ttft_p50_ms": percentile(ttft, 50),
+                "ttft_p95_ms": percentile(ttft),
+                "tpot_p50_ms": percentile(tpot, 50) if tpot else None,
+                "tpot_p95_ms": percentile(tpot) if tpot else None,
+            }
+            metrics = result[str(limit)]
+            # Median TTFT includes queuing. TPOT applies only after the first token.
+            breakdown[str(limit)] = {
+                **{key: metrics[key] for key in ("elapsed_s", "ttft_p50_ms", "ttft_p95_ms",
+                                                  "tpot_p50_ms", "tpot_p95_ms")},
+                "prefill_est_ms": metrics["ttft_p50_ms"],
+                "decode_est_ms": (metrics["tpot_p50_ms"] or 0.0) * (metrics["generation_p50_tokens"] - 1),
+            }
+            try:
+                digests[str(limit)] = output_digests(outputs)
+            except Exception:
+                pass
+        if getattr(args, "out", None) is not None:
+            try:
+                write_env_snapshot(Path(args.out).parent / "output_digests.json", digests)
+            except Exception:
+                pass  # The full-output hash above remains the sole exactness check.
+        return dict(result, output_tokens=total, elapsed_s=elapsed, output_tokens_per_s=total / elapsed)
 
 
 def main(argv=None):

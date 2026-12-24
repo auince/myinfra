@@ -23,6 +23,8 @@ from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
+from myinfra_native import _validate_cpp_options, _validate_rust_options, validate_cpp_source
+
 from .resident import BaselineIndex
 
 
@@ -86,6 +88,7 @@ _IMPORTS = {
     "vllm.model_executor.layers.rotary_embedding.base",
     "vllm.triton_utils",
     "torch.utils.cpp_extension",
+    "myinfra_native",
 }
 _BUILTIN_CALLS = set(
     "eval exec compile open input globals locals vars dir getattr setattr delattr breakpoint "
@@ -117,92 +120,44 @@ _DENY_TEXT = re.compile(
     r"(?:https?|file|ftp)://|\.\.[/\\]|\b(?:(?:_myinfra_)?judge\w*|harness|verdict|site_adapter|agent_framework)\b|"
     r"\b(?:api[_-]?key|authorization|access_token|subprocess|execve|fork|popen|socket)\b)"
 )
-_HEADER = re.compile(
-    r"(?:torch/(?:extension|types)\.h|ATen/(?:ATen|cuda/(?:CUDAContext|CUDAGuard|CUDAEvent))\.h|"
-    r"c10/cuda/(?:CUDAGuard|CUDAStream|CUDAException)\.h|"
-    r"cuda(?:_runtime|_bf16|_fp16|_runtime_api|_pipeline|_barrier)?\.h|"
-    r"cublas(?:Lt|_v2)?\.h|stdint\.h|stddef\.h|cmath|math\.h|vector|algorithm|cstdint|limits)"
-)
-_NATIVE_DANGER = re.compile(
-    r"(?i)\b(?:system|popen|exec\w*|fork|open(?:at)?|fopen|freopen|fread|fwrite|read|write|"
-    r"remove|unlink|rename|chmod|getenv|setenv|putenv|socket|send|recv|connect|dlopen|dlsym|"
-    r"syscall|asm|__asm__|__attribute__|atexit|exit|abort|printf|fprintf|sleep|clock_gettime|"
-    r"filesystem|fstream|ifstream|ofstream|pybind11|Py[A-Z_]\w*|__import__|import|"
-    r"cuda(?:SetDevice|DeviceReset|DeviceSynchronize|StreamSynchronize|LaunchHostFunc|"
-    r"Host\w*|Ipc\w*)|cuModule\w*)\b"
-)
-_FLAGS = re.compile(
-    r"(?:-O[0-3]|-std=c\+\+(?:14|17|20)|--expt-relaxed-constexpr|"
-    r"--expt-extended-lambda|-lineinfo|--use_fast_math|-U__CUDA_NO_[A-Z0-9_]+)"
-)
+_native = validate_cpp_source
+_LOADERS = {"load_inline", "load_cpp_ext", "load_rust_cdylib"}
+_NATIVE_API = {"load_cpp_ext", "load_rust_cdylib", "tensor_ptr"}
 
 
-def _native(code):
-    _require(len(code) <= 128 * 1024 and "\x00" not in code, "invalid inline source")
-    _require(not re.search(r"\\[\r\n]|\\[uxU0-7]|\?\?|%:|##", code), "encoded native source")
-    for line in code.splitlines():
-        if "#" in line:
-            match = re.fullmatch(r"\s*#\s*include\s*<([^>]+)>\s*(?://.*)?", line)
-            _require(
-                (match and _HEADER.fullmatch(match[1]))
-                or re.fullmatch(r"\s*#\s*pragma\s+unroll(?:\s+[0-9]+)?\s*", line),
-                "unsupported native directive",
-            )
-    _require(not _NATIVE_DANGER.search(code), "unsafe native operation")
-
-
-def _inline(call, bindings):
-    _require(len(call.args) <= 3, "use named inline options")
-    args = dict(zip(("name", "cpp_sources", "cuda_sources"), call.args))
+def _inline(call, bindings, loader="load_inline"):
+    positional = ("name", "cpp_sources", "cuda_sources") if loader == "load_inline" else ("name",)
+    _require(len(call.args) <= len(positional), "use named inline options")
+    args = dict(zip(positional, call.args))
     for keyword in call.keywords:
         _require(keyword.arg and keyword.arg not in args, "dynamic or duplicate inline option")
         args[keyword.arg] = keyword.value
-    _require({"name", "cpp_sources", "cuda_sources"} <= args.keys(), "missing inline argument")
 
     def literal(value):
+        if isinstance(value, (ast.List, ast.Tuple)):
+            return [literal(item) for item in value.elts]
         if isinstance(value, ast.Name):
-            _require(value.id in bindings, "unbound inline argument")
-            value = bindings[value.id]
+            origins = bindings.get(value, ())
+            _require(len(origins) == 1, "unbound inline argument")
+            value, = origins
+            # Binding a name once doesn't freeze a list. This also protects
+            # load_inline, which does not rerun our validators at runtime.
+            _require(isinstance(value, (ast.Constant, ast.Tuple)), "expected immutable inline binding")
         try:
             return ast.literal_eval(value)
         except (TypeError, ValueError):
             raise ValueError("inline arguments must be static") from None
 
-    for name, node in args.items():
-        value = literal(node)
-        if name in ("cpp_sources", "cuda_sources"):
-            sources = [value] if type(value) is str else value
-            _require(
-                type(sources) in (list, tuple) and all(type(s) is str for s in sources),
-                "invalid source strings",
-            )
-            if name == "cuda_sources":
-                _require(any(s.strip() for s in sources), "empty native source")
-            for source in sources:
-                _native(source)
-        elif name in ("name", "functions"):
-            names = value if name == "functions" and type(value) in (list, tuple) else [value]
-            _require(
-                names
-                and all(
-                    type(s) is str
-                    and re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]{0,79}", s)
-                    and not s.startswith("__")
-                    for s in names
-                ),
-                "invalid native identifier",
-            )
-        elif name in ("extra_cuda_cflags", "extra_cflags"):
-            _require(
-                type(value) in (tuple, list)
-                and all(type(s) is str and _FLAGS.fullmatch(s) for s in value),
-                "unsafe compiler flags",
-            )
-        else:
-            _require(
-                name in ("with_cuda", "verbose", "keep_intermediates") and type(value) is bool,
-                "unsupported inline option",
-            )
+    options = {key: literal(value) for key, value in args.items()}
+    if loader == "load_inline":
+        for key in ("verbose", "keep_intermediates"):
+            _require(type(options.pop(key, False)) is bool, "unsupported inline option")
+        _require("abi" not in options, "unsupported inline option")
+    validate = _validate_rust_options if loader == "load_rust_cdylib" else _validate_cpp_options
+    try:
+        validate(**options)
+    except TypeError:
+        raise ValueError("missing or unsupported inline option") from None
 
 
 # Distinguish a literal None fallback from an unknown binding (None).
@@ -212,7 +167,8 @@ _NONE_LITERAL = object()
 class _Scope(ast.NodeVisitor):
     """Collect bindings before resolving uses, including references before a local assignment."""
 
-    def __init__(self, parent=None, *, is_class=False, comprehension=False, runtime=False):
+    def __init__(self, parent=None, *, is_class=False, comprehension=False, runtime=False, literals=False):
+        self.literals = literals
         self.runtime = runtime
         self.parent = parent
         self.is_class = is_class
@@ -226,7 +182,7 @@ class _Scope(ast.NodeVisitor):
 
     def child(self, **kwargs):
         # Methods and comprehension bodies do not close over the class namespace.
-        scope = _Scope(self.parent if self.is_class else self, runtime=self.runtime, **kwargs)
+        scope = _Scope(self.parent if self.is_class else self, runtime=self.runtime, literals=self.literals, **kwargs)
         self.children.append(scope)
         return scope
 
@@ -240,7 +196,9 @@ class _Scope(ast.NodeVisitor):
             self.bind(item.asname or item.name, "." * node.level + (node.module or "") + "." + item.name)
 
     def _visit_target(self, target, value):
-        if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and value.value is None:
+        if self.literals and isinstance(target, ast.Name):
+            self.bind(target.id, value)
+        elif isinstance(target, ast.Name) and isinstance(value, ast.Constant) and value.value is None:
             self.bind(target.id, _NONE_LITERAL)
         else:
             self.visit(target)
@@ -428,6 +386,7 @@ _baseline = BaselineIndex(_baseline_loads)
 
 
 _RUNTIME_IMPORTS = frozenset("""
+myinfra_native
 torch.utils torch.utils.data torch.utils.checkpoint torch.amp torch.cuda torch.cuda.amp
 torch.backends torch.backends.cudnn torch.backends.cuda torch.nn.utils torch.optim
 torchvision torchvision.models torchvision.transforms torchvision.transforms.v2 torchvision.io
@@ -624,30 +583,25 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
     packages = _package_roots(allowed_package, allowed_packages)
     seen, function_names, baseline_loads = _baseline(before)
     tree = ast.parse(edited)
-    bindings, assigned = {}, Counter()
-    inline_names = {"load_inline"}
+    bindings = None
+    inline_names = {name: name for name in _LOADERS}
+    native_modules = set()
     blocked_aliases = set()
     # A local CUDA graph handle is often called graph. Track the callable when imported.
     tuning_aliases = set(_PIPELINE_CALLS) - {"graph"}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            assigned[node.id] += 1
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-        ):
-            bindings[node.targets[0].id] = node.value
         if isinstance(node, (ast.ImportFrom, ast.Import)):
             for alias in node.names:
                 module = node.module if isinstance(node, ast.ImportFrom) else alias.name
                 if module and module.split(".")[0] in _FORBIDDEN_MODULES:
                     blocked_aliases.add(alias.asname or alias.name.split(".")[0])
-                if alias.name == "load_inline":
-                    inline_names.add(alias.asname or alias.name)
+                if isinstance(node, ast.Import) and module == "myinfra_native":
+                    native_modules.add(alias.asname or alias.name)
+                if alias.name in _LOADERS:
+                    key = alias.asname or alias.name
+                    _require(inline_names.setdefault(key, alias.name) == alias.name, "ambiguous native loader")
                 if _tuning_import(node, alias.name):
                     tuning_aliases.add(alias.asname or alias.name)
-    bindings = {k: v for k, v in bindings.items() if assigned[k] == 1}
     # A dynamic alias must never route around literal source and compiler-option checks.
     parents = {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
     references, local_names, parameters = {}, set(), set()
@@ -707,7 +661,7 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
         attribute = call.args[1]
         if (not isinstance(attribute, ast.Constant) or type(attribute.value) is not str
                 or not attribute.value.isidentifier() or attribute.value.startswith("__")
-                or _judge_name(attribute.value) or attribute.value in forbidden
+                or _judge_name(attribute.value) or attribute.value in forbidden or attribute.value in _LOADERS
                 or attribute.value in _BUILTIN_CALLS or _tuning_name(attribute.value, _CONTEXT_ATTRIBUTES)):
             return False
         receiver = call.args[0]
@@ -730,12 +684,21 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
     for n in ast.walk(tree):
         if isinstance(n, ast.Attribute) and n.attr == "load" and not is_tl_load(n):
             _require(_load_key(n, parents) in baseline_loads, "changed Triton import binding")
-        if isinstance(n, ast.Call):
-            fn = n.func
-            if (isinstance(fn, ast.Attribute) and fn.attr == "load_inline") or (
-                isinstance(fn, ast.Name) and fn.id in inline_names
-            ):
-                _inline(n, bindings)
+        if isinstance(n, ast.Name) and n.id in native_modules:
+            member = parents[n]
+            _require(isinstance(member, ast.Attribute) and member.attr in _NATIVE_API
+                     and isinstance(parents[member], ast.Call) and parents[member].func is member,
+                     "unsupported native access")
+        if isinstance(n, (ast.Name, ast.Attribute)):
+            loader = inline_names.get(n.id) if isinstance(n, ast.Name) else n.attr
+            if loader in _LOADERS:
+                call = parents[n]
+                _require(isinstance(call, ast.Call) and call.func is n, "indirect inline loader")
+                if bindings is None:
+                    scope = _Scope(literals=True)
+                    scope.visit(tree)
+                    bindings = dict(scope.uses())
+                _inline(call, bindings, loader)
         if not isinstance(n, (ast.stmt, ast.expr, ast.alias)):
             continue
         key = ast.dump(n)
@@ -806,6 +769,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                              and not a.asname.startswith("__"), "unsafe imported name", token=a.asname)
                 _require(supported and a.name != "*" and not a.name.startswith("__"),
                          "unsupported import", token=token)
+                if module == "myinfra_native" and isinstance(n, ast.ImportFrom):
+                    _require(a.name in _NATIVE_API, "unsupported native import")
                 if module == "torch.utils.cpp_extension" and isinstance(n, ast.ImportFrom):
                     _require(a.name == "load_inline", "unsupported native loader")
                 if isinstance(n, ast.ImportFrom):
@@ -823,11 +788,6 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 and isinstance(parent_call, ast.Call) and parent_call.func is n
                 and safe_getattr_call(parent_call)
             )
-            if name in inline_names:
-                parent = parents.get(n)
-                _require(
-                    isinstance(parent, ast.Call) and parent.func is n, "indirect inline loader"
-                )
             _require(
                 (not name.startswith("__") or n in runtime)
                 and not _judge_name(name)

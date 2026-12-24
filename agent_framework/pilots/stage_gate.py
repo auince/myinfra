@@ -259,7 +259,18 @@ def validate_director_plan(plan, parents):
 
 
 _VALID_INSPECT_TOOLS = ("query_live_telemetry", "query_process_and_log",
-                        "query_memory_compute_profile", "query_source_window")
+                        "query_memory_compute_profile", "query_source_window",
+                        "query_stage_breakdown", "query_package_files")
+
+
+def validate_package_query(package, prefix="", pattern="", limit=80):
+    if (not isinstance(package, str) or not package.isidentifier() or len(package) > 128
+            or type(limit) is not int or not 1 <= limit <= 200):
+        raise ValueError("invalid package or file limit")
+    for value in (prefix, pattern):
+        if (not isinstance(value, str) or len(value) > 256 or not value.isprintable()
+                or "\\" in value or value.startswith("/") or ".." in value or "//" in value):
+            raise ValueError("unsafe file filter")
 
 
 def validate_symbol(symbol):
@@ -281,6 +292,11 @@ def validate_inspect_action(plan):
     for query in plan["queries"]:
         if not isinstance(query, dict) or query.get("tool") not in _VALID_INSPECT_TOOLS:
             raise ValueError("invalid inspection tool")
+        if query["tool"] == "query_package_files":
+            if "package" not in query or set(query) - {"tool", "package", "prefix", "pattern", "limit"}:
+                raise ValueError("invalid inspection arguments")
+            validate_package_query(**{k: v for k, v in query.items() if k != "tool"})
+            continue
         source = query["tool"] == "query_source_window"
         numbers = {"start_line", "end_line"} if source else (
             {"tail_lines"} if query["tool"] == "query_process_and_log" else set())

@@ -13,7 +13,9 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Literal
 
+from agent_framework.env_snapshot import read_diagnostic
 from agent_framework.redaction import PRIVATE_VALUE as _SECRET_RE
+from agent_framework.pilots.eval_drivers.profiler import write_stage_trace
 from agent_framework.pilots.training_evidence import compare_updates, rate_after_warmup
 from agent_framework.pilots.worker_launch import (
     companion_mounts, discover_companions, extract_pipeline_env_overrides, isolated, launch_command,
@@ -259,6 +261,7 @@ class GrpoVerdict:
     gpu_telemetry: dict = field(default_factory=dict)
     compared_steps: int = 0
     max_reward_drop: float | None = None
+    first_divergent_step: dict | None = None
 
 
 GrpoTrialResult = GrpoVerdict
@@ -495,6 +498,29 @@ def _rank_windows(measurement: GrpoMeasurement):
         yield measurement.steady_step_times_s or []
 
 
+def _first_divergent_step(arms, compared_steps):
+    """Exact differences are diagnostic only. Keep the judge's common update window."""
+    if type(compared_steps) is not int:
+        return None
+
+    def curve(arm, key):
+        if key == "cumulative_tokens":
+            values = arm.token_accounting.get(key) if isinstance(arm.token_accounting, dict) else None
+        else:
+            values = getattr(arm, key)
+        return values if isinstance(values, (list, tuple)) else ()
+
+    curves = {key: [curve(m, key) for m in arms]
+              for key in ("loss_curve", "grad_norms", "reward_curve", "cumulative_tokens")}
+    covered = max(len(seq) for data in curves.values() for seq in data)
+    for index in range(min(compared_steps, covered)):
+        for key, series in curves.items():
+            b1, c, b2 = (values[index] if index < len(values) else None for values in series)
+            if not b1 == c == b2:
+                return dict(step=index + 1, metric=key, b1=b1, c=c, b2=b2)
+    return None
+
+
 def evaluate_grpo_bcb(
     spec: GrpoWorkloadSpec,
     run_trial_fn: Callable[[Path | None], GrpoMeasurement],
@@ -671,6 +697,7 @@ def evaluate_grpo_bcb(
         speedup=speedup,
         correctness_ok=measurements_ok and loss_ok and steps_ok and grad_ok and reward_ok,
         compared_steps=compared_steps,
+        first_divergent_step=_first_divergent_step(arms, compared_steps),
         max_reward_drop=reward_drop,
         grad_rel_diff=grad_rel_diff,
         mem_ratio=mem_ratio,
@@ -871,6 +898,10 @@ def run_trl_subprocess(
             prof = dict(measurement.profile or {})
             prof["dynamo_recompiles"] = recompiles
             measurement.profile = prof
+            # TORCH_LOGS is captured by the launcher, after the worker wrote its trace.
+            trace = read_diagnostic(work_dir / "stage_trace.json")
+            if trace:
+                write_stage_trace(work_dir, dict(trace, dynamo_recompiles=recompiles))
     return measurement
 
 

@@ -2,6 +2,7 @@
 
 import ast
 import copy
+from fnmatch import fnmatchcase
 import json
 import os
 import re
@@ -12,11 +13,11 @@ from itertools import islice, zip_longest
 from pathlib import Path
 
 from .director_chat import clean_text, public_data
-from .env_snapshot import write_env_snapshot
+from .env_snapshot import discover_native_toolchains, read_diagnostic, write_env_snapshot
 from .gpu_telemetry import classify_bottleneck
 from .node_naming import is_canonical_node_id
 from .pilots.source_overlay import is_allowed_package_file, source_path
-from .pilots.stage_gate import validate_inspect_action, validate_symbol
+from .pilots.stage_gate import validate_inspect_action, validate_package_query, validate_symbol
 
 
 class LiveRunTracker:
@@ -131,6 +132,17 @@ def _arm_logs(arm: Path) -> list[Path]:
     return [path for path in dict.fromkeys(paths) if _regular(path)]
 
 
+_COMPILER = re.compile(r"myinfra_native|inductor|\bgcc\b|\bg\+\+|\bclang|\bnvcc|\brustc|\.(?:cu|cpp|rs)[:(]", re.I)
+_BUILD_ERROR = re.compile(r"error|failed|fatal|undefined reference|cannot find|not found|aborted", re.I)
+
+
+def _build_failure(arm):
+    lines = _log_lines(_arm_logs(arm), 120)
+    if any(_COMPILER.search(line) for line in lines) and any(_BUILD_ERROR.search(line) for line in lines):
+        return "\n".join(lines[-20:])[-2000:]
+    return None
+
+
 def _log_lines(paths, limit, *, timing_only=False):
     # Interleave newest lines first so even a noisy rank cannot crowd out its peers.
     tails = []
@@ -168,6 +180,7 @@ class LiveInspector:
         self.targets = target_files
         self.allowed_files = None if allowed_files is None else frozenset(allowed_files)
         self.history = history_provider or list
+        self._toolchains = None
 
     def _row(self, node_id):
         if not isinstance(node_id, str) or not re.fullmatch(r"[\w-]+", node_id):
@@ -175,15 +188,21 @@ class LiveInspector:
         row = self.live_tracker and self.live_tracker.snapshot_for(node_id, fresh=True)
         if row:
             return row
+        if node_id == "base" and self.work and (self.work / "baseline_profile").is_dir():
+            return dict(node_id=node_id, root="baseline_profile", telemetry={})
         for entry in reversed(self.history()):
             if entry.get("node_id") == node_id:
                 stage = entry.get("stage2_realistic") or entry.get("stage1_screen") or {}
                 root = entry.get("artifact_root") or node_id
                 return dict(node_id=node_id, root=root, overlay=f"{root}/overlay",
+                            verdict=stage or entry,
                             modified_files=entry.get("modified_files", entry.get("files", [])),
                             telemetry=dict(summary=entry.get("gpu_telemetry") or stage.get("gpu_telemetry") or {}))
-        if is_canonical_node_id(node_id) and self.work and (self.work / node_id / "overlay").is_dir():
-            return dict(node_id=node_id, root=node_id, overlay=f"{node_id}/overlay", telemetry={})
+        if is_canonical_node_id(node_id) and self.work:
+            node = self.work / node_id
+            if ((node / "overlay").is_dir() or (node / "verdict.json").is_file()
+                    or any((node / arm / "stage_trace.json").is_file() for arm in ("b1", "c", "b2"))):
+                return dict(node_id=node_id, root=node_id, overlay=f"{node_id}/overlay", telemetry={})
         raise ValueError("unknown node")
 
     def query_live_telemetry(self, node_id):
@@ -285,6 +304,45 @@ class LiveInspector:
             lines.append(line[:min(indent, 120)] + clean_text(line))
         return dict(result, start_line=start_line, end_line=start_line+len(lines)-1, text="\n".join(lines))
 
+    def query_package_files(self, package, prefix="", pattern="", limit=80):
+        """List authorized originals. Filters never become filesystem paths."""
+        validate_package_query(package, prefix, pattern, limit)
+        if package not in (self.package, "_pipeline") and package not in self.extra_packages:
+            raise ValueError("unknown package")
+        files = []
+        prefix = prefix.removeprefix(package + "/")
+        packages = {package: self.extra_packages[package]} if package in self.extra_packages else {}
+
+        def matches(name, path):
+            relative = name.removeprefix(package + "/")
+            return (relative.startswith(prefix)
+                    and (not pattern or pattern in relative or fnmatchcase(name, pattern) or fnmatchcase(relative, pattern)
+                         or fnmatchcase(path.name, pattern))
+                    and (self.allowed_files is None or name in self.allowed_files)
+                    and is_allowed_package_file(name, self.package, self.extras, packages)
+                    and not path.is_symlink() and _regular(path))
+
+        if package == "_pipeline":
+            files = [name for name, path in sorted(self.extras.items())
+                     if name.startswith("_pipeline/") and matches(name, path)]
+        else:
+            # Validate the selected installed root before traversal, including all ancestors.
+            root = source_path(self.source, package + "/__init__.py", self.extras, packages).parent
+            for directory, dirs, names in os.walk(root, followlinks=False):
+                base = Path(directory)
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+                for filename in sorted(names):
+                    if filename.endswith(".py"):
+                        path = base / filename
+                        name = package + "/" + path.relative_to(root).as_posix()
+                        if matches(name, path):
+                            files.append(name)
+                            if len(files) > limit:
+                                break
+                if len(files) > limit:
+                    break
+        return dict(package=package, files=files[:limit], truncated=len(files) > limit)
+
     def _hotspots(self, row):
         root = self._directory(row, "root")
         files = list(row.get("modified_files", []))
@@ -340,6 +398,66 @@ class LiveInspector:
                     return hits
         return hits
 
+    def query_stage_breakdown(self, node_id):
+        return self._stage_breakdown(self._row(node_id))
+
+    def _stage_breakdown(self, row, *, compact=False):
+        root = self._directory(row, "root")
+        arms = {}
+        result = dict(node_id=row["node_id"], arms=arms)
+        if not root:
+            return result
+        # Live rows already point at the active stage. Historical rows point at
+        # the node, with an optional independent confirmation underneath it.
+        node = root.parent if root.name == "stage2_realistic" and root != self.work else root
+        if root == node and (node / "stage2_realistic").is_dir() and not (node / "stage2_realistic").is_symlink():
+            root = node / "stage2_realistic"
+        result["stage"] = ("baseline_profile" if row["node_id"] == "base" else
+                           "stage2_realistic" if root != node else "stage1_screen")
+
+        def attribution(receipt):
+            if isinstance(receipt, dict):
+                for source in (receipt, receipt.get("diagnostic")):
+                    if isinstance(source, dict):
+                        for key in ("first_divergent_step", "first_mismatch_request_id", "first_mismatch_token_pos",
+                                    "expected_len", "actual_len", "concurrency", "expected_arm", "actual_arm"):
+                            if key in source:
+                                result[key] = source[key]
+
+        attribution(row.get("verdict"))
+        for path in (node / "verdict.json", root / "raw_verdict.json"):
+            attribution(read_diagnostic(path))
+
+        for key, folder in (("b1", "baseline"), ("c", "candidate"), ("b2", "rollback"),
+                            ("baseline_profile", "baseline_profile")):
+            arm = root / key
+            if key == "baseline_profile" and not arm.is_dir():
+                arm = self.work / key
+            elif not arm.is_dir():
+                arm = root / folder
+            if not arm.is_dir() or arm.is_symlink():
+                continue
+            trace = read_diagnostic(arm / "stage_trace.json")
+            attribution(trace)
+            if compact:
+                profile = trace.get("op_profile")
+                trace = {k: v for k, v in trace.items() if k.endswith(("_ms", "_s"))
+                         or k in ("memory_breakdown_mib", "exception_stage", "by_concurrency", "dynamo_recompiles")}
+                if isinstance(profile, dict):
+                    trace.update({k: profile[k] for k in ("gpu_active_pct", "host_or_launch_gap_pct") if k in profile})
+                if isinstance(trace.get("by_concurrency"), dict):
+                    trace["by_concurrency"] = {k: v.get("elapsed_s") for k, v in trace["by_concurrency"].items()
+                                               if isinstance(v, dict)}
+            else:
+                if tail := _build_failure(arm):
+                    trace["native_build_stderr_tail"] = tail
+                if isinstance(trace.get("steps"), list) and len(trace["steps"]) > 40:
+                    trace["step_count"] = len(trace["steps"])
+                    trace["steps"] = trace["steps"][:20] + trace["steps"][-20:]
+            if trace:
+                arms[key] = trace
+        return public_data(result)
+
     def query_memory_compute_profile(self, node_id):
         row = self._row(node_id)
         summary = row["telemetry"].get("summary") or {}
@@ -369,8 +487,12 @@ class LiveInspector:
         metrics = _tail(arm / "metrics.json", 20) if arm else []
         timings = [dict(value=float(value), unit=unit) for line in timing
                    for value, unit in re.findall(r"([0-9]{1,12}(?:[.][0-9]+)?)\s*(ms|us|s)\b", line)][:24]
+        if self._toolchains is None:
+            snapshot = read_diagnostic(self.work / "env_snapshot.json") if self.work else {}
+            self._toolchains = public_data(snapshot.get("native_toolchains") or discover_native_toolchains())
         return dict(node_id=node_id, bottleneck_diagnosis=diagnosis, roofline=roofline, timings=timings,
                     timing_lines=timing, metrics=metrics, runtime_config=runtime_config,
+                    stage_trace=self._stage_breakdown(row, compact=True), native_toolchains=self._toolchains,
                     runtime_source="worker_launch" if runtime_config else "unavailable",
                     hotspots=self._hotspots(row), **counters)
 

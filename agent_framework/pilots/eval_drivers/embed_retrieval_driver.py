@@ -1,7 +1,7 @@
 import csv
 import math
 
-from .common import cli, digest, load_pipeline, percentile, records, stamp
+from .common import cli, digest, driver_trace, load_pipeline, percentile, records, stamp
 from .workloads import RETRIEVAL_CORPORA, retrieval_size
 
 
@@ -35,45 +35,50 @@ def dataset(root, n, q):
 
 def run(args):
     """Qwen3-Embedding-0.6B and BEIR root containing scifact/ and fiqa/ with train qrels."""
-    from transformers import AutoModel, AutoTokenizer
+    with driver_trace(args) as trace:
+        with trace.stage("load"):
+            from transformers import AutoModel, AutoTokenizer
 
-    n, q = retrieval_size(args.stage)
-    tok = AutoTokenizer.from_pretrained(args.model, padding_side="left")
-    pipeline = load_pipeline(args, "embed_retrieval_pipeline")
-    model = pipeline.prepare_model(AutoModel.from_pretrained(args.model, torch_dtype="auto"), args.device)
+            n, q = retrieval_size(args.stage)
+            tok = AutoTokenizer.from_pretrained(args.model, padding_side="left")
+            pipeline = load_pipeline(args, "embed_retrieval_pipeline")
+            model = pipeline.prepare_model(AutoModel.from_pretrained(args.model, torch_dtype="auto"), args.device)
 
-    elapsed = 0
-    latencies = []
-    results = {}
-    hashes = []
-    for name in RETRIEVAL_CORPORA:
-        docs, queries, rel = dataset(args.data / name, n, q)
-        hashes.append(digest([docs, queries, rel]))
-        keys = list(docs)
-        texts = list(docs.values())
-        start = stamp(args.device)
-        index = pipeline.encode_corpus(model, tok, texts, args.device)
-        elapsed += stamp(args.device) - start
-        values = []
-        for k, text in queries.items():
-            start = stamp(args.device)
-            vector = pipeline.encode_query(model, tok, text, args.device)
-            ranked = [keys[i] for i in (vector @ index.T)[0].topk(100).indices.tolist()]
-            latencies.append((stamp(args.device) - start) * 1000)
-            values.append(scores(ranked, rel[k]))
-        results[name] = {
-            "ndcg_at_10": sum(x for x, y in values) / q,
-            "recall_at_100": sum(y for x, y in values) / q,
-            "docs": len(index),
-            "queries": len(values),
-        }
-    return dict(
-        inputs=digest(hashes),
-        docs_per_s=len(RETRIEVAL_CORPORA) * n / elapsed,
-        index_s=elapsed,
-        query_p95_ms=percentile(latencies),
-        **results,
-    )
+        elapsed = 0
+        latencies = []
+        results = {}
+        hashes = []
+        for name in RETRIEVAL_CORPORA:
+            with trace.stage("load"):
+                docs, queries, rel = dataset(args.data / name, n, q)
+                hashes.append(digest([docs, queries, rel]))
+                keys = list(docs)
+                texts = list(docs.values())
+            with trace.stage("forward"):
+                start = stamp(args.device)
+                index = pipeline.encode_corpus(model, tok, texts, args.device)
+                elapsed += stamp(args.device) - start
+            with trace.stage("eval"):
+                values = []
+                for k, text in queries.items():
+                    start = stamp(args.device)
+                    vector = pipeline.encode_query(model, tok, text, args.device)
+                    ranked = [keys[i] for i in (vector @ index.T)[0].topk(100).indices.tolist()]
+                    latencies.append((stamp(args.device) - start) * 1000)
+                    values.append(scores(ranked, rel[k]))
+                results[name] = {
+                    "ndcg_at_10": sum(x for x, y in values) / q,
+                    "recall_at_100": sum(y for x, y in values) / q,
+                    "docs": len(index),
+                    "queries": len(values),
+                }
+        return dict(
+            inputs=digest(hashes),
+            docs_per_s=len(RETRIEVAL_CORPORA) * n / elapsed,
+            index_s=elapsed,
+            query_p95_ms=percentile(latencies),
+            **results,
+        )
 
 
 def main(argv=None):

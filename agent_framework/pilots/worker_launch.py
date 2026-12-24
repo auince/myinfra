@@ -14,7 +14,10 @@ from subprocess import run as run_probe
 from threading import Lock
 from xml.etree import ElementTree
 
-from agent_framework.env_snapshot import write_env_snapshot
+from agent_framework.env_snapshot import DEFAULT_CUDA_HOME, rust_toolchain, write_env_snapshot
+
+_FRAMEWORK = Path(__file__).resolve().parents[1]
+_NATIVE = _FRAMEWORK.parent / "myinfra_native"
 
 _RUNTIME = (
     "ACCELERATE_USE_FSDP", "FSDP_VERSION", "FSDP_RESHARD_AFTER_FORWARD",
@@ -24,7 +27,7 @@ _RUNTIME = (
     "NCCL_CUMEM_HOST_ENABLE", "NCCL_P2P_DISABLE", "NCCL_SOCKET_IFNAME", "NCCL_DEBUG",
     "TORCH_CUDA_ARCH_LIST", "OMP_NUM_THREADS", "VLLM_USE_FLASHINFER_SAMPLER", "VLLM_BATCH_INVARIANT",
 )
-_PASSTHROUGH = (*_RUNTIME, "PATH", "LD_LIBRARY_PATH", "CUDA_HOME", "CUDA_DEVICE_ORDER",
+_PASSTHROUGH = (*_RUNTIME, "PATH", "LD_LIBRARY_PATH", "CUDA_HOME", "CUDA_DEVICE_ORDER", "MYINFRA_RUSTC_BIN",
                 "LANG", "LC_ALL", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                 "CUBLAS_WORKSPACE_CONFIG", "PYTORCH_CUDA_ALLOC_CONF", "USE_LIBUV")
 
@@ -295,11 +298,11 @@ def _runtime_dirs(executable):
 
 
 def _frozen_digest():
-    source = Path(__file__).resolve().parent
     result = hashlib.sha256()
-    for p in sorted(source.rglob("*.py")):
-        result.update(str(p.relative_to(source)).encode() + b"\0")
-        result.update(hashlib.sha256(p.read_bytes()).digest())
+    for source in (_FRAMEWORK / "pilots", _NATIVE):
+        for p in sorted(source.rglob("*.py")):
+            result.update(str(p.relative_to(_FRAMEWORK.parent)).encode() + b"\0")
+            result.update(hashlib.sha256(p.read_bytes()).digest())
     return result.hexdigest()
 
 
@@ -352,6 +355,10 @@ def launch_command(command, work, env, *, devices, readonly=(), restricted, worl
     scratch = Path(scratch or work).resolve()
     env.update(HOME=str(work), HF_HOME=str(work / "hf"), HF_HUB_OFFLINE="1",
                PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(scratch))
+    # Standalone drivers may not already have the framework's parent on sys.path.
+    roots = env.get("PYTHONPATH", "").split(os.pathsep) if env.get("PYTHONPATH") else []
+    if str(_NATIVE.parent) not in roots:
+        env["PYTHONPATH"] = os.pathsep.join([*roots, str(_NATIVE.parent)])
     runtime = {k: v for k, v in env.items() if k in _RUNTIME or k in SAFE_CANDIDATE_ENV_ALLOWLIST}
     runtime["WORLD_SIZE"] = str(world)
     launch = dict(mode="isolated" if restricted else "trusted", devices=list(devices),
@@ -365,8 +372,16 @@ def launch_command(command, work, env, *, devices, readonly=(), restricted, worl
     for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/sys", "/etc/ld.so.cache", "/etc/localtime",
                  "/etc/alternatives", "/etc/nvidia", "/etc/hosts", "/etc/nsswitch.conf"):
         args.extend(("--ro-bind-try", path, path))
-    framework = Path(__file__).resolve().parents[1]
-    sources = [framework, *_runtime_dirs(command[0])]
+    sources = [_FRAMEWORK, _NATIVE, *_runtime_dirs(command[0])]
+    # Mount the single resolved toolchain, never the proxy's cargo or rustup home.
+    sysroot = rust_toolchain(env.get("MYINFRA_RUSTC_BIN"))
+    if sysroot:
+        sources.append(sysroot)
+        env["MYINFRA_RUSTC_BIN"] = str(sysroot / "bin/rustc")
+    else:
+        env.pop("MYINFRA_RUSTC_BIN", None)
+    if not env.get("CUDA_HOME") and (DEFAULT_CUDA_HOME / "bin/nvcc").is_file():
+        env["CUDA_HOME"] = str(DEFAULT_CUDA_HOME)
     if env.get("CUDA_HOME"):
         sources.append(Path(env["CUDA_HOME"]))
     sources.extend(Path(p).absolute() for p in readonly if p)

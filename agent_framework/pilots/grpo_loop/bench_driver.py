@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import fields, is_dataclass
 from functools import wraps
 from pathlib import Path
@@ -24,9 +24,114 @@ if __package__:
     from .steady_state import steady_training
 else:  # Standalone script and torchrun
     from steady_state import steady_training
+    sys.path.append(str(Path(__file__).resolve().parents[3]))
+
+from agent_framework.env_snapshot import read_diagnostic
+from agent_framework.pilots.eval_drivers.profiler import (
+    StageTracer, capture_memory_breakdown, profile_torch_step, write_stage_trace,
+)
 
 
 DEFAULT_KERNEL_SHAPE = (2560, 151936)
+
+
+def _finite_number(value):
+    return value if type(value) is int or type(value) is float and math.isfinite(value) else None
+
+
+def _step_row(step, logs, wall_s, peak_mib):
+    return dict(step=_finite_number(step), loss=_finite_number(logs.get("loss")),
+                grad_norm=_finite_number(logs.get("grad_norm")), reward=_finite_number(logs.get("reward")),
+                step_wall_ms=_finite_number(1000 * wall_s) if wall_s is not None else None,
+                peak_mem_mib=_finite_number(peak_mib))
+
+
+def _peak_mib(torch, device):
+    # Read the running high-water mark. Resetting it here would invalidate the memory judge.
+    try:
+        return torch.cuda.max_memory_allocated(device) / 2**20
+    except Exception:
+        return None
+
+
+class _GrpoTrace(StageTracer):
+    def __init__(self, args):
+        super().__init__()
+        self.steps = []
+        self.set_meta("steps", self.steps)
+        self.set_meta("dynamo_recompiles", dict(count=0, sample_guards=[]))
+        for key in ("rollout_total", "generate", "weight_sync", "reward_scoring", "logprob",
+                    "forward_backward", "optimizer_step", "unaccounted_host_overhead"):
+            self.record(key + "_ms", 0.)
+        out = getattr(args, "out", None)
+        self.arm_dir = Path(out).parent if isinstance(out, (str, Path)) else None
+        self.rank = os.environ.get("RANK", "0")
+        self.current_stage = "setup"
+        self.profile_ops = self.rank == "0" and self.arm_dir is not None and self.arm_dir.name == "baseline_profile"
+
+    def publish(self, device):
+        if self.arm_dir is None:
+            return
+        payload = self.to_dict()
+        if payload["exception_stage"] is not None:
+            # A peer may fail before rank zero reaches the next collective. Keep
+            # its stage instead of overwriting it with a secondary transport error.
+            previous = read_diagnostic(self.arm_dir / "stage_trace.json")
+            if previous.get("exception_stage") and previous.get("exception_rank") != self.rank:
+                return
+            payload["exception_rank"] = self.rank
+        elif self.rank != "0":
+            return
+        if "memory_breakdown_mib" not in payload:
+            payload["memory_breakdown_mib"] = capture_memory_breakdown(device)
+        write_stage_trace(self.arm_dir, payload)
+
+    def profile_once(self, fn, device):
+        """Run a real baseline microstep exactly once even if Kineto fails mid-profile."""
+        self.profile_ops = False
+        result = []
+        errors = []
+
+        def run():
+            try:
+                result.append(fn())
+            except Exception as exc:
+                errors.append(exc)
+                raise
+
+        self.set_meta("op_profile", profile_torch_step(run, device))
+        if errors:
+            raise errors[0]
+        # Profiler setup can fail before the callback is entered.
+        return result[0] if result else fn()
+
+    def phases(self, timings, elapsed):
+        # Rollout is nested in training_step. Its subphases (including logprobs)
+        # may overlap and must not be subtracted again from total wall time.
+        rollout = sum(timings["rollout"])
+        train = sum(timings["train_step"])
+        optim = sum(timings["optim"])
+        self.record("rollout_total_ms", 1000 * rollout)
+        self.record("generate_ms", 1000 * sum(timings["generate"] or timings["turn_totals"]))
+        self.record("logprob_ms", 1000 * sum(timings["logps"]))
+        self.record("forward_backward_ms", 1000 * max(0., train - rollout))
+        self.record("optimizer_step_ms", 1000 * optim)
+        self.record("unaccounted_host_overhead_ms", 1000 * max(0., elapsed - train - optim))
+
+
+def _trace_arm(run):
+    @wraps(run)
+    def traced(args):
+        trace = _GrpoTrace(args)
+        try:
+            return run(args, trace)
+        except BaseException as exc:
+            trace.set_exception(trace.current_stage, type(exc))
+            raise
+        finally:
+            trace.publish("cpu" if getattr(args, "mode", None) == "synthetic" else None)
+
+    return traced
 
 
 class SteadyStateEarlyStopCallback:
@@ -44,6 +149,7 @@ class SteadyStateEarlyStopCallback:
         self.early_stop = True
         self.phase_timings = {}
         self.updates = []
+        self.trace_step = None
         self._start = None
 
     @property
@@ -62,6 +168,8 @@ class SteadyStateEarlyStopCallback:
         self._start = None
         self.updates.append({k: sum(self.phase_timings[k][offset:]) for k, offset in self._offsets.items()})
         self.gradients.append((logs or {}).get("grad_norm"))
+        if self.trace_step is not None:
+            self.trace_step(state.global_step, logs or {}, self.step_wall_times_s[-1])
         if (not self.early_stop or state.global_step >= state.max_steps
                 or self.steady_steps_observed < self.min_steady_steps):
             return control
@@ -166,11 +274,13 @@ def metrics(losses, steps, tokens, seconds, memory, trl_file, world_size, device
     return payload
 
 
-def synthetic(args):
+@_trace_arm
+def synthetic(args, trace):
     rng = random.Random(args.seed)
     steps = args.max_steps
     tokens = steps * args.batch_size * args.num_generations * args.max_completion_length
     losses = [1 / (i + 1) + rng.random() * 0.01 for i in range(steps)]
+    trace.steps.extend(_step_row(i, dict(loss=loss, grad_norm=1.), .05, 128.) for i, loss in enumerate(losses, 1))
     return metrics(losses, steps, tokens, steps * 0.05, 128.0, "", 1, "cpu", "synthetic",
                    grad_norm=1.0)
 
@@ -206,7 +316,8 @@ def select_kernels(kernel, cuda):
     return chunked, selective, used
 
 
-def kernel_bench(args):
+@_trace_arm
+def kernel_bench(args, trace):
     import torch
     if not torch.cuda.is_available():
         raise ValueError("cuda_unavailable")
@@ -256,20 +367,35 @@ def kernel_bench(args):
             total += loss.detach()
         return total
 
-    step()
+    with trace.stage("kernel_warmup_ms"):
+        step()
     calls.clear()  # Exclude warmup from execution evidence.
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
+    trace.current_stage = "forward_backward"
     start = time.perf_counter()
-    losses = [step() for _ in range(args.max_steps)]
+    losses = []
+    for index in range(args.max_steps):
+        # Host launch intervals only. Keep the single synchronization after all steps.
+        t0 = time.perf_counter()
+        losses.append(step())
+        wall = time.perf_counter() - t0
+        trace.steps.append(_step_row(index + 1, {}, wall, _peak_mib(torch, device)))
     torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
+    trace.record("forward_backward_ms", elapsed * 1000)
+    trace.current_stage = "kernel_evidence"
     memory = torch.cuda.max_memory_allocated() / 2**20
+    trace.set_meta("memory_breakdown_mib", capture_memory_breakdown(device))
     # Audit the final backward pass outside the timing and peak memory measurements.
     grads = [g for g in (x.grad, head.weight.grad) if g is not None]
     grad_norm = sum(g.detach().float().pow(2).sum().item() for g in grads) ** 0.5
     payload = metrics([v.item() for v in losses], len(losses), labels.numel() * len(losses),
                       elapsed, memory, trl.__file__, 1, device, kernel_used, grad_norm=grad_norm)
+    for row, loss in zip(trace.steps, payload["loss_curve"]):
+        row["loss"] = _finite_number(loss)
+    trace.steps[-1]["grad_norm"] = _finite_number(grad_norm)
+    trace.set_meta("step_wall_basis", "host_launch")
     # Bind the measured entry points to the actual imported module, not the
     # package __init__ alone. A missing source is not valid execution evidence.
     evidence = {}
@@ -280,6 +406,8 @@ def kernel_bench(args):
             evidence[name] = dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                                   calls=count)
     payload.update(dtype=str(dtype), shape=[batch, seq, hidden, vocab], kernel_calls=evidence)
+    if trace.profile_ops:
+        trace.set_meta("op_profile", profile_torch_step(step, device))
     return payload
 
 
@@ -496,14 +624,15 @@ def _add_hot_path_hint(profile):
         }
 
 
-def grpo_trainer(args):
+@_trace_arm
+def grpo_trainer(args, trace):
     import torch
 
     if not torch.cuda.is_available():
         raise ValueError("cuda_unavailable")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out.parent, prefix="grpo-") as output_dir:
-        return _train_grpo(args, output_dir)
+        return _train_grpo(args, output_dir, trace=trace)
 
 
 def _prompt_count(prompts):
@@ -850,11 +979,37 @@ def _train_with_optimizer(trainer, args, effective_optim=None):
     return trainer.train()
 
 
-def _train_grpo(args, output_dir):
+def _timed_call(fn, trace, key):
+    @wraps(fn)
+    def timed(*args, **kwargs):
+        with trace.stage(key):
+            return fn(*args, **kwargs)
+    return timed
+
+
+def _observe_method(stack, obj, name, trace, key):
+    """Observe optional TRL hooks without changing CUDA synchronization."""
+    original = getattr(obj, name, None)
+    if not callable(original) or not hasattr(obj, "__dict__"):
+        return False
+    prior = vars(obj).get(name)
+    try:
+        setattr(obj, name, _timed_call(original, trace, key))
+    except (AttributeError, TypeError):
+        return False
+    if prior is None:
+        stack.callback(delattr, obj, name)
+    else:
+        stack.callback(setattr, obj, name, prior)
+    return True
+
+
+def _train_grpo(args, output_dir, *, trace=None):
     import torch
     import trl
     from datasets import Dataset
 
+    trace = trace or _GrpoTrace(args)
     seed = getattr(args, "seed", 0)
     if type(seed) is not int:
         seed = 0
@@ -874,6 +1029,7 @@ def _train_grpo(args, output_dir):
         np.random.seed(seed)
 
     pipeline_path = vars(args).get("pipeline")
+    trace.current_stage = "runtime_options"
     pipeline = _load_pipeline(pipeline_path)
     # The hooks can inspect the invocation without rewriting its fixed inputs.
     runtime = pipeline.runtime_options(copy.copy(args))
@@ -882,6 +1038,7 @@ def _train_grpo(args, output_dir):
     overrides = _validate_grpo_config_overrides(pipeline.grpo_config_overrides(copy.copy(args)))
 
     world = int(os.environ.get("WORLD_SIZE", "1"))
+    trace.current_stage = "training_data"
     columns = load_training_columns(
         Path(args.train_file), args.max_steps * args.batch_size * world * args.gradient_accumulation_steps
     )
@@ -935,10 +1092,18 @@ def _train_grpo(args, output_dir):
                         turns = timings["generate_single_turn"]
                         first_turn = len(turns)
                         t0 = time.perf_counter()
-                        with (_observe_generation_inputs(self, generation_inputs) if record_hooks else nullcontext()):
-                            res = fn(self, *a, **kw)
-                        _sync()
-                        timings[bucket].append(time.perf_counter() - t0)
+                        try:
+                            with (_observe_generation_inputs(self, generation_inputs) if record_hooks else nullcontext()):
+                                if bucket == "train_step" and trace.profile_ops:
+                                    res = trace.profile_once(lambda: fn(self, *a, **kw), self.accelerator.device)
+                                else:
+                                    res = fn(self, *a, **kw)
+                            _sync()
+                        except BaseException as exc:
+                            trace.set_exception(bucket, type(exc))
+                            raise
+                        finally:
+                            timings[bucket].append(time.perf_counter() - t0)
                         if record_hooks:
                             if len(turns) > first_turn:
                                 timings["turn_totals"].append(sum(turns[first_turn:]))
@@ -962,10 +1127,15 @@ def _train_grpo(args, output_dir):
                     def _timed_step(*oa, **okw):
                         _sync()
                         t0 = time.perf_counter()
-                        out = orig_step(*oa, **okw)
-                        _sync()
-                        timings["optim"].append(time.perf_counter() - t0)
-                        return out
+                        try:
+                            out = orig_step(*oa, **okw)
+                            _sync()
+                            return out
+                        except BaseException as exc:
+                            trace.set_exception("optimizer_step", type(exc))
+                            raise
+                        finally:
+                            timings["optim"].append(time.perf_counter() - t0)
 
                     opt.step = _timed_step
                     opt._myinfra_timed = True
@@ -974,14 +1144,26 @@ def _train_grpo(args, output_dir):
             setattr(cls, "create_optimizer", _wrapped_create_opt)
 
     restore_vllm_generate = None
+    hooks = ExitStack()
+    elapsed = 0.
     try:
+        trace.current_stage = "trainer_init"
+        reward = resolve_reward(args.reward_fn, columns)
+        # Older TRL versions invoke the reward function directly.
+        if not callable(getattr(cls, "_calculate_rewards", None)) and inspect.isfunction(reward):
+            reward = _timed_call(reward, trace, "reward_scoring_ms")
         trainer = trl.GRPOTrainer(
-            model=args.model_dir, args=config, reward_funcs=resolve_reward(args.reward_fn, columns),
+            model=args.model_dir, args=config, reward_funcs=reward,
             train_dataset=Dataset.from_dict(columns),
         )
+        trace.current_stage = "prepare_trainer"
         _prepare_grpo_trainer(trainer, config, pipeline, args)
+        _observe_method(hooks, trainer, "_calculate_rewards", trace, "reward_scoring_ms")
         if effective_use_vllm:
             restore_vllm_generate = _wrap_vllm_generate(trainer, seed)
+            engine = getattr(trainer, "vllm_generation", None)
+            if not _observe_method(hooks, engine, "sync_weights", trace, "weight_sync_ms"):
+                _observe_method(hooks, trainer, "_move_model_to_vllm", trace, "weight_sync_ms")
         device = trainer.accelerator.device
         if not torch.cuda.is_available() or not str(device).startswith("cuda"):
             raise ValueError("cuda_unavailable")
@@ -990,7 +1172,10 @@ def _train_grpo(args, output_dir):
             callback = _steady_callback(args, torch, device, world)
             callback.early_stop = args.early_stop_steady
             callback.phase_timings = timings
+            callback.trace_step = lambda step, logs, wall: trace.steps.append(
+                _step_row(step, logs, wall, _peak_mib(torch, device)))
             trainer.add_callback(callback)
+        trace.current_stage = "train"
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
         trainer.accelerator.wait_for_everyone()
@@ -999,9 +1184,11 @@ def _train_grpo(args, output_dir):
         torch.cuda.synchronize(device)
         trainer.accelerator.wait_for_everyone()
         elapsed = time.perf_counter() - start
+        trace.current_stage = "training_evidence"
         model = getattr(trainer.model, "module", trainer.model)
         param_dtype = str(getattr(model, "dtype", ""))
         memory = torch.cuda.max_memory_allocated(device) / 2**20
+        trace.set_meta("memory_breakdown_mib", capture_memory_breakdown(device))
         device_str = (
             f'cuda:{device.index if getattr(device, "index", None) is not None else torch.cuda.current_device()}'
             if getattr(device, 'type', None) == 'cuda' or str(device) == 'cuda'
@@ -1026,6 +1213,9 @@ def _train_grpo(args, output_dir):
         nonfinite_grad_steps = []
         missing_grad_steps = []
         train_rows = [r for r in history if "loss" in r or "grad_norm" in r]
+        if not trace.steps:
+            trace.steps.extend(_step_row(row.get("step", i), row, None, None)
+                               for i, row in enumerate(train_rows, 1))
         for index, row in enumerate(train_rows, 1):
             value = row.get("grad_norm")
             if type(value) in (int, float):
@@ -1151,6 +1341,8 @@ def _train_grpo(args, output_dir):
             payload["param_dtype"] = param_dtype
         return payload
     finally:
+        hooks.close()
+        trace.phases(timings, elapsed)
         if restore_vllm_generate is not None:
             restore_vllm_generate()
         for attr, orig in saved_methods.items():

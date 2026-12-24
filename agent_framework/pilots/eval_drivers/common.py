@@ -6,7 +6,75 @@ import sys
 import json
 import math
 import time
+from contextlib import ExitStack, contextmanager
+from functools import wraps
 from pathlib import Path
+
+from .profiler import StageTracer, capture_memory_breakdown, write_stage_trace
+
+
+@contextmanager
+def driver_trace(args, stages=("load", "forward", "backward", "optim", "eval")):
+    """Keep auxiliary timings out of the fixed metrics receipt, even on failure."""
+    trace = StageTracer()
+    try:
+        yield trace
+    except BaseException as exc:
+        trace.set_exception("driver", type(exc))
+        raise
+    finally:
+        if getattr(args, "out", None) is not None:
+            data = trace.to_dict()
+            for stage in stages:
+                data[stage + "_s"] = data.pop(stage, 0.0) / 1000
+            data["memory_breakdown_mib"] = capture_memory_breakdown(args.device)
+            write_stage_trace(Path(args.out).parent, data)
+
+
+@contextmanager
+def training_stages(model, trace):
+    """Measure host dispatch inside an editable training loop without CUDA fences.
+
+    The driver runs one arm in its own process. Scope the backward timer to that
+    call, avoiding module backward hooks that can change tensor view semantics.
+    """
+    starts = {}
+
+    def hooks(name, before, after):
+        def begin(*_):
+            starts[name] = time.perf_counter()
+
+        def end(*_):
+            start = starts.pop(name, None)
+            if start is not None:
+                trace.record(name, (time.perf_counter() - start) * 1000)
+
+        cleanup.callback(before(begin).remove)
+        cleanup.callback(after(end).remove)
+
+    with ExitStack() as cleanup:
+        try:
+            from torch import autograd
+            from torch.optim.optimizer import register_optimizer_step_post_hook, register_optimizer_step_pre_hook
+
+            hooks("forward", model.register_forward_pre_hook, model.register_forward_hook)
+            hooks("optim", register_optimizer_step_pre_hook, register_optimizer_step_post_hook)
+            backward = autograd.backward
+
+            @wraps(backward)
+            def timed_backward(*args, **kwargs):
+                with trace.stage("backward"):
+                    return backward(*args, **kwargs)
+
+            cleanup.callback(setattr, autograd, "backward", backward)
+            autograd.backward = timed_backward
+        except (AttributeError, ImportError, TypeError):
+            cleanup.close()  # Missing optional hooks on older runtimes.
+        try:
+            yield
+        except BaseException as exc:
+            trace.set_exception(next(reversed(starts), "training"), type(exc))
+            raise
 
 
 def records(path):
@@ -69,15 +137,23 @@ def cli(run, argv=None, *, configure=None):
     if configure:
         configure(p)
     args = p.parse_args(argv)
-    if args.package:
-        module = importlib.import_module(args.package)
-        if not Path(module.__file__).resolve().is_relative_to(args.root / args.package):
-            raise ValueError("source overlay shadowed")
-    if args.device.startswith("cuda"):
-        import torch
+    stage = "package_import"
+    try:
+        if args.package:
+            module = importlib.import_module(args.package)
+            if not Path(module.__file__).resolve().is_relative_to(args.root / args.package):
+                raise ValueError("source overlay shadowed")
+        stage = "cuda_init"
+        if args.device.startswith("cuda"):
+            import torch
 
-        torch.cuda.set_device(0)
-        torch.cuda.reset_peak_memory_stats()
+            torch.cuda.set_device(0)
+            torch.cuda.reset_peak_memory_stats()
+    except BaseException as exc:
+        write_stage_trace(args.out.parent, dict(
+            exception_stage=stage, exception_type=type(exc).__name__,
+            memory_breakdown_mib=capture_memory_breakdown(args.device)))
+        raise
     result = run(args)
     if args.device.startswith("cuda"):
         result["peak_memory_bytes"] = torch.cuda.max_memory_allocated()

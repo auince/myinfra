@@ -2,9 +2,13 @@
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
+
+from agent_framework.env_snapshot import read_diagnostic
 
 from .base import DriverAdapter, Workload, mean, number
 from ..worker_launch import discover_companions
+from ..eval_drivers.profiler import write_stage_trace
 from ..eval_drivers.workloads import (
     FOOD_BATCH, FOOD_CLASSES, FOOD_HELD_PER_CLASS, RETRIEVAL_CORPORA, SERVING_EXECUTION,
     SFT_BATCH, images_per_class, retrieval_size, serving_size, sft_size,
@@ -222,6 +226,61 @@ class ServingWorkload(Workload):
             raise ValueError("mean output length must fit the generation budget")
 
 
+class _ServingReceipt(dict):
+    """Carry the controller's arm directory out of band, never from worker JSON."""
+
+    def __init__(self, metrics, work_dir):
+        if not isinstance(metrics, dict):
+            raise ValueError("invalid metrics receipt")
+        super().__init__(metrics)
+        self.arm_dir = Path(work_dir).resolve()
+
+
+def _sidecar(arm, name):
+    if isinstance(arm, _ServingReceipt):
+        return read_diagnostic(arm.arm_dir / name)
+    return {}
+
+
+def first_output_mismatch(expected, actual):
+    """Find the earliest request in submission order, not completion order."""
+    for key in sorted(expected.keys() & actual.keys(), key=int):
+        left, right = expected[key], actual[key]
+        if left["digest"] == right["digest"]:
+            continue
+        lengths = left["length"], right["length"]
+        if not all(type(n) is int and n >= 0 for n in lengths):
+            continue
+        a, b = left.get("prefix", []), right.get("prefix", [])
+        pos = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)
+        # Equal truncated prefixes cannot locate a later token difference.
+        if pos is None and lengths[0] != lengths[1] and min(len(a), len(b)) >= min(lengths):
+            pos = min(lengths)
+        return dict(first_mismatch_request_id=key, first_mismatch_token_pos=pos,
+                    expected_len=lengths[0], actual_len=lengths[1])
+    return None
+
+
+def _mismatch_diagnostic(arms, limits):
+    outputs = {name: _sidecar(arm, "output_digests.json") for name, arm in arms.items()}
+    for limit in limits:
+        # Break ties in favor of control disagreement on unstable baselines.
+        mismatches = []
+        for ref, other in (("b1", "b2"), ("b1", "c"), ("b2", "c")):
+            key = f"{limit}_exact"
+            if arms[ref][key] == arms[other][key]:
+                continue
+            try:
+                info = first_output_mismatch(outputs[ref][str(limit)], outputs[other][str(limit)])
+            except (AttributeError, KeyError, ValueError, TypeError):
+                continue  # Optional sidecars may be absent or malformed.
+            if info:
+                mismatches.append(dict(info, concurrency=limit, expected_arm=ref, actual_arm=other))
+        if mismatches:
+            return min(mismatches, key=lambda row: int(row["first_mismatch_request_id"]))
+    return None
+
+
 class Serving(Evaluation):
     name = "vllm_serve"
     driver = "vllm_serve_driver"
@@ -231,6 +290,22 @@ class Serving(Evaluation):
     unit = "tokens/s"
     execution = SERVING_EXECUTION
     spec_type = ServingWorkload
+
+    def run_arm(self, spec, work_dir, overlay, *, bwrap=False):
+        metrics = super().run_arm(spec, work_dir, overlay, bwrap=bwrap)
+        return _ServingReceipt(metrics, work_dir)
+
+    def compare(self, spec, a, c, b):
+        verdict, reasons = super().compare(spec, a, c, b)
+        failed = [n for n in self.execution["concurrency"]
+                  if not verdict["metric_comparisons"][f"{n}_exact"]["passed"]]
+        arms = dict(b1=a, c=c, b2=b)
+        if failed and (info := _mismatch_diagnostic(arms, failed)):
+            verdict["diagnostic"] = info
+            for arm in arms.values():
+                if trace := _sidecar(arm, "stage_trace.json"):
+                    write_stage_trace(arm.arm_dir, dict(trace, diagnostic=info))
+        return verdict, reasons
 
     def snapshot_inputs(self, spec):
         from ..vllm_schema import vllm_schema

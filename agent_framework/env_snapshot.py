@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -42,9 +43,11 @@ def _safe(value):
     return None
 
 
-def _probe(*args: str, timeout: int = 5) -> str | None:
+def _probe(*args: str, timeout: int = 5, rustup: bool = False) -> str | None:
     # Do not inherit API credentials or propagate diagnostics into the snapshot.
     env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH") if key in os.environ}
+    if rustup:
+        env.update(HOME=str(Path.home()), RUSTUP_AUTO_INSTALL="0", RUSTUP_NO_UPDATE_CHECK="1")
     try:
         result = subprocess.run(
             args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -54,6 +57,60 @@ def _probe(*args: str, timeout: int = 5) -> str | None:
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     return result.stdout.strip()
+
+
+DEFAULT_CUDA_HOME = Path("/usr/local/cuda")
+
+
+@lru_cache(maxsize=8)
+def _rust_sysroot(proxy: str) -> Path | None:
+    # Do not resolve the rustup symlink before invoking it. argv[0] selects rustc.
+    output = _probe(proxy, "--print", "sysroot", timeout=5, rustup=True)
+    if not output or "\n" in output or not Path(output).is_absolute():
+        return None
+    try:
+        root = Path(output).resolve(strict=True)
+        binary = root / "bin/rustc"
+        if (root.name not in (".cargo", ".rustup", "toolchains")
+                and binary.is_file() and binary.resolve() == binary and os.access(binary, os.X_OK)):
+            return root
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def rust_toolchain(proxy: str | None = None) -> Path | None:
+    proxy = proxy or os.environ.get("MYINFRA_RUSTC_BIN") or shutil.which("rustc")
+    if not proxy:
+        fallback = Path.home() / ".cargo/bin/rustc"
+        if not fallback.is_file():
+            return None
+        proxy = str(fallback)
+    return _rust_sysroot(proxy) if Path(proxy).is_absolute() else None
+
+
+def discover_native_toolchains(*, probe_external: bool = True) -> dict:
+    """Return public capabilities only. No toolchain or user directory paths."""
+    inventory = {}
+    for tool in ("gcc", "g++", "nvcc", "ninja", "rustc"):
+        path = shutil.which(tool)
+        if tool == "nvcc" and not path:
+            for home in (os.environ.get("CUDA_HOME"), DEFAULT_CUDA_HOME):
+                if home and (Path(home) / "bin/nvcc").is_file():
+                    path = str(Path(home) / "bin/nvcc")
+                    break
+        if tool == "rustc" and probe_external:
+            root = rust_toolchain()
+            path = str(root / "bin/rustc") if root else None
+        elif tool == "rustc":
+            path = os.environ.get("MYINFRA_RUSTC_BIN") or path or (Path.home() / ".cargo/bin/rustc").is_file()
+        output = _probe(path, "--version") if path and probe_external else None
+        version = None
+        if output:
+            match = re.search(r"\brelease\s+(\d+(?:\.\d+)+)", output) if tool == "nvcc" else None
+            version = match[1] if match else output.splitlines()[0][:160]
+        inventory[tool] = dict(available=bool(path), version=version)
+    return inventory
 
 
 def _proc_field(file: str, field: str) -> str | None:
@@ -197,14 +254,14 @@ def collect_env_snapshot(
     repos = {**(repo_dirs or {}), "myinfra": _ROOT}
     if source_root is None and track == "grpo":
         source_root = repos.get("trl")
-    nvcc = _probe("nvcc", "--version") if probe_external else None
-    release = re.search(r"\brelease\s+(\d+(?:\.\d+)+)", nvcc or "")
+    toolchains = discover_native_toolchains(probe_external=probe_external)
     return _safe({
         "schema": "myinfra-env-snapshot/v1", "captured_at_utc": captured,
         "track": track, "run_id": run_id,
         "host": _host(probe_external),
         "gpus": _gpus(devices, probe_external),
-        "cuda": {"nvcc_version": release[1] if release else None},
+        "cuda": {"nvcc_version": toolchains["nvcc"]["version"]},
+        "native_toolchains": toolchains,
         "runtime": {
             "controller_python": {"executable": sys.executable, "version": platform.python_version()},
             "target_python": (
@@ -216,6 +273,21 @@ def collect_env_snapshot(
         "sandbox": {**(sandbox or {}), **_sandbox(probe_external)},
         "workload": workload or {},
     })
+
+
+def read_diagnostic(path: Path) -> dict:
+    """Never follow worker links or read an unbounded receipt into the controller."""
+    try:
+        if path.resolve() == path and path.is_file() and path.stat().st_nlink == 1:
+            with path.open("rb") as stream:
+                data = stream.read(512 * 1024 + 1)
+            if len(data) <= 512 * 1024:
+                result = json.loads(data)
+                if isinstance(result, dict):
+                    return result
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        pass
+    return {}
 
 
 def write_env_snapshot(path: Path, snapshot: dict) -> Path:
