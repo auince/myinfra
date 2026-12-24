@@ -25,8 +25,10 @@ DIRECTOR = re.compile(
     r'"mode"\s*:\s*"(?:wave_plan|live_observe)"|UNIFIED_DIRECTOR_PROMPT|You are the Director|你是 MyInfra 总控。'
 )
 CREDENTIAL = re.compile(
-    r'\bbearer\s+\S+|(?:api[_-]?key|password|passwd|access[_-]?token)["\x27]?\s*[:=]\s*\S+'
-    r'|\b(?:sk-|github_pat_|gh[pousr]_)[\w-]{16,}', re.I,
+    r'-----BEGIN [^-]*PRIVATE KEY-----'
+    r'|\b(?:sk-[A-Za-z0-9_-]{20,}|sh_[A-Za-z0-9_-]{16,}|github_pat_[A-Za-z0-9_]{20,}'
+    r'|gh[pousr]_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})'
+    r"""|\b(?i:bearer)\s+(?![{\["'<])[A-Za-z0-9._+/=-]{20,}"""
 )
 
 

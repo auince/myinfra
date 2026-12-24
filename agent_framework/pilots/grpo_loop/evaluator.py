@@ -829,6 +829,7 @@ def run_trl_subprocess(
     env.setdefault("NCCL_CUMEM_ENABLE", "0")
     env.setdefault("NCCL_IB_DISABLE", "1")
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    env.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     if spec.mode == "grpo-trainer":
         env.setdefault("TORCH_LOGS", "recompiles")
     command = _driver_command(spec, out)

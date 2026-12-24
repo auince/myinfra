@@ -119,7 +119,6 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(status, 401)
             self.assertIn("error", json.loads(data))
         self.assertEqual(self.request(dict(input=self.token))[0], 400)
-        self.assertEqual(self.request(dict(input="api_key=canary"))[0], 400)
         self.assertEqual(self.request(dict(input=[{}]))[0], 400)
         self.assertFalse(list(self.archive.iterdir()))
         status, _, raw = self.request()
@@ -129,6 +128,16 @@ class BridgeTests(unittest.TestCase):
         self.args.host = "0.0.0.0"
         with self.assertRaises(ValueError):
             bridge.Bridge(self.args, self.token)
+
+    def test_credentials_rejected_but_python_annotations_allowed(self):
+        value = secrets.token_hex(10)
+        for secret in ("sk-" + value, "sh_" + value[:16], "github_pat_" + value, "ghp_" + value,
+                       "AKIA" + value[:16].upper(), "Bearer " + value, "-----BEGIN RSA PRIVATE KEY-----"):
+            with self.subTest(secret=secret):
+                self.assertEqual(self.request(dict(input=secret))[0], 400)
+        self.assertFalse(list(self.archive.iterdir()))
+        prompt = 'def f(api_key: str | None = None, password: str = ""):\n    access_token = None'
+        self.assertEqual(transport._text(self.post(prompt), self.args.model), "  " + prompt + "\n")
 
     def test_probes_skip_subprocess(self):
         for stream in (False, True):

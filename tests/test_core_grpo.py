@@ -179,6 +179,32 @@ class GrpoTests(unittest.TestCase):
         wrapper.assert_not_called()
         self.assertIs(trainer.llm.generate, original)
 
+    def test_train_grpo_configures_deterministic_execution(self):
+        args = bench_driver.parse_args(["--mode", "grpo-trainer", "--model-dir", "model",
+                                        "--train-file", "train", "--out", str(self.root / "out"),
+                                        "--dtype", "fp32", "--use-vllm"])
+
+        class Config(SimpleNamespace):
+            def __init__(self, use_vllm=False, **kwargs):
+                super().__init__(use_vllm=use_vllm, **kwargs)
+
+        torch = MagicMock()
+        torch.cuda.is_available.return_value = True
+        trainer = MagicMock()
+        trainer.accelerator.device = "cuda:0"
+        trainer.state = SimpleNamespace(global_step=1, log_history=[dict(loss=1, num_tokens=4)])
+        trl = SimpleNamespace(GRPOTrainer=Mock(return_value=trainer), GRPOConfig=Config, __file__="trl.py")
+        with patch.dict(sys.modules, torch=torch, trl=trl, datasets=MagicMock(), transformers=MagicMock()), \
+             patch.dict(os.environ, WORLD_SIZE="1", CUBLAS_WORKSPACE_CONFIG=":16:8"), \
+             patch.object(bench_driver, "load_training_columns", return_value={"prompt": ["test"]}):
+            settings = bench_driver._train_grpo(args, self.root)["profile"]["distributed_config"]
+        torch.use_deterministic_algorithms.assert_called_once_with(True, warn_only=True)
+        self.assertIs(torch.backends.cudnn.deterministic, True)
+        self.assertIs(torch.backends.cudnn.benchmark, False)
+        self.assertIs(torch.backends.cuda.matmul.allow_tf32, False)
+        self.assertIs(settings["deterministic_algorithms"], True)
+        self.assertEqual(settings["cublas_workspace_config"], ":16:8")
+
     def test_adafactor_selection_is_restored_after_training(self):
         args = bench_driver.parse_args(["--mode", "grpo-trainer", "--optim", "adafactor",
                                         "--model-dir", "model", "--train-file", "train",
@@ -304,6 +330,17 @@ class GrpoTests(unittest.TestCase):
         self.assertEqual((source / "cache/nested/compiled.bin").read_bytes(), b"cache")
         self.assertFalse((destinations[0] / "cache/skip-link").exists())
         seed_compile_cache(self.root / "missing", self.root / "absent")
+
+    def test_trl_subprocess_cublas_workspace_config(self):
+        def driver(cmd, *, cwd, **kwargs):
+            (cwd / "metrics.json").write_text(json.dumps(vars(self.base)))
+
+        with patch.dict(os.environ, clear=True), patch.object(evaluator.subprocess, "run", side_effect=driver) as run:
+            evaluator.run_trl_subprocess(self.spec, self.work)
+            self.assertEqual(run.call_args.kwargs["env"]["CUBLAS_WORKSPACE_CONFIG"], ":4096:8")
+            os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
+            evaluator.run_trl_subprocess(self.spec, self.root / "override")
+            self.assertEqual(run.call_args.kwargs["env"]["CUBLAS_WORKSPACE_CONFIG"], ":16:8")
 
     def test_vllm_subprocess_arguments(self):
         commands = []

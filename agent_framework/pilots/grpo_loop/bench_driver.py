@@ -633,6 +633,21 @@ def _train_grpo(args, output_dir):
     else:
         np.random.seed(seed)
 
+    use_det = getattr(torch, "use_deterministic_algorithms", None)
+    if callable(use_det):
+        try:
+            use_det(True, warn_only=True)
+        except TypeError:
+            use_det(True)
+    backends = getattr(torch, "backends", None)
+    cudnn = getattr(backends, "cudnn", None)
+    if cudnn is not None:
+        cudnn.deterministic = True
+        cudnn.benchmark = False
+    matmul = getattr(getattr(backends, "cuda", None), "matmul", None)
+    if matmul is not None:
+        matmul.allow_tf32 = False
+
     world = int(os.environ.get("WORLD_SIZE", "1"))
     columns = load_training_columns(
         Path(args.train_file), args.max_steps * args.batch_size * world * args.gradient_accumulation_steps
@@ -828,6 +843,8 @@ def _train_grpo(args, output_dir):
             model_config = getattr(getattr(trainer, "model", None), "config", None)
             settings = dict(
                 world_size=world,
+                deterministic_algorithms=bool(callable(use_det)),
+                cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
                 fsdp_enabled=os.environ.get("ACCELERATE_USE_FSDP") == "true",
                 fsdp_version=os.environ.get("FSDP_VERSION"),
                 fsdp_reshard_after_forward=os.environ.get("FSDP_RESHARD_AFTER_FORWARD"),
