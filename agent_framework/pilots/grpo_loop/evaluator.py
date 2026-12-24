@@ -16,7 +16,8 @@ from typing import Callable, Literal
 from agent_framework.redaction import PRIVATE_VALUE as _SECRET_RE
 from agent_framework.pilots.training_evidence import compare_updates, rate_after_warmup
 from agent_framework.pilots.worker_launch import (
-    companion_mounts, discover_installed_package, isolated, launch_command, verify_worker, worker_environment, worker_overlay,
+    companion_mounts, discover_companions, extract_pipeline_env_overrides, isolated, launch_command,
+    verify_worker, worker_environment, worker_overlay,
 )
 
 from ..paired import inconclusive, paired_floor
@@ -766,10 +767,6 @@ def _run_local_ranks(command, env, work_dir, world, timeout):
                 worker.wait()
 
 
-def _installed_vllm_dir(python_bin: str, work_dir: Path) -> Path | None:
-    return discover_installed_package(python_bin, "vllm", work_dir)
-
-
 def run_trl_subprocess(
     spec: GrpoWorkloadSpec,
     work_dir: Path,
@@ -797,13 +794,11 @@ def run_trl_subprocess(
         hook = "grpo_pipeline.py" if spec.mode == "grpo-trainer" else None
         overlay_dir, pipeline = worker_overlay(overlay_dir, hook)
         roots.insert(0, str(overlay_dir))
-    restricted = isolated() and spec.mode != "synthetic"
+    restricted = (isolated() and spec.mode != "synthetic") or pipeline is not None
     companions = ()
     if restricted and spec.mode == "grpo-trainer":
-        # A candidate can opt into vLLM even when both controls use Transformers.
-        vllm_dir = _installed_vllm_dir(spec.python_bin, work_dir)
-        transformers_dir = discover_installed_package(spec.python_bin, "transformers", work_dir)
-        companions = companion_mounts(work_dir, overlay_dir, transformers_dir, vllm_dir)
+        packages = discover_companions(spec.python_bin, spec.source_root, "trl", work_dir=work_dir)
+        companions = companion_mounts(work_dir, overlay_dir, *packages.values(), python_bin=spec.python_bin)
         # Editable installs can live outside the venv. Only the package itself is bound.
         roots.extend(str(p.parent) for p in companions)
     env = dict(
@@ -824,6 +819,8 @@ def run_trl_subprocess(
     env.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     if spec.mode == "grpo-trainer":
         env.setdefault("TORCH_LOGS", "recompiles")
+    if pipeline is not None:
+        env.update(extract_pipeline_env_overrides(pipeline))
     command = _driver_command(spec, out, pipeline)
     world = len(spec.devices) if spec.mode == "grpo-trainer" else 1
     if world > 1 and restricted:

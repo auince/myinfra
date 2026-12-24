@@ -9,7 +9,6 @@ from ..llm_inputs import validate_prompts
 from ..worker_launch import discover_companions
 
 GRPO_PIPELINE = "_pipeline/grpo_pipeline.py"
-GRPO_COMPANIONS = ("transformers", "vllm")
 
 
 def _validate_grpo(spec, config, custom_trial, extra_sources, extra_packages):
@@ -57,7 +56,7 @@ class GrpoAdapter(TaskAdapter):
     def extra_packages(self, spec):
         if spec.mode != "grpo-trainer" or getattr(self, "run_trial_fn", None) is not None:
             return {}
-        return discover_companions(spec.python_bin, spec.source_root, *GRPO_COMPANIONS)
+        return discover_companions(getattr(spec, "python_bin", ""), spec.source_root, self.package(spec))
 
     def targets(self, spec, requested):
         if requested is not None:

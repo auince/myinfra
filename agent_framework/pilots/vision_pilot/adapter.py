@@ -6,8 +6,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ...task_registry import TaskAdapter
-from ..source_overlay import is_allowed_package_file
+from ..source_overlay import _is_allowed_package_file, _validate_extra_packages
 from ..stage_gate import validate_screen_options
+from ..worker_launch import discover_companions
 
 
 PIPELINE = "_pipeline/yolo_pipeline.py"
@@ -83,10 +84,11 @@ class YoloWorkloadSpec:
                        min_steady_batches=self.confirm_min_steady_batches, confirm_repeats=0)
 
 
-def validate_scope(targets, source=None):
+def validate_scope(targets, source=None, extra_packages=None):
     if source is not None and (source / PIPELINE).exists():
         raise ValueError("checkout shadows the frozen YOLO pipeline source")
-    if not all(is_allowed_package_file(name, "ultralytics", EXTRA_SOURCES) for name in targets):
+    packages = _validate_extra_packages(source, "ultralytics", extra_packages)
+    if not all(_is_allowed_package_file(name, "ultralytics", EXTRA_SOURCES, packages) for name in targets):
         raise ValueError("invalid YOLO target")
 
 
@@ -107,8 +109,13 @@ class YoloAdapter(TaskAdapter):
     def extra_sources(self, spec):
         return EXTRA_SOURCES.copy()
 
+    def extra_packages(self, spec):
+        if getattr(self, "run_trial_fn", None) is not None or getattr(spec, "mode", None) == "synthetic":
+            return {}
+        return discover_companions(getattr(spec, "python_bin", ""), spec.source_root, self.package(spec))
+
     def validate(self, spec, targets):
-        validate_scope(targets, spec.source_root)
+        validate_scope(targets, spec.source_root, self.extra_packages(spec))
         super().validate(spec, targets)
         if not Path(spec.weights).is_file() or spec.images_dir and not Path(spec.images_dir).is_dir():
             raise ValueError("invalid weights or images directory")

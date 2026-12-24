@@ -10,7 +10,8 @@ import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from agent_framework.pilots.worker_launch import (
-    companion_mounts, isolated, launch_command, verify_worker, worker_environment, worker_overlay,
+    companion_mounts, extract_pipeline_env_overrides, isolated, launch_command, verify_worker,
+    worker_environment, worker_overlay,
 )
 
 from ...task_registry import TaskAdapter
@@ -171,11 +172,11 @@ class DriverAdapter(TaskAdapter):
         root, pipeline = spec.source_root, None
         if overlay is not None:
             root, pipeline = worker_overlay(overlay, self.pipeline_file)
-        restricted = bwrap or isolated()
+        restricted = bwrap or isolated() or pipeline is not None
         companions = ()
         if restricted:
             companions = companion_mounts(work, root if overlay is not None else None,
-                                          *self.extra_packages(spec).values())
+                                          *self.extra_packages(spec).values(), python_bin=spec.python_bin)
         roots = [root, Path(__file__).resolve().parents[3], *(p.parent for p in companions)]
         env = worker_environment()
         if "VLLM_USE_FLASHINFER_SAMPLER" not in env and shutil.which("ninja") is None:
@@ -219,6 +220,7 @@ class DriverAdapter(TaskAdapter):
             *self.extra_args(spec),
         ]
         if pipeline is not None:
+            env.update(extract_pipeline_env_overrides(pipeline))
             cmd.extend(["--pipeline", str(pipeline)])
         created_tmp = _short_tmpdir(work)
         try:

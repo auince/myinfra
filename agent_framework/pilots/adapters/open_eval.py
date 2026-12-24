@@ -22,6 +22,9 @@ class Evaluation(DriverAdapter):
     score_margin = 0.001
     loss_margin = 0.01
 
+    def extra_packages(self, spec):
+        return discover_companions(getattr(spec, "python_bin", ""), spec.source_root, self.package(spec))
+
     def coverage(self, spec):
         return self.expected(spec.stage)
 
@@ -119,9 +122,6 @@ class SFT(Evaluation):
     close = {"grad_norm": 0.05}
     execution = dict(global_batch=SFT_BATCH, supervision="active assistant labels per optimizer update",
                      split="disjoint encoded sequences", padding="masked only")
-
-    def extra_packages(self, spec):
-        return discover_companions(spec.python_bin, spec.source_root, "transformers")
 
     def units(self, row):
         return row["supervised_tokens"]
@@ -231,9 +231,6 @@ class Serving(Evaluation):
     unit = "tokens/s"
     execution = SERVING_EXECUTION
     spec_type = ServingWorkload
-
-    def extra_packages(self, spec):
-        return discover_companions(spec.python_bin, spec.source_root, "transformers")
 
     def snapshot_inputs(self, spec):
         from ..vllm_schema import vllm_schema

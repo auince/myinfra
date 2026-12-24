@@ -9,7 +9,9 @@ import subprocess
 import sys
 from dataclasses import KW_ONLY, dataclass, field, replace
 from pathlib import Path
-from agent_framework.pilots.worker_launch import isolated, launch_command, verify_worker, worker_environment
+from agent_framework.pilots.worker_launch import (
+    companion_mounts, discover_companions, isolated, launch_command, verify_worker, worker_environment,
+)
 
 from ..grpo_loop.evaluator import check_gpus_free
 from ..grpo_loop.steady_state import steady_decode
@@ -153,7 +155,14 @@ def run_transformers_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False
     work.mkdir(mode=0o700, parents=True)
     roots = [spec.source_root, Path(__file__).resolve().parents[3]]
     if overlay_dir is not None:
-        roots.insert(0, overlay_dir.resolve())
+        overlay_dir = overlay_dir.resolve()
+        roots.insert(0, overlay_dir)
+    restricted = bwrap or isolated()
+    companions = ()
+    if restricted:
+        packages = discover_companions(spec.python_bin, spec.source_root, "transformers", work_dir=work)
+        companions = companion_mounts(work, overlay_dir, *packages.values(), python_bin=spec.python_bin)
+        roots.extend(dict.fromkeys(p.parent for p in companions))
     env = worker_environment()
     env.update(PYTHONPATH=os.pathsep.join(map(str, roots)), CUDA_VISIBLE_DEVICES=",".join(spec.devices),
                PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1", TMPDIR=str(work),
@@ -174,8 +183,8 @@ def run_transformers_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False
     if spec.early_stop_steady:
         command.extend(["--early-stop-steady", "--min-steady-prompts", str(spec.min_steady_prompts)])
     command, expected_code = launch_command(
-        command, work, env, devices=spec.devices, restricted=bwrap or isolated(),
-        readonly=(spec.source_root, overlay_dir, spec.model_dir, spec.train_file))
+        command, work, env, devices=spec.devices, restricted=restricted,
+        readonly=(spec.source_root, overlay_dir, spec.model_dir, spec.train_file, *companions))
     require_free(spec)
     try:
         with (work / "driver.log").open("x") as log:

@@ -38,7 +38,7 @@ from .resume_state import validate_resume, load_history, restore_allocator, impo
 from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit, request_patch
 from .qwen3_loop import transport
 from .source_overlay import (
-    SourceScope, apply_overlay, is_allowed_package_file, merge_overlays, source_path,
+    SourceScope, _is_allowed_package_file, _source_path, _validate_extra_packages, apply_overlay, merge_overlays,
 )
 from .stage_gate import (
     LAYERS, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
@@ -142,6 +142,8 @@ class WavePlanner:
 
     def _consult(self, context, inspector, limit, check=None):
         live = check is not None
+        if packages := context["workload"].get("environment_packages"):
+            context["environment_packages"] = packages
         prefix = f"director_{self.wave:04d}"
         if live:
             prefix += f"_live_{check:02d}"
@@ -327,17 +329,19 @@ def _write_replay_step(root, spec, node, overlay, parent_overlays, proposal, pac
     try:
         ids = node["parent_ids"]
         source = parent_overlays[ids[0]] if len(ids) == 1 else root / "merged"
+        source = source.resolve()
+        packages = _validate_extra_packages(source, package, extra_packages)
         # Each touched package may also acquire an empty kernel initializer.
         names = set(proposal.get("file_edits", {})) | set(proposal.get("new_files", {}))
-        for pkg in (package, *sorted(extra_packages or {})):
+        for pkg in (package, *packages):
             init = f"{pkg}/_myinfra_kernels/__init__.py"
             if (overlay / init).is_file():
                 names.add(init)
         files, patch = {}, bytearray()
         for name in sorted(names):
-            if not is_allowed_package_file(name, package, extra_sources, extra_packages):
+            if not _is_allowed_package_file(name, package, extra_sources, packages):
                 return
-            original = source_path(source, name, extra_sources or {}, extra_packages)
+            original = _source_path(source, name, extra_sources or {}, packages)
             edited = overlay / name
             if any(p.resolve() != p.absolute() for p in (original, edited)):
                 return
@@ -484,14 +488,15 @@ def _complete(config, traces, label, prompt, context, controller, api_retries, *
 def _optimize(config, traces, source, targets, context, controller, api_retries, *, extra_sources=None,
               extra_packages=None, trace_prefix=None, allow_package_reads=False):
     source = source.resolve()
+    package = context.get("package_name")
+    packages = _validate_extra_packages(source, package, extra_packages)
 
     def read(name):
-        package = context.get("package_name")
-        if package and not is_allowed_package_file(name, package, extra_sources, extra_packages):
+        if package and not _is_allowed_package_file(name, package, extra_sources, packages):
             raise ValueError("unapproved source window")
         if (not package or not allow_package_reads) and name not in targets:
             raise ValueError("unapproved source window")
-        path = source_path(source, name, extra_sources or {}, extra_packages)
+        path = _source_path(source, name, extra_sources or {}, packages)
         if path.resolve() != path.absolute() or not path.is_file():
             raise ValueError("unapproved source window")
         return path.read_text(encoding="utf-8")
@@ -724,7 +729,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
     if resume_metadata is not None:
         workload["resumed_from"] = resume_metadata
     if extra_packages and scope.package_edits:
-        workload["extra_packages"] = sorted(extra_packages)
+        workload["environment_packages"] = workload["extra_packages"] = sorted(extra_packages)
     if device_pool is not None:
         workload["device_pool"] = pool_devices
 

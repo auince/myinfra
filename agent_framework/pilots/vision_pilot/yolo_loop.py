@@ -9,14 +9,16 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from agent_framework.pilots.worker_launch import isolated, launch_command, verify_worker, worker_environment
+from agent_framework.pilots.worker_launch import (
+    companion_mounts, discover_companions, isolated, launch_command, verify_worker, worker_environment, worker_overlay,
+)
 
 from agent_framework.env_snapshot import record_run_snapshot
 from agent_framework.time_budget import parse_round_limit
 
 from ..proposal_api import parse_json_reply
 from ..qwen3_loop import transport
-from .adapter import DEFAULT_TARGETS, EXTRA_SOURCES, PIPELINE, YoloWorkloadSpec, validate_scope
+from .adapter import DEFAULT_TARGETS, EXTRA_SOURCES, PIPELINE, YoloAdapter, YoloWorkloadSpec, validate_scope
 from ..unified_loop import (
     _measure, _optimize, _traceback_excerpt,
     apply_proposal,
@@ -24,13 +26,13 @@ from ..unified_loop import (
 from .yolo_driver import evaluate_yolo_bcb
 
 
-def apply_overlay(source, proposal, overlay, targets=None):
+def apply_overlay(source, proposal, overlay, targets=None, *, extra_packages=None):
     implicit = targets is None
     if implicit:
         targets = DEFAULT_TARGETS
-    validate_scope(targets)
+    validate_scope(targets, extra_packages=extra_packages)
     apply_proposal(source, proposal, overlay, targets, "ultralytics", extra_sources=EXTRA_SOURCES,
-                   allow_package_edits=implicit)
+                   allow_package_edits=implicit, extra_packages=extra_packages)
 
 
 def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
@@ -39,10 +41,18 @@ def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
         raise ValueError("driver directory inside checkout")
     work.mkdir(mode=0o700, parents=True)
     roots = [spec.source_root]
+    pipeline = None
     if overlay_dir is not None:
-        roots.insert(0, overlay_dir.resolve())
+        overlay_dir, pipeline = worker_overlay(overlay_dir, Path(PIPELINE).name)
+        roots.insert(0, overlay_dir)
+    restricted = bwrap or isolated() or pipeline is not None
+    companions = ()
+    if restricted:
+        packages = discover_companions(spec.python_bin, spec.source_root, "ultralytics", work_dir=work)
+        companions = companion_mounts(work, overlay_dir, *packages.values(), python_bin=spec.python_bin)
     env = worker_environment()
-    env.update(PYTHONPATH=os.pathsep.join(map(str, roots)), CUDA_VISIBLE_DEVICES=",".join(spec.devices),
+    search = dict.fromkeys([*roots, *(p.parent for p in companions)])
+    env.update(PYTHONPATH=os.pathsep.join(map(str, search)), CUDA_VISIBLE_DEVICES=",".join(spec.devices),
                PYTHONDONTWRITEBYTECODE="1", YOLO_CONFIG_DIR=str(work), HOME=str(work),
                YOLO_AUTOINSTALL="false", YOLO_OFFLINE="true", TMPDIR=str(work))
     python = str(Path(spec.python_bin).absolute()) if os.sep in spec.python_bin else spec.python_bin
@@ -57,17 +67,15 @@ def run_yolo_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False):
         "--repeats", str(spec.repeats), "--batch-size", str(spec.batch_size),
         "--min-steady-batches", str(spec.min_steady_batches), "--out", str(out),
     ]
-    if overlay_dir is not None:
-        pipeline = roots[0] / PIPELINE
-        if pipeline.is_file():
-            cmd.extend(["--pipeline", str(pipeline)])
+    if pipeline is not None:
+        cmd.extend(["--pipeline", str(pipeline)])
     if images:
         cmd.extend(["--images-dir", str(images)])
     if spec.early_stop_steady:
         cmd.append("--early-stop-steady")
     cmd, expected_code = launch_command(
-        cmd, work, env, devices=spec.devices, readonly=(*roots, weights, images),
-        restricted=bwrap or isolated())
+        cmd, work, env, devices=spec.devices, readonly=(*roots, weights, images, *companions),
+        restricted=restricted)
     with (work / "driver.log").open("x") as log:
         try:
             subprocess.run(cmd, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -89,7 +97,7 @@ def run_yolo_loop(spec: YoloWorkloadSpec, work_dir, config_dir, *, targets=None,
                   max_stagnant_waves=12, live_observe=None, live_observe_delay_s=25.0,
                   live_observe_interval_s=60.0, max_live_consults_per_wave=2,
                   max_midflight_branches_per_wave=2, rolling_replenish=None, resume_from=None, memory_dir=None):
-    validate_scope(DEFAULT_TARGETS if targets is None else targets, spec.source_root)
+    validate_scope(DEFAULT_TARGETS if targets is None else targets, spec.source_root, YoloAdapter().extra_packages(spec))
     from ..unified_loop import run_unified_loop
     return run_unified_loop(
         spec, work_dir, config_dir, adapter=adapter, task_id=task_id, targets=targets,

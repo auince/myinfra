@@ -513,6 +513,83 @@ def _prompt_count(prompts):
         return None
 
 
+def _sample_with_logprobs(logits, generator, temperature, top_p, top_k):
+    import torch
+
+    if temperature <= 0:
+        ids = logits.argmax(dim=-1)
+        return ids, torch.zeros_like(ids, dtype=torch.float32)
+
+    scores = logits.float() / temperature
+    if 0 < top_k < scores.size(-1) or top_p < 1:
+        # Stable ties favor the lower token ID. Restore vocabulary order before
+        # drawing so the RNG stream always indexes the same token IDs.
+        ordered, indices = scores.sort(dim=-1, descending=True, stable=True)
+        if top_k > 0:
+            ordered, indices = ordered[..., :top_k], indices[..., :top_k]
+        if top_p < 1:
+            cumulative = ordered.softmax(dim=-1).cumsum(dim=-1)
+            # Retain the first token that reaches the nucleus threshold.
+            ordered[..., 1:].masked_fill_(cumulative[..., :-1] >= top_p, -torch.inf)
+        scores = torch.full_like(scores, -torch.inf).scatter_(-1, indices, ordered)
+    probs = scores.softmax(dim=-1)
+    rows = probs.reshape(-1, probs.size(-1))
+    sampled = torch.multinomial(rows, 1, generator=generator)
+    logprobs = rows.gather(1, sampled).log()
+    return sampled.reshape(scores.shape[:-1]), logprobs.reshape(scores.shape[:-1])
+
+
+def deterministic_sample_from_logits(logits, generator, temperature=1.0, top_p=1.0, top_k=0):
+    """Draw one token per row using only the supplied generator."""
+    return _sample_with_logprobs(logits, generator, temperature, top_p, top_k)[0]
+
+
+def _make_logits_rollout(trainer, logits_fn, args):
+    """Bridge a logits-only engine to TRL's rollout_func(prompts, trainer)."""
+    import torch
+
+    if not callable(logits_fn):
+        raise ValueError("build_rollout_logits_fn must return a callable or None")
+    if not hasattr(trainer, "rollout_func") or not callable(getattr(trainer, "_tokenize_prompts", None)):
+        raise ValueError("installed GRPOTrainer does not support external text rollouts")
+    generator = torch.Generator(device=trainer.accelerator.device)
+    generator.manual_seed(args.seed + trainer.accelerator.process_index)
+    temperature, top_p, top_k = trainer.temperature, trainer.top_p, trainer.top_k
+    limit = args.max_completion_length
+    eos = frozenset(trainer.eos_token_ids)
+    vocab = getattr(trainer.model.config, "vocab_size", None)
+
+    @torch.no_grad()
+    def rollout(prompts, trainer):
+        # TRL's sampler already repeats prompts for each generation.
+        prompt_ids, images, fields = trainer._tokenize_prompts(prompts)
+        if images is not None or fields or len(prompt_ids) != len(prompts):
+            raise ValueError("external GRPO rollouts require one text input per prompt")
+        frozen = _frozen_workload(trainer, trainer.args)
+        completions = [[] for _ in prompts]
+        logprobs = [[] for _ in prompts]
+        active = list(range(len(prompts)))
+        for _ in range(limit):
+            prefixes = tuple(tuple(prompt_ids[i]) + tuple(completions[i]) for i in active)
+            logits = logits_fn(prefixes)
+            if (not isinstance(logits, torch.Tensor) or not logits.is_floating_point()
+                    or logits.ndim != 2 or logits.size(0) != len(active) or logits.size(1) == 0
+                    or (vocab is not None and logits.size(1) != vocab) or logits.device != generator.device):
+                raise ValueError("expected floating rollout logits [active, vocab] on the trainer device")
+            ids, logps = _sample_with_logprobs(logits, generator, temperature, top_p, top_k)
+            for i, token, logp in zip(active, ids.tolist(), logps.tolist(), strict=True):
+                completions[i].append(token)
+                logprobs[i].append(logp)
+            active = [i for i in active if completions[i][-1] not in eos]
+            if not active:
+                break
+        if _frozen_workload(trainer, trainer.args) != frozen:
+            raise ValueError("rollout logits function changed the frozen GRPO workload")
+        return dict(prompt_ids=prompt_ids, completion_ids=completions, logprobs=logprobs)
+
+    return rollout
+
+
 def _clone_with_seed(value, seed):
     try:
         clone = copy.copy(value)
@@ -727,9 +804,35 @@ def _frozen_workload(trainer, config):
     fields = vars(trainer)
     generation = fields.get("generation_config")
     # GRPOTrainer consumes several fields directly instead of consulting args.
-    keys = set(args) | {"train_dataset", "reward_funcs", "generation_kwargs"}
+    keys = set(args) | {
+        "train_dataset", "reward_funcs", "generation_kwargs", "eos_token_ids", "rollout_func",
+        "temperature", "top_p", "top_k", "max_completion_length",
+    }
     cached = {k: fields[k] for k in keys if k in fields}
     return snapshot((args, cached, public_fields(generation) if generation is not None else None))
+
+
+def _prepare_grpo_trainer(trainer, config, pipeline, args):
+    candidate = vars(args).get("pipeline")
+    if candidate:
+        frozen = _frozen_workload(trainer, config)
+    pipeline.prepare_trainer(trainer, copy.copy(args))
+    if not candidate:
+        return
+    if _frozen_workload(trainer, config) != frozen:
+        raise ValueError("prepare_trainer changed the frozen GRPO workload")
+
+    # Older candidate overlays can omit the hook. Baseline arms never call it.
+    builder = vars(pipeline).get("build_rollout_logits_fn")
+    if builder is None:
+        return
+    if not callable(builder):
+        raise ValueError("build_rollout_logits_fn must be callable")
+    logits_fn = builder(trainer, copy.copy(args))
+    if _frozen_workload(trainer, config) != frozen:
+        raise ValueError("build_rollout_logits_fn changed the frozen GRPO workload")
+    if logits_fn is not None:
+        trainer.rollout_func = _make_logits_rollout(trainer, logits_fn, args)
 
 
 def _train_with_optimizer(trainer, args, effective_optim=None):
@@ -876,11 +979,7 @@ def _train_grpo(args, output_dir):
             model=args.model_dir, args=config, reward_funcs=resolve_reward(args.reward_fn, columns),
             train_dataset=Dataset.from_dict(columns),
         )
-        if pipeline_path:
-            frozen = _frozen_workload(trainer, config)
-        pipeline.prepare_trainer(trainer, copy.copy(args))
-        if pipeline_path and _frozen_workload(trainer, config) != frozen:
-            raise ValueError("prepare_trainer changed the frozen GRPO workload")
+        _prepare_grpo_trainer(trainer, config, pipeline, args)
         if effective_use_vllm:
             restore_vllm_generate = _wrap_vllm_generate(trainer, seed)
         device = trainer.accelerator.device

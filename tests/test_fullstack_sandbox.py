@@ -1,6 +1,7 @@
 """Offline regression coverage for GRPO hooks and private multi-package overlays."""
 
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -55,11 +56,16 @@ def stack(tmp_path):
     return repo, dict(extra_sources={PIPELINE: hook}, extra_packages=packages)
 
 
+def prepare_edit(code):
+    original = inspect.getsource(grpo_pipeline.prepare_trainer)
+    return dict(old=original, new=original.replace("return None", code))
+
+
 def proposal():
     return dict(name="fuse", file_edits={
         TRAINER: [dict(old="tile = 1", new="tile = 2")],
         MODEL: [dict(old="return x * 1", new="from .._myinfra_kernels.fused import fused\n    return fused(x)")],
-        PIPELINE: [dict(old="return None", new="import torch\n    trainer.model = torch.compile(trainer.model)")],
+        PIPELINE: [prepare_edit("import torch\n    trainer.model = torch.compile(trainer.model)")],
     }, new_files={KERNEL: "def fused(x): return x"})
 
 
@@ -170,15 +176,15 @@ def test_lazy_copy_inheritance_merge_and_host_immutability(stack, tmp_path):
     assert tree_hashes(host) == before
 
 
-def test_twelve_file_limit_includes_kernel_additions(stack, tmp_path):
+def test_sixteen_file_limit_includes_kernel_additions(stack, tmp_path):
     repo, options = stack
-    additions = {f"transformers/_myinfra_kernels/k{i}.py": "tile = 4" for i in range(12)}
+    additions = {f"transformers/_myinfra_kernels/k{i}.py": "tile = 4" for i in range(16)}
     change = dict(name="kernels", new_files=additions)
     apply(stack, tmp_path / "ok", change)
     additions["trl/_myinfra_kernels/last.py"] = "tile = 5"
-    with pytest.raises(ValueError, match="max_files=12"):
+    with pytest.raises(ValueError, match="max_files=16"):
         apply(stack, tmp_path / "bad", change)
-    with pytest.raises(ValueError, match="max_files=12"):
+    with pytest.raises(ValueError, match="max_files=16"):
         loop.apply_overlay(repo, loop.GrpoProposal(**change), tmp_path / "bad", **options)
     assert not (tmp_path / "bad").exists()
 
@@ -278,7 +284,7 @@ def test_grpo_runtime_tuning_and_cross_package_imports(stack, tmp_path):
     with torch.backends.cuda.sdp_kernel(enable_flash=True), sdpa_kernel(SDPBackend.FLASH_ATTENTION):
         trainer.model = torch.compile(trainer.model)"""
     change = proposal()
-    change["file_edits"][PIPELINE] = [dict(old="return None", new=code)]
+    change["file_edits"][PIPELINE] = [prepare_edit(code)]
     imports = "from transformers.models.model import forward\nfrom vllm.engine import chunk\nimport torch._dynamo"
     change["file_edits"][TRAINER] = [dict(old="tile = 1", new=f"{imports}\ntile = 2")]
     dest = tmp_path / "grpo"
@@ -411,16 +417,19 @@ def test_resume_grpo_parent_without_pipeline_or_companions(stack, tmp_path):
     change["file_edits"].pop(TRAINER)
     with (patch.object(adapter, "discover_companions", return_value=options["extra_packages"]),
           patch.object(execution, "baseline", return_value=None),
-          patch.object(unified_loop, "complete_with_retry", return_value=json.dumps(decision)),
+          patch.object(unified_loop, "complete_with_retry", return_value=json.dumps(decision)) as director,
           patch.object(loop, "complete_with_retry", return_value=json.dumps(change)) as optimizer):
         result = unified_loop.run_unified_loop(
             spec, work, tmp_path, adapter=execution, resume_from=prev, max_rounds=1, branches_per_wave=1,
             snapshot_fn=lambda *args, **kwargs: {}, measure_fn=lambda *args: receipt(1.3))
     assert result["resumed_from"]["best_node_id"] == "A1"
     assert result["best_node_id"] == "B1", result["history"][-1]
+    plan = json.loads(director.call_args.args[1].splitlines()[-1])
+    assert plan["environment_packages"] == ["transformers", "vllm"]
     context = json.loads(optimizer.call_args.args[1].splitlines()[-1])
     assert context["parent_id"] == "A1"
     assert context["extra_packages"] == ["transformers", "vllm"]
+    assert context["environment_packages"] == plan["environment_packages"]
     assert context["sources"][TRAINER] == "tile = 8\n"
     assert "return x * 1" in context["sources"][MODEL]
     assert "def prepare_trainer" in context["sources"][PIPELINE]
@@ -443,11 +452,10 @@ def test_isolated_driver_mounts_only_untouched_packages_readonly(stack, tmp_path
     monkeypatch.setenv("MYINFRA_EXECUTION_MODE", "isolated")
     monkeypatch.setattr(worker_launch, "_gpu_inventory", lambda: [("GPU-abc", "0")])
 
-    def discover(python, name, work_dir=None):
-        return packages[name]
+    def discover(python, *, exclude, work_dir=None):
+        return {name: root for name, root in packages.items() if name not in exclude}
 
-    monkeypatch.setattr(worker_launch, "discover_installed_package", discover)
-    monkeypatch.setattr(evaluator, "discover_installed_package", discover)
+    monkeypatch.setattr(worker_launch, "discover_environment_packages", discover)
     if task == "grpo":
         apply(stack, overlay, proposal())
         spec = evaluator.GrpoWorkloadSpec(str(model), str(data), str(repo), sys.executable,
@@ -475,7 +483,7 @@ def test_isolated_driver_mounts_only_untouched_packages_readonly(stack, tmp_path
         assert (private or repo) in readonly
         assert paths[0] == str(private or repo)
         assert (transformers in readonly) == (private is None)
-        assert (vllm in readonly) == (task == "grpo")
+        assert (vllm in readonly) == (task != "serving")
         assert transformers.parent not in readonly
         assert work in writable and writable.isdisjoint({repo, overlay, transformers, vllm, model, data})
         if task == "grpo":

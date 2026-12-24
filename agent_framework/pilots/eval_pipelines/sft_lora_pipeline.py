@@ -1,3 +1,6 @@
+ENV_OVERRIDES = {}
+
+
 def run_training(model, train_rows, device, *, observed_loss=None):
     """For external objectives call observed_loss(loss_fn, output.logits, labels)."""
     import torch

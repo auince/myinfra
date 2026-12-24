@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ...task_registry import TaskAdapter
 from ..llm_inputs import validate_prompts
+from ..worker_launch import discover_companions
 
 DEFAULT_TARGETS = ("transformers/cache_utils.py",)
 
@@ -87,6 +88,11 @@ class TransformersAdapter(TaskAdapter):
     def package(self, spec):
         return "transformers"
 
+    def extra_packages(self, spec):
+        if getattr(self, "run_trial_fn", None) is not None or getattr(spec, "mode", None) == "synthetic":
+            return {}
+        return discover_companions(getattr(spec, "python_bin", ""), spec.source_root, self.package(spec))
+
     def validate(self, spec, targets):
         super().validate(spec, targets)
         confirmation = self.stage2_spec(spec)
@@ -109,19 +115,20 @@ class TransformersAdapter(TaskAdapter):
     def snapshot_inputs(self, spec):
         return dict(model_dir=spec.model_dir, train_file=spec.train_file)
 
-    def propose(self, config, traces, source, targets, context, controller, api_retries, *, allow_package_reads):
+    def propose(self, config, traces, source, targets, context, controller, api_retries, *,
+                allow_package_reads, extra_packages=None):
         from . import loop
 
         args = (config, traces, source, targets, context, controller, api_retries)
         if self.propose_fn is not None:
             return self.propose_fn(*args)
-        return loop._propose(*args, allow_package_reads=allow_package_reads)
+        return loop._propose(*args, allow_package_reads=allow_package_reads, extra_packages=extra_packages)
 
-    def apply_proposal(self, source, proposal, overlay, targets, *, allow_package_edits):
+    def apply_proposal(self, source, proposal, overlay, targets, *, allow_package_edits, extra_packages=None):
         from . import loop
         from ..unified_loop import apply_proposal
 
-        return apply_proposal(source, proposal, overlay, targets, "transformers",
+        return apply_proposal(source, proposal, overlay, targets, "transformers", extra_packages=extra_packages,
                               allow_package_edits=allow_package_edits, apply_fn=loop.apply_overlay)
 
     def require_free(self, spec):

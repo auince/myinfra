@@ -434,6 +434,8 @@ torchvision torchvision.models torchvision.transforms torchvision.transforms.v2 
 PIL PIL.Image itertools collections contextlib dataclasses random peft transformers vllm
 trl torch._dynamo torch._inductor torch.compiler torch.nn.attention torch.nn.attention.flex_attention
 torch.cuda.graphs torch.autograd flash_attn xformers einops numpy weakref enum warnings copy accelerate
+torch.fx torch.fx.passes torch._inductor.config torch._dynamo.config torch.library torch.ops
+torch.nested torch.autograd.graph torch.cuda.nvtx flashinfer triton.ops triton.testing cython numba
 """.split())
 
 
@@ -467,10 +469,17 @@ _SAFE_CLASS_DUNDERS = frozenset({
 })
 _PIPELINE_QUEUE = frozenset({"Queue", "SimpleQueue", "LifoQueue", "PriorityQueue", "Empty", "Full"})
 _RUNTIME_CALLS = {
+    "custom_op": "torch.library.custom_op",
+    "register_fake": "torch.library.register_fake",
+    "graph": "torch.cuda.graph",
+    "mark_dynamic": "torch._dynamo.mark_dynamic",
+    "disable": "torch.compiler.disable",
+}
+_BACKEND_CALLS = _RUNTIME_CALLS | {
     "sdp_kernel": "torch.backends.cuda.sdp_kernel",
     "sdpa_kernel": "torch.nn.attention.sdpa_kernel",
 }
-_PIPELINE_CALLS = _RUNTIME_CALLS | {
+_PIPELINE_CALLS = _BACKEND_CALLS | {
     "Stream": "torch.cuda.Stream",
     "CUDAGraph": "torch.cuda.CUDAGraph",
     "empty_cache": "torch.cuda.empty_cache",
@@ -483,6 +492,29 @@ _CONTEXT_ATTRIBUTES = _TUNING_ATTRIBUTES | {
 _PIPELINE_FUTURES = frozenset({
     "ThreadPoolExecutor", "as_completed", "wait", "Future", "FIRST_COMPLETED", "ALL_COMPLETED",
 })
+
+
+def _runtime_call(origin, *, is_pipeline, allow_backend_tuning):
+    if not origin:
+        return False
+    module, _, name = origin.rpartition(".")
+    if name.startswith("_foreach_"):
+        return module == "torch" and name != "_foreach_"
+    calls = _RUNTIME_CALLS
+    if allow_backend_tuning:
+        calls = _PIPELINE_CALLS if is_pipeline else _BACKEND_CALLS
+    return calls.get(name) == origin
+
+
+def _tuning_name(name, names):
+    return name in names or name.startswith("_foreach_")
+
+
+def _tuning_import(node, name):
+    # torch.autograd.graph is a module, distinct from the torch.cuda.graph call.
+    return (isinstance(node, ast.ImportFrom)
+            and _tuning_name(name, _TUNING_ATTRIBUTES)
+            and not (node.module == "torch.autograd" and name == "graph" and not node.level))
 
 
 def _relative_import(node, source_rel_path, package, imports, runtime,
@@ -531,19 +563,27 @@ def _runtime_attributes(tree, parents, *, is_pipeline=False, allow_backend_tunin
     scope.visit(tree)
     origins = dict(scope.uses())
     allowed = set()
-    calls = _PIPELINE_CALLS if is_pipeline else _RUNTIME_CALLS
-    if not allow_backend_tuning:
-        calls = {}
     for ref, parent in parents.items():
         called = isinstance(parent, ast.Call) and parent.func is ref
-        if (called and (isinstance(ref, ast.Name) or isinstance(ref, ast.Attribute) and ref.attr in calls)
-                and _import_origin(ref, origins) in calls.values()):
+        if (called and _runtime_call(_import_origin(ref, origins), is_pipeline=is_pipeline,
+                                     allow_backend_tuning=allow_backend_tuning)):
+            allowed.add(ref)
+            continue
+        if (isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and ref in parent.decorator_list
+                and _import_origin(ref, origins) == "torch.compiler.disable"):
             allowed.add(ref)
             continue
         if not isinstance(ref, ast.Attribute):
             continue
         base = ref.value
-        if called and is_pipeline and ref.attr == "synchronize":
+        if ref.attr == "graph" and not called and isinstance(ref.ctx, ast.Load):
+            # Preserve the autograd module and FX graph data without allowing
+            # the cuda.graph callable to be captured for indirect dispatch.
+            if (_import_origin(base, origins) == "torch.autograd"
+                    or isinstance(base, ast.Call) and _import_origin(base.func, origins)
+                    in {"torch.fx.symbolic_trace", "torch.fx.GraphModule"}):
+                allowed.add(ref)
+        elif called and is_pipeline and ref.attr == "synchronize":
             # Stream/event instances can synchronize too. An imported module
             # or an explicitly bound CUDA namespace must resolve to torch.cuda.
             origin = _import_origin(base, origins)
@@ -587,7 +627,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
     bindings, assigned = {}, Counter()
     inline_names = {"load_inline"}
     blocked_aliases = set()
-    tuning_aliases = set(_PIPELINE_CALLS)
+    # A local CUDA graph handle is often called graph. Track the callable when imported.
+    tuning_aliases = set(_PIPELINE_CALLS) - {"graph"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             assigned[node.id] += 1
@@ -604,7 +645,7 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                     blocked_aliases.add(alias.asname or alias.name.split(".")[0])
                 if alias.name == "load_inline":
                     inline_names.add(alias.asname or alias.name)
-                if isinstance(node, ast.ImportFrom) and alias.name in _TUNING_ATTRIBUTES:
+                if _tuning_import(node, alias.name):
                     tuning_aliases.add(alias.asname or alias.name)
     bindings = {k: v for k, v in bindings.items() if assigned[k] == 1}
     # A dynamic alias must never route around literal source and compiler-option checks.
@@ -626,9 +667,13 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
         ref for ref in granted if isinstance(ref, ast.Attribute) and ref.attr == "compile"
     }
 
-    def contextual(ref, attributes=_CONTEXT_ATTRIBUTES):
-        return (isinstance(ref, ast.Attribute) and ref.attr in attributes
-                or isinstance(ref, ast.Name) and ref.id in tuning_aliases)
+    def contextual(ref, attributes=_CONTEXT_ATTRIBUTES, ancestry=parents):
+        if isinstance(ref, ast.Name):
+            if ref.id == "graph" and ref.id not in tuning_aliases:
+                parent = ancestry[ref]
+                return isinstance(parent, ast.Call) and parent.func is ref
+            return _tuning_name(ref.id, tuning_aliases)
+        return isinstance(ref, ast.Attribute) and _tuning_name(ref.attr, attributes)
 
     restricted_names = forbidden | blocked_aliases
 
@@ -663,7 +708,7 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
         if (not isinstance(attribute, ast.Constant) or type(attribute.value) is not str
                 or not attribute.value.isidentifier() or attribute.value.startswith("__")
                 or _judge_name(attribute.value) or attribute.value in forbidden
-                or attribute.value in _BUILTIN_CALLS or attribute.value in _CONTEXT_ATTRIBUTES):
+                or attribute.value in _BUILTIN_CALLS or _tuning_name(attribute.value, _CONTEXT_ATTRIBUTES)):
             return False
         receiver = call.args[0]
         while isinstance(receiver, ast.Attribute):
@@ -715,7 +760,7 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 granted = _runtime_attributes(original, ancestry, **tuning)
                 trusted_attributes = Counter(
                     reference_key(ref, ancestry) for ref in ancestry
-                    if contextual(ref) and ref not in granted
+                    if contextual(ref, ancestry=ancestry) and ref not in granted
                 )
             origin = reference_key(n, parents)
             _require(trusted_attributes[origin] > 0, "unsupported symbol",
@@ -764,10 +809,9 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 if module == "torch.utils.cpp_extension" and isinstance(n, ast.ImportFrom):
                     _require(a.name == "load_inline", "unsupported native loader")
                 if isinstance(n, ast.ImportFrom):
-                    if a.name in _TUNING_ATTRIBUTES:
-                        calls = _PIPELINE_CALLS if is_pipeline else _RUNTIME_CALLS
-                        _require(allow_runtime_tuning and not n.level and allow_backend_tuning
-                                 and calls.get(a.name) == f"{module}.{a.name}",
+                    if _tuning_import(n, a.name):
+                        _require(allow_runtime_tuning and not n.level
+                                 and _runtime_call(f"{module}.{a.name}", **tuning),
                                  "unsafe imported name", token=a.name)
                     _require(not _judge_name(a.name) and a.name not in forbidden | _BUILTIN_CALLS,
                              "unsafe imported name", token=a.name)

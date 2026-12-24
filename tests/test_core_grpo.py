@@ -419,7 +419,7 @@ class GrpoTests(unittest.TestCase):
         def driver(cmd, *, cwd, **kwargs):
             (cwd / "metrics.json").write_text(json.dumps(vars(self.base)))
 
-        with (patch.dict(os.environ, clear=True), patch.object(evaluator, "discover_installed_package", return_value=None),
+        with (patch.dict(os.environ, clear=True), patch.object(evaluator, "discover_companions", return_value={}),
               patch.object(evaluator.subprocess, "run", side_effect=driver) as run):
             evaluator.run_trl_subprocess(self.spec, self.work)
             self.assertEqual(run.call_args.kwargs["env"]["CUBLAS_WORKSPACE_CONFIG"], ":4096:8")
@@ -435,7 +435,7 @@ class GrpoTests(unittest.TestCase):
             environments.append(kwargs["env"])
             Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(vars(self.base)))
         with patch.dict(os.environ, clear=True), \
-             patch.object(evaluator, "discover_installed_package", return_value=None), \
+             patch.object(evaluator, "discover_companions", return_value={}), \
              patch.object(evaluator.subprocess, "run", side_effect=driver):
             bounded = replace(self.spec, vllm_max_model_length=2048)
             evaluator.run_trl_subprocess(bounded, self.root / "disabled")
@@ -474,8 +474,7 @@ class GrpoTests(unittest.TestCase):
         def driver(cmd, **kwargs):
             Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(vars(self.base)))
         with patch.object(evaluator, "isolated", return_value=True), \
-             patch.object(evaluator, "discover_installed_package", return_value=None), \
-             patch.object(evaluator, "_installed_vllm_dir", return_value=package) as probe, \
+             patch.object(evaluator, "discover_companions", return_value={"vllm": package}) as probe, \
              patch.object(evaluator, "launch_command", side_effect=launch), \
              patch.object(evaluator, "verify_worker"), \
              patch.object(evaluator.subprocess, "run", side_effect=driver):
@@ -500,15 +499,18 @@ class GrpoTests(unittest.TestCase):
             self.assertEqual(command[command.index("--pipeline") + 1], str(pipeline))
 
     def test_vllm_probe_uses_isolated_interpreter(self):
+        from agent_framework.pilots import worker_launch
+
         package = self.root / "vllm"
         package.mkdir()
-        init = package / "__init__.py"
-        init.touch()
-        with patch.object(evaluator.subprocess, "check_output", return_value=str(init) + "\n") as probe:
-            self.assertEqual(evaluator._installed_vllm_dir(sys.executable, self.root), package)
-        self.assertEqual(probe.call_args.args[0][1:3], ["-I", "-B"])
-        with patch.object(evaluator.subprocess, "check_output", return_value="\n"):
-            self.assertIsNone(evaluator._installed_vllm_dir(sys.executable, self.root))
+        (package / "__init__.py").touch()
+        with (patch.object(worker_launch, "_ENVIRONMENT_PACKAGES", {}),
+              patch.object(worker_launch, "run_probe", return_value=Mock(stdout=json.dumps([str(package)]))) as probe):
+            self.assertEqual(evaluator.discover_companions(sys.executable, self.repo, "trl"), {"vllm": package})
+            self.assertEqual(probe.call_args.args[0][1:5], ["-I", "-B", "-S", "-c"])
+        with (patch.object(worker_launch, "_ENVIRONMENT_PACKAGES", {}),
+              patch.object(worker_launch, "run_probe", return_value=Mock(stdout="[]"))):
+            self.assertEqual(evaluator.discover_companions(sys.executable, self.repo, "trl"), {})
 
     def test_vllm_config_compatibility(self):
         train = self.root / "train.jsonl"
@@ -580,7 +582,7 @@ class GrpoTests(unittest.TestCase):
             receipt = dict(vars(candidate), from_driver=False, world_size=None)
             Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(receipt))
 
-        with (patch.object(evaluator, "discover_installed_package", return_value=None),
+        with (patch.object(evaluator, "discover_companions", return_value={}),
               patch.object(evaluator.subprocess, "run", side_effect=driver)):
             sample = evaluator.run_trl_subprocess(self.spec, self.root / "driver")
         self.assertTrue(sample.from_driver)

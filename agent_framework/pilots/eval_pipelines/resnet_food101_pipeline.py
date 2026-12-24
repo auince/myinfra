@@ -1,3 +1,6 @@
+ENV_OVERRIDES = {}
+
+
 def run_training(model, train_rows, device):
     import torch
     from PIL import Image

@@ -25,14 +25,14 @@ from agent_framework.time_budget import loop_budget, parse_round_limit
 
 from .. import unified_loop
 from ..source_overlay import (
-    _write_overlay, guarded_edits, is_allowed_package_file, list_package_files, source_path,
-    validate_new_files, validate_targets,
+    _is_allowed_package_file, _source_path, _validate_extra_packages, _write_overlay, guarded_edits,
+    is_allowed_package_file, is_valid_extra_package_name, list_package_files, validate_new_files, validate_targets,
 )
 from ..unified_loop import HardwareBusy, WavePlanner, _outline_source, _safe_json, _traceback_excerpt, _window
 from ..stage_gate import IncomparableMetrics, SCREEN_FIELDS, abstention, validate_screen_options
 from ..proposal_api import _admit, complete_with_retry, parse_json_reply
 from ..worker_launch import normalize_system_aliases
-from .adapter import GRPO_COMPANIONS, GRPO_PIPELINE
+from .adapter import GRPO_PIPELINE
 from .evaluator import (
     GrpoMeasurement, GrpoWorkloadSpec, check_gpus_free, evaluate_grpo_bcb,
     run_trl_subprocess, bind_kernel_spec, validate_baseline,
@@ -106,7 +106,7 @@ class GrpoLoopConfig:
         for path in self.target_files or ():
             # Actual package availability and mode are checked against the workload.
             root = path.partition("/")[0] if isinstance(path, str) else ""
-            if path != GRPO_PIPELINE and (root not in ("trl", *GRPO_COMPANIONS)
+            if path != GRPO_PIPELINE and (not is_valid_extra_package_name(root)
                                           or not is_allowed_package_file(path, root)):
                 raise ValueError(f"unknown GRPO target: {path}")
 
@@ -156,7 +156,7 @@ def _validate_edit_list(edits: list[dict]) -> None:
 
 def _validate_new_files(
     new_files: dict[str, str], file_edits: dict[str, list[dict]], trl_repo: Path | None, *,
-    extra_packages=None, max_files=12,
+    extra_packages=None, max_files=16,
 ) -> None:
     validate_new_files(new_files, file_edits, trl_repo, package_name="trl", extra_packages=extra_packages,
                        allow_trl_kernels=True)
@@ -165,18 +165,19 @@ def _validate_new_files(
 
 
 def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path, *,
-                  extra_sources=None, extra_packages=None, max_files=12) -> Path:
+                  extra_sources=None, extra_packages=None, max_files=16) -> Path:
     """Return the primary edited file in a private, importable source tree."""
     source = trl_repo.resolve()
-    extras, packages = extra_sources or {}, extra_packages or {}
+    extras = extra_sources or {}
+    packages = _validate_extra_packages(source, "trl", extra_packages)
     file_edits = proposal.normalized_file_edits()
     new_files = proposal.new_files if proposal.new_files is not None else {}
     if not file_edits and not new_files:
         raise ValueError("expected an allowed target and nonempty edits")
-    if proposal.target_file and not is_allowed_package_file(proposal.target_file, "trl", extras, packages):
+    if proposal.target_file and not _is_allowed_package_file(proposal.target_file, "trl", extras, packages):
         raise ValueError("expected an allowed target and nonempty edits")
     for target, edits in file_edits.items():
-        if not is_allowed_package_file(target, "trl", extras, packages):
+        if not _is_allowed_package_file(target, "trl", extras, packages):
             raise ValueError(f"disallowed target file: {target}")
         _validate_edit_list(edits)
     _validate_new_files(new_files, file_edits, source, extra_packages=packages, max_files=max_files)
@@ -501,7 +502,7 @@ def run_grpo_loop(
 
 
 def _parse_proposal_payload(data: dict, source_root: Path | None = None, *,
-                            extra_sources=None, extra_packages=None, max_files=12) -> GrpoProposal:
+                            extra_sources=None, extra_packages=None, max_files=16) -> GrpoProposal:
     if isinstance(data.get("proposal"), dict):
         data = {**{k: data[k] for k in (*SCREEN_FIELDS, "adopted_guidance_ids") if k in data}, **data["proposal"]}
     allowed_keys = {"name", "target_file", "edits", "rationale", "diagnosis", "file_edits", "new_files",
@@ -547,7 +548,8 @@ def _parse_proposal_payload(data: dict, source_root: Path | None = None, *,
     targets = set(file_edits)
     if proposal.target_file:
         targets.add(proposal.target_file)
-    if not all(is_allowed_package_file(name, "trl", extra_sources, extra_packages) for name in targets):
+    packages = _validate_extra_packages(source_root, "trl", extra_packages)
+    if not all(_is_allowed_package_file(name, "trl", extra_sources, packages) for name in targets):
         raise ValueError("disallowed target file")
     _validate_new_files(proposal.new_files if proposal.new_files is not None else {}, file_edits, source_root,
                         extra_packages=extra_packages, max_files=max_files)
@@ -559,7 +561,7 @@ def _parse_proposal_payload(data: dict, source_root: Path | None = None, *,
 def astra_proposer(
     config_dir: Path, trl_repo: Path, *, trace_dir: Path | None = None, workload_hint: str = "",
     max_read_turns: int = 3, inline_source_limit_bytes: int = 45_000, extra_sources=None,
-    extra_packages=None, max_files=12,
+    extra_packages=None, max_files=16,
 ):
 
     attempts = {}
@@ -626,13 +628,14 @@ def astra_proposer(
         trace = dict(round=idx, attempt=attempt, target_files=available_files, turns=[], raw_response_len=0)
         try:
             root = source_root.resolve()
+            packages = _validate_extra_packages(root, "trl", extra_packages)
 
             def resolve(name):
-                approved = is_allowed_package_file(name, "trl", extra_sources, extra_packages)
+                approved = _is_allowed_package_file(name, "trl", extra_sources, packages)
                 # A standalone caller may explicitly provide a top-level Python file.
                 if not approved and not (isinstance(name, str) and "/" not in name and name in available_files):
                     raise ValueError(f"disallowed read file: {name}")
-                path = source_path(root, name, extra_sources, extra_packages)
+                path = _source_path(root, name, extra_sources, packages)
                 if not path.is_file() or path.resolve() != path:
                     raise ValueError(f"disallowed read file: {name}")
                 return path

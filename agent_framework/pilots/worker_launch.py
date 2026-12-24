@@ -1,12 +1,17 @@
 """One process boundary for built-in workers, with an explicit trust policy."""
 from __future__ import annotations
 
+import ast
+from collections.abc import Iterable
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import re
 import subprocess
+from subprocess import run as run_probe
+from threading import Lock
 from xml.etree import ElementTree
 
 from agent_framework.env_snapshot import write_env_snapshot
@@ -22,6 +27,60 @@ _RUNTIME = (
 _PASSTHROUGH = (*_RUNTIME, "PATH", "LD_LIBRARY_PATH", "CUDA_HOME", "CUDA_DEVICE_ORDER",
                 "LANG", "LC_ALL", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                 "CUBLAS_WORKSPACE_CONFIG", "PYTORCH_CUDA_ALLOC_CONF", "USE_LIBUV")
+
+SAFE_CANDIDATE_ENV_ALLOWLIST = frozenset({
+    "PYTORCH_CUDA_ALLOC_CONF", "TORCHINDUCTOR_MAX_AUTOTUNE", "TORCHINDUCTOR_COORDINATE_DESCENT_TUNING",
+    "TORCHINDUCTOR_EPILOGUE_FUSION", "TORCHINDUCTOR_AGGRESSIVE_FUSION", "TORCHINDUCTOR_SHAPE_PADDING",
+    "TORCHINDUCTOR_CUDAGRAPHS", "TRITON_PRINT_AUTOTUNING", "NCCL_ALGO", "NCCL_PROTO",
+    "NCCL_BUFFSIZE", "NCCL_NTHREADS", "OMP_NUM_THREADS", "VLLM_ATTENTION_BACKEND",
+    "VLLM_USE_TRITON_FLASH_ATTN", "VLLM_USE_FLASHINFER_SAMPLER", "VLLM_ALLOW_LONG_MAX_MODEL_LEN",
+})
+
+
+def extract_pipeline_env_overrides(pipeline_path: Path) -> dict[str, str]:
+    """Read declarations as data. Candidate modules are only loaded by the worker."""
+    try:
+        tree = ast.parse(pipeline_path.read_text(encoding="utf-8"))
+    except (SyntaxError, RecursionError) as exc:
+        raise ValueError("invalid pipeline source") from exc
+    overrides = {}
+    declarations = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "env_overrides":
+            args = node.args
+            body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+            if (node.decorator_list or isinstance(node, ast.AsyncFunctionDef)
+                    or args.posonlyargs or args.args or args.kwonlyargs or args.vararg or args.kwarg
+                    or len(body) != 1 or not isinstance(body[0], ast.Return)):
+                raise ValueError("expected def env_overrides(): return {...}")
+            name, expression = node.name, body[0].value
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if not any(isinstance(n, ast.Name) and n.id in {"ENV_OVERRIDES", "env_overrides"}
+                       for target in targets for n in ast.walk(target)):
+                continue
+            if (not isinstance(node, ast.Assign) or len(targets) != 1
+                    or not isinstance(targets[0], ast.Name) or targets[0].id != "ENV_OVERRIDES"):
+                raise ValueError("expected ENV_OVERRIDES = {...}")
+            name, expression = "ENV_OVERRIDES", node.value
+        else:
+            continue
+        if name in declarations or not isinstance(expression, ast.Dict):
+            raise ValueError("expected a single literal environment dictionary")
+        declarations.add(name)
+        try:
+            values = ast.literal_eval(expression)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ValueError("non-literal environment override") from exc
+        if not isinstance(values, dict) or len(values) != len(expression.keys):
+            raise ValueError("invalid or duplicate environment keys")
+        for key, val in values.items():
+            if (not isinstance(key, str) or key not in SAFE_CANDIDATE_ENV_ALLOWLIST
+                    or not isinstance(val, str) or len(val) > 256
+                    or any(ord(c) < 32 or ord(c) == 127 for c in val) or key in overrides):
+                raise ValueError("invalid candidate environment override")
+            overrides[key] = val
+    return overrides
 
 
 def worker_environment():
@@ -57,14 +116,59 @@ def discover_installed_package(python_bin: str, package_name: str, work_dir: Pat
         return None
 
 
-def discover_companions(python_bin: str, source: Path, *names: str) -> dict[str, Path]:
-    """Keep the checkout and independently installed packages disjoint."""
+_ENVIRONMENT_PACKAGES: dict[tuple[str, tuple[str, ...]], dict[str, Path]] = {}
+_DISCOVERY_LOCK = Lock()
+
+
+def discover_environment_packages(python_bin: str, *, exclude: Iterable[str] = (),
+                                  work_dir: Path | None = None) -> dict[str, Path]:
+    """Inventory the target interpreter once, without importing installed code."""
+    key = python_bin, tuple(sorted(exclude))
+    with _DISCOVERY_LOCK:
+        if key in _ENVIRONMENT_PACKAGES:
+            return _ENVIRONMENT_PACKAGES[key].copy()
+        executable = shutil.which(python_bin) if python_bin else None
+        if not executable:
+            return {}
+        # -I alone still runs executable site .pth lines. -S leaves their
+        # inspection to our filesystem-only probe, including for older venvs.
+        probe = Path(__file__).with_name("environment_probe.py").read_text(encoding="utf-8")
+        try:
+            result = run_probe(
+                [str(Path(executable).absolute()), "-I", "-B", "-S", "-c", probe], cwd=work_dir,
+                env=worker_environment(), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, check=True, text=True, timeout=30,
+            )
+            packages = {}
+            for origin in json.loads(result.stdout):
+                package = Path(origin)
+                if package.is_absolute() and package.name.isidentifier() and package.name not in key[1]:
+                    packages.setdefault(package.name, package)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            return {}
+        _ENVIRONMENT_PACKAGES[key] = packages
+        return packages.copy()
+
+
+def discover_companions(python_bin: str, source: Path, primary: str, *,
+                        work_dir: Path | None = None) -> dict[str, Path]:
+    """Keep editable authority disjoint from the checkout and reserved imports."""
+    from .source_overlay import is_valid_extra_package_name
+
     source = source.resolve()
     packages = {}
-    for name in names:
-        path = discover_installed_package(python_bin, name)
-        if path and not path.is_relative_to(source) and not source.is_relative_to(path):
-            packages[name] = path
+    names = {primary.casefold()}
+    roots = {source}
+    parents = set(source.parents)
+    for name, path in discover_environment_packages(python_bin, exclude=(primary,), work_dir=work_dir).items():
+        if (not is_valid_extra_package_name(name) or name.casefold() in names
+                or path in parents or path in roots or roots.intersection(path.parents)
+                or (source / name).exists() or (source / name).is_symlink()):
+            continue
+        packages[name] = path
+        names.add(name.casefold())
+        roots.add(path)
+        parents.update(path.parents)
     return packages
 
 
@@ -82,9 +186,14 @@ def worker_overlay(directory: Path, pipeline_file: str | None) -> tuple[Path, Pa
     return root, hook if hook.is_file() else None
 
 
-def companion_mounts(work: Path, overlay: Path | None, *installed: Path | None) -> tuple[Path, ...]:
+def companion_mounts(work: Path, overlay: Path | None, *installed: Path | None,
+                     python_bin: str | None = None) -> tuple[Path, ...]:
     """Expose only installed package trees that the private overlay doesn't supply."""
     mounts = []
+    runtime = []
+    if python_bin and installed:
+        runtime.append(Path("/usr"))
+        runtime.extend(normalize_system_aliases(p) for p in _runtime_dirs(python_bin))
     for package in installed:
         if package is None:
             continue
@@ -98,6 +207,15 @@ def companion_mounts(work: Path, overlay: Path | None, *installed: Path | None) 
                 raise ValueError("invalid companion overlay")
             if local.is_dir():
                 continue
+        # Normal site-packages are already visible read-only. Only external
+        # editables need an additional bind and a PYTHONPATH entry.
+        if any(package.is_relative_to(directory) for directory in runtime):
+            continue
+        # Discovery is cached. Never follow a replacement link into a new
+        # host tree when binding a previously discovered editable.
+        init = package / "__init__.py"
+        if package.resolve() != package or init.is_symlink() or not init.is_file():
+            raise ValueError("invalid installed companion package")
         mounts.append(package)
     return tuple(mounts)
 
@@ -234,7 +352,7 @@ def launch_command(command, work, env, *, devices, readonly=(), restricted, worl
     scratch = Path(scratch or work).resolve()
     env.update(HOME=str(work), HF_HOME=str(work / "hf"), HF_HUB_OFFLINE="1",
                PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(scratch))
-    runtime = {k: env[k] for k in _RUNTIME if k in env}
+    runtime = {k: v for k, v in env.items() if k in _RUNTIME or k in SAFE_CANDIDATE_ENV_ALLOWLIST}
     runtime["WORLD_SIZE"] = str(world)
     launch = dict(mode="isolated" if restricted else "trusted", devices=list(devices),
                   runtime_config=runtime, framework_sha256=_frozen_digest())

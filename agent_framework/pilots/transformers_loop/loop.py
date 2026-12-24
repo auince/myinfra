@@ -16,9 +16,11 @@ from .adapter import DEFAULT_TARGETS, resolve_targets
 from .evaluator import GpuBusy, evaluate_transformers_bcb, require_free, run_transformers_subprocess
 
 
-def _propose(config_dir, traces, source, targets, context, controller, api_retries, *, allow_package_reads=False):
+def _propose(config_dir, traces, source, targets, context, controller, api_retries, *,
+             allow_package_reads=False, extra_packages=None):
     return _optimize(config_dir, traces, source, targets, context, controller, api_retries,
-                     trace_prefix=f"round_{context['round']:04d}", allow_package_reads=allow_package_reads)
+                     trace_prefix=f"round_{context['round']:04d}", allow_package_reads=allow_package_reads,
+                     extra_packages=extra_packages)
 
 
 def run_transformers_loop(spec, work_dir, config_dir, *, targets=None, max_rounds=None,

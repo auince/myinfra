@@ -5,12 +5,14 @@ from __future__ import annotations
 import ast
 import copy
 import difflib
+import os
 import re
 import shutil
 import tokenize
 from collections import deque
 from collections.abc import Mapping
 from io import BytesIO
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -98,13 +100,18 @@ def _interface_preserved(before, after, *, allow_new_public=False):
 
 
 _EXCLUDED = {"tests", "__pycache__", "agent_framework", "agent_framework.py"}
-_RESERVED = {n.casefold() for n in _FORBIDDEN | _BUILTIN_CALLS | _EXCLUDED | {"_pipeline"}}
+_RESERVED = {n.casefold() for n in _FORBIDDEN | _BUILTIN_CALLS | _EXCLUDED | {"_pipeline", "myinfra_native"}}
 _SYSTEM_DIRS = tuple(Path(p).resolve() for p in ("/etc", "/dev", "/proc", "/sys"))
 _BROAD_ROOTS = {Path(p).resolve() for p in ("/", "/var", "/tmp", "/root")}
 
 
 def _overlap(a, b):
     return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def is_valid_extra_package_name(package: str) -> bool:
+    return (isinstance(package, str) and package.isidentifier() and not package.startswith("_")
+            and not _judge_name(package) and package.casefold() not in _RESERVED)
 
 
 def _validate_extra_packages(source, package_name, extra_packages):
@@ -118,21 +125,25 @@ def _validate_extra_packages(source, package_name, extra_packages):
     roots = [source.resolve()] if source is not None else []
     home = Path.home().resolve()
     for package, root in extra_packages.items():
-        if (not isinstance(package, str) or not package.isidentifier() or package.startswith("__") or _judge_name(package)
-                or package.casefold() in _RESERVED or package.casefold() in names):
+        if not is_valid_extra_package_name(package) or package.casefold() in names:
             raise ValueError("invalid extra package name")
         # A venv under home or a temporary checkout is fine. Never grant the
         # roots themselves, an enclosing checkout or a system/device tree.
         if (not isinstance(root, Path) or not root.is_absolute() or not root.is_dir() or root.is_symlink()
-                or root.resolve() != root or (root / "__init__.py").is_symlink()
+                or root.resolve() != root or (root / "__init__.py").is_symlink() or not (root / "__init__.py").is_file()
                 or root in _BROAD_ROOTS or home.is_relative_to(root)
-                or any(_overlap(root, other) for other in (*roots, *_SYSTEM_DIRS))
+                or any(_overlap(root, other) for other in _SYSTEM_DIRS)
                 or any(_judge_name(part) or part.casefold() in {
-                           ".ssh", ".aws", ".gnupg", ".config", ".kube", "agent_framework"}
+                           ".ssh", ".aws", ".gnupg", ".config", ".kube", "agent_framework", "myinfra_native", "_pipeline"}
                        for part in root.parts)):
             raise ValueError("invalid extra package directory")
         names.add(package.casefold())
         roots.append(root)
+    # Sorting path components places every ancestor immediately before its
+    # first descendant. Check overlaps once, including the primary checkout.
+    roots.sort(key=lambda path: path.parts)
+    if any(right.is_relative_to(left) for left, right in pairwise(roots)):
+        raise ValueError("invalid extra package directory")
     return dict(extra_packages)
 
 
@@ -190,7 +201,7 @@ def validate_targets(source, targets, package_name="transformers", extra_sources
                 or (source / "_pipeline").is_symlink()):
             raise ValueError("invalid pipeline source")
     for name in (*targets, *extras):
-        if not is_allowed_package_file(name, package_name, extras, packages):
+        if not _is_allowed_package_file(name, package_name, extras, packages):
             raise ValueError(f"invalid source target: {name}")
         path = _source_path(source, name, extras, packages)
         if path.suffix != ".py" or not path.is_file():
@@ -210,11 +221,21 @@ def _compile_source(name, text):
 def is_allowed_package_file(rel_path: str, package_name: str,
                             extra_sources: Mapping[str, Path] | None = None,
                             extra_packages: Mapping[str, Path] | None = None) -> bool:
-    if not _valid_name(rel_path) or not isinstance(package_name, str) or not package_name.isidentifier():
+    if not isinstance(package_name, str):
+        return False
+    try:
+        packages = _validate_extra_packages(None, package_name, extra_packages)
+    except (ValueError, RuntimeError, OSError):
+        return False
+    return _is_allowed_package_file(rel_path, package_name, extra_sources, packages)
+
+
+def _is_allowed_package_file(rel_path, package_name, extra_sources, packages):
+    """Check a single path against roots validated once for this batch."""
+    if not _valid_name(rel_path) or not package_name.isidentifier():
         return False
     package, _, relative = rel_path.partition("/")
     try:
-        packages = _validate_extra_packages(None, package_name, extra_packages)
         if package == "_pipeline":
             path = (extra_sources or {}).get(rel_path)
             if not isinstance(path, Path) or not re.fullmatch(r"_pipeline/[A-Za-z_][A-Za-z0-9_]*\.py", rel_path):
@@ -254,6 +275,11 @@ def list_package_files(source: Path, *, package_name: str,
 
 
 _PRIORITY_DIRS = ("models", "generation", "layers", "kernels", "attention", "optimization", "trainer")
+_CORE_PACKAGES = ("transformers", "vllm", "trl", "peft", "accelerate", "torch", "triton",
+                  "torchvision", "ultralytics", "datasets", "timm", "flash_attn", "tokenizers")
+_PRIMARY_LIMIT = 160
+_CATALOG_LIMIT = 280
+_PACKAGE_LIMIT = 48
 
 
 def _balanced_files(catalog, targets, limit, *, companion=False):
@@ -270,7 +296,8 @@ def _balanced_files(catalog, targets, limit, *, companion=False):
 
     def priority(parent):
         hot = companion and any(key in parent.as_posix().casefold() for key in _PRIORITY_DIRS)
-        return parent not in target_dirs, not hot, len(parent.parts), parent.as_posix()
+        init_only = companion and groups[parent][0].endswith("/__init__.py")
+        return parent not in target_dirs, init_only, not hot, len(parent.parts), parent.as_posix()
 
     directories = deque(sorted(groups, key=priority))
     while directories and len(selected) < limit:
@@ -279,6 +306,51 @@ def _balanced_files(catalog, targets, limit, *, companion=False):
         if groups[parent]:
             directories.append(parent)
     return selected
+
+
+def _environment_sample(package, root):
+    """Bound directory visits as well as results. Never follow package links."""
+    pending = deque([root])
+    files = []
+    for _ in range(_PACKAGE_LIMIT if package in _CORE_PACKAGES else 8):
+        if not pending:
+            break
+        directory = pending.popleft()
+        children, modules = [], []
+        try:
+            entries = os.scandir(directory)
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") or name.casefold() in _EXCLUDED or _judge_name(name):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    children.append(directory / name)
+                elif name.endswith(".py") and entry.is_file(follow_symlinks=False):
+                    relative = (directory / name).relative_to(root).as_posix()
+                    if _valid_name(relative):
+                        modules.append(f"{package}/{relative}")
+        pending.extend(sorted(children, key=lambda p: (p.name not in _PRIORITY_DIRS, p.name)))
+        files.extend(sorted(modules)[:_PACKAGE_LIMIT])
+    yield from _balanced_files(files, (), _PACKAGE_LIMIT, companion=True)
+
+
+def _environment_files(packages, targets, limit):
+    """Round-robin across core ML packages first, then the rest of the environment."""
+    selected = dict.fromkeys(name for name in targets if name.partition("/")[0] in packages)
+    for group in (_CORE_PACKAGES, sorted(packages.keys() - set(_CORE_PACKAGES))):
+        if len(selected) >= limit:
+            break
+        samples = deque(_environment_sample(p, packages[p]) for p in group if p in packages)
+        while samples and len(selected) < limit:
+            sample = samples.popleft()
+            name = next(sample, None)
+            if name is not None:
+                selected[name] = None
+                samples.append(sample)
+    return list(selected)[:limit]
 
 
 class SourceScope:
@@ -302,16 +374,13 @@ class SourceScope:
         if restricted:
             self.package_files = list(self.targets)
         else:
-            catalog = list_package_files(source, package_name=package, extra_sources=self.extras,
-                                         extra_packages=self.extra_packages)
+            catalog = list_package_files(source, package_name=package, extra_sources=self.extras)
             primary = (package + "/", "_pipeline/")
             self.package_files = _balanced_files(
-                [n for n in catalog if n.startswith(primary)],
-                [n for n in (*self.targets, *self.extras) if n.startswith(primary)], 160)
-            for other in sorted(self.extra_packages):
-                self.package_files.extend(_balanced_files(
-                    [n for n in catalog if n.startswith(other + "/")],
-                    [n for n in self.targets if n.startswith(other + "/")], 48, companion=True))
+                catalog, [n for n in (*self.targets, *self.extras) if n.startswith(primary)], _PRIMARY_LIMIT)
+            if self.extra_packages:
+                self.package_files.extend(_environment_files(
+                    self.extra_packages, self.targets, _CATALOG_LIMIT - len(self.package_files)))
 
     @property
     def package_edits(self):
@@ -322,15 +391,18 @@ class SourceScope:
         if self.package_edits:
             fields["allowed_new_file_prefix"] = f"{self.package}/_myinfra_kernels/"
             if self.extra_packages:
-                fields["extra_packages"] = sorted(self.extra_packages)
+                names = sorted(self.extra_packages)
+                fields["environment_packages"] = fields["extra_packages"] = names
                 fields["allowed_new_file_prefixes"] = [
-                    f"{p}/_myinfra_kernels/" for p in (self.package, *sorted(self.extra_packages))]
+                    f"{p}/_myinfra_kernels/" for p in (self.package, *names)]
             references = re.findall(r"[\w./-]+\.py\b", " ".join(
                 branch[k] for k in ("focus", "instructions", "hypothesis")))
             requested = [*branch.get("target_files", []), *plan.get("target_files", []), *references]
+            source = source.resolve()
+            packages = _validate_extra_packages(source, self.package, self.extra_packages)
             selected = [name for name in requested
-                        if is_allowed_package_file(name, self.package, self.extras, self.extra_packages)
-                        and source_path(source, name, self.extras, self.extra_packages).is_file()]
+                        if _is_allowed_package_file(name, self.package, self.extras, packages)
+                        and _source_path(source, name, self.extras, packages).is_file()]
         else:
             # Do not probe guessed paths outside the explicit set, even for existence.
             selected = []
@@ -415,7 +487,7 @@ def validate_new_files(new_files, file_edits, source, *, package_name, extra_pac
     packages = _validate_extra_packages(source, package_name, extra_packages)
     occupied = {n.casefold() for n in file_edits}
     for name, text in new_files.items():
-        if not is_allowed_package_file(name, package_name, extra_packages=packages):
+        if not _is_allowed_package_file(name, package_name, None, packages):
             raise ValueError("invalid kernel file")
         package, _, relative = name.partition("/")
         legacy = allow_trl_kernels and package_name == "trl" and re.fullmatch(r"trl/kernels/[a-z][a-z0-9_]*\.py", name)
@@ -434,7 +506,7 @@ def validate_new_files(new_files, file_edits, source, *, package_name, extra_pac
 
 def apply_overlay(source, proposal, overlay, targets, *, package_name="transformers",
                   extra_sources: Mapping[str, Path] | None = None, allow_package_edits: bool = False,
-                  extra_packages: Mapping[str, Path] | None = None, max_files: int = 12):
+                  extra_packages: Mapping[str, Path] | None = None, max_files: int = 16):
     """Validate before copying. Never edit a checkout, symlink or shared inode."""
     extras = extra_sources or {}
     source = source.resolve()
@@ -465,12 +537,14 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
 
 def guarded_edits(source, changes, additions, package_name, extras, packages) -> dict[str, str]:
     """Apply replacements and preflight every module before writing the private copy."""
+    source = source.resolve()
+    packages = _validate_extra_packages(source, package_name, packages)
     allowed_packages = (package_name, *sorted(packages))
     edits = {}
     for name, replacements in changes.items():
         options = dict(allow_runtime_tuning=True, allowed_package=package_name, allowed_packages=allowed_packages,
                        source_rel_path=name, is_pipeline=name in extras)
-        before = source_path(source, name, extras, packages).read_text(encoding="utf-8")
+        before = _source_path(source, name, extras, packages).read_text(encoding="utf-8")
         try:
             after = _apply(before, replacements)
         except ValueError as exc:
@@ -509,7 +583,7 @@ def _write_overlay(source, overlay, package_name, extras, edits, extra_packages:
     source = source.resolve()
     packages = _validate_extra_packages(source, package_name, extra_packages)
     if (not package_name.isidentifier() or not all(
-            is_allowed_package_file(n, package_name, extras, packages) for n in edits)):
+            _is_allowed_package_file(n, package_name, extras, packages) for n in edits)):
         raise ValueError("invalid overlay source")
     for name in edits:
         _checked_path(source / name)

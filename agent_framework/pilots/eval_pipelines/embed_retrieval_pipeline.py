@@ -1,3 +1,6 @@
+ENV_OVERRIDES = {}
+
+
 def prepare_model(model, device):
     return model.to(device).eval()
 
