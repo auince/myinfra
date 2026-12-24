@@ -1,6 +1,7 @@
 """Regression tests for environment discovery, candidate authority and frozen sampling."""
 
 from importlib.util import find_spec
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -37,12 +38,18 @@ def package(root, name, content=""):
     return directory
 
 
-def test_environment_discovery_skips_code_links_stdlib_and_namespaces(tmp_path, monkeypatch):
-    base = tmp_path.resolve()
-    env = base / "venv"
+@pytest.fixture
+def probe_venv(tmp_path):
+    env = tmp_path.resolve() / "venv"
     venv.EnvBuilder(symlinks=True).create(env)
     python = str(env / "bin/python")
     site = Path(sysconfig.get_paths(vars={"base": str(env), "platbase": str(env)})["purelib"])
+    return python, site
+
+
+def test_environment_discovery_skips_code_links_stdlib_and_namespaces(tmp_path, monkeypatch, probe_venv):
+    base = tmp_path.resolve()
+    python, site = probe_venv
     marker = base / "ran"
     code = f"import pathlib; pathlib.Path({str(marker)!r}).touch()\n"
     normal = package(site, "arbitrary_ml", code)
@@ -77,6 +84,101 @@ def test_environment_discovery_skips_code_links_stdlib_and_namespaces(tmp_path, 
         assert probe.call_count == 2
     assert not marker.exists()
     assert discover_environment_packages(str(base / "missing")) == {}
+
+
+def editable_metadata(site, dist, project, names=None, editable=True):
+    info = site / f"{dist}-1.0.dist-info"
+    info.mkdir()
+    (info / "direct_url.json").write_text(json.dumps({
+        "url": project.as_uri(), "dir_info": {"editable": editable},
+    }))
+    if names is not None:
+        (info / "top_level.txt").write_text("\n".join(names))
+    return info
+
+
+def test_editable_finder_is_static_and_does_not_grant_siblings(tmp_path, probe_venv):
+    python, site = probe_venv
+    base = tmp_path.resolve()
+    marker = base / "executed"
+    code = f"import pathlib; pathlib.Path({str(marker)!r}).touch()\n"
+    vllm = package(base / "MyInfra/vllm", "vllm", code)
+    unrelated = package(vllm.parent, "unrelated")
+    other = package(base / "src", "other", code)
+    (site / "vllm").mkdir()  # A stale namespace must not mask a real editable.
+    (site / "__editable__.vllm.pth").write_text(code + "import __editable___vllm_finder\n")
+    (site / "__editable___vllm_finder.py").write_text(
+        code + f"MAPPING: dict[str, str] = {{'vllm': {str(vllm)!r}}}\n")
+    (site / "__editable___other_finder.py").write_text(
+        f"MAPPING = {{'other': {str(other / '__init__.py')!r}}}\n")
+    (site / "__editable___dynamic.py").write_text(
+        f"import pathlib\nMAPPING = pathlib.Path({str(marker)!r}).touch()\n")
+    (site / "__editable___broken.py").write_text("MAPPING = {")
+    linked = base / "linked.py"
+    linked.write_text(f"MAPPING = {{'unrelated': {str(unrelated)!r}}}\n")
+    (site / "__editable___link_finder.py").symlink_to(linked)
+    editable_metadata(site, "vllm", vllm.parent, ["vllm"])
+    with (patch.object(worker_launch, "run_probe", wraps=worker_launch.run_probe) as probe,
+          patch.object(worker_launch, "discover_installed_package") as fallback):
+        assert discover_environment_packages(python) == {"vllm": vllm, "other": other}
+        assert probe.call_args.args[0][1:5] == ["-I", "-B", "-S", "-c"]
+        fallback.assert_not_called()
+    assert not marker.exists()
+
+
+def test_direct_url_fallback_finds_only_editable_packages_without_running_code(tmp_path, probe_venv):
+    python, site = probe_venv
+    base = tmp_path.resolve()
+    marker = base / "executed"
+    code = f"import pathlib; pathlib.Path({str(marker)!r}).touch()\n"
+    (site / "arbitrary.pth").write_text(code)
+    project = base / "editable checkout"
+    pkg = package(project / "src", "custom_import", code)
+    normalized = package(project, "another_pkg", code)
+    (site / "vllm").mkdir()
+    editable_metadata(site, "distribution", project, [
+        "custom_import", "vllm", "excluded", "_private", "judgeX", "agent_framework", "json", "a.b",
+    ])
+    editable_metadata(site, "another-pkg", project)
+    editable_metadata(site, "normal", project, editable=False)
+    editable_metadata(site, "truthy", project, editable=1)
+    malformed = editable_metadata(site, "malformed", project)
+    (malformed / "direct_url.json").write_text('{"url": 42, "dir_info": {"editable": true}}')
+    linked = editable_metadata(site, "linked", project)
+    (linked / "top_level.txt").symlink_to(base / "missing")
+    with patch.object(worker_launch, "discover_installed_package",
+                      wraps=worker_launch.discover_installed_package) as fallback:
+        assert discover_environment_packages(python, exclude=["excluded"]) == {
+            "custom_import": pkg, "another_pkg": normalized,
+        }
+        assert sorted(call.args[1] for call in fallback.call_args_list) == ["another_pkg", "custom_import", "vllm"]
+    assert not marker.exists()
+
+
+def test_editable_origins_reject_links_namespaces_and_forbidden_paths(tmp_path, probe_venv):
+    python, site = probe_venv
+    base = tmp_path.resolve()
+    real = package(base / "checkout", "real")
+    alias = base / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    linked = base / "linked"
+    linked.mkdir()
+    (linked / "__init__.py").symlink_to(real / "__init__.py")
+    (base / "empty").mkdir()
+    invalid = dict(alias=alias, linked=linked, empty=base / "empty", mismatch=real,
+                   secret=package(base / ".ssh", "secret"), nested=package(base / "judge_data", "nested"))
+    for name in ("excluded", "_private", "judgeHelper", "agent_framework", "myinfra_native",
+                 "_pipeline", "_myinfra_judge_x", "json", "a-b"):
+        invalid[name] = package(base / "src", name)
+    mapping = {name: str(path) for name, path in invalid.items()}
+    (site / "__editable___bad_finder.py").write_text(f"MAPPING = {mapping!r}")
+    editable_metadata(site, "broken", base, invalid)
+    with patch.object(worker_launch, "discover_installed_package",
+                      side_effect=lambda _, name, **kw: invalid[name]) as fallback:
+        assert discover_environment_packages(python, exclude=["excluded"]) == {}
+        assert {call.args[1] for call in fallback.call_args_list} == {
+            "alias", "linked", "empty", "mismatch", "secret", "nested",
+        }
 
 
 def test_all_adapters_exclude_primary_and_overlapping_roots(tmp_path, monkeypatch):
@@ -162,23 +264,29 @@ def test_invalid_environment_rejected(tmp_path, declaration):
 
 
 @pytest.mark.parametrize("grpo", [False, True])
-def test_candidate_only_worker_environment(tmp_path, monkeypatch, grpo):
+def test_candidate_only_worker_environment(tmp_path, monkeypatch, grpo, probe_venv):
     base = tmp_path.resolve()
     repo, overlay = base / "checkout", base / "overlay"
     repo.mkdir()
     (overlay / "_pipeline").mkdir(parents=True)
+    python, site = probe_venv
+    vllm = package(base / "vllm", "vllm")
+    shadowed = package(base / "src", "transformers")
+    package(overlay, "transformers")
+    mapping = {"vllm": str(vllm), "transformers": str(shadowed)}
+    (site / "__editable___ml_finder.py").write_text(f"MAPPING = {mapping!r}\n")
     data, model = base / "data", base / "model"
     data.touch()
     model.touch()
     if grpo:
         driver = evaluator.run_trl_subprocess
-        spec = evaluator.GrpoWorkloadSpec(str(model), str(data), str(repo), sys.executable,
+        spec = evaluator.GrpoWorkloadSpec(str(model), str(data), str(repo), python,
                                          devices=("0",), mode="grpo-trainer")
         filename = "grpo_pipeline.py"
     else:
         adapter = SFT()
         driver = adapter.run_arm
-        spec = adapter.spec_type(repo, data, model)
+        spec = adapter.spec_type(repo, data, model, python_bin=python)
         filename = adapter.pipeline_file
     hook = overlay / "_pipeline" / filename
     hook.write_text("raise RuntimeError('never import this')\n"
@@ -198,6 +306,13 @@ def test_candidate_only_worker_environment(tmp_path, monkeypatch, grpo):
             env = launch.call_args.kwargs["env"]
             cmd = launch.call_args.args[0]
             assert cmd[0] == "bwrap"
+            readonly = {Path(cmd[i + 1]) for i, flag in enumerate(cmd) if flag == "--ro-bind"}
+            paths = env["PYTHONPATH"].split(os.pathsep)
+            assert paths[0] == str(root or repo)
+            assert vllm in readonly and str(vllm.parent) in paths
+            assert (shadowed in readonly) == (root is None)
+            assert (str(shadowed.parent) in paths) == (root is None)
+            assert readonly.isdisjoint({vllm.parent, shadowed.parent})
             if label == "c":
                 assert cmd[cmd.index("--pipeline") + 1] == str(hook)
                 assert env["OMP_NUM_THREADS"] == "5"

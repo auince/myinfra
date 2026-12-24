@@ -16,6 +16,8 @@ from xml.etree import ElementTree
 
 from agent_framework.env_snapshot import DEFAULT_CUDA_HOME, rust_toolchain, write_env_snapshot
 
+from .environment_probe import editable_package, normalize_system_aliases
+
 _FRAMEWORK = Path(__file__).resolve().parents[1]
 _NATIVE = _FRAMEWORK.parent / "myinfra_native"
 
@@ -90,23 +92,19 @@ def worker_environment():
     return {k: os.environ[k] for k in _PASSTHROUGH if k in os.environ}
 
 
-def normalize_system_aliases(path: Path) -> Path:
-    """Normalize system temporary roots without following links inside them."""
-    for root in (Path("/tmp"), Path("/var")):
-        if path.is_relative_to(root):
-            return root.resolve() / path.relative_to(root)
-    return path
-
-
-def discover_installed_package(python_bin: str, package_name: str, work_dir: Path | None = None) -> Path | None:
+def discover_installed_package(python_bin: str, package_name: str, work_dir: Path | None = None, *,
+                               search_roots: Iterable[str] | None = None) -> Path | None:
     """Find a top-level package without executing it or searching cwd/PYTHONPATH."""
     if not isinstance(package_name, str) or not package_name.isidentifier():
         return None
-    probe = ("import importlib.util, sys; s = importlib.util.find_spec(sys.argv[1]); "
+    # With explicit roots, keep site startup disabled even for the fallback.
+    flags = ["-I", "-B"] if search_roots is None else ["-I", "-B", "-S"]
+    probe = ("import importlib.util, sys; sys.path.extend(sys.argv[2:]); "
+             "s = importlib.util.find_spec(sys.argv[1]); "
              "print(s.origin if s and s.origin else '')")
     try:
         origin = subprocess.check_output(
-            [python_bin, "-I", "-B", "-c", probe, package_name], cwd=work_dir,
+            [python_bin, *flags, "-c", probe, package_name, *(search_roots or ())], cwd=work_dir,
             env=worker_environment(), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             text=True, timeout=30,
         ).rstrip("\r\n")
@@ -133,21 +131,33 @@ def discover_environment_packages(python_bin: str, *, exclude: Iterable[str] = (
         executable = shutil.which(python_bin) if python_bin else None
         if not executable:
             return {}
+        executable = str(Path(executable).absolute())
         # -I alone still runs executable site .pth lines. -S leaves their
         # inspection to our filesystem-only probe, including for older venvs.
         probe = Path(__file__).with_name("environment_probe.py").read_text(encoding="utf-8")
         try:
             result = run_probe(
-                [str(Path(executable).absolute()), "-I", "-B", "-S", "-c", probe], cwd=work_dir,
+                [executable, "-I", "-B", "-S", "-c", probe], cwd=work_dir,
                 env=worker_environment(), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, check=True, text=True, timeout=30,
             )
+            inventory = json.loads(result.stdout)
+            if isinstance(inventory, list):
+                inventory = {"packages": inventory}  # Original paths-only probe format.
             packages = {}
-            for origin in json.loads(result.stdout):
+            for origin in inventory["packages"]:
                 package = Path(origin)
                 if package.is_absolute() and package.name.isidentifier() and package.name not in key[1]:
                     packages.setdefault(package.name, package)
-        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            for name, roots in inventory.get("candidates", {}).items():
+                if name in packages or name in key[1]:
+                    continue
+                path = discover_installed_package(executable, name, work_dir=work_dir, search_roots=roots)
+                if path is not None:
+                    package = editable_package(name, path, Path(inventory["stdlib"]))
+                    if package:
+                        packages[name] = package
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             return {}
         _ENVIRONMENT_PACKAGES[key] = packages
         return packages.copy()
