@@ -129,6 +129,19 @@ def _has_ninja(python_bin: str) -> bool:
     return shutil.which("ninja", path=search_path) is not None
 
 
+def _has_flashinfer_jit_toolchain(env: dict[str, str]) -> bool:
+    """Check whether both ninja and nvcc are reachable inside the worker environment."""
+    worker_path = env.get("PATH", "")
+    if shutil.which("ninja", path=worker_path) is None:
+        return False
+    if shutil.which("nvcc", path=worker_path) is not None:
+        return True
+    for root in (env.get("CUDA_HOME"), env.get("CUDA_PATH"), "/usr/local/cuda"):
+        if root and (Path(root) / "bin/nvcc").is_file():
+            return True
+    return False
+
+
 class DriverAdapter(TaskAdapter):
     spec_type = Workload
     pipeline_file: str | None = None
@@ -191,7 +204,7 @@ class DriverAdapter(TaskAdapter):
                                           *self.extra_packages(spec).values(), python_bin=spec.python_bin)
         roots = [root, Path(__file__).resolve().parents[3], *(p.parent for p in companions)]
         env = worker_environment()
-        if "VLLM_USE_FLASHINFER_SAMPLER" not in env and not _has_ninja(spec.python_bin):
+        if "VLLM_USE_FLASHINFER_SAMPLER" not in env and not _has_flashinfer_jit_toolchain(env):
             env["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         env.update(
             PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",

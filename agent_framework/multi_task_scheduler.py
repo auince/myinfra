@@ -569,7 +569,8 @@ def _device_pool(value):
 
 
 class MultiTaskScheduler:
-    def __init__(self, session_dir, specs, *, gpu_idle_checker=None, device_pool=None, resume_from=None, memory_dir=None):
+    def __init__(self, session_dir, specs, *, gpu_idle_checker=None, device_pool=None,
+                 resume_from=None, memory_dir=None, external_busy_timeout_s=None):
         self.session_dir = Path(session_dir).resolve()
         self.specs = [_task_spec(s, {"device_pool": device_pool}) for s in specs]
         for task in self.specs:
@@ -600,7 +601,10 @@ class MultiTaskScheduler:
             for _, _, kwargs in self._prepared.values():
                 if kwargs.get("device_pool") == "auto":
                     kwargs["device_pool"] = pool
-        self.queue = HardwareLeaseQueue(self.session_dir, gpu_idle_checker=gpu_idle_checker)
+        self.queue = HardwareLeaseQueue(
+            self.session_dir, gpu_idle_checker=gpu_idle_checker,
+            external_busy_timeout_s=external_busy_timeout_s,
+        )
 
     def _prepare(self, task):
         from .director_chat import run_populated
@@ -678,7 +682,12 @@ def main(argv=None):
         # Keep both per-axis values raw until loop_budget resolves them together.
         if args.unlimited or args.duration is not None or args.max_rounds is not None:
             spec.kwargs["unlimited"] = args.unlimited
-    results = MultiTaskScheduler(directory, specs, resume_from=args.resume_from or data.get("resume_from"), memory_dir=args.memory_dir or data.get("memory_dir")).run()
+    results = MultiTaskScheduler(
+        directory, specs,
+        resume_from=args.resume_from or data.get("resume_from"),
+        memory_dir=args.memory_dir or data.get("memory_dir"),
+        external_busy_timeout_s=data.get("external_busy_timeout_s"),
+    ).run()
     print(json.dumps({task: asdict(r) if is_dataclass(r) else r for task, r in results.items()},
                      allow_nan=False))
 

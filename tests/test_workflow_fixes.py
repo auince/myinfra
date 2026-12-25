@@ -9,9 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from agent_framework.multi_task_scheduler import HardwareLeaseQueue, ScheduledExperiment
+from agent_framework.multi_task_scheduler import HardwareLeaseQueue, MultiTaskScheduler, ScheduledExperiment
 from agent_framework.pilots import context_memory, source_overlay, unified_loop
-from agent_framework.pilots.adapters.base import _has_ninja
+from agent_framework.pilots.adapters.base import _has_flashinfer_jit_toolchain, _has_ninja
 from agent_framework.pilots.proposal_api import request_patch
 from agent_framework.pilots.worker_launch import seed_compile_cache
 
@@ -105,6 +105,57 @@ class WorkflowFixesTests(unittest.TestCase):
             self.assertTrue(_has_ninja(str(py)))
             ninja.unlink()
             self.assertFalse(_has_ninja(str(py)))
+
+    def test_has_flashinfer_jit_toolchain_checks_worker_path_and_cuda_home(self):
+        tools_bin = self.root / "tools/bin"
+        venv_bin = self.root / "other_venv/bin"
+        cuda_bin = self.root / "cuda/bin"
+        for d in (tools_bin, venv_bin, cuda_bin):
+            d.mkdir(parents=True)
+        for p in (venv_bin / "ninja", tools_bin / "ninja", cuda_bin / "nvcc"):
+            p.write_text("#!/bin/sh\n")
+            os.chmod(p, 0o755)
+        # ninja only in venv outside worker PATH -> False.
+        self.assertFalse(_has_flashinfer_jit_toolchain({"PATH": str(self.root / "empty")}))
+        # ninja in worker PATH, nvcc missing everywhere -> False.
+        with patch.object(Path, "is_file", return_value=False):
+            self.assertFalse(_has_flashinfer_jit_toolchain({"PATH": str(tools_bin)}))
+        # ninja in worker PATH and nvcc in CUDA_HOME -> True.
+        self.assertTrue(_has_flashinfer_jit_toolchain({"PATH": str(tools_bin), "CUDA_HOME": str(self.root / "cuda")}))
+        # ninja in worker PATH and nvcc in CUDA_PATH -> True.
+        self.assertTrue(_has_flashinfer_jit_toolchain({"PATH": str(tools_bin), "CUDA_PATH": str(self.root / "cuda")}))
+        # Both on worker PATH -> True.
+        self.assertTrue(_has_flashinfer_jit_toolchain({"PATH": f"{tools_bin}{os.pathsep}{cuda_bin}"}))
+
+    def test_multi_task_scheduler_forwards_external_busy_timeout(self):
+        from agent_framework import multi_task_scheduler as mts
+        manifest = self.root / "manifest.json"
+        session = self.root / "session"
+        manifest.write_text(json.dumps({
+            "session_dir": str(session),
+            "external_busy_timeout_s": 14400,
+            "tasks": [],
+        }), encoding="utf-8")
+        captured = {}
+
+        class FakeScheduler:
+            def __init__(self, directory, specs, **kwargs):
+                captured.update(kwargs)
+            def run(self):
+                return {}
+
+        with patch.object(mts, "MultiTaskScheduler", FakeScheduler):
+            mts.main(["--manifest", str(manifest)])
+        self.assertEqual(captured["external_busy_timeout_s"], 14400)
+
+        with patch.object(MultiTaskScheduler, "_prepare", return_value=(None, None, {})):
+            sched = MultiTaskScheduler(
+                session, [mts.TaskSpec("T1", adapter="vllm_serve")], external_busy_timeout_s=14400
+            )
+        try:
+            self.assertEqual(sched.queue._external_busy_timeout, 14400.0)
+        finally:
+            sched.queue.shutdown()
 
     def test_datacenter_gpu_hardware_family_and_dead_end_retention(self):
         cases = {
