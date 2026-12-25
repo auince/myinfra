@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from .kernel_loop.materialize import (
-    _BUILTIN_CALLS, _FORBIDDEN, _SAFE_CLASS_DUNDERS, _apply, _guard, _judge_name, explain_preflight,
+    _BUILTIN_CALLS, _FORBIDDEN, _SAFE_CLASS_DUNDERS, _apply, _guard, _judge_name,
+    explain_guard_error, explain_preflight,
 )
 from .stage_gate import SCREEN_FIELDS, validate_screen_options
 from .worker_launch import normalize_system_aliases
@@ -62,6 +63,23 @@ def _has_load_reference(source, name):
                for node in ast.walk(ast.parse(source)))
 
 
+def _is_train_mode_override(key, old, new):
+    """Allow adding `def train(self, mode=True)` on an existing class (e.g. to clear eval caches)."""
+    if len(key) < 2 or key[:-1] not in old or key[-1] != "train":
+        return False
+    nodes = new.get(key)
+    if not nodes or len(nodes) != 1 or not isinstance(nodes[0], ast.FunctionDef):
+        return False
+    args = nodes[0].args
+    positional = args.posonlyargs + args.args
+    if len(positional) != 2 or len(args.defaults) != 1:
+        return False
+    if args.vararg or args.kwarg or args.kwonlyargs:
+        return False
+    default = args.defaults[0]
+    return isinstance(default, ast.Constant) and default.value is True
+
+
 def _interface_preserved(before, after, *, allow_new_public=False):
     old, new = _interface_nodes(before), _interface_nodes(after)
     for key, old_nodes in old.items():
@@ -89,7 +107,7 @@ def _interface_preserved(before, after, *, allow_new_public=False):
     added = new.keys() - old.keys()
     for key in added:
         name = key[-1]
-        if private(name):
+        if private(name) or _is_train_mode_override(key, old, new):
             continue
         if name.startswith("__") and name not in _SAFE_CLASS_DUNDERS:
             return False
@@ -479,6 +497,56 @@ def merge_overlays(base_source: Path, parent_a: Path, parent_b: Path, out_dir: P
     return dict(merged_files=list(edits), from_a=from_a, from_b=from_b)
 
 
+_NATIVE_EXTS = (".cu", ".cuh", ".cpp", ".cc", ".c", ".h", ".hpp", ".rs")
+
+
+def _is_trivial_init_source(text):
+    """True when __init__.py is empty, comments only, or a single module docstring."""
+    if not isinstance(text, str) or "\x00" in text or len(text.encode("utf-8")) > 16 * 1024:
+        return False
+    if not text.strip():
+        return True
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+    if not tree.body:
+        return True
+    return (
+        len(tree.body) == 1
+        and isinstance(tree.body[0], ast.Expr)
+        and isinstance(tree.body[0].value, ast.Constant)
+        and type(tree.body[0].value.value) is str
+    )
+
+
+def normalize_new_files(new_files, file_edits, *, package_name, extra_packages: Mapping[str, Path] | None = None,
+                        allow_trl_kernels=False) -> dict[str, str]:
+    """Drop redundant empty/comment/docstring-only kernel __init__.py when real edits accompany it."""
+    if not isinstance(new_files, dict) or not new_files:
+        return new_files
+    packages = _validate_extra_packages(None, package_name, extra_packages)
+    allowed_pkgs = {package_name, *packages}
+    drop = []
+    for name, text in new_files.items():
+        if not isinstance(name, str):
+            continue
+        pkg, _, rel = name.partition("/")
+        if pkg not in allowed_pkgs:
+            continue
+        is_kernel_init = rel == "_myinfra_kernels/__init__.py" or (
+            allow_trl_kernels and pkg == "trl" and rel == "kernels/__init__.py"
+        )
+        if is_kernel_init and _is_trivial_init_source(text):
+            drop.append(name)
+    if not drop:
+        return new_files
+    remaining_new = {k: v for k, v in new_files.items() if k not in drop}
+    if not remaining_new and not file_edits:
+        return new_files
+    return remaining_new
+
+
 def validate_new_files(new_files, file_edits, source, *, package_name, extra_packages: Mapping[str, Path] | None = None,
                        allow_trl_kernels=False):
     """Check both the active parent and the backing installation before creating modules."""
@@ -487,12 +555,23 @@ def validate_new_files(new_files, file_edits, source, *, package_name, extra_pac
     packages = _validate_extra_packages(source, package_name, extra_packages)
     occupied = {n.casefold() for n in file_edits}
     for name, text in new_files.items():
+        if isinstance(name, str) and name.casefold().endswith(_NATIVE_EXTS):
+            pkg = name.partition("/")[0] if "/" in name else package_name
+            raise ValueError(
+                f"standalone native file {name!r} is not supported; embed C++/CUDA/Rust source strings "
+                f"inside {pkg}/_myinfra_kernels/<module>.py and compile via myinfra_native.load_cpp_ext or load_rust_cdylib"
+            )
         if not _is_allowed_package_file(name, package_name, None, packages):
             raise ValueError("invalid kernel file")
         package, _, relative = name.partition("/")
+        if name.casefold().endswith("/__init__.py"):
+            raise ValueError(
+                f"do not create {name!r}; {package}/_myinfra_kernels/__init__.py is auto-generated. "
+                f"Put kernel code in {package}/_myinfra_kernels/<module>.py"
+            )
         legacy = allow_trl_kernels and package_name == "trl" and re.fullmatch(r"trl/kernels/[a-z][a-z0-9_]*\.py", name)
         if ((not legacy and not re.fullmatch(r"_myinfra_kernels/[A-Za-z_][A-Za-z0-9_]*\.py", relative))
-                or name.casefold().endswith("/__init__.py") or name.casefold() in occupied):
+                or name.casefold() in occupied):
             raise ValueError(f"expected a new kernel module under {package}/_myinfra_kernels/")
         occupied.add(name.casefold())
         if source is not None and _checked_path(source.resolve() / name).exists():
@@ -526,6 +605,7 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
             or overlay.resolve().is_relative_to(source.resolve()) or overlay.is_symlink()
             or extras and ((overlay / "_pipeline").exists() or (overlay / "_pipeline").is_symlink())):
         raise ValueError("expected in-place edits to approved files")
+    additions = normalize_new_files(additions, changes, package_name=package_name, extra_packages=packages)
     if len(changes) + len(additions) > max_files:
         raise ValueError(f"proposal exceeds max_files={max_files}")
     if allow_package_edits and changes:
@@ -566,9 +646,11 @@ def guarded_edits(source, changes, additions, package_name, extras, packages) ->
             _guard("", text, allow_runtime_tuning=True, allowed_package=package_name, allowed_packages=allowed_packages,
                    source_rel_path=name, is_pipeline=False)
         except ValueError as exc:
-            token = getattr(exc, "token", None)
-            hint = f" ({token!r})" if token and len(token) <= 128 else ""
-            raise ValueError(f"{name}: {exc}{hint} - use only approved kernel imports and operations") from exc
+            _, detail = explain_guard_error(
+                exc, source_texts=(text,), allow_runtime_tuning=True,
+                allowed_package=package_name, allowed_packages=allowed_packages, is_pipeline=False,
+            )
+            raise ValueError(f"{name}: {detail}") from exc
         edits[name] = text
 
     return edits

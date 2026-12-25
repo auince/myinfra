@@ -70,6 +70,20 @@ def _source(code):
     _require(type(code) is str and len(code) <= 128 * 1024 and "\x00" not in code, "invalid inline source")
 
 
+_COMMENT_OR_STRING = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\r\n]*|/\*[\s\S]*?\*/'
+)
+
+
+def _strip_comments(code: str) -> str:
+    """Replace // and /* */ comments with spaces while keeping string/char literals intact."""
+    def repl(match: re.Match[str]) -> str:
+        text = match.group(0)
+        return " " if text.startswith(("//", "/*")) else text
+
+    return _COMMENT_OR_STRING.sub(repl, code)
+
+
 def validate_cpp_source(code):
     _source(code)
     _require(not re.search(r"\\[ \t]*[\r\n]|\\[uxU0-7]|\?\?|%:|##", code), "encoded native source")
@@ -83,12 +97,13 @@ def validate_cpp_source(code):
                                 r"\b[\w\s(),:+*/&|.=-]*", line),
                 "unsupported native directive",
             )
-    _require(not _NATIVE_DANGER.search(code), "unsafe native operation")
+    _require(not _NATIVE_DANGER.search(_strip_comments(code)), "unsafe native operation")
 
 
 def validate_rust_source(code):
     _source(code)
-    _require(code.strip() and not _RUST_DANGER.search(code), "unsafe native operation")
+    stripped = _strip_comments(code)
+    _require(stripped.strip() and not _RUST_DANGER.search(stripped), "unsafe native operation")
 
 
 def _validate_cpp_options(name, *, cpp_sources, cuda_sources=None, functions=None, extra_cflags=(),

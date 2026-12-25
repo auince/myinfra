@@ -26,7 +26,8 @@ from agent_framework.time_budget import loop_budget, parse_round_limit
 from .. import unified_loop
 from ..source_overlay import (
     _is_allowed_package_file, _source_path, _validate_extra_packages, _write_overlay, guarded_edits,
-    is_allowed_package_file, is_valid_extra_package_name, list_package_files, validate_new_files, validate_targets,
+    is_allowed_package_file, is_valid_extra_package_name, list_package_files, normalize_new_files,
+    validate_new_files, validate_targets,
 )
 from ..unified_loop import HardwareBusy, WavePlanner, _outline_source, _safe_json, _traceback_excerpt, _window
 from ..stage_gate import IncomparableMetrics, SCREEN_FIELDS, abstention, validate_screen_options
@@ -171,7 +172,10 @@ def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path, *,
     extras = extra_sources or {}
     packages = _validate_extra_packages(source, "trl", extra_packages)
     file_edits = proposal.normalized_file_edits()
-    new_files = proposal.new_files if proposal.new_files is not None else {}
+    new_files = normalize_new_files(
+        proposal.new_files if proposal.new_files is not None else {}, file_edits,
+        package_name="trl", extra_packages=packages, allow_trl_kernels=True,
+    )
     if not file_edits and not new_files:
         raise ValueError("expected an allowed target and nonempty edits")
     if proposal.target_file and not _is_allowed_package_file(proposal.target_file, "trl", extras, packages):
@@ -552,8 +556,13 @@ def _parse_proposal_payload(data: dict, source_root: Path | None = None, *,
     packages = _validate_extra_packages(source_root, "trl", extra_packages)
     if not all(_is_allowed_package_file(name, "trl", extra_sources, packages) for name in targets):
         raise ValueError("disallowed target file")
-    _validate_new_files(proposal.new_files if proposal.new_files is not None else {}, file_edits, source_root,
-                        extra_packages=extra_packages, max_files=max_files)
+    _validate_new_files(
+        normalize_new_files(
+            proposal.new_files if proposal.new_files is not None else {}, file_edits,
+            package_name="trl", extra_packages=packages, allow_trl_kernels=True,
+        ),
+        file_edits, source_root, extra_packages=extra_packages, max_files=max_files,
+    )
     if not file_edits and not proposal.new_files:
         raise ValueError("proposal contains no edits")
     return proposal

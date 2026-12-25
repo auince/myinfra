@@ -123,11 +123,28 @@ _DENY_TEXT = re.compile(
 _native = validate_cpp_source
 _LOADERS = {"load_inline", "load_cpp_ext", "load_rust_cdylib"}
 _NATIVE_API = {"load_cpp_ext", "load_rust_cdylib", "tensor_ptr"}
+_LOADER_SIGNATURES = {
+    "load_cpp_ext": (
+        "load_cpp_ext(name, *, cpp_sources, cuda_sources=None, functions=None, "
+        "extra_cflags=(), extra_cuda_cflags=(), with_cuda=False, abi=None)"
+    ),
+    "load_rust_cdylib": (
+        "load_rust_cdylib(name, *, rust_source, opt_level=3, target_cpu_native=True)"
+    ),
+    "load_inline": (
+        "load_inline(name, cpp_sources, cuda_sources=None, ...)"
+    ),
+}
+_SAFE_DATA_ATTRS = frozenset({
+    "save", "profile", "timer", "request", "read", "write", "remove", "rename",
+})
+_BASELINE_TIME_ATTRS = frozenset({"time", "perf_counter", "monotonic"})
 
 
 def _inline(call, bindings, loader="load_inline"):
     positional = ("name", "cpp_sources", "cuda_sources") if loader == "load_inline" else ("name",)
-    _require(len(call.args) <= len(positional), "use named inline options")
+    sig = _LOADER_SIGNATURES.get(loader, loader)
+    _require(len(call.args) <= len(positional), f"use named inline options: expected {sig}")
     args = dict(zip(positional, call.args))
     for keyword in call.keywords:
         _require(keyword.arg and keyword.arg not in args, "dynamic or duplicate inline option")
@@ -157,7 +174,219 @@ def _inline(call, bindings, loader="load_inline"):
     try:
         validate(**options)
     except TypeError:
-        raise ValueError("missing or unsupported inline option") from None
+        raise ValueError(f"missing or unsupported inline option: expected {sig}") from None
+
+
+def _is_loader_null_fallback_or_check(node, parent):
+    """Permit `loader = None` fallback bindings and `if loader is not None:` checks only."""
+    if not isinstance(node, ast.Name):
+        return False
+    if isinstance(node.ctx, ast.Store):
+        if isinstance(parent, ast.Assign):
+            return (node in parent.targets
+                    and isinstance(parent.value, ast.Constant) and parent.value.value is None)
+        if isinstance(parent, ast.AnnAssign):
+            return (parent.target is node
+                    and isinstance(parent.value, ast.Constant) and parent.value.value is None)
+        return False
+    if isinstance(node.ctx, ast.Load):
+        if isinstance(parent, ast.Compare) and len(parent.ops) == 1 and isinstance(parent.ops[0], (ast.Is, ast.IsNot)):
+            other = parent.comparators[0] if parent.left is node else parent.left
+            return isinstance(other, ast.Constant) and other.value is None
+        if isinstance(parent, ast.If) and parent.test is node:
+            return True
+        if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not) and parent.operand is node:
+            return True
+    return False
+
+
+def _static_string(node, get_bindings):
+    """Resolve a literal string or a single unambiguous constant-string binding."""
+    if isinstance(node, ast.Constant) and type(node.value) is str:
+        return node.value
+    if isinstance(node, ast.Name):
+        origins = get_bindings().get(node, ())
+        if len(origins) == 1:
+            value, = origins
+            if isinstance(value, ast.Constant) and type(value.value) is str:
+                return value.value
+    return None
+
+
+def _imports_pil(tree):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(a.name == "PIL" or a.name.startswith("PIL.") for a in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module == "PIL" or node.module.startswith("PIL."):
+                return True
+    return False
+
+
+def _scope_path(node, parents):
+    parts = []
+    cur = node
+    while (cur := parents.get(cur)) is not None:
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            parts.append(cur.name)
+        elif isinstance(cur, (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.DictComp, ast.SetComp)):
+            parts.append(type(cur).__name__)
+    return tuple(reversed(parts))
+
+
+def _baseline_flag_params(tree):
+    """Collect (func_name, arg_name) pairs whose default in the baseline is bool or None."""
+    flags = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        args = node.args
+        positional = args.posonlyargs + args.args
+        for arg, default in zip(positional[len(positional) - len(args.defaults):], args.defaults):
+            if isinstance(default, ast.Constant) and (type(default.value) is bool or default.value is None):
+                flags.add((node.name, arg.arg))
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+            if isinstance(default, ast.Constant) and (type(default.value) is bool or default.value is None):
+                flags.add((node.name, arg.arg))
+    return flags
+
+
+def _flag_param_refs(tree, parents, flag_params):
+    """Return Name(Load) nodes that unambiguously read a baseline bool/None flag parameter."""
+    if not flag_params:
+        return set()
+    allowed = set()
+
+    def walk_scope(node, env):
+        # env maps var_name -> True (is an unmodified matching flag param) or False (shadowed/rebound)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            local = dict(env)
+            args = node.args
+            positional = args.posonlyargs + args.args
+            defaults_map = {
+                arg.arg: default
+                for arg, default in zip(positional[len(positional) - len(args.defaults):], args.defaults)
+            }
+            defaults_map.update({
+                arg.arg: default
+                for arg, default in zip(args.kwonlyargs, args.kw_defaults)
+                if default is not None
+            })
+            # Check annotations/defaults in outer scope first.
+            for dec in node.decorator_list:
+                walk_scope(dec, env)
+            if node.returns:
+                walk_scope(node.returns, env)
+            for default in (*args.defaults, *(d for d in args.kw_defaults if d is not None)):
+                walk_scope(default, env)
+            for arg in ast.iter_child_nodes(args):
+                if isinstance(arg, ast.arg):
+                    d = defaults_map.get(arg.arg)
+                    is_flag = (
+                        (node.name, arg.arg) in flag_params
+                        and isinstance(d, ast.Constant)
+                        and (type(d.value) is bool or d.value is None)
+                    )
+                    local[arg.arg] = is_flag
+            # Any local store or import shadows the parameter.
+            for stmt in node.body:
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        if sub is not stmt:
+                            continue
+                        local[sub.name] = False
+                    elif isinstance(sub, ast.Name) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                        local[sub.id] = False
+                    elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+                        for alias in sub.names:
+                            local[alias.asname or alias.name.split(".")[0]] = False
+            for stmt in node.body:
+                walk_scope(stmt, local)
+            return
+        if isinstance(node, ast.ClassDef):
+            for expr in (*node.bases, *node.keywords, *node.decorator_list):
+                walk_scope(expr, env)
+            for stmt in node.body:
+                walk_scope(stmt, {})
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            inner = dict(env)
+            for gen in node.generators:
+                walk_scope(gen.iter, inner)
+                for target in ast.walk(gen.target):
+                    if isinstance(target, ast.Name):
+                        inner[target.id] = False
+                for test in gen.ifs:
+                    walk_scope(test, inner)
+            for expr in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
+                walk_scope(expr, inner)
+            return
+        if isinstance(node, ast.Lambda):
+            inner = dict(env)
+            for arg in ast.iter_child_nodes(node.args):
+                if isinstance(arg, ast.arg):
+                    inner[arg.arg] = False
+            walk_scope(node.body, inner)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and env.get(node.id) is True:
+            parent = parents.get(node)
+            if (not (isinstance(parent, ast.Call) and parent.func is node)
+                    and not (isinstance(parent, ast.Attribute) and parent.value is node)):
+                allowed.add(node)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_scope(child, env)
+
+    walk_scope(tree, {})
+    return allowed
+
+
+def _baseline_time_calls(tree):
+    """Collect (scope_path, attr) for zero-arg time.{time,perf_counter,monotonic}() in baseline."""
+    parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+    scope = _Scope(runtime=True)
+    scope.visit(tree)
+    origins = dict(scope.uses())
+    found = set()
+    for node in parents:
+        if (isinstance(node, ast.Call) and not node.args and not node.keywords
+                and isinstance(node.func, ast.Attribute) and node.func.attr in _BASELINE_TIME_ATTRS
+                and _import_origin(node.func.value, origins) == "time"):
+            found.add((_scope_path(node, parents), node.func.attr))
+    return found
+
+
+def _safe_time_nodes(tree, parents, allowed_time_calls):
+    if not allowed_time_calls:
+        return set()
+    scope = _Scope(runtime=True)
+    scope.visit(tree)
+    origins = dict(scope.uses())
+    safe = set()
+    for node in parents:
+        if (isinstance(node, ast.Call) and not node.args and not node.keywords
+                and isinstance(node.func, ast.Attribute) and node.func.attr in _BASELINE_TIME_ATTRS
+                and _import_origin(node.func.value, origins) == "time"
+                and (_scope_path(node, parents), node.func.attr) in allowed_time_calls):
+            safe.add(node)
+            safe.add(node.func)
+            safe.add(node.func.value)
+    return safe
+
+
+def _safe_all_targets(tree):
+    """Allow top-level `__all__ = ['foo', ...]` with literal safe identifiers."""
+    targets = set()
+    for stmt in tree.body:
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == "__all__"
+                and isinstance(stmt.value, (ast.List, ast.Tuple))
+                and all(isinstance(el, ast.Constant) and type(el.value) is str
+                        and el.value.isidentifier() and not el.value.startswith("__")
+                        and not _judge_name(el.value) for el in stmt.value.elts)):
+            targets.add(stmt.targets[0])
+    return targets
 
 
 # Distinguish a literal None fallback from an unknown binding (None).
@@ -389,7 +618,8 @@ _baseline = BaselineIndex(_baseline_loads)
 _RUNTIME_IMPORTS = frozenset("""
 myinfra_native
 torch.utils torch.utils.data torch.utils.checkpoint torch.amp torch.cuda torch.cuda.amp
-torch.backends torch.backends.cudnn torch.backends.cuda torch.nn.utils torch.optim
+torch.backends torch.backends.cudnn torch.backends.cuda torch.nn.utils torch.nn.utils.fusion
+torch.nn.modules.utils torch.optim
 torchvision torchvision.models torchvision.transforms torchvision.transforms.v2 torchvision.io
 PIL PIL.Image itertools collections contextlib dataclasses random peft transformers vllm
 trl torch._dynamo torch._inductor torch.compiler torch.nn.attention torch.nn.attention.flex_attention
@@ -517,12 +747,14 @@ def _import_origin(ref, origins):
     return None
 
 
-def _runtime_attributes(tree, parents, *, is_pipeline=False, allow_backend_tuning=True):
+def _runtime_attributes(tree, parents, *, is_pipeline=False, allow_backend_tuning=True,
+                        allow_pil_load=False, blocked_aliases=frozenset(), triton_refs=None):
     """Grant exceptions to individual AST references with unambiguous origins."""
     scope = _Scope(runtime=True)
     scope.visit(tree)
     origins = dict(scope.uses())
     functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    bad_roots = set(blocked_aliases) | {"builtins", "__builtins__"}
     custom_ops = {
         node for node in parents if isinstance(node, functions)
         and any(_import_origin(dec.func if isinstance(dec, ast.Call) else dec, origins)
@@ -553,6 +785,30 @@ def _runtime_attributes(tree, parents, *, is_pipeline=False, allow_backend_tunin
                     or isinstance(base, ast.Call) and _import_origin(base.func, origins)
                     in {"torch.fx.symbolic_trace", "torch.fx.GraphModule"}):
                 allowed.add(ref)
+        elif (ref.attr.startswith("_foreach_") and ref.attr != "_foreach_" and not called
+              and isinstance(ref.ctx, ast.Load) and _import_origin(base, origins) == "torch"):
+            # Permit non-capturing feature detection (`try: torch._foreach_mul_` or `is not None`).
+            if isinstance(parent, ast.Expr):
+                allowed.add(ref)
+            elif (isinstance(parent, ast.Compare) and len(parent.ops) == 1
+                  and isinstance(parent.ops[0], (ast.Is, ast.IsNot))
+                  and any(isinstance(x, ast.Constant) and x.value is None
+                          for x in (parent.left, *parent.comparators))):
+                allowed.add(ref)
+        elif (ref.attr in _SAFE_DATA_ATTRS and not called and isinstance(ref.ctx, ast.Load)
+              and _import_origin(base, origins) is None
+              and not any(isinstance(part, ast.Name) and part.id in bad_roots
+                          for part in ast.walk(base))):
+            # Allow reading attribute fields like self.args.save on non-module receivers.
+            allowed.add(ref)
+        elif (allow_pil_load and ref.attr == "load" and called
+              and not parent.args and not parent.keywords
+              and _import_origin(base, origins) is None
+              and not _is_language(base, triton_refs or {})
+              and not any(isinstance(part, ast.Name) and part.id in bad_roots
+                          for part in ast.walk(base))):
+            # Allow PIL.Image.load() (zero-arg) when PIL is imported in the module.
+            allowed.add(ref)
         elif called and is_pipeline and ref.attr == "synchronize":
             # Stream/event instances can synchronize too. An imported module
             # or an explicitly bound CUDA namespace must resolve to torch.cuda.
@@ -626,11 +882,47 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
     # In GRPO the trainer hook owns compilation, TF32 and SDPA selection,
     # including when the proposal also edits a companion or creates a kernel.
     allow_backend_tuning = is_pipeline or (allowed_package or next(iter(packages), None)) != "trl"
+    original_tree = None
+
+    def get_original_tree():
+        nonlocal original_tree
+        if original_tree is None:
+            original_tree = ast.parse(before)
+        return original_tree
+
+    allow_pil_load = allow_runtime_tuning and (_imports_pil(tree) or (bool(before) and _imports_pil(get_original_tree())))
     tuning = dict(is_pipeline=is_pipeline, allow_backend_tuning=allow_backend_tuning)
-    granted = _runtime_attributes(tree, parents, **tuning)
+    granted = _runtime_attributes(
+        tree, parents, **tuning, allow_pil_load=allow_pil_load,
+        blocked_aliases=blocked_aliases, triton_refs=references,
+    )
     runtime = granted if allow_runtime_tuning else {
         ref for ref in granted if isinstance(ref, ast.Attribute) and ref.attr == "compile"
     }
+    safe_flag_names = _flag_param_refs(tree, parents, _baseline_flag_params(get_original_tree())) if (allow_runtime_tuning and before) else set()
+    safe_time_nodes = _safe_time_nodes(tree, parents, _baseline_time_calls(get_original_tree())) if (allow_runtime_tuning and before) else set()
+    safe_all_targets = _safe_all_targets(tree) if allow_runtime_tuning else set()
+    bad_roots = blocked_aliases | {"builtins", "__builtins__"}
+
+    def get_bindings():
+        nonlocal bindings
+        if bindings is None:
+            scope = _Scope(literals=True)
+            scope.visit(tree)
+            bindings = dict(scope.uses())
+        return bindings
+
+    def safe_name_dunder(ref):
+        parent = parents.get(ref)
+        if isinstance(parent, ast.Call) and parent.func is ref:
+            return False
+        if isinstance(ref, ast.Name):
+            return ref.id == "__name__" and isinstance(ref.ctx, ast.Load)
+        if isinstance(ref, ast.Attribute):
+            return (ref.attr == "__name__" and isinstance(ref.ctx, ast.Load)
+                    and not any(isinstance(part, ast.Name) and part.id in bad_roots
+                                for part in ast.walk(ref.value)))
+        return False
 
     def contextual(ref, attributes=_CONTEXT_ATTRIBUTES, ancestry=parents):
         if isinstance(ref, ast.Name):
@@ -669,11 +961,26 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
         if (not isinstance(call.func, ast.Name) or call.func.id != "getattr"
                 or len(call.args) not in (2, 3) or call.keywords):
             return False
-        attribute = call.args[1]
-        if (not isinstance(attribute, ast.Constant) or type(attribute.value) is not str
-                or not attribute.value.isidentifier() or attribute.value.startswith("__")
-                or _judge_name(attribute.value) or attribute.value in forbidden or attribute.value in _LOADERS
-                or attribute.value in _BUILTIN_CALLS or _tuning_name(attribute.value, _CONTEXT_ATTRIBUTES)):
+        value = _static_string(call.args[1], get_bindings)
+        if (not value or not value.isidentifier() or value.startswith("__")
+                or _judge_name(value) or value in forbidden or value in _LOADERS
+                or value in _BUILTIN_CALLS or _tuning_name(value, _CONTEXT_ATTRIBUTES)):
+            return False
+        receiver = call.args[0]
+        while isinstance(receiver, ast.Attribute):
+            receiver = receiver.value
+        return not (isinstance(receiver, ast.Name)
+                    and receiver.id in forbidden | blocked_aliases | _BUILTIN_CALLS
+                    | {"builtins", "__builtins__"})
+
+    def safe_hasattr_call(call):
+        if (not isinstance(call.func, ast.Name) or call.func.id != "hasattr"
+                or len(call.args) != 2 or call.keywords):
+            return False
+        value = _static_string(call.args[1], get_bindings)
+        if (not value or not value.isidentifier() or value.startswith("__")
+                or _judge_name(value) or value in _FORBIDDEN_MODULES
+                or value in _BUILTIN_CALLS or value in _LOADERS):
             return False
         receiver = call.args[0]
         while isinstance(receiver, ast.Attribute):
@@ -693,7 +1000,7 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
         )
 
     for n in ast.walk(tree):
-        if isinstance(n, ast.Attribute) and n.attr == "load" and not is_tl_load(n):
+        if isinstance(n, ast.Attribute) and n.attr == "load" and not is_tl_load(n) and n not in runtime:
             _require(_load_key(n, parents) in baseline_loads, "changed Triton import binding")
         if isinstance(n, ast.Name) and n.id in native_modules:
             member = parents[n]
@@ -704,19 +1011,17 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             loader = inline_names.get(n.id) if isinstance(n, ast.Name) else n.attr
             if loader in _LOADERS:
                 call = parents[n]
-                _require(isinstance(call, ast.Call) and call.func is n, "indirect inline loader")
-                if bindings is None:
-                    scope = _Scope(literals=True)
-                    scope.visit(tree)
-                    bindings = dict(scope.uses())
-                _inline(call, bindings, loader)
+                if not _is_loader_null_fallback_or_check(n, call):
+                    _require(isinstance(call, ast.Call) and call.func is n, "indirect inline loader")
+                    _inline(call, get_bindings(), loader)
         if not isinstance(n, (ast.stmt, ast.expr, ast.alias)):
             continue
         key = ast.dump(n)
         # Recheck authority even if only the binding changed in a child wave.
-        if seen[key] and restricted_load(n) and n not in tensor_receivers:
+        if (seen[key] and restricted_load(n) and n not in tensor_receivers
+                and n not in safe_flag_names and n not in safe_time_nodes):
             if trusted_names is None:
-                original = ast.parse(before)
+                original = get_original_tree()
                 ancestry = {c: p for p in ast.walk(original) for c in ast.iter_child_nodes(p)}
                 previous = set()
                 _triton_paths(original, parameters=previous)
@@ -729,12 +1034,14 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
         if (n not in runtime and seen[key] and contextual(n)
                 and (allow_runtime_tuning or isinstance(n, ast.Attribute) and n.attr == "compile")):
             if trusted_attributes is None:
-                original = ast.parse(before)
+                original = get_original_tree()
                 ancestry = {c: p for p in ast.walk(original) for c in ast.iter_child_nodes(p)}
-                granted = _runtime_attributes(original, ancestry, **tuning)
+                orig_granted = _runtime_attributes(
+                    original, ancestry, **tuning, allow_pil_load=allow_pil_load,
+                )
                 trusted_attributes = Counter(
                     reference_key(ref, ancestry) for ref in ancestry
-                    if contextual(ref, ancestry=ancestry) and ref not in granted
+                    if contextual(ref, ancestry=ancestry) and ref not in orig_granted
                 )
             origin = reference_key(n, parents)
             _require(trusted_attributes[origin] > 0, "unsupported symbol",
@@ -754,8 +1061,19 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
             _require(all(isinstance(t, ast.Name) and not t.id.startswith("__") for t in n.targets),
                      "unsafe state change")
         if isinstance(n, (ast.Global, ast.Nonlocal)):
-            raise ValueError("unsafe state change")
+            _require(
+                allow_runtime_tuning and all(
+                    not name.startswith("__") and not _judge_name(name)
+                    and name not in restricted_names and name not in _BUILTIN_CALLS
+                    and name not in inline_names and not _tuning_name(name, tuning_aliases)
+                    for name in n.names
+                ),
+                "unsafe state change",
+            )
         if isinstance(n, (ast.ImportFrom, ast.Import)):
+            if (isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "__future__"
+                    and n.names and all(a.name == "annotations" and a.asname is None for a in n.names)):
+                continue
             for a in n.names:
                 module = n.module if isinstance(n, ast.ImportFrom) else a.name
                 if isinstance(n, ast.ImportFrom) and n.level:
@@ -799,23 +1117,34 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 and isinstance(parent_call, ast.Call) and parent_call.func is n
                 and safe_getattr_call(parent_call)
             )
+            safe_hasattr_name = (
+                isinstance(n, ast.Name) and n.id == "hasattr"
+                and isinstance(parent_call, ast.Call) and parent_call.func is n
+                and safe_hasattr_call(parent_call)
+            )
             _require(
-                (not name.startswith("__") or n in runtime)
+                (not name.startswith("__") or n in runtime
+                 or (allow_runtime_tuning and (safe_name_dunder(n) or n in safe_all_targets)))
                 and not _judge_name(name)
                 and (not contextual(n, _TUNING_ATTRIBUTES) or n in runtime)
-                and (name not in forbidden or is_tl_load(n) or n in runtime or n in tensor_receivers)
+                and (name not in forbidden or is_tl_load(n) or n in runtime or n in tensor_receivers
+                     or safe_hasattr_name or n in safe_flag_names or n in safe_time_nodes)
                 and (name not in _BUILTIN_CALLS or safe_getattr_name or method_eval(n) or n in runtime
                      or n in local_names and name != "eval"
                      or isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
-                and (name not in blocked_aliases or n in tensor_receivers),
+                and (name not in blocked_aliases or n in tensor_receivers or n in safe_flag_names
+                     or n in safe_time_nodes),
                 "unsupported symbol",
                 token=name,
             )
         if isinstance(n, ast.Call):
             _require(isinstance(n.func, (ast.Name, ast.Attribute, ast.Subscript)), "indirect call")
             safe_getattr = safe_getattr_call(n)
+            safe_hasattr = safe_hasattr_call(n)
             if isinstance(n.func, ast.Name) and n.func.id == "getattr":
                 _require(safe_getattr, "unsafe call target", token="getattr")
+            if isinstance(n.func, ast.Name) and n.func.id == "hasattr":
+                _require(safe_hasattr, "unsafe call target", token="hasattr")
             # An unchanged call target can gain new arguments. Recheck its authority
             # even when the function subtree already occurred in the baseline.
             receiver = _tensor_receiver(n)
@@ -824,14 +1153,16 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                     ident = ref.id if isinstance(ref, ast.Name) else ref.attr
                     parameter_receiver = ref is receiver and ref in tensor_receivers
                     _require(
-                        (not ident.startswith("__") or ref in runtime)
+                        (not ident.startswith("__") or ref in runtime
+                         or (allow_runtime_tuning and safe_name_dunder(ref)))
                         and not _judge_name(ident)
                         and (not contextual(ref, _TUNING_ATTRIBUTES) or ref in runtime)
-                        and (ident not in blocked_aliases or parameter_receiver)
+                        and (ident not in blocked_aliases or parameter_receiver or ref in safe_time_nodes)
                         and (ident not in _BUILTIN_CALLS or safe_getattr and ref is n.func
                              or method_eval(ref) or ref in runtime
                              or ref is not n.func and ref in local_names and ident != "eval")
-                        and (ident not in forbidden or is_tl_load(ref) or ref in runtime or parameter_receiver),
+                        and (ident not in forbidden or is_tl_load(ref) or ref in runtime or parameter_receiver
+                             or safe_hasattr and ref is n.func or ref in safe_time_nodes),
                         "unsafe call target",
                         token=ident,
                     )
@@ -840,6 +1171,54 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
         if isinstance(n, ast.Constant) and isinstance(n.value, (str, bytes)):
             _require(type(n.value) is str and not _DENY_TEXT.search(n.value)
                      and not (allow_runtime_tuning and n.value == ".."), "unsafe literal")
+
+
+def explain_guard_error(
+    exc: BaseException, *, source_texts, allow_runtime_tuning=False, is_pipeline=False,
+    extra_imports=(), allowed_package=None, allowed_packages: tuple[str, ...] | None = None,
+) -> tuple[str, str]:
+    """Convert a guard exception into a stable reason and actionable retry guidance."""
+    if isinstance(exc, SyntaxError):
+        return "invalid Python syntax", "invalid Python syntax"
+    if not isinstance(exc, (TypeError, RecursionError, OverflowError, ValueError)):
+        return "static validation failed", "static validation failed"
+    if type(exc) is ValueError and exc.args == ("unsafe state change",):
+        return "unsafe state change", (
+            "unsafe state change: do not use del on attributes/subscripts, or global/nonlocal "
+            "on restricted/loader names; let local variables go out of scope naturally"
+        )
+    if type(exc) is not ValueError or not hasattr(exc, "token"):
+        return "static validation failed", "static validation failed"
+    reason, token = str(exc), exc.token
+    if reason == "anchor must occur exactly once":
+        return reason, (
+            f"{reason}: copy the exact old text with 2-3 surrounding lines "
+            "so the anchor is unique in the file"
+        )
+    if reason.startswith(("missing or unsupported inline option", "use named inline options")):
+        return reason.split(":", 1)[0], reason
+    # Limit retry feedback to short identifiers introduced by this proposal.
+    if not token or len(token) > 128 or not any(token in text for text in source_texts):
+        return reason, reason
+    # Calls are visited before their Name nodes. Keep the guard's exception intact.
+    if reason == "unsafe call target" and token == "hasattr":
+        reason = "unsupported symbol"
+    if reason == "unsupported import":
+        permitted = _IMPORTS.union(extra_imports, _RUNTIME_IMPORTS if allow_runtime_tuning else ())
+        packages = _package_roots(allowed_package, allowed_packages)
+        permitted.update(package + "._myinfra_kernels" for package in packages)
+        advice = "use absolute, explicit imports from " + ", ".join(sorted(permitted))
+        if allow_runtime_tuning and is_pipeline and token == "ProcessPoolExecutor":
+            advice = "use ThreadPoolExecutor from concurrent.futures for pipeline threads"
+        elif token.startswith(".") and packages and allow_runtime_tuning:
+            advice = "relative imports must resolve inside the current package"
+    elif reason in ("unsupported symbol", "unsafe imported name", "unsafe special method"):
+        advice = "use direct local variables or allowed torch/triton operations"
+    elif reason == "unsafe call target":
+        advice = "avoid forbidden call targets"
+    else:
+        return reason, reason
+    return reason, f"{reason} ({token!r}): {advice}"
 
 
 def explain_preflight(before: str, edits, *, guard=_guard, extra_imports=(),
@@ -865,44 +1244,12 @@ def explain_preflight(before: str, edits, *, guard=_guard, extra_imports=(),
                     signature.bind(before, before)
                     options = {}
         guard(before, _apply(before, edits), **options)
-    except SyntaxError:
-        return "invalid Python syntax", "invalid Python syntax"
-    except (TypeError, RecursionError, OverflowError, ValueError) as exc:
-        if type(exc) is ValueError and exc.args == ("unsafe state change",):
-            return "unsafe state change", (
-                "unsafe state change: do not use del, global, or nonlocal statements; "
-                "let local variables go out of scope naturally"
-            )
-        if type(exc) is not ValueError or not hasattr(exc, "token"):
-            return "static validation failed", "static validation failed"
-        reason, token = str(exc), exc.token
-        if reason == "anchor must occur exactly once":
-            return reason, (
-                f"{reason}: copy the exact old text with 2-3 surrounding lines "
-                "so the anchor is unique in the file"
-            )
-        # Limit retry feedback to short identifiers introduced by this proposal.
-        if not token or len(token) > 128 or not any(token in e["new"] for e in edits):
-            return reason, reason
-        # Calls are visited before their Name nodes. Keep the guard's exception intact.
-        if reason == "unsafe call target" and token == "hasattr":
-            reason = "unsupported symbol"
-        if reason == "unsupported import":
-            permitted = _IMPORTS.union(extra_imports, _RUNTIME_IMPORTS if allow_runtime_tuning else ())
-            packages = _package_roots(allowed_package, allowed_packages)
-            permitted.update(package + "._myinfra_kernels" for package in packages)
-            advice = "use absolute, explicit imports from " + ", ".join(sorted(permitted))
-            if allow_runtime_tuning and is_pipeline and token == "ProcessPoolExecutor":
-                advice = "use ThreadPoolExecutor from concurrent.futures for pipeline threads"
-            elif token.startswith(".") and packages and allow_runtime_tuning:
-                advice = "relative imports must resolve inside the current package"
-        elif reason in ("unsupported symbol", "unsafe imported name", "unsafe special method"):
-            advice = "use direct local variables or allowed torch/triton operations"
-        elif reason == "unsafe call target":
-            advice = "avoid forbidden call targets"
-        else:
-            return reason, reason
-        return reason, f"{reason} ({token!r}): {advice}"
+    except (SyntaxError, TypeError, RecursionError, OverflowError, ValueError) as exc:
+        return explain_guard_error(
+            exc, source_texts=[e["new"] for e in edits], allow_runtime_tuning=allow_runtime_tuning,
+            is_pipeline=is_pipeline, extra_imports=extra_imports,
+            allowed_package=allowed_package, allowed_packages=allowed_packages,
+        )
     return None
 
 
