@@ -18,7 +18,9 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from agent_framework.pilots.worker_launch import isolated, seed_compile_cache
+from agent_framework.pilots.worker_launch import (
+    SAFE_CANDIDATE_ENV_ALLOWLIST, isolated, seed_compile_cache,
+)
 from queue import Queue
 from threading import Lock, RLock
 
@@ -38,7 +40,8 @@ from .resume_state import validate_resume, load_history, restore_allocator, impo
 from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit, request_patch
 from .qwen3_loop import transport
 from .source_overlay import (
-    SourceScope, _is_allowed_package_file, _source_path, _validate_extra_packages, apply_overlay, merge_overlays,
+    SourceScope, _is_allowed_package_file, _judge_name, _source_path, _validate_extra_packages,
+    apply_overlay, merge_overlays, preflight_overlay,
 )
 from .stage_gate import (
     LAYERS, normalize_layer, escalation_reason, failure_reason, request_decision, retry_suffix,
@@ -488,6 +491,86 @@ def _complete(config, traces, label, prompt, context, controller, api_retries, *
     return parse_json_reply(answer, allow_reads=allow_reads)
 
 
+def _symbol_window(text: str, symbol: str, max_lines: int = 260) -> str:
+    """Return the line window for a named def/class (or first substring match)."""
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("invalid symbol")
+    target = symbol.strip().split(".")[-1]
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == target:
+                return _window(text, node.lineno, node.end_lineno or node.lineno + max_lines - 1, max_lines)
+    lines = text.splitlines()
+    for idx, line in enumerate(lines, 1):
+        if target in line:
+            return _window(text, max(1, idx - 5), idx + max_lines - 6, max_lines)
+    return ""
+
+
+def _search_packages(source: Path, pattern: str, package: str | None, packages: dict[str, Path],
+                     target_pkg: str | None = None, *, max_files: int = 1500, max_bytes: int = 256 * 1024):
+    if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > 128:
+        raise ValueError("invalid search pattern")
+    needle = pattern.strip().casefold()
+    roots = {}
+    if package:
+        roots[package] = source / package
+    roots.update(packages)
+    if target_pkg is not None:
+        if target_pkg not in roots:
+            raise ValueError("unapproved search package")
+        roots = {target_pkg: roots[target_pkg]}
+    matched_files, snippets = [], []
+    scanned = 0
+    for pkg, default_root in sorted(roots.items()):
+        local = source / pkg
+        root = local if local.is_dir() and not local.is_symlink() else default_root
+        if root.is_symlink() or not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not d.startswith(".") and d.casefold() not in {"__pycache__", "tests"}
+                and not _judge_name(d) and not (Path(dirpath) / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if not fname.endswith(".py") or fname.startswith(".") or _judge_name(fname):
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink():
+                    continue
+                rel = f"{pkg}/{fpath.relative_to(root).as_posix()}"
+                if needle in rel.casefold() and len(matched_files) < 30:
+                    matched_files.append(rel)
+                if scanned >= max_files:
+                    continue
+                scanned += 1
+                try:
+                    if fpath.stat().st_size > max_bytes:
+                        continue
+                    text = fpath.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if needle in text.casefold():
+                    if len(matched_files) < 30 and rel not in matched_files:
+                        matched_files.append(rel)
+                    if len(snippets) < 20:
+                        for lineno, line in enumerate(text.splitlines(), 1):
+                            if needle in line.casefold():
+                                snippets.append(f"{rel}:{lineno}: {line.strip()[:140]}")
+                                if len(snippets) >= 20:
+                                    break
+            if len(matched_files) >= 30 and len(snippets) >= 20:
+                break
+        if len(matched_files) >= 30 and len(snippets) >= 20:
+            break
+    return dict(pattern=pattern.strip(), files=matched_files, matches=snippets, scanned_files=scanned)
+
+
 def _optimize(config, traces, source, targets, context, controller, api_retries, *, extra_sources=None,
               extra_packages=None, trace_prefix=None, allow_package_reads=False):
     source = source.resolve()
@@ -520,13 +603,24 @@ def _optimize(config, traces, source, targets, context, controller, api_retries,
         label = f"{prefix}{retry_suffix(context)}_turn_{turn}"
         data = _complete(config, traces, label, UNIFIED_OPTIMIZER_PROMPT, context, controller,
                          api_retries, allow_reads=(remaining > 0))
+        if data.get("action") == "search":
+            if remaining <= 0:
+                raise ValueError("too many source requests")
+            if not allow_package_reads:
+                raise ValueError("unapproved source window")
+            result = _search_packages(source, data.get("pattern", ""), package, packages, data.get("package"))
+            context["windows"].append(dict(search=result))
+            continue
         if data.get("action") != "read":
             return data
         for window in data["requests"]:
             name = window["file"]
             if name not in files:
                 files[name] = read(name)
-            lines = _window(files[name], window["start_line"], window["end_line"])
+            if "symbol" in window and "start_line" not in window:
+                lines = _symbol_window(files[name], window["symbol"])
+            else:
+                lines = _window(files[name], window["start_line"], window["end_line"])
             context["windows"].append(dict(file=name, lines=lines))
     raise ValueError("too many source requests")
 
@@ -558,6 +652,9 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
         def trial(path, settings=leased_spec):
             name, folder = next(arms)
             arm = root / folder
+            baseline_cache = root.parent / "_baseline_compile_cache"
+            if name == "b1" and baseline_cache.is_dir() and not baseline_cache.is_symlink():
+                seed_compile_cache(baseline_cache, arm)
             power = GpuPowerMonitor(active_devices)
             callback = live_tracker and live_tracker.update_arm(node_id, name, arm_dir=arm, monitor=power)
             try:
@@ -570,6 +667,18 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
             if name == "b1":
                 seed_compile_cache(arm, root / arm_specs[1][1])
                 seed_compile_cache(arm, root / arm_specs[2][1])
+                # Publish the first clean baseline compile cache atomically for reuse across nodes.
+                if path is None and not baseline_cache.exists():
+                    tmp_cache = root.parent / f"._baseline_cache_tmp_{node_id}_{os.getpid()}"
+                    try:
+                        seed_compile_cache(arm, tmp_cache)
+                        if tmp_cache.is_dir() and not baseline_cache.exists():
+                            os.replace(tmp_cache, baseline_cache)
+                    except OSError:
+                        pass
+                    finally:
+                        if tmp_cache.exists():
+                            shutil.rmtree(tmp_cache, ignore_errors=True)
             if callback:
                 callback(power.live_snapshot(tail_samples=20))
             device = receipt.get("device") if isinstance(receipt, dict) else getattr(receipt, "device", None)
@@ -730,7 +839,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                     task_id=task_id, branches_per_wave=branches_per_wave, workload_ref=workload_ref,
                     target_files=targets, source_scope="targets" if restricted else "package",
                     chain_best=chain_best, staged_verification=staged,
-                    rolling_replenish=rolling)
+                    rolling_replenish=rolling,
+                    allowed_env_overrides=sorted(SAFE_CANDIDATE_ENV_ALLOWLIST))
     if resume_metadata is not None:
         workload["resumed_from"] = resume_metadata
     if extra_packages and scope.package_edits:
@@ -914,8 +1024,27 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 return custom(*args, allow_package_reads=scope.package_edits, **hook_sources)
             return _optimize(*args, **sources, allow_package_reads=scope.package_edits)
 
+        validate_patch = None
+        if config is not None:
+            def _check_preflight(patch):
+                # Mirror apply_proposal(): skip empty/non-patch objects and strip prose fields.
+                if not isinstance(patch, dict) or not (patch.get("file_edits") or patch.get("new_files")):
+                    return
+                if preflight_fn := getattr(adapter, "preflight_proposal", None):
+                    preflight_fn(source, patch, targets, allow_package_edits=scope.package_edits, **hook_sources)
+                elif getattr(adapter, "apply_proposal", None) is None:
+                    stripped = dict(patch)
+                    for key in ("diagnosis", "rationale"):
+                        if not isinstance(stripped.pop(key, ""), str):
+                            raise ValueError("invalid proposal text")
+                    preflight_overlay(source, stripped, targets, package_name=package, **sources,
+                                      allow_package_edits=scope.package_edits)
+
+            validate_patch = _check_preflight
+
         return request_patch(request, body, wave_history, allow_stop=config is None,
-                             max_attempts=getattr(adapter, "proposal_attempts", 3))
+                             max_attempts=getattr(adapter, "proposal_attempts", 3),
+                             validate_patch=validate_patch)
 
     failures = (transport.TransportError, _Expired, HardwareBusy, KeyError, TypeError, ValueError,
                 SyntaxError, OSError, subprocess.SubprocessError)
@@ -1232,14 +1361,31 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             pressure = (scheduler_queue.pool_status(pool_devices)
                         if scheduler_queue is not None and hasattr(scheduler_queue, "pool_status") and pool_devices
                         else None)
+            if pressure is None:
+                queue_has_room = True
+            else:
+                total_gpus = max(1, pressure["total_gpus"])
+                task_queued = pressure["queued_by_task"].get(task_id, 0)
+                queue_has_room = (
+                    pressure["idle_gpus"] > 0
+                    or (task_queued < max(2, parallel_trials)
+                        and pressure["queued_experiments"] < max(total_gpus * 2, branches_per_wave))
+                )
             need_plan = can_plan and (
                 not inflight
-                or (rolling and resolved_since_plan > 0 and inflight <= parallel_trials)
-                or (prefetch and len(jobs) == 0 and inflight <= prefetch_target)
+                or (rolling and resolved_since_plan > 0 and inflight <= parallel_trials and queue_has_room)
+                or (prefetch and len(jobs) == 0 and inflight <= prefetch_target and queue_has_room)
             )
-            watching = (available and not need_plan and trials and observe
+            watching = (available and trials and observe
                         and wave_checks < max_live_consults_per_wave)
-            if need_plan:
+            # When all GPUs are busy with queued work and first live check is due,
+            # let live_observe run before speculative prefetch so telemetry isn't starved.
+            prefer_watch = (
+                watching and inflight > 0 and wave_checks == 0
+                and pressure is not None and pressure["idle_gpus"] == 0 and pressure["queued_experiments"] > 0
+                and due is not None and time.monotonic() >= due
+            )
+            if need_plan and not prefer_watch:
                 slots = branches_per_wave if remaining is None else min(branches_per_wave, remaining)
                 resolved_since_plan = 0
                 expected_wave = planner.wave + 1

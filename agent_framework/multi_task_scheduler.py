@@ -152,6 +152,9 @@ class _Request:
     waiting_since: float | None = None
     external_busy_logged: bool = False
     external_busy_since: float | None = None
+    external_busy_polls: int = 0
+    next_external_probe_at: float = 0.0
+    external_busy_devices: set[str] = field(default_factory=set)
     backfilled_devices: set[str] = field(default_factory=set)
 
 
@@ -244,23 +247,60 @@ class HardwareLeaseQueue:
                 queued_by_task=queued_by_task,
             )
 
+    def _mark_external_busy(self, request, exp, busy):
+        if not request.external_busy_logged:
+            self._log("gpu_busy_external", exp, busy_devices=tuple(dict.fromkeys(busy)))
+            request.external_busy_logged = True
+        now = time.monotonic()
+        if request.external_busy_since is None:
+            request.external_busy_since = now
+        remaining = self._external_busy_timeout - (now - request.external_busy_since)
+        if remaining <= 0:
+            return TimeoutError("GPU occupancy timed out")
+        request.external_busy_polls += 1
+        if self._checker is _gpu_idle:
+            delay = min(5.0, 0.5 * (2 ** min(request.external_busy_polls - 1, 4)))
+        else:
+            delay = min(0.2, POLL_S * (2 ** min(request.external_busy_polls - 1, 2)))
+        request.next_external_probe_at = now + min(delay, remaining)
+        self._poll_after = min(remaining, min(delay, remaining), self._poll_after or float("inf"))
+        return None
+
     def _pick_next(self):
         reserved: set[str] = set()
         skipped_gang_waiters: list[_Request] = []
         self._poll_after = None
-        for task, pending in self._pending.items():
-            _, _, request = pending[0]
+        for task, pending in list(self._pending.items()):
+            entry = pending[0]
+            _, _, request = entry
             exp = request.experiment
             needed = len(exp.devices) if exp.gpu_count is None else exp.gpu_count
+            now = time.monotonic()
+            if request.external_busy_since is not None and not request.future.cancelled():
+                remaining = self._external_busy_timeout - (now - request.external_busy_since)
+                if remaining <= 0:
+                    error = TimeoutError("GPU occupancy timed out")
+                    heapq.heappop(pending)
+                    if pending:
+                        self._pending.move_to_end(task)
+                    else:
+                        del self._pending[task]
+                    return entry, task, request, replace(exp, devices=(), gpu_count=needed), None, error, ()
+                if now < request.next_external_probe_at:
+                    wait_s = min(remaining, request.next_external_probe_at - now)
+                    self._poll_after = min(wait_s, self._poll_after or float("inf"))
+                    continue
+                request.external_busy_devices.clear()
             free = [d for d in exp.devices if d not in self._busy and d not in reserved]
             # Fixed leases must retain their device order (including the primary GPU).
             if exp.gpu_count is not None:
                 free.sort(key=lambda d: 0 if self._previous.get(d) == task else
                           1 if d not in self._previous else 2)
+            available = [d for d in free if d not in request.external_busy_devices]
             lease = error = None
             if not request.future.cancelled():
                 if (request.waiting_since is not None
-                        and time.monotonic() - request.waiting_since >= self._lease_timeout):
+                        and now - request.waiting_since >= self._lease_timeout):
                     error = TimeoutError("GPU lease timed out")
                 elif len(free) < needed:
                     # Only reserve for local contention, allowing at most one backfill wave on idle cards.
@@ -268,48 +308,15 @@ class HardwareLeaseQueue:
                         request.backfilled_devices.update(d for d in exp.devices if d in self._busy)
                         reserved.update(request.backfilled_devices)
                         skipped_gang_waiters.append(request)
+                elif len(available) < needed:
+                    error = self._mark_external_busy(request, exp, tuple(sorted(request.external_busy_devices)))
+                    if error is None:
+                        continue
                 else:
-                    # A file lease only excludes other MyInfra controllers. Probe
-                    # every card after leasing it so externally occupied cards do
-                    # not receive a trial. Dynamic pools retry with the remaining
-                    # cards, allowing idle members to dispatch independently.
-                    available = list(free)
-                    external_busy = []
-                    while len(available) >= needed:
-                        try:
-                            lease = request.locks.try_acquire(available, needed)
-                        except OSError as exc:
-                            error = exc
-                            break
-                        if lease is None:
-                            break
-                        busy = []
-                        for device in lease.devices:
-                            try:
-                                idle = bool(self._checker((device,)))
-                            except Exception:
-                                idle = False
-                            if not idle:
-                                busy.append(device)
-                        if not busy:
-                            break
-                        lease.close()
-                        lease = None
-                        external_busy.extend(busy)
-                        available = [device for device in available if device not in busy]
-                    if external_busy and lease is None and len(available) < needed:
-                        if not request.external_busy_logged:
-                            self._log("gpu_busy_external", exp,
-                                      busy_devices=tuple(dict.fromkeys(external_busy)))
-                            request.external_busy_logged = True
-                        now = time.monotonic()
-                        if request.external_busy_since is None:
-                            request.external_busy_since = now
-                        remaining = self._external_busy_timeout - (now - request.external_busy_since)
-                        if remaining > 0:
-                            self._poll_after = min(remaining, self._poll_after or POLL_S)
-                            continue
-                        error = TimeoutError("GPU occupancy timed out")
+                    try:
+                        lease = request.locks.try_acquire(available, needed)
+                    except OSError as exc:
+                        error = exc
                     if lease is None and error is None and request.waiting_since is None:
                         request.waiting_since = time.monotonic()
                         self._stats["lease_waits"] += 1
@@ -328,16 +335,10 @@ class HardwareLeaseQueue:
                     self._stats["lease_timeouts"] += 1
                     self._log("lease_timeout", exp, wait_s=time.monotonic() - request.waiting_since)
             heapq.heappop(pending)
-            if pending:
-                self._pending.move_to_end(task)
-            else:
+            if not pending:
                 del self._pending[task]
-            if lease is not None:
-                for waiter in skipped_gang_waiters:
-                    wexp = waiter.experiment
-                    waiter.backfilled_devices.update(d for d in lease.devices if d in wexp.devices)
             devices = lease.devices if lease is not None else ()
-            return request, replace(exp, devices=devices, gpu_count=needed), lease, error
+            return entry, task, request, replace(exp, devices=devices, gpu_count=needed), lease, error, tuple(skipped_gang_waiters)
         return None
 
     def _cooldown(self, exp, devices, previous):
@@ -431,12 +432,58 @@ class HardwareLeaseQueue:
                         return
                     self._condition.wait(self._poll_after)
                     continue
-                request, exp, lease, _ = item
+                entry, task, request, exp, lease, error, skipped_gang_waiters = item
+                if lease is not None and error is None and not request.future.cancelled():
+                    # Release the dispatcher lock while probing nvidia-smi so queue
+                    # submissions and worker releases never stall on slow NVML calls.
+                    self._condition.release()
+                    busy = []
+                    try:
+                        for device in lease.devices:
+                            try:
+                                idle = bool(self._checker((device,)))
+                            except Exception:
+                                idle = False
+                            if not idle:
+                                busy.append(device)
+                    finally:
+                        self._condition.acquire()
+                    if busy:
+                        lease.close()
+                        if request.future.cancelled():
+                            continue
+                        orig_exp = request.experiment
+                        request.external_busy_devices.update(busy)
+                        remaining_free = [
+                            d for d in orig_exp.devices
+                            if d not in self._busy and d not in request.external_busy_devices
+                        ]
+                        needed = len(orig_exp.devices) if orig_exp.gpu_count is None else orig_exp.gpu_count
+                        if len(remaining_free) >= needed:
+                            heapq.heappush(self._pending.setdefault(task, []), entry)
+                            continue
+                        timeout_err = self._mark_external_busy(request, orig_exp, tuple(busy))
+                        if timeout_err is None:
+                            heapq.heappush(self._pending.setdefault(task, []), entry)
+                            continue
+                        error = timeout_err
+                        lease = None
+                        exp = replace(orig_exp, devices=(), gpu_count=needed)
+                    else:
+                        request.external_busy_devices.clear()
+                        request.external_busy_polls = 0
+                        request.next_external_probe_at = 0.0
+                        for waiter in skipped_gang_waiters:
+                            wexp = waiter.experiment
+                            waiter.backfilled_devices.update(d for d in lease.devices if d in wexp.devices)
+                if task in self._pending:
+                    self._pending.move_to_end(task)
                 if not request.future.set_running_or_notify_cancel():
                     if lease is not None:
                         lease.close()
                     continue
-                worker = threading.Thread(target=self._run_lease, args=item, name=f"lease-{exp.task_id}")
+                run_item = (request, exp, lease, error)
+                worker = threading.Thread(target=self._run_lease, args=run_item, name=f"lease-{exp.task_id}")
                 self._busy.update(exp.devices)
                 self._workers.add(worker)
                 try:

@@ -583,10 +583,10 @@ def validate_new_files(new_files, file_edits, source, *, package_name, extra_pac
             raise ValueError("expected non-empty kernel source up to 256 KiB")
 
 
-def apply_overlay(source, proposal, overlay, targets, *, package_name="transformers",
-                  extra_sources: Mapping[str, Path] | None = None, allow_package_edits: bool = False,
-                  extra_packages: Mapping[str, Path] | None = None, max_files: int = 16):
-    """Validate before copying. Never edit a checkout, symlink or shared inode."""
+def preflight_overlay(source, proposal, targets, *, package_name="transformers",
+                      extra_sources: Mapping[str, Path] | None = None, allow_package_edits: bool = False,
+                      extra_packages: Mapping[str, Path] | None = None, max_files: int = 16) -> dict[str, str]:
+    """Validate proposal syntax, interface and AST guards without copying files."""
     extras = extra_sources or {}
     source = source.resolve()
     validate_targets(source, targets, package_name, extras, extra_packages=extra_packages)
@@ -601,9 +601,7 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
     if (set(proposal) - SCREEN_FIELDS - {"name", "file_edits", "new_files"}
             or not isinstance(proposal.get("name"), str) or not proposal["name"].strip()
             or not isinstance(changes, dict) or not isinstance(additions, dict)
-            or not (changes or additions) or (not allow_package_edits and not changes.keys() <= set(targets))
-            or overlay.resolve().is_relative_to(source.resolve()) or overlay.is_symlink()
-            or extras and ((overlay / "_pipeline").exists() or (overlay / "_pipeline").is_symlink())):
+            or not (changes or additions) or (not allow_package_edits and not changes.keys() <= set(targets))):
         raise ValueError("expected in-place edits to approved files")
     additions = normalize_new_files(additions, changes, package_name=package_name, extra_packages=packages)
     if len(changes) + len(additions) > max_files:
@@ -611,8 +609,23 @@ def apply_overlay(source, proposal, overlay, targets, *, package_name="transform
     if allow_package_edits and changes:
         validate_targets(source, changes, package_name, extras, extra_packages=packages)
     validate_new_files(additions, changes, source, package_name=package_name, extra_packages=packages)
-    edits = guarded_edits(source, changes, additions, package_name, extras, packages)
-    _write_overlay(source, overlay, package_name, extras, edits, extra_packages=packages)
+    return guarded_edits(source, changes, additions, package_name, extras, packages)
+
+
+def apply_overlay(source, proposal, overlay, targets, *, package_name="transformers",
+                  extra_sources: Mapping[str, Path] | None = None, allow_package_edits: bool = False,
+                  extra_packages: Mapping[str, Path] | None = None, max_files: int = 16):
+    """Validate before copying. Never edit a checkout, symlink or shared inode."""
+    extras = extra_sources or {}
+    source = source.resolve()
+    if (overlay.resolve().is_relative_to(source.resolve()) or overlay.is_symlink()
+            or extras and ((overlay / "_pipeline").exists() or (overlay / "_pipeline").is_symlink())):
+        raise ValueError("expected in-place edits to approved files")
+    edits = preflight_overlay(
+        source, proposal, targets, package_name=package_name, extra_sources=extras,
+        allow_package_edits=allow_package_edits, extra_packages=extra_packages, max_files=max_files,
+    )
+    _write_overlay(source, overlay, package_name, extras, edits, extra_packages=dict(extra_packages or {}))
 
 
 def guarded_edits(source, changes, additions, package_name, extras, packages) -> dict[str, str]:

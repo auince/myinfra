@@ -320,15 +320,16 @@ class PilotTests(unittest.TestCase):
         for pilot, target in (("transformers", self.target), ("yolo", self.ytarget)):
             work = self.root / pilot
             bad = json.dumps(dict(name="bad", file_edits={target: [dict(old="absent", new="x")]}))
+            replies = [json.dumps(self.plan), bad, bad, bad, json.dumps(self.plan), bad, bad, bad]
             if pilot == "transformers":
-                with patch.object(transport, "complete", side_effect=[json.dumps(self.plan), bad] * 2) as api:
+                with patch.object(transport, "complete", side_effect=replies) as api:
                     result = transformers.run_transformers_loop(self.spec, work, self.root,
                                                                 targets=(target,), max_rounds=2)
                 next_prompt = api.call_args.args[1]
             else:
-                with patch.object(transport, "complete", side_effect=[json.dumps(self.plan), bad] * 2) as api:
+                with patch.object(transport, "complete", side_effect=replies) as api:
                     result = yolo.run_yolo_loop(self.yolo, work, self.root, targets=(target,), max_rounds=2)
-                next_prompt = api.call_args_list[2].args[1]
+                next_prompt = api.call_args_list[4].args[1]
             journal = json.loads((work / "journal.jsonl").read_text().splitlines()[0])
             self.assertIn("anchor must occur exactly once", journal["diagnostic"])
             self.assertEqual(journal, result["history"][0])

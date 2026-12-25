@@ -113,10 +113,27 @@ def build_sliding_window(history, window_size=6, max_window_chars=12000, *,
     return result
 
 
+_GPU_FAMILY_RE = re.compile(
+    r'\b(?:'
+    r'RTX\s*(?:PRO\s*)?\d{4}(?:\s*Ada)?(?:\s*Ti)?(?:\s*SUPER)?'
+    r'|GTX\s*\d{3,4}(?:\s*Ti)?'
+    r'|TITAN\s*(?:Xp|RTX|V)'
+    r'|GB200|B200|B100|H200|H100|H20|L40S|L40|L4|A100|A800|A40|A30|A10G|A10|V100S|V100|T4|P100|P40'
+    r'|MI\d{3}[A-Z]?'
+    r')\b',
+    re.I,
+)
+
+
 def hardware_family(hardware):
     text = _json(public_data(hardware)) if not isinstance(hardware, str) else clean_text(hardware)
-    match = re.search(r'\b(?:RTX\s*\d{4}(?:\s*Ti)?(?:\s*SUPER)?|TITAN\s+Xp)\b', text, re.I)
-    return re.sub(r'\bTI\b', 'Ti', re.sub(r'\s+', ' ', match.group(0)).upper()).replace(' XP', ' Xp') if match else 'cpu'
+    match = _GPU_FAMILY_RE.search(text)
+    if not match:
+        return 'cpu'
+    label = re.sub(r'\s+', ' ', match.group(0)).upper()
+    label = re.sub(r'\bTI\b', 'Ti', label)
+    label = re.sub(r'\bADA\b', 'Ada', label)
+    return label.replace(' XP', ' Xp')
 
 
 class LongTermMemoryStore:
@@ -366,16 +383,23 @@ class ContextMemoryManager:
             limit = 3000 if opt else 6000
             # The on-disk ledger retains every milestone; the prompt view is bounded.
             while _size(summary) > limit:
-                removable = next((summary[k] for k in ('wave_journal', 'dead_ends', 'milestones') if summary[k]), None)
-                if removable is None:
-                    if summary['layer_digest']:
-                        summary['layer_digest'].pop(next(iter(summary['layer_digest'])))
-                    elif summary.get('resumed_from'):
-                        summary['resumed_from'] = None
-                    else:
-                        break
+                if summary['wave_journal']:
+                    summary['wave_journal'].pop(0)
+                elif summary['dead_ends']:
+                    # Drop the lowest-frequency dead end first (ties oldest-first) so repeated pitfalls survive.
+                    drop_idx = min(
+                        range(len(summary['dead_ends'])),
+                        key=lambda i: (summary['dead_ends'][i].get('count', 1), i),
+                    )
+                    summary['dead_ends'].pop(drop_idx)
+                elif summary['milestones']:
+                    summary['milestones'].pop(0)
+                elif summary['layer_digest']:
+                    summary['layer_digest'].pop(next(iter(summary['layer_digest'])))
+                elif summary.get('resumed_from'):
+                    summary['resumed_from'] = None
                 else:
-                    removable.pop(0)
+                    break
             hits = self.store.retrieve(adapter=self.adapter, hardware_family=self.hardware,
                     target_files=files if opt else self.target_files, active_layer=layer,
                     limit=4 if opt else 3 if mode == 'live_observe' else 6,

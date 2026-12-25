@@ -117,6 +117,18 @@ def _short_tmpdir(work):
     return None
 
 
+def _has_ninja(python_bin: str) -> bool:
+    """Check ninja in the target interpreter's bin directory first, then controller PATH."""
+    path_env = os.environ.get("PATH", "")
+    search_path = path_env
+    if python_bin and "/" in str(python_bin):
+        bin_dir = str(Path(python_bin).parent)
+        search_path = f"{bin_dir}{os.pathsep}{path_env}" if path_env else bin_dir
+    if shutil.which("ninja") is not None:
+        return True
+    return shutil.which("ninja", path=search_path) is not None
+
+
 class DriverAdapter(TaskAdapter):
     spec_type = Workload
     pipeline_file: str | None = None
@@ -179,7 +191,7 @@ class DriverAdapter(TaskAdapter):
                                           *self.extra_packages(spec).values(), python_bin=spec.python_bin)
         roots = [root, Path(__file__).resolve().parents[3], *(p.parent for p in companions)]
         env = worker_environment()
-        if "VLLM_USE_FLASHINFER_SAMPLER" not in env and shutil.which("ninja") is None:
+        if "VLLM_USE_FLASHINFER_SAMPLER" not in env and not _has_ninja(spec.python_bin):
             env["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         env.update(
             PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",

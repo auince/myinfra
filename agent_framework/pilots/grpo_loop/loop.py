@@ -165,9 +165,9 @@ def _validate_new_files(
         raise ValueError(f"proposal exceeds max_files={max_files}")
 
 
-def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path, *,
-                  extra_sources=None, extra_packages=None, max_files=16) -> Path:
-    """Return the primary edited file in a private, importable source tree."""
+def preflight_overlay(trl_repo: Path, proposal: GrpoProposal, *,
+                      extra_sources=None, extra_packages=None, max_files=16) -> dict[str, str]:
+    """Validate a GRPO proposal against targets and AST guards without copying files."""
     source = trl_repo.resolve()
     extras = extra_sources or {}
     packages = _validate_extra_packages(source, "trl", extra_packages)
@@ -188,7 +188,18 @@ def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path, *,
     if file_edits or extras:
         validate_targets(source, file_edits or extras, "trl", extras, allow_namespace_package=True,
                          extra_packages=packages)
-    edited_contents = guarded_edits(source, file_edits, new_files, "trl", extras, packages)
+    return guarded_edits(source, file_edits, new_files, "trl", extras, packages)
+
+
+def apply_overlay(trl_repo: Path, proposal: GrpoProposal, overlay_dir: Path, *,
+                  extra_sources=None, extra_packages=None, max_files=16) -> Path:
+    """Return the primary edited file in a private, importable source tree."""
+    source = trl_repo.resolve()
+    extras = extra_sources or {}
+    packages = _validate_extra_packages(source, "trl", extra_packages)
+    edited_contents = preflight_overlay(
+        source, proposal, extra_sources=extras, extra_packages=packages, max_files=max_files,
+    )
 
     # Legacy standalone callers may reuse an output containing only a TRL copy.
     destination = overlay_dir / "trl"
@@ -394,6 +405,17 @@ class GrpoExecutionAdapter(GrpoAdapter):
         # the legacy single-file edit list a second time.
         result.update(file_edits=proposal.normalized_file_edits(), edits=[])
         return result
+
+    @staticmethod
+    def preflight_proposal(source, proposal, targets, *, allow_package_edits,
+                           extra_sources=None, extra_packages=None):
+        patch = _parse_proposal_payload(proposal, source, extra_sources=extra_sources, extra_packages=extra_packages)
+        if not allow_package_edits:
+            if patch.new_files:
+                raise ValueError("new files outside explicit targets")
+            if any(f not in targets for f in patch.normalized_file_edits()):
+                raise ValueError("proposal outside available targets")
+        preflight_overlay(source, patch, extra_sources=extra_sources, extra_packages=extra_packages)
 
     @staticmethod
     def apply_proposal(source, proposal, overlay, targets, *, allow_package_edits,

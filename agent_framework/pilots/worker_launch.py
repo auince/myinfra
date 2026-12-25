@@ -270,7 +270,7 @@ def seed_compile_cache(src_work, dst_work):
         except OSError:
             return
 
-    for name in ("cache", "vllm-cache", "triton"):
+    for name in ("cache", "vllm-cache", "triton", "xdg", ".cache"):
         try:
             source = src_root / name
             if source.is_symlink() or not source.is_dir():
