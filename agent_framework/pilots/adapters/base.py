@@ -172,7 +172,7 @@ class DriverAdapter(TaskAdapter):
     def extra_args(self, spec):
         return []
 
-    def run_arm(self, spec, work_dir, overlay, *, bwrap=False):
+    def run_arm(self, spec, work_dir, overlay, *, bwrap=False, extra_readonly=(), extra_cli=()):
         inputs = self.readonly_inputs(spec)
         work = Path(work_dir)
         if work.is_symlink():
@@ -230,6 +230,7 @@ class DriverAdapter(TaskAdapter):
             "--root",
             str(root),
             *self.extra_args(spec),
+            *extra_cli,
         ]
         if pipeline is not None:
             env.update(extract_pipeline_env_overrides(pipeline))
@@ -239,7 +240,8 @@ class DriverAdapter(TaskAdapter):
             tmpdir = (created_tmp or work).resolve()
             env["TMPDIR"] = str(tmpdir)
             cmd, expected_code = launch_command(
-                cmd, work, env, devices=spec.devices, readonly=(root, *inputs, *companions),
+                cmd, work, env, devices=spec.devices,
+                readonly=(root, *inputs, *extra_readonly, *companions),
                 restricted=restricted, scratch=tmpdir)
             with (work / "driver.log").open("x") as log:
                 subprocess.run(

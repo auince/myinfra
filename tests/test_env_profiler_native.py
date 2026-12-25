@@ -329,17 +329,48 @@ def test_vllm_request_attribution(tmp_path, monkeypatch, different, status):
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
         AutoTokenizer=SimpleNamespace(from_pretrained=lambda _: None)))
     monkeypatch.setattr(vllm_serve_driver, "prompts", lambda root, tok, n: [[i] for i in range(n)])
-    monkeypatch.setattr(vllm_serve_driver, "build_engine", lambda pipeline, args: args.out.parent.name)
 
-    def replay(arm, params, prompts, limit):
+    class FakeLogprob:
+        def __init__(self, logprob):
+            self.logprob = logprob
+
+    class FakeEngine:
+        def __init__(self, arm):
+            self.arm = arm
+            self.queue = []
+
+        def add_request(self, key, prompt, params):
+            self.queue.append((key, prompt["prompt_token_ids"]))
+
+        def step(self):
+            out = []
+            for key, full in self.queue:
+                lps = [None]
+                for pos in range(1, len(full)):
+                    tid = full[pos]
+                    if self.arm == different and key.endswith("_0") and pos == 1:
+                        lps.append({tid: FakeLogprob(-4.5), 99: FakeLogprob(-0.02),
+                                    98: FakeLogprob(-3.8), 97: FakeLogprob(-4.2), 96: FakeLogprob(-4.4)})
+                    else:
+                        lps.append({tid: FakeLogprob(-0.05), 99: FakeLogprob(-3.5),
+                                    98: FakeLogprob(-4.0), 97: FakeLogprob(-4.3), 96: FakeLogprob(-4.6)})
+                out.append(SimpleNamespace(request_id=key, finished=True, prompt_logprobs=lps))
+            self.queue.clear()
+            return out
+
+    monkeypatch.setattr(vllm_serve_driver, "build_engine", lambda pipeline, args: FakeEngine(args.out.parent.name))
+
+    def replay(engine, params, prompts, limit):
         outputs = {str(i): [1, 2, 3] for i in reversed(range(len(prompts)))}
-        if arm == different and limit == 4:
+        if engine.arm == different and limit == 4:
             outputs["2"][1] = outputs["10"][0] = 9
-        return outputs, (1.0 if arm == "c" else 2.0), [5.] * len(prompts), [2.] * len(prompts)
+        return outputs, (1.0 if engine.arm == "c" else 2.0), [5.] * len(prompts), [2.] * len(prompts)
 
     def run_arm(self, spec, work_dir, overlay, **kwargs):
+        extra_cli = kwargs.get("extra_cli", ())
+        ref = Path(extra_cli[extra_cli.index("--reference-outputs") + 1]) if "--reference-outputs" in extra_cli else None
         args = SimpleNamespace(device="cuda:0", stage=1, data=spec.data, model=spec.model,
-                               out=work_dir / "metrics.json")
+                               out=work_dir / "metrics.json", reference_outputs=ref)
         row = vllm_serve_driver.run(args)
         assert "prefix" not in row["4"] and "digests" not in row["4"]
         return dict(row, device=args.device)
@@ -350,13 +381,19 @@ def test_vllm_request_attribution(tmp_path, monkeypatch, different, status):
     result = serving.judge_bcb(spec, lambda overlay: serving.run_arm(
         spec, tmp_path / next(arms), overlay), "overlay")
     assert result["status"] == status and not result["correctness_ok"]
-    assert not result["metric_comparisons"]["4_exact"]["passed"]
-    assert result["diagnostic"] == dict(
-        first_mismatch_request_id="2", first_mismatch_token_pos=1, expected_len=3, actual_len=3,
-        expected_arm="b1", actual_arm=different, concurrency=4)
+    if different == "c":
+        assert "teacher_forcing_logprobs_regression" in result["reasons"]
+    else:
+        assert "unstable_baseline" in result["reasons"]
+    assert result["diagnostic"]["kind"] == "teacher_forcing"
+    assert result["diagnostic"]["expected_arm"] == "b1"
+    assert result["diagnostic"]["actual_arm"] == different
+    assert result["diagnostic"]["worst_token"]["request_id"] == "0"
+    assert result["diagnostic"]["mean_kl"] > 0.01
     trace = json.loads((tmp_path / different / "stage_trace.json").read_text())
     assert trace["diagnostic"] == result["diagnostic"]
     assert trace["engine_init_s"] >= 0 and trace["prompt_tokenize_s"] >= 0
+    assert trace["teacher_forcing_ms"] >= 0
     assert trace["by_concurrency"]["4"]["prefill_est_ms"] == 5
     assert trace["by_concurrency"]["4"]["decode_est_ms"] == 4
     assert trace["exception_stage"] is None and "memory_breakdown_mib" in trace

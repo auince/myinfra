@@ -181,7 +181,8 @@ class ServingAndDetectionTests(unittest.TestCase):
         replay = ({str(i): [7] for i in range(n)}, 10., [1.] * n, [])
         with (patch.dict(sys.modules, vllm=vllm, transformers=transformers),
               patch.object(serve, "prompts", return_value=[[7]] * n),
-              patch.object(serve, "replay", return_value=replay), patch.object(serve, "build_engine")):
+              patch.object(serve, "replay", return_value=replay),
+              patch.object(serve, "build_engine", return_value=object())):
             result = serve.run(NS(stage=1, device="cuda:0", data=None, model=None))
         self.assertEqual(result["4"]["tpot_samples"], 0)
         self.assertIsNone(result["1"]["tpot_p95_ms"])

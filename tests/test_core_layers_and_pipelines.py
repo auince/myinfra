@@ -505,7 +505,9 @@ class ScoreTests(unittest.TestCase):
             row.update(inputs="x", **{adapter.rate: 1})
             for key in row.keys() - {"inputs", adapter.rate, "top1"}:
                 tolerance = .001 if key in adapter.absolute else .01
-                if key in adapter.latency or key == "grad_norm":
+                if key in adapter.close:
+                    tolerance = adapter.close[key]
+                elif key in adapter.latency:
                     tolerance = .05
                 if key in adapter.exact:
                     tolerance = 0
