@@ -680,6 +680,7 @@ def astra_proposer(
             outlines = {f: {"lines": len(text.splitlines()), "symbols": _outline_source(text)}
                         for f, text in sources.items()} if not inline_mode else None
 
+            from agent_framework.pilots.unified_loop import _search_packages, _symbol_window
             from agent_framework.pilots.unified_prompts import UNIFIED_OPTIMIZER_PROMPT
 
             for turn in range(1, max_read_turns + 2):
@@ -715,6 +716,16 @@ def astra_proposer(
                 parsed = parse_json_reply(answer, allow_reads=not must_propose)
                 trace["turns"].append({"turn": turn, "action": parsed.get("action", "propose"), "len": len(answer)})
 
+                if isinstance(parsed, dict) and parsed.get("action") == "search" and not must_propose:
+                    if not allow_package_reads:
+                        raise ValueError("disallowed package search")
+                    res = _search_packages(
+                        root, parsed.get("pattern", ""), "trl", packages, parsed.get("package"),
+                        extra_sources=extra_sources,
+                    )
+                    opened_windows.setdefault("_search", []).append(res)
+                    continue
+
                 if isinstance(parsed, dict) and parsed.get("action") == "read" and not must_propose:
                     reqs = parsed.get("requests")
                     if not isinstance(reqs, list) or not reqs:
@@ -724,13 +735,21 @@ def astra_proposer(
                         if fpath not in paths and not allow_package_reads:
                             raise ValueError(f"disallowed read file: {fpath}")
                         path = resolve(fpath)
-                        s_line = int(req.get("start_line", 1))
-                        e_line = int(req.get("end_line", s_line + 200))
-                        opened_windows.setdefault(fpath, []).append({
-                            "start_line": s_line,
-                            "end_line": e_line,
-                            "content": _window(path.read_text(encoding="utf-8"), s_line, e_line),
-                        })
+                        text = path.read_text(encoding="utf-8")
+                        if "symbol" in req and "start_line" not in req:
+                            content = _symbol_window(text, req["symbol"])
+                            opened_windows.setdefault(fpath, []).append({
+                                "symbol": req["symbol"],
+                                "content": content or _window(text, 1, 200),
+                            })
+                        else:
+                            s_line = int(req.get("start_line", 1))
+                            e_line = int(req.get("end_line", s_line + 200))
+                            opened_windows.setdefault(fpath, []).append({
+                                "start_line": s_line,
+                                "end_line": e_line,
+                                "content": _window(text, s_line, e_line),
+                            })
                     continue
 
                 if parsed.get("action") == "stop" or abstention(parsed):

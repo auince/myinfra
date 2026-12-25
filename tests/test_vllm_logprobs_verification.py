@@ -188,6 +188,7 @@ class TeacherForcingVerificationTests(unittest.TestCase):
             arms = iter(("b1", "c", "b2"))
             with (
                 patch.dict(sys.modules, vllm=fake_vllm, transformers=fake_tr),
+                patch("agent_framework.pilots.eval_drivers.common.capture_memory_breakdown", return_value={}),
                 patch.object(driver, "prompts", return_value=[[i, i + 1] for i in range(128)]),
                 patch.object(
                     driver, "build_engine",

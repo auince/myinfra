@@ -332,6 +332,50 @@ class WorkflowFixesTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "unsupported native directive"):
                 validate_cpp_source(bad)
 
+    def test_grpo_proposer_supports_search_and_symbol_read(self):
+        from agent_framework.pilots.grpo_loop import loop as grpo_loop
+
+        repo = self.root / "grpo_repo"
+        (repo / "trl/trainer").mkdir(parents=True)
+        (repo / "trl/__init__.py").touch()
+        (repo / "trl/trainer/__init__.py").touch()
+        (repo / "trl/trainer/grpo_trainer.py").write_text("class GRPOTrainer:\n    pass\n")
+        site = self.root / "grpo_site"
+        tf_pkg = site / "transformers"
+        tf_pkg.mkdir(parents=True)
+        (tf_pkg / "__init__.py").touch()
+        (tf_pkg / "optimization.py").write_text(
+            "def helper():\n    return 0\n\nclass Adafactor:\n    def step(self):\n        return 1\n"
+        )
+        prompts_seen = []
+        replies = iter([
+            json.dumps({"action": "search", "pattern": "Adafactor", "package": "transformers"}),
+            json.dumps({"action": "read", "requests": [{"file": "transformers/optimization.py", "symbol": "Adafactor"}]}),
+            json.dumps({"action": "skip", "reason": "done"}),
+        ])
+
+        def fake_complete(cfg, prompt, work, controller, api_retries=0):
+            prompts_seen.append(prompt)
+            return next(replies)
+
+        propose = grpo_loop.astra_proposer(self.root / "cfg", repo, max_read_turns=3)
+        propose.set_source_scope({}, {"transformers": tf_pkg}, True)
+        with patch.object(grpo_loop, "complete_with_retry", side_effect=fake_complete):
+            out = propose(1, [], ["trl/trainer/grpo_trainer.py"])
+        self.assertEqual(out["action"], "skip")
+        self.assertIn("transformers/optimization.py", prompts_seen[1])
+        self.assertIn("def step(self):", prompts_seen[2])
+
+        # Restricted scope must reject search.
+        propose_restricted = grpo_loop.astra_proposer(self.root / "cfg", repo, max_read_turns=3)
+        propose_restricted.set_source_scope({}, {"transformers": tf_pkg}, False)
+        with patch.object(
+            grpo_loop, "complete_with_retry",
+            return_value=json.dumps({"action": "search", "pattern": "Adafactor", "package": "transformers"}),
+        ):
+            with self.assertRaisesRegex(ValueError, "disallowed package search"):
+                propose_restricted(1, [], ["trl/trainer/grpo_trainer.py"])
+
 
 if __name__ == "__main__":
     unittest.main()
