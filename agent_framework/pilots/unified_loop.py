@@ -1100,9 +1100,12 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             termination = clean_text(str(exc)) or "gpu_busy_external"
             row["reasons"] = ["gpu_busy_external"]
         elif isinstance(exc, transport.TransportError):
-            if transport.is_permanent_error(exc):
-                termination = "provider_failed"
-            row["reasons"] = ["provider_failed"]
+            if transport.is_node_local_error(exc):
+                row["reasons"] = [str(exc)]
+            else:
+                if transport.is_permanent_error(exc):
+                    termination = "provider_failed"
+                row["reasons"] = ["provider_failed"]
         else:
             if isinstance(exc, subprocess.CalledProcessError):
                 excerpt = getattr(exc, "diagnostic", None) or _traceback_excerpt(

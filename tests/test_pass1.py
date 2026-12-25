@@ -265,7 +265,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(set(results.values()), {(60, 9, False)})
 
     def test_permanent_failures_never_retry_or_consume_guidance(self):
-        for reason in sorted(transport.PERMANENT_ERRORS):
+        for reason in sorted(transport.PERMANENT_ERRORS - transport.NODE_LOCAL_PERMANENT_ERRORS):
             for pilot in ("transformers", "yolo", "grpo"):
                 work = self.root / f"{pilot}-{reason}"
                 chat.append_message(work, "user", "keep queued")

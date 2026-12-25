@@ -75,3 +75,48 @@ class ProviderRetryTests(unittest.TestCase):
         for quota in transport.QUOTA_ERRORS:
             self.assertFalse(transport.is_permanent_error(quota))
         self.assertTrue(proposal_api._retryable("non_text_output"))
+
+    def test_over_size_invalidates_only_affected_branch_without_stopping_loop(self):
+        self.assertEqual(transport.LIMIT, 32 * 1024 * 1024)
+        self.assertTrue(transport.is_permanent_error("over_size"))
+        self.assertTrue(transport.is_node_local_error("over_size"))
+        self.assertTrue(transport.is_node_local_error("provider_failed_max_output_tokens"))
+        self.assertFalse(transport.is_node_local_error("http_401"))
+        opt_calls = 0
+
+        def complete(config, prompt, trace):
+            nonlocal opt_calls
+            if trace.name.startswith("director_"):
+                return self.plan
+            opt_calls += 1
+            if opt_calls == 1:
+                raise transport.TransportError("over_size")
+            return '{"action":"skip","reason":"done"}'
+
+        with patch.object(transport, "complete", side_effect=complete):
+            result = unified_loop.run_unified_loop(
+                self.spec, self.root / "oversize", self.root, max_rounds=2, api_retries=2,
+                snapshot_fn=lambda *args, **kwargs: {}, measure_fn=self.fail)
+        self.assertEqual(opt_calls, 2)
+        self.assertEqual(result["rounds_run"], 2)
+        self.assertNotEqual(result["termination"], "provider_failed")
+        self.assertEqual(result["history"][0]["reasons"], ["over_size"])
+        self.assertEqual(result["abstentions"], 1)
+
+        # Three consecutive over_size rounds still trip the campaign safety cap.
+        streak_calls = 0
+
+        def always_oversize(config, prompt, trace):
+            nonlocal streak_calls
+            if trace.name.startswith("director_"):
+                return self.plan
+            streak_calls += 1
+            raise transport.TransportError("over_size")
+
+        with patch.object(transport, "complete", side_effect=always_oversize):
+            stopped = unified_loop.run_unified_loop(
+                self.spec, self.root / "oversize_streak", self.root, unlimited=True, api_retries=2,
+                snapshot_fn=lambda *args, **kwargs: {}, measure_fn=self.fail)
+        self.assertEqual(streak_calls, 3)
+        self.assertEqual((stopped["rounds_run"], stopped["termination"]), (3, "provider_failed"))
+        self.assertTrue(proposal_api.provider_failure_limit(stopped["history"]))

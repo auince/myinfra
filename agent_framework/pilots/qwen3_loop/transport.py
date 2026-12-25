@@ -15,7 +15,7 @@ from agent_framework.drivers.api import load_target, _NoRedirect
 
 from . import api_trace
 
-LIMIT = 8 * 1024 * 1024
+LIMIT = 32 * 1024 * 1024
 INSTRUCTIONS = "Follow the user request and respond concisely."
 
 
@@ -80,6 +80,16 @@ PERMANENT_ERRORS = frozenset({
     "provider_failed_context_length_exceeded", "provider_failed_content_filter",
     "provider_failed_max_output_tokens",
 })
+
+
+NODE_LOCAL_PERMANENT_ERRORS = frozenset({
+    "over_size", "provider_failed_max_output_tokens",
+})
+
+
+def is_node_local_error(error) -> bool:
+    """Permanent errors scoped to one verbose call rather than the whole campaign."""
+    return str(error) in NODE_LOCAL_PERMANENT_ERRORS
 
 
 def is_permanent_error(error) -> bool:

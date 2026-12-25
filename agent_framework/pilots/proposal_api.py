@@ -150,6 +150,12 @@ def request_patch(request, context, history, *, max_attempts=3, allow_stop=False
     return proposal, receipt
 
 
+_PROVIDER_STREAK_REASONS = frozenset({"provider_failed", *transport.NODE_LOCAL_PERMANENT_ERRORS})
+
+
 def provider_failure_limit(history):
     """Count exhausted rounds, not individual calls within a proposal."""
-    return len(history) >= 3 and all(row["reasons"] == ["provider_failed"] for row in history[-3:])
+    return len(history) >= 3 and all(
+        len(row["reasons"]) == 1 and row["reasons"][0] in _PROVIDER_STREAK_REASONS
+        for row in history[-3:]
+    )
