@@ -18,6 +18,7 @@ from pathlib import Path
 
 _FILES = ("request.json", "role.json", "memory.json", "proposal.json", "transport.json")
 _TRACE = ("input.json", "events.jsonl", "summary.json")
+_OPTIONAL_TRACE = ("reasoning.json", "output.json")
 _SKIP = {
     "checkout",
     "checkouts",
@@ -152,6 +153,8 @@ def _receipts(folder):
     try:
         with _directory(folder, ("api-trace",)) as trace:
             for name in reversed(_TRACE):
+                add(trace, name, "api-trace/")
+            for name in _OPTIONAL_TRACE:
                 add(trace, name, "api-trace/")
     except FileNotFoundError:
         pass
@@ -314,6 +317,8 @@ def _record(path, rel, journal, files, objects, pending):
     for name, field in (
         ("api-trace/input.json", "input_sha256"),
         ("api-trace/events.jsonl", "events_sha256"),
+        ("api-trace/reasoning.json", "reasoning_sha256"),
+        ("api-trace/output.json", "output_json_sha256"),
     ):
         if name in digests and field in summary and summary[field] != digests[name]:
             status = "inconsistent"

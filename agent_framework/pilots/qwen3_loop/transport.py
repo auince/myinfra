@@ -273,6 +273,10 @@ def complete(directory: Path, prompt: str, work: Path, *, web_search=False) -> s
                        allowed_models=target.allowed_response_models, strict_model_match=target.strict_model_match)
         if key in answer or key in str(response.get("model")):
             raise TransportError("unsafe_output")
+        if trace is not None and getattr(trace, "capture_reasoning", False):
+            reasoning = api_trace.extract_reasoning(response)
+            if key in json.dumps(reasoning, ensure_ascii=False):
+                raise TransportError("unsafe_output")
     except HTTPError as error:
         with error:
             try:
@@ -293,7 +297,7 @@ def complete(directory: Path, prompt: str, work: Path, *, web_search=False) -> s
                                             model=target.model, response_model=response.get("model"),
                                             text=answer))
         if trace:
-            trace.finish(answer=answer)
+            trace.finish(answer=answer, response=response)
         return answer
     _write(work / "transport.json", dict(reason=reason, retry=False, billing="unconfirmed"))
     if trace:
