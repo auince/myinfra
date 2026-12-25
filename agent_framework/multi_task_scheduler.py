@@ -246,6 +246,7 @@ class HardwareLeaseQueue:
 
     def _pick_next(self):
         reserved: set[str] = set()
+        skipped_gang_waiters: list[_Request] = []
         self._poll_after = None
         for task, pending in self._pending.items():
             _, _, request = pending[0]
@@ -266,6 +267,7 @@ class HardwareLeaseQueue:
                     if needed > 1 and request.external_busy_since is None:
                         request.backfilled_devices.update(d for d in exp.devices if d in self._busy)
                         reserved.update(request.backfilled_devices)
+                        skipped_gang_waiters.append(request)
                 else:
                     # A file lease only excludes other MyInfra controllers. Probe
                     # every card after leasing it so externally occupied cards do
@@ -331,13 +333,9 @@ class HardwareLeaseQueue:
             else:
                 del self._pending[task]
             if lease is not None:
-                held = self._busy | set(lease.devices)
-                for queued_pending in self._pending.values():
-                    for _, _, waiter in queued_pending:
-                        wexp = waiter.experiment
-                        wneeded = len(wexp.devices) if wexp.gpu_count is None else wexp.gpu_count
-                        if wneeded > 1 and waiter.external_busy_since is None:
-                            waiter.backfilled_devices.update(d for d in wexp.devices if d in held)
+                for waiter in skipped_gang_waiters:
+                    wexp = waiter.experiment
+                    waiter.backfilled_devices.update(d for d in lease.devices if d in wexp.devices)
             devices = lease.devices if lease is not None else ()
             return request, replace(exp, devices=devices, gpu_count=needed), lease, error
         return None
@@ -413,6 +411,12 @@ class HardwareLeaseQueue:
             _lease_thread.owner = None
             with self._condition:
                 self._busy.difference_update(exp.devices)
+                for queued_pending in self._pending.values():
+                    for _, _, waiter in queued_pending:
+                        if waiter.backfilled_devices and not any(
+                            d in self._busy for d in waiter.experiment.devices
+                        ):
+                            waiter.backfilled_devices.clear()
                 self._workers.remove(threading.current_thread())
                 if exp.task_id in self._pending:
                     self._pending.move_to_end(exp.task_id)

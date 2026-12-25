@@ -445,6 +445,57 @@ class DynamicSchedulerTests(unittest.TestCase):
         self.assertCountEqual(events[2][1], POOL)
         self.assertEqual(events[3][0], "A3")
 
+    def test_gang_dispatch_does_not_poison_queued_gang_waiter_backfill(self):
+        queue = self.queue()
+        g1_started = threading.Event()
+        s1_started, s2_started = threading.Event(), threading.Event()
+        release_g1, release_s1, release_s2 = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release_g1.set)
+        self.addCleanup(release_s1.set)
+        self.addCleanup(release_s2.set)
+        events = []
+
+        def hold(label, started, release):
+            def run(devices):
+                events.append((label, devices))
+                started.set()
+                self.assertTrue(release.wait(5))
+            return run
+
+        g1 = queue.submit_async(experiment("T1", "G1", hold("G1", g1_started, release_g1), count=2))
+        self.assertTrue(g1_started.wait(5))
+        g2 = queue.submit_async(experiment("T1", "G2", lambda d: events.append(("G2", d)), count=2))
+        s1 = queue.submit_async(experiment("I1", "S1", hold("S1", s1_started, release_s1)))
+        s2 = queue.submit_async(experiment("I1", "S2", hold("S2", s2_started, release_s2)))
+        s3 = queue.submit_async(experiment("I1", "S3", lambda d: events.append(("S3", d))))
+        # Guarantee _pick_next() scans G2 while G1 holds both cards.
+        probe1 = queue.submit_async(experiment("P", "P1", lambda: None, ("2",)))
+        self.assertIsNone(probe1.result(5).error)
+        self.assertFalse(s1.running() or s1.done())
+        # Release G1: S1 and S2 must both start concurrently on 0 and 1.
+        release_g1.set()
+        self.assertIsNone(g1.result(5).error)
+        self.assertTrue(s1_started.wait(5))
+        self.assertTrue(s2_started.wait(5))
+        self.assertFalse(g2.done())
+        # Releasing S1 while S2 still holds its GPU must NOT let S3 jump ahead of G2.
+        release_s1.set()
+        self.assertIsNone(s1.result(5).error)
+        probe2 = queue.submit_async(experiment("P", "P2", lambda: None, ("2",)))
+        self.assertIsNone(probe2.result(5).error)
+        self.assertFalse(s3.running() or s3.done())
+        # Once S2 finishes, G2 runs on both cards before S3.
+        release_s2.set()
+        for future in (s2, g2, s3):
+            self.assertIsNone(future.result(5).error)
+        self.assertEqual(events[0][0], "G1")
+        self.assertCountEqual(events[0][1], POOL)
+        self.assertEqual({events[1][0], events[2][0]}, {"S1", "S2"})
+        self.assertCountEqual([events[1][1][0], events[2][1][0]], POOL)
+        self.assertEqual(events[3][0], "G2")
+        self.assertCountEqual(events[3][1], POOL)
+        self.assertEqual(events[4][0], "S3")
+
     def test_pool_status(self):
         queue = self.queue()
         started, release = threading.Event(), threading.Event()
