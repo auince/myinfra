@@ -76,10 +76,14 @@ _COMMENT_OR_STRING = re.compile(
 
 
 def _strip_comments(code: str) -> str:
-    """Replace // and /* */ comments with spaces while keeping string/char literals intact."""
+    """Replace // and /* */ comments with whitespace while preserving newlines and literals."""
     def repl(match: re.Match[str]) -> str:
         text = match.group(0)
-        return " " if text.startswith(("//", "/*")) else text
+        if text.startswith("//"):
+            return " "
+        if text.startswith("/*"):
+            return "\n" * text.count("\n") or " "
+        return text
 
     return _COMMENT_OR_STRING.sub(repl, code)
 
@@ -87,9 +91,10 @@ def _strip_comments(code: str) -> str:
 def validate_cpp_source(code):
     _source(code)
     _require(not re.search(r"\\[ \t]*[\r\n]|\\[uxU0-7]|\?\?|%:|##", code), "encoded native source")
-    for line in code.splitlines():
+    stripped = _strip_comments(code)
+    for line in stripped.splitlines():
         if "#" in line:
-            match = re.fullmatch(r"\s*#\s*include\s*<([^>]+)>\s*(?://.*)?", line)
+            match = re.fullmatch(r"\s*#\s*include\s*<([^>]+)>\s*", line)
             _require(
                 (match and _HEADER.fullmatch(match[1]))
                 or re.fullmatch(r"\s*#\s*pragma\s+unroll(?:\s+[0-9]+)?\s*", line)
@@ -97,7 +102,7 @@ def validate_cpp_source(code):
                                 r"\b[\w\s(),:+*/&|.=-]*", line),
                 "unsupported native directive",
             )
-    _require(not _NATIVE_DANGER.search(_strip_comments(code)), "unsafe native operation")
+    _require(not _NATIVE_DANGER.search(stripped), "unsafe native operation")
 
 
 def validate_rust_source(code):

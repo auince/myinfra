@@ -171,6 +171,116 @@ class WorkflowFixesTests(unittest.TestCase):
                 unified_loop._optimize(None, None, repo, ["pkg/main.py"],
                                        {"node_id": "A2", "package_name": "pkg"}, None, 0, allow_package_reads=False)
 
+    def test_search_prioritizes_primary_package_and_pipeline(self):
+        repo = self.root / "repo_prio"
+        (repo / "vllm").mkdir(parents=True)
+        (repo / "vllm/__init__.py").touch()
+        (repo / "vllm/target.py").write_text("TARGET_TOKEN = 1\n")
+        site = self.root / "site"
+        aaa = site / "aaa_companion"
+        aaa.mkdir(parents=True)
+        (aaa / "__init__.py").touch()
+        for i in range(5):
+            (aaa / f"m{i}.py").write_text("noise\n")
+        pipe = self.root / "vllm_serve_pipeline.py"
+        pipe.write_text("TARGET_TOKEN = 2\n")
+        res = unified_loop._search_packages(
+            repo, "TARGET_TOKEN", "vllm", {"aaa_companion": aaa},
+            extra_sources={"_pipeline/vllm_serve_pipeline.py": pipe}, max_files=3,
+        )
+        self.assertIn("_pipeline/vllm_serve_pipeline.py", res["files"])
+        self.assertIn("vllm/target.py", res["files"])
+        # Explicitly targeting _pipeline also works.
+        res_pipe = unified_loop._search_packages(
+            repo, "TARGET_TOKEN", "vllm", {"aaa_companion": aaa},
+            target_pkg="_pipeline", extra_sources={"_pipeline/vllm_serve_pipeline.py": pipe},
+        )
+        self.assertEqual(res_pipe["files"], ["_pipeline/vllm_serve_pipeline.py"])
+
+    def test_stage2_baseline_compile_cache_is_shared_at_task_root(self):
+        from types import SimpleNamespace
+        from agent_framework.pilots.unified_loop import _measure
+
+        work = self.root / "task"
+        a1_s2 = work / "A1/stage2_realistic"
+        a2_s2 = work / "A2/stage2_realistic"
+        spec = SimpleNamespace(devices=(), source_root=self.root, min_speedup=1.0)
+        calls = []
+
+        class FakeAdapter:
+            arm_names = ("b1", "c", "b2")
+            def run_arm(self, settings, arm, path, bwrap=False):
+                calls.append((arm, (arm / "cache/hit.bin").is_file()))
+                if path is None and arm.name == "b1":
+                    (arm / "cache").mkdir(parents=True, exist_ok=True)
+                    (arm / "cache/hit.bin").write_bytes(b"s2")
+                return {"device": "cpu"}
+            def judge_bcb(self, settings, trial, overlay):
+                for p in (None, overlay, None):
+                    trial(p)
+                return {"status": "PASS", "speedup": 1.1, "correctness_ok": True, "device": "cpu"}
+
+        ad = FakeAdapter()
+        _measure(ad, spec, a1_s2, self.root, {"node_id": "A1", "task_id": "t", "parent_ids": ["base"]},
+                 "stage2_realistic", None, False, None, time.monotonic, cache_root=work)
+        _measure(ad, spec, a2_s2, self.root, {"node_id": "A2", "task_id": "t", "parent_ids": ["base"]},
+                 "stage2_realistic", None, False, None, time.monotonic, cache_root=work)
+        self.assertTrue((work / "_baseline_compile_cache_stage2_realistic/cache/hit.bin").is_file())
+        self.assertFalse((work / "A1/_baseline_compile_cache_stage2_realistic").exists())
+        # A2's b1 arm must have been seeded from the shared task-root stage2 cache.
+        self.assertEqual(calls[3][1], True)
+
+    def test_malformed_nonempty_patch_triggers_preflight_retry_and_transformers_adapter(self):
+        from agent_framework.pilots.transformers_loop.adapter import TransformersAdapter
+        repo = self.root / "tf_repo"
+        (repo / "transformers").mkdir(parents=True)
+        (repo / "transformers/__init__.py").touch()
+        (repo / "transformers/model.py").write_text("x = 1\n")
+        ad = TransformersAdapter()
+        with self.assertRaises(ValueError):
+            ad.preflight_proposal(repo, {"name": "bad", "files": {"transformers/model.py": {}}},
+                                  ("transformers/model.py",), allow_package_edits=True)
+        ad.preflight_proposal(repo, {"name": "ok", "diagnosis": "d", "rationale": "r",
+                                     "file_edits": {"transformers/model.py": [{"old": "x = 1", "new": "x = 2"}]}},
+                              ("transformers/model.py",), allow_package_edits=True)
+
+    def test_scheduler_dispatches_newly_freed_gpu_during_external_backoff(self):
+        def checker(devices):
+            return devices != ("1",)
+
+        queue = HardwareLeaseQueue(self.root, gpu_idle_checker=checker, external_busy_timeout_s=5)
+        self.addCleanup(queue.shutdown)
+        g0_started, release_g0 = threading.Event(), threading.Event()
+        self.addCleanup(release_g0.set)
+        h = queue.submit_async(ScheduledExperiment(
+            "T1", "H0", (), "stage1_screen",
+            lambda d: (g0_started.set(), release_g0.wait(5), d)[2], ("0",), gpu_count=1
+        ))
+        self.assertTrue(g0_started.wait(5))
+        # Submit a 1-GPU request that tries GPU 1 (externally busy -> backoff).
+        w = queue.submit_async(ScheduledExperiment(
+            "T2", "W1", (), "stage1_screen", lambda d: d, ("0", "1"), gpu_count=1
+        ))
+        time.sleep(0.08)
+        # Release GPU 0: W1 must grab GPU 0 immediately without stalling on GPU 1's backoff.
+        t0 = time.monotonic()
+        release_g0.set()
+        self.assertEqual(h.result(5).result, ("0",))
+        self.assertEqual(w.result(1).result, ("0",))
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+    def test_native_cpp_comment_hash_does_not_fail_directive_check(self):
+        from myinfra_native import validate_cpp_source
+        validate_cpp_source(
+            '// step #1: multiply\n'
+            '/* step #2: add\n   multiline #3 */\n'
+            '#include <stdint.h>\n'
+            'extern "C" void f(int32_t* x) { x[0] = x[0] * 2 + 1; }\n'
+        )
+        for bad in ('#define A 1\n', '#include <unistd.h>\n'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "unsupported native directive"):
+                validate_cpp_source(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

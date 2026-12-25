@@ -124,6 +124,16 @@ class TransformersAdapter(TaskAdapter):
             return self.propose_fn(*args)
         return loop._propose(*args, allow_package_reads=allow_package_reads, extra_packages=extra_packages)
 
+    def preflight_proposal(self, source, proposal, targets, *, allow_package_edits, extra_packages=None):
+        from ..source_overlay import preflight_overlay
+
+        patch = dict(proposal)
+        for key in ("diagnosis", "rationale"):
+            if not isinstance(patch.pop(key, ""), str):
+                raise ValueError("invalid proposal text")
+        preflight_overlay(source, patch, targets, package_name="transformers",
+                          extra_packages=extra_packages, allow_package_edits=allow_package_edits)
+
     def apply_proposal(self, source, proposal, overlay, targets, *, allow_package_edits, extra_packages=None):
         from . import loop
         from ..unified_loop import apply_proposal

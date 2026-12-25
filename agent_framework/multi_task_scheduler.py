@@ -276,9 +276,10 @@ class HardwareLeaseQueue:
             exp = request.experiment
             needed = len(exp.devices) if exp.gpu_count is None else exp.gpu_count
             now = time.monotonic()
+            ext_remaining = None
             if request.external_busy_since is not None and not request.future.cancelled():
-                remaining = self._external_busy_timeout - (now - request.external_busy_since)
-                if remaining <= 0:
+                ext_remaining = self._external_busy_timeout - (now - request.external_busy_since)
+                if ext_remaining <= 0:
                     error = TimeoutError("GPU occupancy timed out")
                     heapq.heappop(pending)
                     if pending:
@@ -286,11 +287,8 @@ class HardwareLeaseQueue:
                     else:
                         del self._pending[task]
                     return entry, task, request, replace(exp, devices=(), gpu_count=needed), None, error, ()
-                if now < request.next_external_probe_at:
-                    wait_s = min(remaining, request.next_external_probe_at - now)
-                    self._poll_after = min(wait_s, self._poll_after or float("inf"))
-                    continue
-                request.external_busy_devices.clear()
+                if now >= request.next_external_probe_at:
+                    request.external_busy_devices.clear()
             free = [d for d in exp.devices if d not in self._busy and d not in reserved]
             # Fixed leases must retain their device order (including the primary GPU).
             if exp.gpu_count is not None:
@@ -309,6 +307,10 @@ class HardwareLeaseQueue:
                         reserved.update(request.backfilled_devices)
                         skipped_gang_waiters.append(request)
                 elif len(available) < needed:
+                    if request.external_busy_since is not None and now < request.next_external_probe_at:
+                        wait_s = min(ext_remaining, request.next_external_probe_at - now)
+                        self._poll_after = min(wait_s, self._poll_after or float("inf"))
+                        continue
                     error = self._mark_external_busy(request, exp, tuple(sorted(request.external_busy_devices)))
                     if error is None:
                         continue

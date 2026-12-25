@@ -40,7 +40,7 @@ from .resume_state import validate_resume, load_history, restore_allocator, impo
 from .proposal_api import _Expired, _admit, complete_with_retry, parse_json_reply, provider_failure_limit, request_patch
 from .qwen3_loop import transport
 from .source_overlay import (
-    SourceScope, _is_allowed_package_file, _judge_name, _source_path, _validate_extra_packages,
+    SourceScope, _CORE_PACKAGES, _is_allowed_package_file, _judge_name, _source_path, _validate_extra_packages,
     apply_overlay, merge_overlays, preflight_overlay,
 )
 from .stage_gate import (
@@ -512,7 +512,8 @@ def _symbol_window(text: str, symbol: str, max_lines: int = 260) -> str:
 
 
 def _search_packages(source: Path, pattern: str, package: str | None, packages: dict[str, Path],
-                     target_pkg: str | None = None, *, max_files: int = 1500, max_bytes: int = 256 * 1024):
+                     target_pkg: str | None = None, *, extra_sources=None,
+                     max_files: int = 1500, max_bytes: int = 256 * 1024):
     if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > 128:
         raise ValueError("invalid search pattern")
     needle = pattern.strip().casefold()
@@ -520,13 +521,70 @@ def _search_packages(source: Path, pattern: str, package: str | None, packages: 
     if package:
         roots[package] = source / package
     roots.update(packages)
+    extras = extra_sources or {}
     if target_pkg is not None:
-        if target_pkg not in roots:
+        if target_pkg == "_pipeline":
+            if not extras:
+                raise ValueError("unapproved search package")
+            roots = {}
+        elif target_pkg not in roots:
             raise ValueError("unapproved search package")
-        roots = {target_pkg: roots[target_pkg]}
+        else:
+            roots = {target_pkg: roots[target_pkg]}
     matched_files, snippets = [], []
     scanned = 0
-    for pkg, default_root in sorted(roots.items()):
+
+    def _scan_file(rel: str, fpath: Path):
+        nonlocal scanned
+        if needle in rel.casefold() and len(matched_files) < 30 and rel not in matched_files:
+            matched_files.append(rel)
+        if scanned >= max_files:
+            return
+        scanned += 1
+        try:
+            if fpath.stat().st_size > max_bytes:
+                return
+            text = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return
+        if needle in text.casefold():
+            if len(matched_files) < 30 and rel not in matched_files:
+                matched_files.append(rel)
+            if len(snippets) < 20:
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    if needle in line.casefold():
+                        snippets.append(f"{rel}:{lineno}: {line.strip()[:140]}")
+                        if len(snippets) >= 20:
+                            break
+
+    # Always scan authorized _pipeline/ files first when included.
+    if (target_pkg is None or target_pkg == "_pipeline") and extras:
+        for rel in sorted(extras):
+            if not rel.startswith("_pipeline/"):
+                continue
+            try:
+                fpath = _source_path(source, rel, extras, packages)
+                if not fpath.is_symlink() and fpath.is_file():
+                    _scan_file(rel, fpath)
+            except (ValueError, OSError):
+                continue
+
+    # Prioritize primary package, then _CORE_PACKAGES in order, then remaining companions.
+    ordered_pkgs = []
+    if target_pkg is None:
+        if package and package in roots:
+            ordered_pkgs.append(package)
+        for core in _CORE_PACKAGES:
+            if core in roots and core not in ordered_pkgs:
+                ordered_pkgs.append(core)
+        for name in sorted(roots):
+            if name not in ordered_pkgs:
+                ordered_pkgs.append(name)
+    else:
+        ordered_pkgs = list(roots)
+
+    for pkg in ordered_pkgs:
+        default_root = roots[pkg]
         local = source / pkg
         root = local if local.is_dir() and not local.is_symlink() else default_root
         if root.is_symlink() or not root.is_dir():
@@ -544,26 +602,7 @@ def _search_packages(source: Path, pattern: str, package: str | None, packages: 
                 if fpath.is_symlink():
                     continue
                 rel = f"{pkg}/{fpath.relative_to(root).as_posix()}"
-                if needle in rel.casefold() and len(matched_files) < 30:
-                    matched_files.append(rel)
-                if scanned >= max_files:
-                    continue
-                scanned += 1
-                try:
-                    if fpath.stat().st_size > max_bytes:
-                        continue
-                    text = fpath.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
-                    continue
-                if needle in text.casefold():
-                    if len(matched_files) < 30 and rel not in matched_files:
-                        matched_files.append(rel)
-                    if len(snippets) < 20:
-                        for lineno, line in enumerate(text.splitlines(), 1):
-                            if needle in line.casefold():
-                                snippets.append(f"{rel}:{lineno}: {line.strip()[:140]}")
-                                if len(snippets) >= 20:
-                                    break
+                _scan_file(rel, fpath)
             if len(matched_files) >= 30 and len(snippets) >= 20:
                 break
         if len(matched_files) >= 30 and len(snippets) >= 20:
@@ -608,7 +647,8 @@ def _optimize(config, traces, source, targets, context, controller, api_retries,
                 raise ValueError("too many source requests")
             if not allow_package_reads:
                 raise ValueError("unapproved source window")
-            result = _search_packages(source, data.get("pattern", ""), package, packages, data.get("package"))
+            result = _search_packages(source, data.get("pattern", ""), package, packages, data.get("package"),
+                                      extra_sources=extra_sources)
             context["windows"].append(dict(search=result))
             continue
         if data.get("action") != "read":
@@ -626,7 +666,7 @@ def _optimize(config, traces, source, targets, context, controller, api_retries,
 
 
 def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller, clock,
-             *, device_pool=None, priority=0, live_tracker=None):
+             *, device_pool=None, priority=0, live_tracker=None, cache_root=None):
     candidates, gpu_count = tuple(spec.devices), None
     if device_pool is not None and spec.devices:
         candidates, gpu_count = tuple(device_pool), len(spec.devices)
@@ -652,7 +692,10 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
         def trial(path, settings=leased_spec):
             name, folder = next(arms)
             arm = root / folder
-            baseline_cache = root.parent / "_baseline_compile_cache"
+            cache_base = Path(cache_root) if cache_root is not None else (
+                root.parent.parent if root.name == label and label == "stage2_realistic" else root.parent
+            )
+            baseline_cache = cache_base / f"_baseline_compile_cache_{label}"
             if name == "b1" and baseline_cache.is_dir() and not baseline_cache.is_symlink():
                 seed_compile_cache(baseline_cache, arm)
             power = GpuPowerMonitor(active_devices)
@@ -669,7 +712,7 @@ def _measure(adapter, spec, root, overlay, node, label, queue, bwrap, controller
                 seed_compile_cache(arm, root / arm_specs[2][1])
                 # Publish the first clean baseline compile cache atomically for reuse across nodes.
                 if path is None and not baseline_cache.exists():
-                    tmp_cache = root.parent / f"._baseline_cache_tmp_{node_id}_{os.getpid()}"
+                    tmp_cache = cache_base / f"._baseline_cache_tmp_{label}_{node_id}_{os.getpid()}"
                     try:
                         seed_compile_cache(arm, tmp_cache)
                         if tmp_cache.is_dir() and not baseline_cache.exists():
@@ -861,6 +904,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
             options["priority"] = priority
         if measure_fn is _measure or (live_observe and (variadic or "live_tracker" in accepted)):
             options["live_tracker"] = live_tracker
+        if measure_fn is _measure or variadic or "cache_root" in accepted:
+            options["cache_root"] = work
         leased = local_devices.get() if local_devices is not None else None
         try:
             if leased is not None:
@@ -1027,8 +1072,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         validate_patch = None
         if config is not None:
             def _check_preflight(patch):
-                # Mirror apply_proposal(): skip empty/non-patch objects and strip prose fields.
-                if not isinstance(patch, dict) or not (patch.get("file_edits") or patch.get("new_files")):
+                # Mirror apply_proposal(): skip empty {} objects and strip prose fields.
+                if not isinstance(patch, dict) or not patch:
                     return
                 if preflight_fn := getattr(adapter, "preflight_proposal", None):
                     preflight_fn(source, patch, targets, allow_package_edits=scope.package_edits, **hook_sources)
