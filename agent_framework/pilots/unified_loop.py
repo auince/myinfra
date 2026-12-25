@@ -217,7 +217,8 @@ class WavePlanner:
         return plan, items
 
     def plan(self, *, task_id, history, hardware, workload, best_id, parents, slots, chain_best=False,
-             package_files=None, inspector=None, max_inspect_turns=3, inflight_nodes=None):
+             package_files=None, inspector=None, max_inspect_turns=3, inflight_nodes=None,
+             scheduler_pressure=None):
         with self.state_lock:
             self.gpu_attempted_nodes = max(
                 self.gpu_attempted_nodes, sum(bool(r.get("gpu_attempted")) for r in history))
@@ -248,6 +249,8 @@ class WavePlanner:
             context["time_budget"] = self.controller.snapshot_dict()
         if inflight_nodes:
             context["inflight_nodes"] = inflight_nodes
+        if scheduler_pressure is not None:
+            context["scheduler_pressure"] = scheduler_pressure
         with _guidance_lock:
             ids = peek_guidance(self.traces.parent, context)
 
@@ -624,6 +627,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                      live_observe: bool | None = None, live_observe_delay_s: float = 25.0,
                      live_observe_interval_s: float = 60.0, max_live_consults_per_wave: int = 2,
                      max_midflight_branches_per_wave: int = 2, rolling_replenish: bool | None = None,
+                     prefetch_waves: bool | None = None,
                      resume_from: str | Path | None = None, memory_dir: str | Path | None = None):
     """Plan waves from qualified parents. Each round consumes one branch slot."""
     if isinstance(adapter, str):
@@ -677,6 +681,7 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         extra = max_midflight_branches_per_wave if live_observe else 0
         parallel_trials = min(len(pool_devices), branches_per_wave + max(0, extra))
     rolling = (parallel_trials > 1) if rolling_replenish is None else rolling_replenish
+    prefetch = (rolling and unlimited) if prefetch_waves is None else bool(prefetch_waves)
     # Extra trial workers may wait for a lease, even with explicit single-GPU rolling.
     local_devices = None
     if scheduler_queue is None and spec.devices and (parallel_trials > 1 or rolling):
@@ -1129,8 +1134,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
 
     director_args = dict(task_id=task_id, hardware=hardware, workload=workload, chain_best=chain_best,
                          package_files=scope.package_files, inspector=inspector)
-    proposal_workers = min(6, max(3, branches_per_wave + parallel_trials)) if rolling else 3
-    trial_workers = parallel_trials + 2 if rolling else parallel_trials
+    proposal_workers = min(12, max(4, branches_per_wave * 2)) if rolling else 3
+    trial_workers = max(parallel_trials + 4, branches_per_wave * 2) if rolling else parallel_trials
     executor = (ThreadPoolExecutor(max_workers=trial_workers, thread_name_prefix=f"trial-{task_id}")
                 if parallel_trials > 1 or observe or rolling else nullcontext())
     with (ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"director-{task_id}") as director_pool,
@@ -1223,8 +1228,15 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                 stop_new_waves = budget_expired
             available = director_idle and not stop_new_waves and termination == "max_rounds" and budget_ok
             can_plan = available and (remaining is None or remaining > 0) and not stagnant
-            need_plan = can_plan and (not inflight or (rolling and resolved_since_plan > 0
-                                                       and inflight <= parallel_trials))
+            prefetch_target = max(parallel_trials + 1, branches_per_wave)
+            pressure = (scheduler_queue.pool_status(pool_devices)
+                        if scheduler_queue is not None and hasattr(scheduler_queue, "pool_status") and pool_devices
+                        else None)
+            need_plan = can_plan and (
+                not inflight
+                or (rolling and resolved_since_plan > 0 and inflight <= parallel_trials)
+                or (prefetch and len(jobs) == 0 and inflight <= prefetch_target)
+            )
             watching = (available and not need_plan and trials and observe
                         and wave_checks < max_live_consults_per_wave)
             if need_plan:
@@ -1237,7 +1249,8 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
                                               inflight_count=inflight, slots=slots)
                 plan_future = director_pool.submit(
                     planner.plan, **director_args, history=plan_snap["wave_history"], parents=plan_snap["wave_parents"],
-                    best_id=plan_snap["wave_best"], slots=slots, inflight_nodes=_inflight_summary(jobs, trials) or None)
+                    best_id=plan_snap["wave_best"], slots=slots, inflight_nodes=_inflight_summary(jobs, trials) or None,
+                    scheduler_pressure=pressure)
             elif watching:
                 room = max_midflight_branches_per_wave - wave_dispatched
                 if remaining is not None:

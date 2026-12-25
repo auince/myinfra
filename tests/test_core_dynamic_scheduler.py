@@ -86,7 +86,8 @@ class DynamicSchedulerTests(unittest.TestCase):
                 spec, self.work, self.root, task_id="I1", targets=(TARGET,), max_rounds=2,
                 branches_per_wave=2, scheduler_queue=self.queue(), device_pool=POOL)
 
-    def run_coordinator(self, director, execute, *, optimize=lambda node: None, width=3, limit=5, live=False):
+    def run_coordinator(self, director, execute, *, optimize=lambda node: None, width=3, limit=5, live=False,
+                        prefetch_waves=None):
         def reply(config, prompt, trace):
             body = json.loads(prompt.splitlines()[-1])
             if "node_id" not in body:
@@ -110,6 +111,7 @@ class DynamicSchedulerTests(unittest.TestCase):
                 spec, self.work, self.root, adapter=YoloAdapter(), task_id="I1", targets=(TARGET,),
                 branches_per_wave=width, max_rounds=limit, device_pool=POOL, live_observe=True,
                 live_observe_delay_s=0, max_live_consults_per_wave=int(live),
+                prefetch_waves=prefetch_waves,
                 measure_fn=measure, snapshot_fn=lambda *a, **kw: {})
 
     def test_rolling_replenish_overlaps_next_wave_before_straggler_finishes(self):
@@ -403,6 +405,87 @@ class DynamicSchedulerTests(unittest.TestCase):
         for future in (a1, a2, both, a3):
             self.assertIsNone(future.result(5).error)
         self.assertEqual(order, [("T1", POOL), ("A3", ("0",))])
+
+    def test_gang_waiter_allows_single_backfill_on_idle_gpu_without_starvation(self):
+        queue = self.queue()
+        a1_started, a2_started = threading.Event(), threading.Event()
+        release_a1, release_a2 = threading.Event(), threading.Event()
+        self.addCleanup(release_a1.set)
+        self.addCleanup(release_a2.set)
+        events = []
+
+        def hold(label, started, release):
+            def run(devices):
+                events.append((label, devices))
+                started.set()
+                self.assertTrue(release.wait(5))
+            return run
+
+        a1 = queue.submit_async(experiment("I1", "A1", hold("A1", a1_started, release_a1), ("0",)))
+        self.assertTrue(a1_started.wait(5))
+        t1 = queue.submit_async(experiment("T1", "G1", lambda d: events.append(("T1", d)), count=2))
+        a2 = queue.submit_async(experiment("I1", "A2", hold("A2", a2_started, release_a2)))
+        a3 = queue.submit_async(experiment("I1", "A3", lambda d: events.append(("A3", d))))
+        # A2 backfills onto idle GPU 1 concurrently with A1 on GPU 0.
+        self.assertTrue(a2_started.wait(5))
+        self.assertFalse(t1.done())
+        # Releasing A1 while A2 holds GPU 1 must NOT let A3 jump ahead of T1.
+        release_a1.set()
+        self.assertIsNone(a1.result(5).error)
+        probe = queue.submit_async(experiment("P", "P1", lambda: None, ("2",)))
+        self.assertIsNone(probe.result(5).error)
+        self.assertFalse(a3.running() or a3.done())
+        # Once A2 finishes, T1 runs on both cards before A3.
+        release_a2.set()
+        for future in (a2, t1, a3):
+            self.assertIsNone(future.result(5).error)
+        self.assertEqual(events[0], ("A1", ("0",)))
+        self.assertEqual(events[1], ("A2", ("1",)))
+        self.assertEqual(events[2][0], "T1")
+        self.assertCountEqual(events[2][1], POOL)
+        self.assertEqual(events[3][0], "A3")
+
+    def test_pool_status(self):
+        queue = self.queue()
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.assertEqual(
+            queue.pool_status(POOL),
+            dict(total_gpus=2, busy_gpus=0, idle_gpus=2, queued_experiments=0, queued_by_task={}),
+        )
+        running = queue.submit_async(experiment("I1", "A1", lambda d: (started.set(), release.wait(5)), ("0",)))
+        self.assertTrue(started.wait(5))
+        queued = queue.submit_async(experiment("T1", "G1", lambda d: d, count=2))
+        self.assertEqual(
+            queue.pool_status(("0", "1", "1")),
+            dict(total_gpus=2, busy_gpus=1, idle_gpus=1, queued_experiments=1, queued_by_task={"T1": 1}),
+        )
+        release.set()
+        self.assertIsNone(running.result(5).error)
+        self.assertIsNone(queued.result(5).error)
+
+    def test_proactive_prefetch_overlaps_next_wave_when_proposal_queue_empty(self):
+        wave2_started = threading.Event()
+        release_wave1 = threading.Event()
+        waves = []
+
+        def director(ctx):
+            waves.append(ctx["wave"])
+            if ctx["wave"] == 1:
+                return plan("base", "one", "two")
+            wave2_started.set()
+            return plan("base", "three")
+
+        def execute(node, gpu):
+            if node in ("A1", "A2"):
+                self.assertTrue(wave2_started.wait(5), "wave 2 should prefetch before wave 1 trials finish")
+                release_wave1.set()
+
+        result = self.run_coordinator(director, execute, width=2, limit=3, prefetch_waves=True)
+        self.assertEqual(waves, [1, 2])
+        self.assertEqual(result["rounds_run"], 3)
+        self.assertEqual(result["rejects"], 3)
+        self.assertTrue(release_wave1.is_set())
 
     def test_manifest_and_cli(self):
         weights = self.root / "fake.pt"

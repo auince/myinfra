@@ -152,6 +152,7 @@ class _Request:
     waiting_since: float | None = None
     external_busy_logged: bool = False
     external_busy_since: float | None = None
+    backfilled_devices: set[str] = field(default_factory=set)
 
 
 class HardwareLeaseQueue:
@@ -230,6 +231,19 @@ class HardwareLeaseQueue:
             raise RuntimeError("nested hardware lease")
         return self.submit_async(experiment).result()
 
+    def pool_status(self, devices) -> dict:
+        pool = tuple(dict.fromkeys(str(d) for d in (devices or ())))
+        with self._condition:
+            busy_gpus = sum(d in self._busy for d in pool)
+            queued_by_task = {task: len(queue) for task, queue in self._pending.items() if queue}
+            return dict(
+                total_gpus=len(pool),
+                busy_gpus=busy_gpus,
+                idle_gpus=len(pool) - busy_gpus,
+                queued_experiments=sum(queued_by_task.values()),
+                queued_by_task=queued_by_task,
+            )
+
     def _pick_next(self):
         reserved: set[str] = set()
         self._poll_after = None
@@ -248,9 +262,10 @@ class HardwareLeaseQueue:
                         and time.monotonic() - request.waiting_since >= self._lease_timeout):
                     error = TimeoutError("GPU lease timed out")
                 elif len(free) < needed:
-                    # Only reserve for local contention. An external user may hold a GPU indefinitely.
+                    # Only reserve for local contention, allowing at most one backfill wave on idle cards.
                     if needed > 1 and request.external_busy_since is None:
-                        reserved.update(exp.devices)
+                        request.backfilled_devices.update(d for d in exp.devices if d in self._busy)
+                        reserved.update(request.backfilled_devices)
                 else:
                     # A file lease only excludes other MyInfra controllers. Probe
                     # every card after leasing it so externally occupied cards do
@@ -315,6 +330,14 @@ class HardwareLeaseQueue:
                 self._pending.move_to_end(task)
             else:
                 del self._pending[task]
+            if lease is not None:
+                held = self._busy | set(lease.devices)
+                for queued_pending in self._pending.values():
+                    for _, _, waiter in queued_pending:
+                        wexp = waiter.experiment
+                        wneeded = len(wexp.devices) if wexp.gpu_count is None else wexp.gpu_count
+                        if wneeded > 1 and waiter.external_busy_since is None:
+                            waiter.backfilled_devices.update(d for d in wexp.devices if d in held)
             devices = lease.devices if lease is not None else ()
             return request, replace(exp, devices=devices, gpu_count=needed), lease, error
         return None
