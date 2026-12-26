@@ -376,6 +376,16 @@ class WorkflowFixesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "disallowed package search"):
                 propose_restricted(1, [], ["trl/trainer/grpo_trainer.py"])
 
+    def test_launch_command_disables_hub_kernels_offline(self):
+        from agent_framework.pilots import worker_launch
+
+        work = self.root / "worker"
+        work.mkdir()
+        env = {}
+        worker_launch.launch_command(["python3", "-c", "pass"], work, env, devices=[], restricted=False)
+        self.assertEqual(env["HF_HUB_OFFLINE"], "1")
+        self.assertEqual(env["USE_HUB_KERNELS"], "NO")
+
 
 if __name__ == "__main__":
     unittest.main()

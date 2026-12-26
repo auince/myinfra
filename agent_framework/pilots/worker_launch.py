@@ -364,7 +364,7 @@ def launch_command(command, work, env, *, devices, readonly=(), restricted, worl
     work = Path(work).resolve()
     scratch = Path(scratch or work).resolve()
     env.update(HOME=str(work), HF_HOME=str(work / "hf"), HF_HUB_OFFLINE="1",
-               PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(scratch))
+               USE_HUB_KERNELS="NO", PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(scratch))
     # Standalone drivers may not already have the framework's parent on sys.path.
     roots = env.get("PYTHONPATH", "").split(os.pathsep) if env.get("PYTHONPATH") else []
     if str(_NATIVE.parent) not in roots:

@@ -165,8 +165,8 @@ def run_transformers_subprocess(spec, work_dir, overlay_dir=None, *, bwrap=False
         roots.extend(dict.fromkeys(p.parent for p in companions))
     env = worker_environment()
     env.update(PYTHONPATH=os.pathsep.join(map(str, roots)), CUDA_VISIBLE_DEVICES=",".join(spec.devices),
-               PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1", TMPDIR=str(work),
-               TOKENIZERS_PARALLELISM="false")
+               PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1", USE_HUB_KERNELS="NO",
+               TMPDIR=str(work), TOKENIZERS_PARALLELISM="false")
     python = str(Path(spec.python_bin).absolute()) if os.sep in spec.python_bin else spec.python_bin
     model = str(Path(spec.model_dir).absolute()) if Path(spec.model_dir).exists() else spec.model_dir
     out = work / "metrics.json"
