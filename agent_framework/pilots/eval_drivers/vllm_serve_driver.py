@@ -4,6 +4,8 @@ import math
 import operator
 import os
 import re
+import threading
+from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -320,6 +322,37 @@ def _supports_teacher_forcing(engine):
     return callable(getattr(engine, "add_request", None)) and callable(getattr(engine, "step", None))
 
 
+@contextmanager
+def _engine_death_watchdog(engine, poll_s=1.0):
+    """Unblock vLLM SyncMPClient.get_output() if EngineCore exits unexpectedly."""
+    client = getattr(engine, "engine_core", None)
+    resources = getattr(client, "resources", None)
+    outputs_queue = getattr(client, "outputs_queue", None)
+    if resources is None or outputs_queue is None or not callable(getattr(outputs_queue, "put_nowait", None)):
+        yield
+        return
+    stop = threading.Event()
+
+    def _watch():
+        while not stop.is_set():
+            if getattr(resources, "engine_dead", False):
+                try:
+                    outputs_queue.put_nowait(RuntimeError("vLLM EngineCore exited unexpectedly"))
+                except Exception:
+                    pass
+                return
+            if stop.wait(poll_s):
+                return
+
+    thread = threading.Thread(target=_watch, name="MyInfraEngineDeadWatchdog", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=poll_s + 0.5)
+
+
 def run(args):
     """Qwen3-4B local engine. Data directory contains gsm8k.jsonl and ultrachat.jsonl."""
     with driver_trace(args, ("engine_init", "prompt_tokenize")) as trace:
@@ -335,80 +368,81 @@ def run(args):
             params = SamplingParams(temperature=policy["temperature"], max_tokens=policy["max_tokens"],
                                    seed=policy["seed"])
             n = serving_size(args.stage)
-        with trace.stage("prompt_tokenize"):
-            tok = AutoTokenizer.from_pretrained(args.model)
-            inputs = prompts(args.data, tok, n)
-        result = {"inputs": digest([inputs, policy]), "requests": n, "max_tokens": policy["max_tokens"],
-                  "prefix_caching": policy["prefix_caching"]}
-        total = elapsed = 0
-        breakdown, digests = {}, {}
-        conc1_outputs = None
-        trace.set_meta("by_concurrency", breakdown)
-        for limit in EXECUTION["concurrency"]:
-            with trace.stage(f"replay_{limit}_ms"):
-                outputs, seconds, ttft, tpot = replay(engine, params, inputs, limit)
-            if limit == 1:
-                conc1_outputs = outputs
-            lengths = list(map(len, outputs.values()))
-            total += sum(lengths)
-            elapsed += seconds
-            result[str(limit)] = {
-                "exact": digest([outputs[str(index)] for index in range(n)]),
-                "completed": len(outputs),
-                "output_tokens": sum(lengths),
-                "generation_p50_tokens": percentile(lengths, 50),
-                "generation_p95_tokens": percentile(lengths),
-                "single_token_requests": lengths.count(1),
-                "tpot_samples": len(tpot),
-                "elapsed_s": seconds,
-                "ttft_p50_ms": percentile(ttft, 50),
-                "ttft_p95_ms": percentile(ttft),
-                "tpot_p50_ms": percentile(tpot, 50) if tpot else None,
-                "tpot_p95_ms": percentile(tpot) if tpot else None,
-            }
-            metrics = result[str(limit)]
-            # Median TTFT includes queuing. TPOT applies only after the first token.
-            breakdown[str(limit)] = {
-                **{key: metrics[key] for key in ("elapsed_s", "ttft_p50_ms", "ttft_p95_ms",
-                                                  "tpot_p50_ms", "tpot_p95_ms")},
-                "prefill_est_ms": metrics["ttft_p50_ms"],
-                "decode_est_ms": (metrics["tpot_p50_ms"] or 0.0) * (metrics["generation_p50_tokens"] - 1),
-            }
-            try:
-                digests[str(limit)] = output_digests(outputs)
-            except Exception:
-                pass
-        if conc1_outputs is not None and args.data is not None:
-            try:
-                gold = _gsm8k_gold_map(args.data, tok)
-                acc = _compute_gsm8k_accuracy(tok, inputs, conc1_outputs, gold)
-                if acc is not None:
-                    result["gsm8k_accuracy"] = acc
-            except Exception:
-                pass
-        ref_path = getattr(args, "reference_outputs", None)
-        out_path = getattr(args, "out", None)
-        max_model_len = 4096 + policy["max_tokens"]
-        if (ref_path is not None or _supports_teacher_forcing(engine)) and conc1_outputs is not None:
-            with trace.stage("teacher_forcing_ms"):
-                if ref_path is not None:
-                    ref_payload = load_and_verify_reference_sequences(ref_path, inputs, max_model_len)
-                else:
-                    ref_payload = select_reference_sequences(inputs, conc1_outputs, max_model_len)
+        with _engine_death_watchdog(engine):
+            with trace.stage("prompt_tokenize"):
+                tok = AutoTokenizer.from_pretrained(args.model)
+                inputs = prompts(args.data, tok, n)
+            result = {"inputs": digest([inputs, policy]), "requests": n, "max_tokens": policy["max_tokens"],
+                      "prefix_caching": policy["prefix_caching"]}
+            total = elapsed = 0
+            breakdown, digests = {}, {}
+            conc1_outputs = None
+            trace.set_meta("by_concurrency", breakdown)
+            for limit in EXECUTION["concurrency"]:
+                with trace.stage(f"replay_{limit}_ms"):
+                    outputs, seconds, ttft, tpot = replay(engine, params, inputs, limit)
+                if limit == 1:
+                    conc1_outputs = outputs
+                lengths = list(map(len, outputs.values()))
+                total += sum(lengths)
+                elapsed += seconds
+                result[str(limit)] = {
+                    "exact": digest([outputs[str(index)] for index in range(n)]),
+                    "completed": len(outputs),
+                    "output_tokens": sum(lengths),
+                    "generation_p50_tokens": percentile(lengths, 50),
+                    "generation_p95_tokens": percentile(lengths),
+                    "single_token_requests": lengths.count(1),
+                    "tpot_samples": len(tpot),
+                    "elapsed_s": seconds,
+                    "ttft_p50_ms": percentile(ttft, 50),
+                    "ttft_p95_ms": percentile(ttft),
+                    "tpot_p50_ms": percentile(tpot, 50) if tpot else None,
+                    "tpot_p95_ms": percentile(tpot) if tpot else None,
+                }
+                metrics = result[str(limit)]
+                # Median TTFT includes queuing. TPOT applies only after the first token.
+                breakdown[str(limit)] = {
+                    **{key: metrics[key] for key in ("elapsed_s", "ttft_p50_ms", "ttft_p95_ms",
+                                                      "tpot_p50_ms", "tpot_p95_ms")},
+                    "prefill_est_ms": metrics["ttft_p50_ms"],
+                    "decode_est_ms": (metrics["tpot_p50_ms"] or 0.0) * (metrics["generation_p50_tokens"] - 1),
+                }
+                try:
+                    digests[str(limit)] = output_digests(outputs)
+                except Exception:
+                    pass
+            if conc1_outputs is not None and args.data is not None:
+                try:
+                    gold = _gsm8k_gold_map(args.data, tok)
+                    acc = _compute_gsm8k_accuracy(tok, inputs, conc1_outputs, gold)
+                    if acc is not None:
+                        result["gsm8k_accuracy"] = acc
+                except Exception:
+                    pass
+            ref_path = getattr(args, "reference_outputs", None)
+            out_path = getattr(args, "out", None)
+            max_model_len = 4096 + policy["max_tokens"]
+            if (ref_path is not None or _supports_teacher_forcing(engine)) and conc1_outputs is not None:
+                with trace.stage("teacher_forcing_ms"):
+                    if ref_path is not None:
+                        ref_payload = load_and_verify_reference_sequences(ref_path, inputs, max_model_len)
+                    else:
+                        ref_payload = select_reference_sequences(inputs, conc1_outputs, max_model_len)
+                        if out_path is not None:
+                            _write_json_atomic(Path(out_path).parent / "reference_sequences.json", ref_payload)
+                    tf_payload = teacher_forcing_logprobs(engine, inputs, ref_payload)
                     if out_path is not None:
-                        _write_json_atomic(Path(out_path).parent / "reference_sequences.json", ref_payload)
-                tf_payload = teacher_forcing_logprobs(engine, inputs, ref_payload)
-                if out_path is not None:
-                    _write_json_atomic(Path(out_path).parent / "teacher_forcing_logprobs.json", tf_payload)
-            result["tf_reference_digest"] = ref_payload["reference_digest"]
-            result["tf_num_sequences"] = tf_payload["num_sequences"]
-            result["tf_num_tokens"] = tf_payload["num_tokens"]
-        if out_path is not None:
-            try:
-                write_env_snapshot(Path(out_path).parent / "output_digests.json", digests)
-            except Exception:
-                pass  # Sidecar diagnostics must not fail a completed benchmark.
-        return dict(result, output_tokens=total, elapsed_s=elapsed, output_tokens_per_s=total / elapsed)
+                        _write_json_atomic(Path(out_path).parent / "teacher_forcing_logprobs.json", tf_payload)
+                result["tf_reference_digest"] = ref_payload["reference_digest"]
+                result["tf_num_sequences"] = tf_payload["num_sequences"]
+                result["tf_num_tokens"] = tf_payload["num_tokens"]
+            if out_path is not None:
+                try:
+                    write_env_snapshot(Path(out_path).parent / "output_digests.json", digests)
+                except Exception:
+                    pass  # Sidecar diagnostics must not fail a completed benchmark.
+            return dict(result, output_tokens=total, elapsed_s=elapsed, output_tokens_per_s=total / elapsed)
 
 
 def _configure(p):

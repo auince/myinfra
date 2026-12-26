@@ -237,6 +237,41 @@ class TeacherForcingVerificationTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "REJECT")
         self.assertIn("teacher_forcing_missing", verdict["reasons"])
 
+    def test_engine_death_watchdog_unblocks_dead_engine(self):
+        import queue
+        import threading
+
+        q = queue.Queue()
+        resources = NS(engine_dead=False)
+        engine = NS(engine_core=NS(resources=resources, outputs_queue=q))
+
+        def _kill_soon():
+            resources.engine_dead = True
+
+        timer = threading.Timer(0.05, _kill_soon)
+        timer.start()
+        try:
+            with driver._engine_death_watchdog(engine, poll_s=0.02):
+                item = q.get(timeout=2.0)
+        finally:
+            timer.cancel()
+        self.assertIsInstance(item, RuntimeError)
+        self.assertIn("EngineCore exited unexpectedly", str(item))
+
+    def test_engine_death_watchdog_noop_when_alive_or_inproc(self):
+        import queue
+
+        # Engine without engine_core / resources / outputs_queue.
+        with driver._engine_death_watchdog(NS(), poll_s=0.01):
+            pass
+
+        # Engine whose EngineCore remains alive.
+        q = queue.Queue()
+        engine = NS(engine_core=NS(resources=NS(engine_dead=False), outputs_queue=q))
+        with driver._engine_death_watchdog(engine, poll_s=0.01):
+            pass
+        self.assertTrue(q.empty())
+
 
 if __name__ == "__main__":
     unittest.main()
