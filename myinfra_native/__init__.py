@@ -88,6 +88,20 @@ def _strip_comments(code: str) -> str:
     return _COMMENT_OR_STRING.sub(repl, code)
 
 
+_SAFE_COND_GUARD = re.compile(
+    r"\s*#\s*(?:ifdef|ifndef)\s+(?:__CUDACC__|__CUDA_ARCH__|__HIP_PLATFORM_AMD__|_OPENMP|__AVX2__|__AVX512F__|__FMA__)\s*"
+)
+_SAFE_IF_GUARD = re.compile(
+    r"\s*#\s*if\s+"
+    r"(?:defined\s*\(\s*(?:__CUDACC__|__CUDA_ARCH__|_OPENMP|__AVX2__|__AVX512F__)\s*\)"
+    r"|__CUDA_ARCH__\s*(?:>=|>|<=|<|==|!=)\s*[0-9]{3,4})"
+    r"(?:\s*(?:&&|\|\|)\s*"
+    r"(?:defined\s*\(\s*(?:__CUDACC__|__CUDA_ARCH__|_OPENMP|__AVX2__|__AVX512F__)\s*\)"
+    r"|__CUDA_ARCH__\s*(?:>=|>|<=|<|==|!=)\s*[0-9]{3,4}))*\s*"
+)
+_SAFE_ELSE_ENDIF = re.compile(r"\s*#\s*(?:else|endif)\s*")
+
+
 def validate_cpp_source(code):
     _source(code)
     _require(not re.search(r"\\[ \t]*[\r\n]|\\[uxU0-7]|\?\?|%:|##", code), "encoded native source")
@@ -99,7 +113,10 @@ def validate_cpp_source(code):
                 (match and _HEADER.fullmatch(match[1]))
                 or re.fullmatch(r"\s*#\s*pragma\s+unroll(?:\s+[0-9]+)?\s*", line)
                 or re.fullmatch(r"\s*#\s*pragma\s+omp\s+(?:parallel|for|simd|atomic|critical|barrier)"
-                                r"\b[\w\s(),:+*/&|.=-]*", line),
+                                r"\b[\w\s(),:+*/&|.=-]*", line)
+                or _SAFE_COND_GUARD.fullmatch(line)
+                or _SAFE_IF_GUARD.fullmatch(line)
+                or _SAFE_ELSE_ENDIF.fullmatch(line),
                 "unsupported native directive",
             )
     _require(not _NATIVE_DANGER.search(stripped), "unsafe native operation")

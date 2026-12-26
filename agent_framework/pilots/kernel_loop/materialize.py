@@ -739,7 +739,7 @@ def _import_origin(ref, origins):
     while isinstance(ref, ast.Attribute):
         attrs.append(ref.attr)
         ref = ref.value
-    bindings = origins.get(ref, ())
+    bindings = set(origins.get(ref, ())) - {_NONE_LITERAL}
     if len(bindings) == 1:
         root, = bindings
         if isinstance(root, str):
@@ -768,14 +768,16 @@ def _runtime_attributes(tree, parents, *, is_pipeline=False, allow_backend_tunin
             allowed.add(ref)
             continue
         decorator = isinstance(parent, functions) and ref in parent.decorator_list
-        if decorator and _import_origin(ref, origins) in {"torch.compiler.disable", "torch.library.custom_op"}:
+        if decorator and _import_origin(ref, origins) in {
+            "torch.compiler.disable", "torch.library.custom_op", "torch.library.register_fake",
+        }:
             allowed.add(ref)
             continue
         if not isinstance(ref, ast.Attribute):
             continue
         base = ref.value
         if ref.attr == "register_fake" and (called or decorator) and isinstance(base, ast.Name):
-            bindings = origins.get(base, ())
+            bindings = set(origins.get(base, ())) - {_NONE_LITERAL}
             if len(bindings) == 1 and next(iter(bindings)) in custom_ops:
                 allowed.add(ref)
         elif ref.attr == "graph" and not called and isinstance(ref.ctx, ast.Load):
@@ -902,6 +904,30 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
     safe_flag_names = _flag_param_refs(tree, parents, _baseline_flag_params(get_original_tree())) if (allow_runtime_tuning and before) else set()
     safe_time_nodes = _safe_time_nodes(tree, parents, _baseline_time_calls(get_original_tree())) if (allow_runtime_tuning and before) else set()
     safe_all_targets = _safe_all_targets(tree) if allow_runtime_tuning else set()
+    safe_local_save_names = set()
+    if allow_runtime_tuning:
+        save_scope = _Scope(runtime=True)
+        save_scope.visit(tree)
+        save_origins = dict(save_scope.uses())
+        # Collect imported "save" aliases so local variable forgiveness never covers imports.
+        imported_save_nodes = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if (alias.asname or alias.name) == "save":
+                        imported_save_nodes.add(alias.asname or alias.name)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Name) or node.id != "save":
+                continue
+            parent = parents.get(node)
+            if isinstance(parent, ast.Call) and parent.func is node:
+                continue
+            if isinstance(node.ctx, ast.Store) and "save" not in imported_save_nodes:
+                safe_local_save_names.add(node)
+            elif isinstance(node.ctx, ast.Load):
+                b = save_origins.get(node, ())
+                if b and not any(isinstance(x, str) for x in b):
+                    safe_local_save_names.add(node)
     bad_roots = blocked_aliases | {"builtins", "__builtins__"}
 
     def get_bindings():
@@ -1128,7 +1154,8 @@ def _guard(before, edited, *, extra_imports=(), allow_runtime_tuning=False, allo
                 and not _judge_name(name)
                 and (not contextual(n, _TUNING_ATTRIBUTES) or n in runtime)
                 and (name not in forbidden or is_tl_load(n) or n in runtime or n in tensor_receivers
-                     or safe_hasattr_name or n in safe_flag_names or n in safe_time_nodes)
+                     or safe_hasattr_name or n in safe_flag_names or n in safe_time_nodes
+                     or n in safe_local_save_names)
                 and (name not in _BUILTIN_CALLS or safe_getattr_name or method_eval(n) or n in runtime
                      or n in local_names and name != "eval"
                      or isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))

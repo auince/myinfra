@@ -57,6 +57,22 @@ class HardwareBusy(RuntimeError):
     """A lease was acquired, but the device check barred an actual trial."""
 
 
+_SHORT_UNSTABLE_RETRY_MAX_S = 180.0
+
+
+def _should_retry_unstable_stage1(result: dict, elapsed_s: float) -> bool:
+    """Retry short Stage-1 trials once when baseline jitter caused unstable_baseline."""
+    speedup = result.get("speedup")
+    return (
+        result.get("status") == "INVALID"
+        and "unstable_baseline" in (result.get("reasons") or ())
+        and elapsed_s <= _SHORT_UNSTABLE_RETRY_MAX_S
+        and isinstance(speedup, (int, float))
+        and not isinstance(speedup, bool)
+        and speedup >= 1.0
+    )
+
+
 class InvalidReceipt(ValueError):
     """A fixed, non-sensitive diagnosis suitable for the Director."""
 
@@ -634,7 +650,7 @@ def _optimize(config, traces, source, targets, context, controller, api_retries,
         context["outlines"] = {name: _outline_source(text)[:max(1, 300 // len(files))]
                                for name, text in files.items()}
     context["windows"] = []
-    max_read_turns = 4
+    max_read_turns = 6
     for turn in range(1, max_read_turns + 2):
         remaining = max_read_turns - (turn - 1)
         context["read_turns_remaining"] = remaining
@@ -1052,16 +1068,36 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         wave_history, wave_parents = job["wave_history"], job["wave_parents"]
         plan = job["plan"]
         ids = job["parent_ids"]
+        merge_conflicts = {}
         if len(ids) == 2:
-            merge_overlays(spec.source_root, *(wave_parents[p] for p in ids), source,
-                           package_name=package, allow_namespace_package=namespace, **sources)
-        files = scope.optimizer_inputs(source, plan, job["metadata"]["branch"])
+            merge_info = merge_overlays(
+                spec.source_root, *(wave_parents[p] for p in ids), source,
+                package_name=package, allow_namespace_package=namespace, allow_conflicts=True, **sources,
+            )
+            merge_conflicts = merge_info.get("conflicts") or {}
+        branch_meta = job["metadata"]["branch"]
+        if merge_conflicts:
+            existing_targets = list(branch_meta.get("target_files", []))
+            expanded_targets = list(dict.fromkeys([*merge_conflicts, *existing_targets]))
+            files = scope.optimizer_inputs(source, plan, {**branch_meta, "target_files": expanded_targets})
+        else:
+            files = scope.optimizer_inputs(source, plan, branch_meta)
         parent_rate = max((r["speedup"] for r in wave_history
                            if r.get("node_id") in ids and r["status"] == "PASS"), default=1.0)
         body = dict(task_id=task_id, round=job["round"], node_id=job["node_id"],
                     staged_verification=staged, parent_speedup=parent_rate,
                     parent_id=ids[0], parent_ids=ids, hardware=hardware, workload=task_context(workload),
                     history=wave_history[-8:], **files, **job["metadata"], **prompt)
+        if merge_conflicts:
+            body["merge_conflicts"] = merge_conflicts
+            merged_branch = dict(body.get("branch") or {})
+            note = (
+                "\n\n[合并冲突提示] 以下文件在自动按行合并两个父节点时发生冲突，"
+                f"当前工作区保留了 parent_a 版本：{', '.join(sorted(merge_conflicts))}。"
+                "请结合 merge_conflicts 中 parent_a_diff 和 parent_b_diff 在不破坏任一父节点优化的前提下完成语义合并。"
+            )
+            merged_branch["instructions"] = str(merged_branch.get("instructions", "")) + note
+            body["branch"] = merged_branch
         body["history"], body["context_memory"] = memory.context("propose", history=wave_history, parent_id=ids[0], layer=body.get("layer"), files=files.get("target_files", ()))
         def request(ctx):
             args = (config, traces, source, files["target_files"], ctx, controller, api_retries)
@@ -1205,7 +1241,12 @@ def run_unified_loop(spec, work_dir, config_dir, *, adapter="generic", targets=N
         label = "stage1_screen"
         try:
             try:
+                stage1_start = clock()
                 result = _invoke_measure(screen, root, overlay, node, label, priority=0)
+                stage1_elapsed = clock() - stage1_start
+                if measure_fn is _measure and _should_retry_unstable_stage1(result, stage1_elapsed):
+                    result = _invoke_measure(screen, root / "retry_1", overlay, node, label, priority=0)
+                    row["stage1_unstable_retried"] = True
             finally:
                 row["gpu_attempted"] = node.get("gpu_attempted", False)
                 if "gpu_telemetry" in node:

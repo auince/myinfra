@@ -22,7 +22,7 @@ class OpenEvalFixes(unittest.TestCase):
 
         def complete(config, traces, label, prompt, context, controller, retries, *, allow_reads):
             turns.append((context["read_turns_remaining"], allow_reads))
-            if len(turns) == 5:
+            if len(turns) == 7:
                 return proposal
             return {"action": "read", "requests": [dict(file="a.py", start_line=1, end_line=1)]}
 
@@ -30,7 +30,7 @@ class OpenEvalFixes(unittest.TestCase):
             source = Path(tmp)
             (source / "a.py").write_text("x")
             result = unified_loop._optimize(None, None, source, ["a.py"], {"node_id": 1}, None, 0)
-        self.assertEqual(turns, [(4, True), (3, True), (2, True), (1, True), (0, False)])
+        self.assertEqual(turns, [(6, True), (5, True), (4, True), (3, True), (2, True), (1, True), (0, False)])
         self.assertEqual(result, proposal)
 
     def test_arm_environment_without_ninja(self):

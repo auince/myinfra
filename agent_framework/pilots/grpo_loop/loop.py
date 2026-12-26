@@ -592,7 +592,7 @@ def _parse_proposal_payload(data: dict, source_root: Path | None = None, *,
 
 def astra_proposer(
     config_dir: Path, trl_repo: Path, *, trace_dir: Path | None = None, workload_hint: str = "",
-    max_read_turns: int = 3, inline_source_limit_bytes: int = 45_000, extra_sources=None,
+    max_read_turns: int = 6, inline_source_limit_bytes: int = 45_000, extra_sources=None,
     extra_packages=None, max_files=16,
 ):
 

@@ -386,6 +386,184 @@ class WorkflowFixesTests(unittest.TestCase):
         self.assertEqual(env["HF_HUB_OFFLINE"], "1")
         self.assertEqual(env["USE_HUB_KERNELS"], "NO")
 
+    def test_workload_confirmation_scales_timeout(self):
+        from agent_framework.pilots.adapters.base import Workload
+
+        base = Workload(self.root, str(self.root), str(self.root), timeout_s=2400)
+        self.assertEqual(base.confirmation().timeout_s, 6000.0)
+        large = Workload(self.root, str(self.root), str(self.root), timeout_s=7200)
+        self.assertEqual(large.confirmation().timeout_s, 7200.0)
+        custom = Workload(self.root, str(self.root), str(self.root), timeout_s=2400, confirm_timeout_s=4500)
+        self.assertEqual(custom.confirmation().timeout_s, 4500.0)
+        with self.assertRaises(ValueError):
+            Workload(self.root, str(self.root), str(self.root), confirm_timeout_s=0)
+
+    def test_driver_adapter_retries_transient_baseline_vram_error(self):
+        import subprocess
+        from agent_framework.pilots.adapters.base import DriverAdapter, Workload
+
+        class _DummyAdapter(DriverAdapter):
+            driver = "vllm_serve_driver"
+            default_targets = ("vllm/model_executor/models/qwen3.py",)
+            rate = "output_tokens_per_s"
+            unit = "tokens/s"
+            execution = {}
+
+        spec = Workload(self.root, str(self.root), str(self.root), devices=("0",))
+        adapter = _DummyAdapter()
+        calls = []
+
+        def fake_run(cmd, cwd, env, stdout, stderr, check, timeout):
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                stdout.write(
+                    "ValueError: Free memory on device cuda:0 (25.51/44.39 GiB) on startup "
+                    "is less than desired GPU memory utilization (0.92, 40.84 GiB).\n"
+                )
+                stdout.flush()
+                raise subprocess.CalledProcessError(1, cmd)
+            (Path(cwd) / "metrics.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+
+        work_base = self.root / "arm_base"
+        with (
+            patch("agent_framework.pilots.adapters.base.subprocess.run", side_effect=fake_run),
+            patch("agent_framework.pilots.adapters.base.launch_command", side_effect=lambda c, *a, **k: (c, "sha")),
+            patch("agent_framework.pilots.adapters.base.verify_worker"),
+            patch("agent_framework.pilots.adapters.base.time.sleep") as mock_sleep,
+        ):
+            out = adapter.run_arm(spec, work_base, None, bwrap=False)
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(len(calls), 2)
+        self.assertTrue((work_base / "driver.attempt1.log").is_file())
+        mock_sleep.assert_called_once()
+
+        # Candidate overlay must NOT retry on startup VRAM errors.
+        cand_dir = self.root / "cand_overlay"
+        cand_dir.mkdir()
+        (cand_dir / "vllm").mkdir()
+        work_cand = self.root / "arm_cand"
+        calls.clear()
+        with (
+            patch("agent_framework.pilots.adapters.base.subprocess.run", side_effect=fake_run),
+            patch("agent_framework.pilots.adapters.base.worker_overlay", return_value=(cand_dir, None)),
+            patch("agent_framework.pilots.adapters.base.launch_command", side_effect=lambda c, *a, **k: (c, "sha")),
+            patch("agent_framework.pilots.adapters.base.verify_worker"),
+            patch("agent_framework.pilots.adapters.base.time.sleep"),
+        ):
+            with self.assertRaises(subprocess.CalledProcessError):
+                adapter.run_arm(spec, work_cand, cand_dir, bwrap=False)
+        self.assertEqual(len(calls), 1)
+
+    def test_should_retry_unstable_stage1_helper(self):
+        from agent_framework.pilots import unified_loop
+
+        self.assertTrue(
+            unified_loop._should_retry_unstable_stage1(
+                {"status": "INVALID", "reasons": ["unstable_baseline"], "speedup": 1.25}, 12.0
+            )
+        )
+        self.assertFalse(
+            unified_loop._should_retry_unstable_stage1(
+                {"status": "INVALID", "reasons": ["unstable_baseline"], "speedup": 1.25}, 250.0
+            )
+        )
+        self.assertFalse(
+            unified_loop._should_retry_unstable_stage1(
+                {"status": "INVALID", "reasons": ["unstable_baseline"], "speedup": 0.9}, 10.0
+            )
+        )
+        self.assertFalse(
+            unified_loop._should_retry_unstable_stage1(
+                {"status": "REJECT", "reasons": ["insufficient_speedup"], "speedup": 1.001}, 10.0
+            )
+        )
+
+    def test_register_fake_none_fallback_and_local_save(self):
+        from agent_framework.pilots.kernel_loop.materialize import _guard
+
+        code = (
+            "import torch\n"
+            "try:\n"
+            "    @torch.library.custom_op('myinfra::op', mutates_args=())\n"
+            "    def _op(x: torch.Tensor) -> torch.Tensor:\n"
+            "        return x\n"
+            "    @_op.register_fake\n"
+            "    def _fake(x):\n"
+            "        return x.new_empty(x.shape)\n"
+            "except Exception:\n"
+            "    _op = None\n"
+        )
+        _guard("", code, allow_runtime_tuning=True)
+
+        # Direct local variable named `save` (non-called, non-imported) is allowed.
+        _guard("", "def f(x):\n    save = x\n    return save\n", allow_runtime_tuning=True)
+
+        # Importing or calling save remains forbidden.
+        with self.assertRaises(ValueError):
+            _guard("", "import torch\ndef f(x):\n    torch.save(x, 'a')\n", allow_runtime_tuning=True)
+        with self.assertRaises(ValueError):
+            _guard("", "def f(save, x):\n    return save(x)\n", allow_runtime_tuning=True)
+        with self.assertRaises(ValueError):
+            _guard("", "import torch\nobj = object()\nobj.register_fake(lambda x: x)\n", allow_runtime_tuning=True)
+
+    def test_native_allows_safe_ifdef_guards_but_rejects_define(self):
+        from myinfra_native import validate_cpp_source
+
+        validate_cpp_source(
+            "#ifdef __CUDACC__\n"
+            "__global__ void k(float* x) { x[0] = 1.0f; }\n"
+            "#else\n"
+            "void k(float* x) { x[0] = 1.0f; }\n"
+            "#endif\n"
+        )
+        validate_cpp_source(
+            "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n"
+            "int v = 1;\n"
+            "#endif\n"
+        )
+        for bad in ("#define FOO 1\n", "#ifdef ARBITRARY_MACRO\n#endif\n", "#if 1\n#endif\n"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "unsupported native directive"):
+                validate_cpp_source(bad)
+
+    def test_grpo_pipeline_docstrings_and_default_read_turns(self):
+        import inspect
+        from agent_framework.pilots.eval_pipelines import grpo_pipeline
+        from agent_framework.pilots.grpo_loop import loop as grpo_loop
+
+        ro_doc = inspect.getdoc(grpo_pipeline.runtime_options) or ""
+        cfg_doc = inspect.getdoc(grpo_pipeline.grpo_config_overrides) or ""
+        prep_doc = inspect.getdoc(grpo_pipeline.prepare_trainer) or ""
+        for token in ("allow_tf32", "sdpa_backends", "deterministic"):
+            self.assertIn(token, ro_doc)
+        for token in ("generation_kwargs", "cache_implementation", "ddp_bucket_cap_mb", "torch_compile"):
+            self.assertIn(token, cfg_doc)
+        self.assertIn("GRPOTrainer", prep_doc)
+        sig = inspect.signature(grpo_loop.astra_proposer)
+        self.assertGreaterEqual(sig.parameters["max_read_turns"].default, 6)
+
+    def test_merge_overlays_conflict_fallback(self):
+        from agent_framework.pilots.source_overlay import merge_overlays
+
+        base = self.root / "base"
+        pa = self.root / "pa"
+        pb = self.root / "pb"
+        for d in (base, pa, pb):
+            (d / "pkg").mkdir(parents=True)
+            (d / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (base / "pkg" / "m.py").write_text("x = 1\n", encoding="utf-8")
+        (pa / "pkg" / "m.py").write_text("x = 2\n", encoding="utf-8")
+        (pb / "pkg" / "m.py").write_text("x = 3\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "merge conflict"):
+            merge_overlays(base, pa, pb, self.root / "out_strict", package_name="pkg")
+
+        out = self.root / "out_fallback"
+        info = merge_overlays(base, pa, pb, out, package_name="pkg", allow_conflicts=True)
+        self.assertIn("pkg/m.py", info["conflicts"])
+        self.assertIn("parent_a_diff", info["conflicts"]["pkg/m.py"])
+        self.assertIn("parent_b_diff", info["conflicts"]["pkg/m.py"])
+        self.assertEqual((out / "pkg" / "m.py").read_text(encoding="utf-8"), "x = 2\n")
+
 
 if __name__ == "__main__":
     unittest.main()

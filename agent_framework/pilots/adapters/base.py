@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from agent_framework.pilots.worker_launch import (
@@ -31,6 +32,7 @@ class Workload:
     timeout_s: float = 7200
     max_p95_ratio: float = 1.05
     max_baseline_drift: float = 0.10
+    confirm_timeout_s: float | None = field(default=None, kw_only=True)
     # Additional boundaries for files referenced by a manifest. These directories
     # are never themselves passed to the worker as mounts.
     resource_roots: tuple[Path, ...] = field(default=(), kw_only=True)
@@ -57,11 +59,20 @@ class Workload:
             or any(
                 not math.isfinite(x) or x <= 0 for x in (self.min_speedup, self.max_p95_ratio, self.timeout_s)
             )
+            or (
+                self.confirm_timeout_s is not None
+                and (not math.isfinite(self.confirm_timeout_s) or self.confirm_timeout_s <= 0)
+            )
         ):
             raise ValueError("invalid stage, limits or single GPU binding")
 
     def confirmation(self):
-        return replace(self, stage=2)
+        confirm_timeout = (
+            self.confirm_timeout_s
+            if self.confirm_timeout_s is not None
+            else max(self.timeout_s, min(7200.0, max(self.timeout_s * 2.5, 5400.0)))
+        )
+        return replace(self, stage=2, timeout_s=confirm_timeout)
 
     def resource_file(self, reference):
         """Authorize a single manifest entry at both its worker path and host target."""
@@ -140,6 +151,25 @@ def _has_flashinfer_jit_toolchain(env: dict[str, str]) -> bool:
         if root and (Path(root) / "bin/nvcc").is_file():
             return True
     return False
+
+
+_BASELINE_VRAM_RETRY_SLEEP_S = 15.0
+
+
+def _is_transient_vram_startup_error(log_path: Path) -> bool:
+    """Detect vLLM startup free-memory race left behind by an exiting sibling process."""
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as fh:
+            if size > 8192:
+                fh.seek(size - 8192)
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return (
+        "Free memory on device" in tail
+        and "is less than desired GPU memory utilization" in tail
+    )
 
 
 class DriverAdapter(TaskAdapter):
@@ -256,16 +286,29 @@ class DriverAdapter(TaskAdapter):
                 cmd, work, env, devices=spec.devices,
                 readonly=(root, *inputs, *extra_readonly, *companions),
                 restricted=restricted, scratch=tmpdir)
-            with (work / "driver.log").open("x") as log:
-                subprocess.run(
-                    cmd,
-                    cwd=work,
-                    env=env,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    check=True,
-                    timeout=spec.timeout_s,
-                )
+            for attempt in (1, 2):
+                try:
+                    with (work / "driver.log").open("x") as log:
+                        subprocess.run(
+                            cmd,
+                            cwd=work,
+                            env=env,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            check=True,
+                            timeout=spec.timeout_s,
+                        )
+                    break
+                except subprocess.CalledProcessError:
+                    log_file = work / "driver.log"
+                    if (overlay is None and attempt == 1
+                            and _is_transient_vram_startup_error(log_file)):
+                        if log_file.exists():
+                            log_file.replace(work / "driver.attempt1.log")
+                        out.unlink(missing_ok=True)
+                        time.sleep(_BASELINE_VRAM_RETRY_SLEEP_S)
+                        continue
+                    raise
         finally:
             if created_tmp is not None:
                 shutil.rmtree(created_tmp, ignore_errors=True)

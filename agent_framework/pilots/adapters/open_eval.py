@@ -220,6 +220,7 @@ class Retrieval(Evaluation):
 class ServingWorkload(Workload):
     max_tokens: int = SERVING_EXECUTION["max_tokens"]
     min_mean_output_tokens: float | None = None
+    max_ttft_p95_ratio: float = 1.08
 
     def __post_init__(self):
         super().__post_init__()
@@ -227,6 +228,13 @@ class ServingWorkload(Workload):
             raise ValueError("TPOT requires output space for at least two tokens")
         if self.min_mean_output_tokens is not None and not 1 <= self.min_mean_output_tokens <= self.max_tokens:
             raise ValueError("mean output length must fit the generation budget")
+        if (type(self.max_ttft_p95_ratio) not in (int, float)
+                or not math.isfinite(self.max_ttft_p95_ratio)
+                or self.max_ttft_p95_ratio < 1.0):
+            raise ValueError("max_ttft_p95_ratio must be finite and >= 1.0")
+        if self.screen_min_speedup is None and self.min_speedup > 1.005:
+            aligned = round(min(self.min_speedup, 1.0 + max(0.005, (self.min_speedup - 1.0) * 0.6)), 6)
+            object.__setattr__(self, "screen_min_speedup", aligned)
 
 
 class _ServingReceipt(dict):
@@ -563,6 +571,17 @@ class Serving(Evaluation):
                 self._record_diagnostic(arms, info, verdict)
 
         return verdict, reasons
+
+    def _rule(self, spec, key):
+        if key in self.latency and key.endswith("_ttft_p95_ms"):
+            ratio = getattr(spec, "max_ttft_p95_ratio", spec.max_p95_ratio)
+            return "lower_is_better", 0.0, max(spec.max_p95_ratio, ratio) - 1
+        return super()._rule(spec, key)
+
+    def quality_limits(self, spec):
+        limits = super().quality_limits(spec)
+        limits["max_ttft_p95_ratio"] = getattr(spec, "max_ttft_p95_ratio", spec.max_p95_ratio)
+        return limits
 
     def snapshot_inputs(self, spec):
         from ..vllm_schema import vllm_schema

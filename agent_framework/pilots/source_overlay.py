@@ -450,7 +450,8 @@ def _merge_text(name, original, left, right):
 
 def merge_overlays(base_source: Path, parent_a: Path, parent_b: Path, out_dir: Path, *,
                    package_name: str, extra_sources: Mapping[str, Path] | None = None,
-                   extra_packages: Mapping[str, Path] | None = None, allow_namespace_package=False) -> dict[str, Any]:
+                   extra_packages: Mapping[str, Path] | None = None, allow_namespace_package=False,
+                   allow_conflicts: bool = False) -> dict[str, Any]:
     base_source, parent_a, parent_b = (p.resolve() for p in (base_source, parent_a, parent_b))
     extras = extra_sources or {}
     packages = _validate_extra_packages(base_source, package_name, extra_packages)
@@ -469,7 +470,7 @@ def merge_overlays(base_source: Path, parent_a: Path, parent_b: Path, out_dir: P
         # Untouched packages are absent on disk. Don't diff an installed package against itself.
         present = {pkg: root for pkg, root in packages.items() if (parent / pkg).is_dir()}
         names.update(list_package_files(parent, extra_packages=present, **options))
-    edits, from_a, from_b = {}, [], []
+    edits, from_a, from_b, conflicts = {}, [], [], {}
     for name in sorted(names):
         paths = [_source_path(root, name, extras, packages) for root in (base_source, parent_a, parent_b)]
         base, left, right = [p.read_bytes() if p.is_file() else None for p in paths]
@@ -486,7 +487,23 @@ def merge_overlays(base_source: Path, parent_a: Path, parent_b: Path, out_dir: P
         before = (base or b"").decode()
         text = (left if a else right).decode()
         if a and b and left != right:
-            text = _merge_text(name, before, text, right.decode())
+            try:
+                text = _merge_text(name, before, text, right.decode())
+            except ValueError:
+                if not allow_conflicts:
+                    raise
+                right_text = right.decode()
+                conflicts[name] = {
+                    "parent_a_diff": "".join(difflib.unified_diff(
+                        before.splitlines(True), text.splitlines(True),
+                        fromfile=f"base/{name}", tofile=f"parent_a/{name}", n=2,
+                    ))[:4000],
+                    "parent_b_diff": "".join(difflib.unified_diff(
+                        before.splitlines(True), right_text.splitlines(True),
+                        fromfile=f"base/{name}", tofile=f"parent_b/{name}", n=2,
+                    ))[:4000],
+                }
+                # Keep parent_a's valid version on disk for the optimizer to resolve semantically.
         _compile_source(name, text)
         if base is not None and not _interface_preserved(before, text, allow_new_public=name in extras):
             raise ValueError(f"changed public interface in {name}")
@@ -494,7 +511,7 @@ def merge_overlays(base_source: Path, parent_a: Path, parent_b: Path, out_dir: P
                allow_runtime_tuning=True, is_pipeline=name in extras)
         edits[name] = text
     _write_overlay(base_source, out_dir, package_name, extras, edits, extra_packages=packages)
-    return dict(merged_files=list(edits), from_a=from_a, from_b=from_b)
+    return dict(merged_files=list(edits), from_a=from_a, from_b=from_b, conflicts=conflicts)
 
 
 _NATIVE_EXTS = (".cu", ".cuh", ".cpp", ".cc", ".c", ".h", ".hpp", ".rs")

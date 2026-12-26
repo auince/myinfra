@@ -272,6 +272,39 @@ class TeacherForcingVerificationTests(unittest.TestCase):
             pass
         self.assertTrue(q.empty())
 
+    def test_serving_workload_defaults_and_ttft_p95_tolerance(self):
+        spec = ServingWorkload(".", ".", ".", min_speedup=1.02)
+        self.assertEqual(spec.screen_min_speedup, 1.012)
+        self.assertEqual(spec.max_ttft_p95_ratio, 1.08)
+
+        serving = Serving()
+        contract = serving.assessment_contract(spec)
+        self.assertEqual(contract["quality"]["max_ttft_p95_ratio"], 1.08)
+
+        def _row(ttft4, tpot4, rate=102.5):
+            return {
+                "inputs": "fp",
+                "output_tokens": 1000,
+                "1_output_tokens": 500,
+                "4_output_tokens": 500,
+                "1_ttft_p95_ms": 100.0,
+                "4_ttft_p95_ms": ttft4,
+                "1_tpot_p95_ms": 10.0,
+                "4_tpot_p95_ms": tpot4,
+                "output_tokens_per_s": rate,
+            }
+
+        b = _row(100.0, 10.0, rate=100.0)
+        # +5.2% TTFT P95 is accepted (within 8%), TPOT unchanged.
+        _, reasons_ok = serving.compare(spec, b, _row(105.2, 10.0), b)
+        self.assertEqual(reasons_ok, [])
+        # +10% TTFT P95 is still rejected.
+        _, reasons_ttft = serving.compare(spec, b, _row(110.0, 10.0), b)
+        self.assertIn("4_ttft_p95_ms_regression", reasons_ttft)
+        # +6% TPOT P95 is still rejected (stays at 5%).
+        _, reasons_tpot = serving.compare(spec, b, _row(100.0, 10.6), b)
+        self.assertIn("4_tpot_p95_ms_regression", reasons_tpot)
+
 
 if __name__ == "__main__":
     unittest.main()
